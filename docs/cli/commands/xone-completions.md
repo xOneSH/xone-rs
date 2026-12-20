@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Print the shell completion script for bash, zsh or fish (also in docs/cli/completions).
+Print the shell completion script for bash, zsh or fish.
 
 Usage: xone completions <shell>
 

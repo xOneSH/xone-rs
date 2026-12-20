@@ -103,6 +103,7 @@ impl<S, E, H> Chain<S, E, H> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(any(test, feature = "testkit"))]
     /// Sets the number of executed payloads held in memory; at least 1.
     pub fn set_engine_hold_cap(&self, cap: usize) {
         self.held().cap = cap.max(1);
@@ -200,13 +201,6 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
     /// committed block is on disk. A forkchoice reports `safe` and `finalized` only below it.
     pub fn first_volatile(&self) -> Option<u64> {
         self.rd().first_volatile()
-    }
-
-    /// Makes every committed block durable: the commit in flight lands, then the store syncs its
-    /// deferred group.
-    pub fn make_durable(&self) -> Result<(), StoreError> {
-        self.flush_pipeline()?;
-        self.wr().make_steady()
     }
 
     /// The forkchoice half of the durable-head contract: before a forkchoice reports block

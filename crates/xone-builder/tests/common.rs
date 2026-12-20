@@ -1,4 +1,4 @@
-//! Shared by the test files: a state over a map.
+//! Shared by the test files: the vector path and an account; the state is `xone_state::testkit::MemState`.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -7,21 +7,9 @@
     reason = "test code"
 )]
 
-use alloy_primitives::{keccak256, Address, B256, U256};
-use std::{collections::HashMap, path::PathBuf};
-use xone_state::{Account, StateRead};
-
-#[derive(Default, Clone)]
-pub struct MapState(pub HashMap<Address, Account>);
-
-impl StateRead for MapState {
-    fn account(&self, a: Address) -> Option<Account> {
-        self.0.get(&a).cloned()
-    }
-    fn storage(&self, _: Address, _: B256) -> U256 {
-        U256::ZERO
-    }
-}
+use alloy_primitives::{keccak256, U256};
+use std::path::PathBuf;
+use xone_state::Account;
 
 pub fn vectors(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -56,6 +56,7 @@ pub fn open(
         group_commit,
         disk_state,
         xone_sync::mdbx::diskflat::DEFAULT_CACHE_MB,
+        0,
         xone_db::mdbx::Geometry::default(),
         xone_db::segments::DEFAULT_CHUNK_BYTES,
         xone_sync::mdbx::Preimages::All,
@@ -75,6 +76,7 @@ pub fn open_tuned(
     group_commit: Option<std::time::Duration>,
     disk_state: bool,
     cache_mb: u32,
+    trie_cache_mb: u32,
     geometry: xone_db::mdbx::Geometry,
     chunk_bytes: u64,
     preimages: xone_sync::mdbx::Preimages,
@@ -103,6 +105,7 @@ pub fn open_tuned(
             group_commit,
             disk_state,
             cache_mb,
+            trie_cache_mb,
             geometry,
         },
     )
@@ -279,7 +282,7 @@ impl Ckpt {
     }
 
     /// The tables of `flat`, with the parts the caller owns left empty.
-    pub fn of_flat(number: u64, hash: B256, flat: &MemFlat) -> Self {
+    pub fn of_flat(number: u64, hash: B256, flat: &impl FlatRead) -> Self {
         // rows straight from the live state: no intermediate list of accounts
         let haccounts: Vec<_> = flat
             .hashed_accounts()
@@ -318,12 +321,23 @@ fn ckpt_dir(dir: &Path) -> PathBuf {
 }
 
 pub fn save_ckpt(dir: &Path, c: &Ckpt) -> Result<(), FileError> {
+    save_ckpt_with(dir, c, |c, w| ckpt_bin::write_file(c, w))
+}
+
+/// [`save_ckpt`] with the byte writer given: the crash harness (P5) passes one that fails
+/// after `k` bytes, the write index of a kill inside the file write.
+#[doc(hidden)]
+pub fn save_ckpt_with(
+    dir: &Path,
+    c: &Ckpt,
+    write: impl FnOnce(&Ckpt, &mut std::io::BufWriter<File>) -> std::io::Result<()>,
+) -> Result<(), FileError> {
     let d = ckpt_dir(dir);
     io(&d, fs::create_dir_all(&d))?;
     let tmp = d.join("ckpt.tmp");
     let f = io(&tmp, File::create(&tmp))?;
     let mut w = std::io::BufWriter::new(f);
-    io(&tmp, ckpt_bin::write_file(c, &mut w))?;
+    io(&tmp, write(c, &mut w))?;
     let f = io(&tmp, w.into_inner().map_err(|e| e.into_error()))?;
     io(&tmp, f.sync_all())?;
     let to = d.join(format!("ckpt-{:08}.bin", c.number));
@@ -393,7 +407,7 @@ pub fn find_ckpt(
         })
         .collect();
     // newest block first; at one block the binary file before the legacy one
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut unread = None;
     for ((_, bin), f) in &files {
         let read = || -> Result<Ckpt, String> {
@@ -535,25 +549,23 @@ mod tests {
             gz.len()
         );
         assert!(file.len() < bin.len());
-        assert!(same(&ckpt_bin::decode_file(&file).unwrap(), &c));
-        assert!(
-            same(&ckpt_bin::decode_file(&bin).unwrap(), &c),
-            "the plain form still reads"
+        assert!(same(&ckpt_bin::read_file(&file[..]).unwrap(), &c));
+        assert_eq!(
+            ckpt_bin::read_file(&bin[..]).err(),
+            Some("not a checkpoint"),
+            "the plain form is refused"
         );
         for i in (0..file.len()).step_by(11) {
             let mut b = file.clone();
             b[i] ^= 1;
             // a flip in the gzip header's time or OS field changes no content: when a read
             // succeeds it is the original
-            if let Ok(x) = ckpt_bin::decode_file(&b) {
+            if let Ok(x) = ckpt_bin::read_file(&b[..]) {
                 assert!(same(&x, &c), "file flip at {i} read as other content");
             }
         }
         for n in (0..file.len()).step_by(17) {
-            assert!(
-                ckpt_bin::decode_file(&file[..n]).is_err(),
-                "file cut at {n}"
-            );
+            assert!(ckpt_bin::read_file(&file[..n]).is_err(), "file cut at {n}");
         }
         // an unknown version is refused, not misread
         let mut v2 = bin;
@@ -652,5 +664,32 @@ mod tests {
         assert_eq!(latest_ckpt_number(&dir, 150), Some(100));
         assert_eq!(latest_ckpt_number(&dir, 300), Some(300));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        /// The streaming writer and the buffer encoder give the same bytes, the reader returns the
+        /// checkpoint, and no cut of the file is read as a checkpoint (a torn write is never loaded).
+        #[test]
+        fn the_checkpoint_file_round_trips_and_no_cut_of_it_is_read(
+            n in 1u64..120,
+            cut in proptest::prelude::any::<proptest::sample::Index>(),
+        ) {
+            let c = sample(n);
+            let mut streamed = Vec::new();
+            ckpt_bin::write_file(&c, &mut streamed).unwrap();
+            proptest::prop_assert_eq!(&streamed, &ckpt_bin::encode_file(&c));
+            proptest::prop_assert!(same(
+                &ckpt_bin::read_file(std::io::Cursor::new(&streamed)).unwrap(),
+                &c
+            ));
+            let k = cut.index(streamed.len());
+            proptest::prop_assert!(
+                ckpt_bin::read_file(std::io::Cursor::new(&streamed[..k])).is_err(),
+                "a cut at {k} of {} was read",
+                streamed.len()
+            );
+        }
     }
 }

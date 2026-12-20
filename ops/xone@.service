@@ -6,7 +6,16 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
+# Type=exec, not notify: the node sends WATCHDOG=1 only (src/services/watchdog.rs), no READY=1, so
+# notify would sit in "activating" until TimeoutStartSec. run-xone.sh execs the node (WATCHDOG_PID).
+# NotifyAccess=all: with XONE_SUPERVISE=1 the main PID is the `xone upgrade run` supervisor and the
+# node is its child; `supervise()` drops WATCHDOG_PID so the child pings, and systemd must accept it.
 Type=exec
+NotifyAccess=all
+# The node pings every WatchdogSec/2 while the head or the Engine API moves. No ping, systemd
+# sends SIGABRT then Restart=on-failure starts it. Must exceed the stall limit (60 s minimum;
+# 10 slots on XDC) plus margin: a chain halted by quorum loss also restarts the unit.
+WatchdogSec=300
 # %i = network instance: mainnet | apothem | devnet (or a custom name with GENESIS and CHAINID in the env file)
 Environment=NETWORK=%i
 Environment=XONE_BIN=/opt/xone/xone
@@ -21,7 +30,9 @@ Restart=on-failure
 # 6: the node stopped at --halt.block/--halt.time; restarting would only halt again
 SuccessExitStatus=6
 # 78: `xone upgrade run` refused a staged upgrade of a mining node; a restart refuses again
-RestartPreventExitStatus=78
+# 7: the node has no usable snap source
+# 8: the snap pins file needs an operator refresh
+RestartPreventExitStatus=7 8 78
 RestartSec=5
 LimitNOFILE=65536
 # Cap from the xOneGo operator record (a 30 GB blow-up on a shared host). Tune per host.

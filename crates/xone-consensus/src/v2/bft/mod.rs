@@ -26,10 +26,11 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use alloy_primitives::{Address, B256};
-use xone_chainspec::V2;
-use xone_db::Durability;
+use alloy_primitives::{Address, Bytes, B256};
+use xone_chainspec::{ChainSpec, V2};
+use xone_primitives::pq_registry::Role;
 use xone_primitives::{BlockInfo, QuorumCert, SyncInfo, Timeout, TimeoutCert, Vote};
+use xone_primitives::{Domain, Durability};
 
 use super::{
     cert::{Scheme, Secp},
@@ -100,6 +101,46 @@ pub trait Chain {
     /// yes, as geth skips the check then.
     fn timeout_gap_ok(&self, _round: u64, _gap: u64) -> bool {
         true
+    }
+    /// Devnet only: the registered ML-DSA-65 keys of `role` for the epoch of gap `gap`, read at that
+    /// gap block's post-state, and the chain spec they sign for. `None` keeps today's classical check
+    /// when the gap is not hybrid. A hybrid gap with no loaded set is refused when `pq_spec` returns
+    /// the spec.
+    fn pq_keys(&self, _role: Role, _gap: u64) -> Option<(&ChainSpec, &BTreeMap<Address, Bytes>)> {
+        None
+    }
+    /// Devnet only: the chain spec, so `pq_keys` returning `None` on a hybrid gap is `Error::Missing`
+    /// instead of the classical scheme. `None` keeps today's classical check.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_spec(&self) -> Option<&ChainSpec> {
+        None
+    }
+    /// Lab only (`pq-profiles-lab`): the chain spec, when it carries a post-quantum signature profile row.
+    /// `None` keeps today's classical check; no built-in network has a row.
+    #[cfg(feature = "pq-profiles-lab")]
+    fn pq_profile(&self) -> Option<&ChainSpec> {
+        None
+    }
+}
+
+/// The scheme of one message: the machine's own, or (devnet only) the hybrid scheme of its epoch.
+pub(super) enum Pick<'a, S> {
+    Base(&'a S),
+    #[cfg(feature = "pq-devnet")]
+    Hybrid(super::hybrid::HybridScheme<'a>),
+    #[cfg(feature = "pq-profiles-lab")]
+    Profile(Box<super::profile::ProfileScheme<'a>>),
+}
+
+impl<S: Scheme> Scheme for Pick<'_, S> {
+    fn recover(&self, digest: &B256, sig: &[u8]) -> Result<Address, Error> {
+        match self {
+            Self::Base(s) => s.recover(digest, sig),
+            #[cfg(feature = "pq-devnet")]
+            Self::Hybrid(h) => h.recover(digest, sig),
+            #[cfg(feature = "pq-profiles-lab")]
+            Self::Profile(p) => p.recover(digest, sig),
+        }
     }
 }
 
@@ -507,6 +548,43 @@ impl<S: Scheme> Bft<S> {
             self.set_new_round(tc.round.saturating_add(1), fx)?;
         }
         Ok(())
+    }
+
+    /// The scheme of a message of `role` signed in the epoch of gap `gap` (`payload` is its signed bytes): the
+    /// hybrid one where the chain has the keys of that epoch (devnet only). A hybrid epoch with no loaded
+    /// key set is [`Error::Missing`], never the classical scheme. Any other gap uses the machine's own.
+    pub(super) fn pick<'a, C: Chain>(
+        &'a self,
+        c: &'a C,
+        role: Role,
+        gap: u64,
+        payload: impl FnOnce() -> Vec<u8>,
+    ) -> Result<Pick<'a, S>, Error> {
+        #[cfg(feature = "pq-devnet")]
+        {
+            if let Some((spec, keys)) = c.pq_keys(role, gap) {
+                let domain = match role {
+                    Role::Timeout => Domain::TimeoutV2,
+                    _ => Domain::VoteV2,
+                };
+                if let Some(h) = super::hybrid::HybridScheme::new(spec, keys, domain, &payload())
+                    .map(|h| h.with_epoch(gap))
+                {
+                    return Ok(Pick::Hybrid(h));
+                }
+                if super::hybrid::keys_required(spec, gap) {
+                    return Err(super::hybrid::missing_keys(gap));
+                }
+            } else if c
+                .pq_spec()
+                .is_some_and(|spec| super::hybrid::keys_required(spec, gap))
+            {
+                return Err(super::hybrid::missing_keys(gap));
+            }
+        }
+        #[cfg(not(feature = "pq-devnet"))]
+        let _ = (c, role, gap, payload, Domain::VoteV2);
+        Ok(Pick::Base(&self.scheme))
     }
 
     /// The only place that makes `Sign` and `Send`: the safety unit decides, the record is persisted

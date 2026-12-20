@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$SRC/xoners/fuzz"
 cargo fuzz build -O --debug-assertions
-bin="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/release"
+bin="${CARGO_TARGET_DIR:-../target}/x86_64-unknown-linux-gnu/release"
 seeds=$(mktemp -d)
 python3 -I keystore_seeds.py "$seeds/keystore_decrypt" >/dev/null
 for t in $(cargo fuzz list); do
@@ -17,7 +17,7 @@ for t in $(cargo fuzz list); do
   done
   case "$t" in
     rpc_params|genesis_json|engine_payload|keystore_decrypt) d=json ;;
-    enr_record|enrtree_entry|bootstrap_pins) d="" ;;
+    enr_record|enrtree_entry|bootstrap_pins|pq_mldsa_diff|pq_hybrid_decode|pq_precompile_verify|pq_slhdsa_diff|pq_falcon_precompile) d="" ;;
     *) d=rlp ;;
   esac
   [ -z "$d" ] || cp "dict/$d.dict" "$OUT/$t.dict"

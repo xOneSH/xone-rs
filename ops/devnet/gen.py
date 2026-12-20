@@ -1,19 +1,41 @@
 #!/usr/bin/env python3
 """Makes the files of a private two-node devnet for the first local mint (docs/ops/first-mint-local.md).
 
-    gen.py OUTDIR GETH_BIN
+    gen.py OUTDIR GETH_BIN --treasury ADDR [--foundation ADDR] [--short-epoch]
 
 OUTDIR gets: `keystore.json` and `password` (a throwaway key, mode 0600), `genesis.json` (the pinned geth-XDC
-devnet genesis with a short epoch and ONE masternode, the throwaway key, in the V1 checkpoint list and in the
-candidate list of the 0x88 contract), and `forks.json` (the fork table of that chain for `xone --chainspec`).
+devnet genesis with ONE masternode, the throwaway key, in the V1 checkpoint list and in the candidate list of the
+0x88 contract), and `forks.json` (the fork table of that chain for `xone --chainspec`).
+The genesis has XDC mainnet's tokenomics (`tokenomics.py`): mainnet's supply, held by `--treasury` less the
+masternode's stake in 0x88, mainnet's stake minimums, epoch (900), reward and V2 tier rewards, V1 for the first
+epoch, then V2. `--short-epoch` (opt-in, the first-mint rehearsal of `prove.sh`): epoch 30, gap 10, V2 from
+block 30, the same reward per 30-block checkpoint, so 30 times mainnet's issuance per block: not mainnet-like,
+and `forks.json` and the output say so.
 Nothing here touches a public network or a real key. Needs `cast` (foundry) for the keystore and the storage slots,
 and the geth-XDC binary for the genesis hash.
 """
-import json, os, shutil, subprocess, sys, tempfile
+import argparse, json, os, shutil, subprocess, sys, tempfile
 
-out, geth = sys.argv[1], sys.argv[2]
-repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-EPOCH, GAP, SWITCH, SWITCH_EPOCH = 30, 10, 30, 1   # V1 for 30 blocks (the M2 double validation starts after the first epoch), then V2
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tokenomics  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("out")
+ap.add_argument("geth")
+ap.add_argument("--treasury", required=True, help="the account that holds mainnet's supply less the stake")
+ap.add_argument("--foundation", help="the foundation wallet (default: the devnet genesis's)")
+ap.add_argument("--short-epoch", action="store_true", help="opt-in: epoch 30, not mainnet-like")
+args = ap.parse_args()
+out, geth = args.out, args.geth
+repo = tokenomics.REPO
+m = tokenomics.mainnet(repo)
+tokenomics.check(args.treasury, args.foundation, m)
+SHORT = "not mainnet-like: --short-epoch pays the epoch reward every 30 blocks (opt-in, for rehearsals)"
+if args.short_epoch:
+    EPOCH, GAP, SWITCH, SWITCH_EPOCH = 30, 10, 30, 1   # V1 for 30 blocks (the M2 double validation starts after the first epoch), then V2
+else:
+    EPOCH, GAP = m["epoch"], m["gap"]
+    SWITCH, SWITCH_EPOCH = EPOCH, 1   # V1 for the first epoch, then V2
 os.makedirs(out, exist_ok=True)
 
 def run(*a):
@@ -33,6 +55,7 @@ for f in ("keystore.json", "password"):
 
 # the genesis
 g = json.load(open(os.path.join(repo, "crates/xone-chainspec/genesis/devnet.json")))
+tokenomics.apply(g, 1, args.treasury, args.foundation, m)
 x = g["config"]["XDPoS"]
 x.update(epoch=EPOCH, rewardCheckpoint=EPOCH, gap=GAP)
 x["v2"]["SwitchEpoch"], x["v2"]["switchBlock"] = SWITCH_EPOCH, SWITCH
@@ -45,7 +68,7 @@ first = run("cast", "keccak", slot(8))                            # its first el
 v[first] = "0x" + "00" * 12 + addr
 owner = run("cast", "index", "address", "0x" + addr, "1")         # validatorsState[me]: owner, cap
 v[owner] = "0x" + "00" * 12 + addr
-v["0x" + (int(owner, 16) + 1).to_bytes(32, "big").hex()] = "0x" + (10_000_000 * 10**18).to_bytes(32, "big").hex()
+v["0x" + (int(owner, 16) + 1).to_bytes(32, "big").hex()] = tokenomics.slot(m["candidate_cap"])
 json.dump(g, open(os.path.join(out, "genesis.json"), "w"), indent=1)
 
 # the genesis hash and state root, from geth itself
@@ -57,9 +80,14 @@ hash_, root = b.strip().strip('"').split()
 # the fork table: the devnet row with this chain's XDPoS numbers and genesis
 t = json.load(open(os.path.join(repo, "crates/xone-chainspec/generated/forks.json")))
 n = t["networks"]["devnet"]
-n["xdpos"].update(epoch=EPOCH, rewardCheckpoint=EPOCH, gap=GAP)
+n["xdpos"].update(epoch=EPOCH, rewardCheckpoint=EPOCH, gap=GAP, foudationWalletAddr=x["foudationWalletAddr"])
+tokenomics.set_rewards(n["xdpos"], m)
 n["xdpos"]["v2"]["switchBlock"], n["xdpos"]["v2"]["switchEpoch"] = str(SWITCH), SWITCH_EPOCH
 n["genesis"] = {"hash": hash_, "stateRoot": root}
-json.dump({"pin": t["pin"], "networks": {"private": n}}, open(os.path.join(out, "forks.json"), "w"), indent=1)
+table = {"pin": t["pin"], "networks": {"private": n}}
+if args.short_epoch:
+    table["tokenomics"] = SHORT
+json.dump(table, open(os.path.join(out, "forks.json"), "w"), indent=1)
 shutil.rmtree(d)
-print(json.dumps({"address": "0x" + addr, "genesis": hash_, "stateRoot": root}))
+print(json.dumps({"address": "0x" + addr, "genesis": hash_, "stateRoot": root,
+                  "tokenomics": SHORT if args.short_epoch else "mainnet"}))

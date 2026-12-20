@@ -57,7 +57,8 @@ Follow-up hardening of the sync-status RPC above.
   - `cargo test -p xone-node jwt_preflight_names_the_flag_used` and `cargo test -p xone --test cli
     snap_start_refuses_a_wide_jwt_secret_at_once`: a 0644 `--rpc.jwtsecret` or
     `--authrpc.jwtsecret` stops a snap start at once, before the sync-status RPC, and the error
-    names the flag used.
+    names the flag used. Later releases load a 0644 or 0666 `--authrpc.jwtsecret` with one warning
+    instead; there these tests check only `--rpc.jwtsecret` for the refusal.
   - `cargo test -p xone-snap progress_counts_only_the_current_pivot`,
     `a_phase_change_marks_the_counters_it_starts` and
     `a_pivot_move_keeps_the_counters_and_a_fresh_start_resets_them`.
@@ -73,5 +74,6 @@ Follow-up hardening of the sync-status RPC above.
   3. The startup line `snap: HTTP RPC ... answers` lists the six served methods.
   4. `chmod 644` on the `--rpc.jwtsecret` file, then start: the start exits within seconds with an
      error naming `--rpc.jwtsecret` and `chmod 600`, and nothing binds the HTTP port. The same with
-     `--authrpc.jwtsecret` names `--authrpc.jwtsecret`.
+     `--authrpc.jwtsecret` names `--authrpc.jwtsecret` (in v0.2.11; later releases start with one
+     warning that names the file and its mode).
   5. `--http.api eth,net,web3,nosuchapi`: one warning at start names `nosuchapi`.

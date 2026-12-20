@@ -80,65 +80,6 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"eth_call","params":["<arg0>"]}'
 ```
 
-## `eth_callBundle`
-
-- Class: C3 (100 units, 30 s)
-- Parameters: 1 required, at most 1 (positional)
-  - `arg0` (required)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"eth_callBundle","params":["<arg0>"]}'
-```
-
-## `eth_callMany`
-
-- Class: C3 (100 units, 30 s)
-- Parameters: 1 required, at most 2 (positional)
-  - `arg0` (required)
-  - `arg1` (optional)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"eth_callMany","params":["<arg0>"]}'
-```
-
-## `eth_cancelBundle`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"eth_cancelBundle","params":[]}'
-```
-
-## `eth_cancelPrivateTransaction`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"eth_cancelPrivateTransaction","params":[]}'
-```
-
 ## `eth_capabilities`
 
 - Class: C0 (1 units, 2 s)
@@ -1267,48 +1208,6 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"eth_resend","params":["<arg0>"]}'
 ```
 
-## `eth_sendBundle`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"eth_sendBundle","params":[]}'
-```
-
-## `eth_sendPrivateRawTransaction`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"eth_sendPrivateRawTransaction","params":[]}'
-```
-
-## `eth_sendPrivateTransaction`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"eth_sendPrivateTransaction","params":[]}'
-```
-
 ## `eth_sendRawTransaction`
 
 - Class: C1 (5 units, 10 s)
@@ -1322,22 +1221,6 @@ Example:
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["<arg0>"]}'
-```
-
-## `eth_sendRawTransactionConditional`
-
-- Class: C1 (5 units, 10 s)
-- Parameters: 2 required, at most 2 (positional)
-  - `arg0` (required)
-  - `arg1` (required)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransactionConditional","params":["<arg0>", "<arg1>"]}'
 ```
 
 ## `eth_sendRawTransactionSync`
@@ -1419,20 +1302,6 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":["<arg0>"]}'
 ```
 
-## `eth_snapshot`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: none
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"eth_snapshot","params":[]}'
-```
-
 ## `eth_submitHashrate`
 
 - Class: C0 (1 units, 2 s)
@@ -1493,3 +1362,22 @@ Example:
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"eth_uninstallFilter","params":[]}'
 ```
+
+## The `pending` tag (`--rpc.pending-block`)
+
+`--rpc.pending-block` (config `[limits] rpc_pending_block`) sets what a `pending` block tag
+answers. The default is `full`.
+
+| Request with `pending` | `full` (default) | `empty` | `none` |
+|---|---|---|---|
+| `eth_getBlockByNumber` and the other block reads | the head's next block with the executable pool transactions, run; `hash`, `nonce` and `miner` are `null` | the head's next header (number, time, base fee) with no transactions, nothing run: the head's state root, the empty transaction and receipt roots and uncle hash, gas used 0; `hash`, `nonce` and `miner` are `null` | `null` |
+| `eth_getBalance`, `eth_getCode`, `eth_getStorageAt` | the head state after the pending block's transactions | the head state | the head state (as `latest`) |
+| `eth_getTransactionCount` | the pool's next nonce of the sender, else the pending state's nonce | the head state's nonce | the head state's nonce (as `latest`) |
+| `eth_call`, `eth_estimateGas`, `eth_createAccessList` | on the pending state, under the pending header | on the head state, under the pending header (next number, time and base fee) | on the head state, under the head header (as `latest`) |
+| GraphQL `pending { transactionCount transactions }` | the pool's pending transactions | `0` and `[]` | `0` and `[]` |
+| GraphQL `pending { account call estimateGas }` | the head state | the head state | the head state |
+| `eth_newPendingTransactionFilter`, `eth_subscribe` `newPendingTransactions` | installs; each transaction the pool makes executable, as a hash (or an object when asked) | installs; `eth_getFilterChanges` returns `[]` and the subscription sends nothing | installs; `eth_getFilterChanges` returns `[]` and the subscription sends nothing |
+| `eth_newFilter`, `eth_getLogs` with `pending` as `fromBlock` or `toBlock` | `-32602` `pending logs are not supported` | `-32602` `pending logs are not supported` | `-32602` `pending logs are not supported` |
+
+`full` builds the block on the first `pending` request after a new head or a new pool admission
+and reuses it for at most one second. `empty` and `none` never read or run pool transactions.

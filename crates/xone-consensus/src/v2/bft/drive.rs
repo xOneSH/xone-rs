@@ -62,15 +62,29 @@ pub fn drive<S: Scheme, U: Sealer>(
 ) -> Result<Driven, UnitError> {
     let mut out = Driven::default();
     let mut signed: Option<(Intent, xone_primitives::Signature)> = None;
-    for e in fx {
+    let mut fx = fx.into_iter().peekable();
+    while let Some(e) = fx.next() {
         match e {
             // the unit joins this record into its own and writes it before the signature exists
             Effect::PersistIntent { .. } => {}
-            Effect::Sign(i) => match unit.sign_joined(i, bft.record()) {
-                Ok(s) => signed = Some((i, s)),
-                Err(UnitError::FenceClosed) => out.fenced = Some(i.round),
-                Err(e) => return Err(e),
-            },
+            // the message follows its `Sign` (`Bft::authorize`); a hybrid unit signs its bytes
+            Effect::Sign(i) => {
+                // lab only: under a signature profile the typed action of the message follows its `Sign`
+                #[cfg(feature = "pq-profiles-lab")]
+                if let Some(t) = typed(fx.peek()) {
+                    match unit.sign_typed(i, &t, &payload(fx.peek()), Some(bft.record())) {
+                        Ok(s) => signed = Some((i, s)),
+                        Err(UnitError::FenceClosed) => out.fenced = Some(i.round),
+                        Err(e) => return Err(e),
+                    }
+                    continue;
+                }
+                match unit.sign_payload(i, &payload(fx.peek()), Some(bft.record())) {
+                    Ok(s) => signed = Some((i, s)),
+                    Err(UnitError::FenceClosed) => out.fenced = Some(i.round),
+                    Err(e) => return Err(e),
+                }
+            }
             Effect::Send(o) => match (o, signed.take()) {
                 (Outbound::Vote { info, gap }, Some((_, s))) => out.votes.push(Vote {
                     proposed_block_info: info,
@@ -107,4 +121,43 @@ pub fn drive<S: Scheme, U: Sealer>(
         }
     }
     Ok(out)
+}
+
+/// The typed action of the message that follows a `Sign` (lab only, `pq-profiles-lab`): the vote or
+/// timeout the signature is for. `None` for anything else.
+#[cfg(feature = "pq-profiles-lab")]
+fn typed(next: Option<&Effect>) -> Option<crate::v2::profile_sign::Typed> {
+    use crate::v2::profile_sign::Typed;
+    match next {
+        Some(Effect::Send(Outbound::Vote { info, gap })) => Some(Typed::Vote {
+            info: info.clone(),
+            gap: *gap,
+        }),
+        Some(Effect::Send(Outbound::Timeout { round, gap })) => Some(Typed::Timeout {
+            round: *round,
+            gap: *gap,
+        }),
+        _ => None,
+    }
+}
+
+/// The bytes the digest of a vote or timeout message hashes (`cert::vote_payload` /
+/// `cert::timeout_payload`); empty for anything else.
+/// Built only with `pq-devnet` or `pq-profiles-lab`: a classical unit ignores the payload.
+fn payload(next: Option<&Effect>) -> Vec<u8> {
+    #[cfg(not(any(feature = "pq-devnet", feature = "pq-profiles-lab")))]
+    {
+        let _ = next;
+        Vec::new()
+    }
+    #[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
+    match next {
+        Some(Effect::Send(Outbound::Vote { info, gap })) => {
+            crate::v2::cert::vote_payload(info, *gap)
+        }
+        Some(Effect::Send(Outbound::Timeout { round, gap })) => {
+            crate::v2::cert::timeout_payload(*round, *gap)
+        }
+        _ => Vec::new(),
+    }
 }

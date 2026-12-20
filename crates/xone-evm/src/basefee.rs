@@ -123,4 +123,21 @@ mod eip1559_next_tests {
             2_116_875_810_063 + 2_116_875_810_063 / 8
         );
     }
+
+    proptest::proptest! {
+        /// Row 71 for every gas limit (tested, not proved: Kani did not finish on the 128-bit division): up by at least one
+        /// wei above the target (until u64::MAX), down by at most an eighth below it, unchanged at it.
+        #[test]
+        fn the_next_fee_moves_with_demand(fee: u64, used: u64, limit: u64) {
+            let next = eip1559_next_base_fee(fee, used, limit);
+            let target = limit / 2;
+            if target == 0 || used == target {
+                proptest::prop_assert_eq!(next, fee);
+            } else if used > target {
+                proptest::prop_assert!(next > fee || fee == u64::MAX);
+            } else {
+                proptest::prop_assert!(next <= fee && next >= fee - fee / 8);
+            }
+        }
+    }
 }

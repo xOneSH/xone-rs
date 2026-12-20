@@ -2,46 +2,11 @@
 //! the durable signer record. Import and export of the versioned XDC slashing-protection
 //! interchange (`xdc-1`) live in `xone_consensus::v2::interchange`; this crate stays the
 //! byte store. The CLI is `xone account safety-export` and `safety-import`.
-//! the signer's non-reversible record and is never touched by unwind, set-head,
-//! restore or snapshot import. The store treats intent and record as opaque
+//! The safety store holds the signer's non-reversible record and is never touched by
+//! unwind, set-head, restore or snapshot import. The store treats intent and record as opaque
 //! bytes; `xone-consensus` owns their encoding.
 
-/// Proof that the pair was durable (fsync of file and directory returned) before
-/// this value was made. `seq` is the store's own write counter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ack {
-    pub seq: u64,
-}
-
-/// The last persisted pair.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Loaded {
-    pub intent: Vec<u8>,
-    pub record: Vec<u8>,
-}
-
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum StoreError {
-    /// A write or sync failed. The caller must stop signing until restart (ADR-005 section 9).
-    #[error("safety store I/O failure")]
-    Io,
-    /// A store file exists but holds no valid slot. Never treated as an empty store.
-    #[error("safety store corrupt")]
-    Corrupt,
-    /// The record file is gone but the producer left a history: a fresh record would be a lowered
-    /// one (ADR-010 section 4). Restore the directory or run the signer init.
-    #[error("safety record missing while the producer has a history")]
-    Missing,
-}
-
-pub trait SafetyStore {
-    /// `None` only for a store that was never written. Any record returned has
-    /// been synced by the load itself, so a record that was only in the page
-    /// cache after a crash is made durable before the signer relies on it.
-    fn load(&mut self) -> Result<Option<Loaded>, StoreError>;
-    /// Write intent and record as one unit, then sync. Returns only after the sync.
-    fn persist_intent(&mut self, intent: &[u8], record: &[u8]) -> Result<Ack, StoreError>;
-}
+pub use xone_primitives::{Ack, Loaded, SafetyStore, StoreError};
 
 /// One runtime signer identity transition recorded beside the safety store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +66,12 @@ pub fn record_signer_swap(dir: &std::path::Path, ev: &SignerSwapEvent) -> Result
         let keep = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         file.set_len(keep as u64).map_err(|_| StoreError::Io)?;
     }
-    let reason_escaped = ev.reason.replace('\\', "\\\\").replace('"', "\\\"");
+    let reason_escaped = ev
+        .reason
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
     let line = format!(
         "{{\"timestamp\":{},\"from\":{},\"to\":{},\"reason\":\"{reason_escaped}\"}}\n",
         ev.timestamp,
@@ -117,13 +87,18 @@ pub fn record_signer_swap(dir: &std::path::Path, ev: &SignerSwapEvent) -> Result
     Ok(())
 }
 
-/// Undo the `\\` and `\"` escapes `record_signer_swap` applies to the reason.
+/// Undo the `\\`, `\"`, `\n` and `\r` escapes `record_signer_swap` applies to the reason.
+/// An older writer never emitted `\n` or `\r`, so its logs read the same.
 fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         out.push(if c == '\\' {
-            chars.next().unwrap_or(c)
+            match chars.next() {
+                Some('n') => '\n',
+                Some('r') => '\r',
+                other => other.unwrap_or(c),
+            }
         } else {
             c
         });
@@ -344,6 +319,55 @@ mod mem {
             record_signer_swap(&dir, &ev2).unwrap();
             assert_eq!(read_signer_swaps(&dir).unwrap(), vec![ev1, ev2]);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn an_old_format_swap_record_still_parses() {
+            let dir = std::env::temp_dir().join(format!("xone-swap-old-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let line = format!(
+                "{{\"timestamp\":7,\"from\":null,\"to\":\"0x{}\",\"reason\":\"a \\\"q\\\" \\\\n b\"}}\n",
+                "aa".repeat(20)
+            );
+            std::fs::write(dir.join("signer-swaps.log"), line).unwrap();
+            let got = read_signer_swaps(&dir).unwrap();
+            assert_eq!(got[0].reason, "a \"q\" \\n b");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_newline_in_the_reason_keeps_the_log_readable() {
+            let dir = std::env::temp_dir().join(format!("xone-swap-nl-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let ev = SignerSwapEvent {
+                timestamp: 1,
+                from: None,
+                to: None,
+                reason: "a\nb\r\nc".into(),
+            };
+            record_signer_swap(&dir, &ev).unwrap();
+            assert_eq!(read_signer_swaps(&dir).unwrap(), vec![ev]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+            #[test]
+            fn read_of_record_is_the_event(reason in "(?s).*", ts in 0u64..u64::MAX) {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static N: AtomicU64 = AtomicU64::new(0);
+                let dir = std::env::temp_dir().join(format!(
+                    "xone-swap-prop-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ));
+                let ev = SignerSwapEvent { timestamp: ts, from: Some([1; 20]), to: None, reason };
+                record_signer_swap(&dir, &ev).unwrap();
+                let got = read_signer_swaps(&dir).unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                proptest::prop_assert_eq!(got, vec![ev]);
+            }
         }
     }
 }

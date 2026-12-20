@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use xone_db::copymanifest;
 
+use crate::GuardedSpawn;
+
 /// The adapter file.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +52,7 @@ impl Adapter {
             .arg(cmd)
             .env("FILE", file)
             .env("NAME", name)
-            .output()
+            .guarded_output()
             .map_err(|e| format!("{what} {name}: {e}"))?;
         if !o.status.success() {
             return Err(format!(
@@ -357,6 +359,58 @@ mod tests {
         assert!(!safe("../x") && !safe("/etc/x") && safe("seg/a"));
     }
 
+    /// every generated part name that is not 64 lowercase hex digits (wrong length, upper case,
+    /// a path, a dot, empty, a digest with a tail) stops the restore before any part is fetched.
+    #[test]
+    fn restore_refuses_every_generated_part_name_that_is_not_a_digest() {
+        let d = dir("gap1334p");
+        let c = copy(&d);
+        let a = local(&d);
+        backup(&c, &a, 1 << 20, &d.join("tmp")).unwrap();
+        let hex = "0123456789abcdef";
+        let mut names: Vec<String> = ["", ".", "..", "../../x", "/etc/passwd", "a/b", "x y"]
+            .map(String::from)
+            .to_vec();
+        for n in [1usize, 32, 63, 65, 128] {
+            names.push(hex.chars().cycle().take(n).collect());
+        }
+        let ok: String = hex.chars().cycle().take(64).collect();
+        names.push(ok.to_uppercase());
+        names.push(format!("{ok}/"));
+        names.push(format!("{ok}.part"));
+        names.push(format!("../{}", &ok[3..]));
+        names.push(format!("g{}", &ok[1..]));
+        for (i, name) in names.iter().enumerate() {
+            let m = Manifest {
+                version: 1,
+                part_bytes: 1 << 20,
+                files: vec![Entry {
+                    path: "chain.mdbx".into(),
+                    size: 1,
+                    parts: vec![ok.clone(), name.clone()],
+                }],
+            };
+            fs::write(
+                d.join("store").join(MANIFEST),
+                serde_json::to_vec(&m).unwrap(),
+            )
+            .unwrap();
+            let gets = d.join(format!("gets{i}"));
+            let counting = Adapter {
+                put: a.put.clone(),
+                get: format!("echo x >> \"{}\"; {}", gets.display(), a.get),
+                list: None,
+            };
+            let e = restore(&counting, &d.join(format!("r{i}"))).unwrap_err();
+            assert!(e.contains("refused part name"), "{name:?}: {e}");
+            assert_eq!(
+                fs::read_to_string(&gets).unwrap().lines().count(),
+                1,
+                "{name:?}"
+            );
+        }
+    }
+
     /// a file the copy manifest does not list is not uploaded, and a part name that is
     /// not a sha256 digest stops the restore before the adapter runs.
     #[test]
@@ -407,5 +461,54 @@ mod tests {
         );
         assert!(is_digest(&"a".repeat(64)) && !is_digest(&"A".repeat(64)) && !is_digest("ab"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// P5: an upload killed at its k-th `put`, for every k. The store then holds only whole
+    /// parts (each named by its own sha256) and no `MANIFEST.json` (it goes last), so a restore
+    /// refuses and never builds from a half upload. A rerun sends exactly the parts that are missing
+    /// and the restore is then byte for byte the copy. Mutations: manifest first, no resume.
+    #[test]
+    fn p5_an_upload_failing_between_puts_leaves_no_manifest_and_a_rerun_completes_it() {
+        let d = dir("p5kill");
+        let c = copy(&d);
+        let (_, sent, skipped) = backup(&c, &local(&d.join("clean")), 1000, &d.join("t0")).unwrap();
+        let total = sent + 1; // parts and the manifest
+        for k in 0..total {
+            let root = d.join(format!("k{k}"));
+            fs::create_dir_all(&root).unwrap();
+            let mut a = local(&root);
+            let n = root.join("n");
+            a.put = format!(
+                "n=$(cat \"{n}\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"{n}\"; [ $n -le {k} ] || exit 1; {}",
+                a.put,
+                n = n.display()
+            );
+            assert!(backup(&c, &a, 1000, &root.join("t")).is_err(), "k {k}");
+            let store = root.join("store");
+            assert!(
+                !store.join(MANIFEST).exists(),
+                "k {k}: manifest before the parts"
+            );
+            let parts: Vec<_> = fs::read_dir(store.join("parts")).unwrap().collect();
+            assert_eq!(parts.len(), k, "k {k}");
+            for p in parts {
+                let p = p.unwrap();
+                let h = hex(&Sha256::digest(fs::read(p.path()).unwrap()));
+                assert_eq!(p.file_name().to_string_lossy(), h, "k {k}: a part is whole");
+            }
+            assert!(
+                restore(&a, &root.join("r0")).is_err(),
+                "k {k}: restore of a half upload"
+            );
+            // the rerun, with every put allowed
+            let a = local(&root);
+            let (_, s2, k2) = backup(&c, &a, 1000, &root.join("t")).unwrap();
+            assert_eq!((s2, k2), (sent - k, k + skipped), "k {k}: resume");
+            restore(&a, &root.join("r1")).unwrap();
+            assert_eq!(
+                fs::read(root.join("r1/xone/chain.mdbx")).unwrap(),
+                vec![3u8; 2500]
+            );
+        }
     }
 }

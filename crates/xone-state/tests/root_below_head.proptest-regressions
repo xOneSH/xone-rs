@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ac422fefc44c0bbe3ddbf6dabfdb63e5e0b67965fe3e6b6a4cabce8799030a43 # shrinks to hot = 1, b = [[(0, 0), (0, 0), (2, 8), (0, 0), (0, 0), (0, 0)], [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)], [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)], [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]], probe = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)], by = 2
+cc a21cc2358ba99c70d0febd59cf8bebb6f2b933d07ccc87d1b407d7fc37611ba4 # shrinks to hot = 1, b = [[(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)], [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)], [(4, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)], [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]], probe = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)], by = 2

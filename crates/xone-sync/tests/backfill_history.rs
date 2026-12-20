@@ -31,6 +31,7 @@ fn open(dir: &Path, max_chunk_bytes: u64) -> MdbxStore<OsDir> {
         group_commit: None,
         disk_state: false,
         cache_mb: 0,
+        trie_cache_mb: 0,
         geometry: Default::default(),
     };
     MdbxStore::open(&dir.join("chain.mdbx"), OsDir::open(dir).unwrap(), cfg).unwrap()
@@ -124,14 +125,6 @@ fn backfill_into_the_head_chunk_keeps_the_store_committing_and_reopening() {
         (m.entries[1].first_block, m.entries[2].first_block),
         (1505, 1505)
     );
-    assert!(s
-        .raw_get(T::SegIdx, &seg_key(Segment::Bodies, 1400))
-        .unwrap()
-        .is_none());
-    assert!(s
-        .raw_get(T::SegIdx, &seg_key(Segment::Receipts, 1400))
-        .unwrap()
-        .is_none());
     // the side file was put in place
     let left: Vec<_> = s
         .segs()
@@ -151,6 +144,7 @@ fn backfill_into_the_head_chunk_keeps_the_store_committing_and_reopening() {
     // the next block commits
     let next = headers(1511, 1511, hs[10].hash());
     s.commit_block(&record(&next[0]), None).unwrap();
+    assert_backfill_indices_respect_record_floor(&s, 1244, [1505, 1505], 1511);
     drop(s);
     let s = open(&dir, 0);
     let scan = s.scan();
@@ -169,6 +163,93 @@ fn backfill_into_the_head_chunk_keeps_the_store_committing_and_reopening() {
     for n in [1244, 1400, 1510, 1511] {
         assert_eq!(s.canonical_header(n).unwrap().map(|h| h.number), Some(n));
     }
+    assert_backfill_indices_respect_record_floor(&s, 1244, [1505, 1505], 1511);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backfill_respects_distinct_body_and_receipt_floors() {
+    for (tag, body_floor, receipt_floor, expected) in [
+        ("bodies-first", 1505, 1507, [1500, 1507]),
+        ("receipts-first", 1507, 1505, [1507, 1500]),
+    ] {
+        let dir = fresh(tag);
+        let (mut store, _) = installed(&dir, 0);
+        store.prune_parts(1505, body_floor, receipt_floor).unwrap();
+        let entries = &store.manifest().unwrap().entries;
+        assert_eq!(
+            [
+                entries[0].first_block,
+                entries[1].first_block,
+                entries[2].first_block
+            ],
+            [1505, body_floor, receipt_floor]
+        );
+
+        backfill(&mut store, 1500, 1504);
+        drop(store);
+        let store = open(&dir, 0);
+        let entries = &store.manifest().unwrap().entries;
+        assert_eq!(
+            [
+                entries[0].first_block,
+                entries[1].first_block,
+                entries[2].first_block
+            ],
+            [1500, expected[0], expected[1]]
+        );
+        assert_backfill_indices_respect_record_floor(&store, 1500, expected, 1510);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn assert_backfill_indices_respect_record_floor(
+    store: &MdbxStore<OsDir>,
+    header_floor: u64,
+    record_floors: [u64; 2],
+    head: u64,
+) {
+    for (segment, record_floor) in [Segment::Bodies, Segment::Receipts]
+        .into_iter()
+        .zip(record_floors)
+    {
+        for height in header_floor..=head {
+            assert_eq!(
+                store
+                    .raw_get(T::SegIdx, &seg_key(segment, height))
+                    .unwrap()
+                    .is_some(),
+                height >= record_floor,
+                "{segment:?} index at height {height}"
+            );
+        }
+    }
+}
+
+/// Bytes past the committed length of the head chunk (a torn, uncommitted append) are not copied
+/// into the rewritten chunk: the chunk ends at the committed length plus the prepended frames, so
+/// the manifest length and the file size agree (the `end` of `stage_prepend`).
+#[test]
+fn a_backfill_copies_the_head_chunk_only_to_its_committed_length() {
+    let dir = fresh("tail");
+    let (mut s, _) = installed(&dir, 0);
+    let path = dir.join(HEAD_CHUNK);
+    let before = std::fs::read(&path).unwrap();
+    let committed = s.manifest().unwrap().entries[0].len;
+    assert_eq!(committed, u64::try_from(before.len()).unwrap());
+    let mut junk = before.clone();
+    junk.extend_from_slice(&[0xAB; 100]);
+    std::fs::write(&path, junk).unwrap();
+    backfill(&mut s, 1372, 1499);
+    let m = s.manifest().unwrap().clone();
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(
+        u64::try_from(after.len()).unwrap(),
+        m.entries[0].len,
+        "file size vs manifest"
+    );
+    assert!(!after.windows(100).any(|w| w == [0xAB; 100]), "junk copied");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -181,14 +262,33 @@ fn the_segidx_shift_stops_at_a_byte_ceiling_cut() {
     for h in &next {
         s.commit_block(&record(h), None).unwrap();
     }
+    let index = |store: &MdbxStore<OsDir>, height| {
+        store
+            .raw_get(T::SegIdx, &seg_key(Segment::Headers, height))
+            .unwrap()
+            .unwrap()
+    };
+    let rewritten_index = index(&s, 1510);
+    let cut_indices = [index(&s, 1511), index(&s, 1512)];
     backfill(&mut s, 1372, 1499);
-    for n in [1400, 1500, 1510, 1511, 1512] {
+    drop(s);
+    let s = open(&dir, 4096);
+    assert_ne!(index(&s, 1510), rewritten_index);
+    assert_eq!([index(&s, 1511), index(&s, 1512)], cut_indices);
+
+    for header in headers(1372, 1499, Default::default())
+        .iter()
+        .chain(&hs)
+        .chain(&next)
+    {
         assert_eq!(
-            s.canonical_header(n).unwrap().map(|h| h.number),
-            Some(n),
-            "header {n}"
+            s.canonical_header(header.number).unwrap().map(|h| h.hash()),
+            Some(header.hash()),
+            "header {} after reopening",
+            header.number
         );
     }
+    drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -356,6 +456,7 @@ fn open_probe(
         group_commit: None,
         disk_state: false,
         cache_mb: 0,
+        trie_cache_mb: 0,
         geometry: Default::default(),
     };
     MdbxStore::open(&dir.join("chain.mdbx"), p, cfg).unwrap()
@@ -568,7 +669,27 @@ impl SegDir for Counted {
 
 #[test]
 fn the_chunk_rewrite_never_reads_the_whole_chunk_into_memory() {
-    let dir = fresh("piece");
+    for (count, payload_bytes) in [(5, 256 << 10), (8, 512 << 10), (11, 384 << 10)] {
+        check_chunk_rewrite_read_bound(count, payload_bytes, 1372);
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(6))]
+    /// As a property: for any head chunk of at least 1.25 MiB and any backfill depth, no
+    /// single read of the rewrite is larger than one piece (1 MiB), whatever the chunk size.
+    #[test]
+    fn prop_the_chunk_rewrite_reads_one_piece_at_most(
+        count in 5u64..=12,
+        payload_kib in 256usize..=600,
+        low in 1100u64..=1490,
+    ) {
+        check_chunk_rewrite_read_bound(count, payload_kib << 10, low);
+    }
+}
+
+fn check_chunk_rewrite_read_bound(count: u64, payload_bytes: usize, low: u64) {
+    let dir = fresh(&format!("piece-{low}-{count}-{payload_bytes}"));
     let peak = Arc::new(AtomicUsize::new(0));
     let cfg = Config {
         retention: 128,
@@ -579,6 +700,7 @@ fn the_chunk_rewrite_never_reads_the_whole_chunk_into_memory() {
         group_commit: None,
         disk_state: false,
         cache_mb: 0,
+        trie_cache_mb: 0,
         geometry: Default::default(),
     };
     let mut s = MdbxStore::open(
@@ -587,16 +709,16 @@ fn the_chunk_rewrite_never_reads_the_whole_chunk_into_memory() {
         cfg,
     )
     .unwrap();
-    // eight 512 KiB headers: the head chunk holds 4 MiB
+    let head = 1500 + count - 1;
     let mut parent = Default::default();
-    let hs: Vec<Header> = (1500..1508)
+    let hs: Vec<Header> = (1500..=head)
         .map(|n| {
             let h = Header {
                 number: n,
                 parent_hash: parent,
                 state_root: EMPTY_ROOT_HASH,
                 gas_limit: 8_000_000,
-                extra_data: vec![7u8; 512 << 10].into(),
+                extra_data: vec![7u8; payload_bytes].into(),
                 ..Default::default()
             };
             parent = h.hash();
@@ -606,7 +728,7 @@ fn the_chunk_rewrite_never_reads_the_whole_chunk_into_memory() {
     s.install_snapshot(Install {
         anchor: Default::default(),
         headers: hs.clone(),
-        records: hs[7..].iter().map(record).collect(),
+        records: vec![record(hs.last().unwrap())],
         state: StateRows {
             accounts: vec![],
             storage: vec![],
@@ -617,11 +739,14 @@ fn the_chunk_rewrite_never_reads_the_whole_chunk_into_memory() {
     })
     .unwrap();
     peak.store(0, Ordering::Relaxed);
-    let low = headers(1372, 1499, Default::default());
-    s.backfill_history(&low, &[], &[]).unwrap();
+    let low_blocks = headers(low, 1499, Default::default());
+    s.backfill_history(&low_blocks, &[], &[]).unwrap();
     let most = peak.load(Ordering::Relaxed);
-    assert!(most <= 1 << 20, "a single read of {most} bytes");
-    for n in [1372, 1499, 1500, 1507] {
+    assert!(
+        most <= 1 << 20,
+        "{count} headers with {payload_bytes}-byte payloads read {most} bytes at once"
+    );
+    for n in [low, 1499, 1500, head] {
         assert_eq!(s.canonical_header(n).unwrap().map(|h| h.number), Some(n));
     }
     let _ = std::fs::remove_dir_all(&dir);

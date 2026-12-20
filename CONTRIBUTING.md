@@ -1,53 +1,33 @@
 # Contributing to xOneRS
 
-## Branches and tags
+Maintainer identity, trailers, titles and tool or generator attribution in a commit are checked by `ci/check-commits.sh` (`ci/test-check-commits.sh`). A squash merge must not keep a retired maintainer author email (the check fails it; `.mailmap` maps it for history tools). Commits merged before the rule are listed in `ci/check-commits.exceptions`; no history is rewritten. A pull request body carries no tool or generator attribution. Workflow pin rules are checked by `ci/check-workflows.sh`. The release stamp is checked by `ci/release.sh` and `ci/check-release-tree.sh`.
+
+## Branches and pull requests
 
 - One long-lived branch: `main`. There is no `master`, `develop` or release branch.
-- Release tags (`vX.Y.Z`) go on `main`, on the merge commit of the version bump. The tag must equal `v<[workspace.package] version>`. See `docs/ops/release.md`.
-- Work happens on a short fix branch from `main`, one branch for one issue slice, merged by pull request.
-- A fix branch is merged or closed within 14 days. A branch with no merge after 14 days is closed, and its commit stays reachable from the pull request.
-
-## Pull requests
-
-- Say `Refs #n` in a pull request that leaves rows of the issue open. Say `Closes #n` in the pull request that makes the last row hold.
-- Show the evidence for each acceptance row: a test, a vector run or a report, linked or pasted in the body.
-- Run the full gate once on the final commit (`cargo fmt --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`). While GitHub Actions is on hold, put the local log in the pull request body.
-- A change under `.github/workflows/` also passes `ci/check-workflows.sh` with actionlint 1.7.7 (`go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7`, shellcheck on the path) and zizmor 1.33.1 (`pipx install zizmor==1.33.1`). Rule ignores go in `.github/zizmor.yml`, each with its workflow, line and reason.
-- Apply the ponytail ladder in `docs/process/README.md`. Mark a deliberate shortcut with a `ponytail:` comment.
-
-## Licence and CLA
-
-- xOneRS is AGPL-3.0-or-later, and xOneSH also offers it under a commercial license ([LICENSING.md](LICENSING.md)).
-- Every contribution from outside the maintainers needs the [Contributor License Agreement](CLA.md): put the signed line from `CLA.md` in the description of your first pull request. Without it the pull request can't be merged, because xOneSH could not offer that code under the commercial license.
-- Don't add code copied from other projects unless its license is permissive (MIT, Apache-2.0, BSD or similar) and you name its source and license in the pull request. GPL, LGPL and AGPL code can't be accepted for the same reason.
-
-## Commits
-
-- **Maintainer commits** (author email of a maintainer identity): author and committer are `AnilChinchawale <29918376+AnilChinchawale@users.noreply.github.com>` or `Anil Chinchawale <anil@xdcindia.com>`. The trailers are exactly these three lines and no other trailer:
-  - `Co-authored-by: AnilChinchawale <29918376+AnilChinchawale@users.noreply.github.com>`
-  - `Co-authored-by: AnilChinchawaleXDC <270199611+AnilChinchawaleXDC@users.noreply.github.com>`
-  - `Co-authored-by: MestryOmkar <36405230+MestryOmkar@users.noreply.github.com>`
-  `anil24593@gmail.com` is also a maintainer address: the identity and trailer checks apply, and the script prints a warning rather than failing. A GitHub web-UI squash may have committer `GitHub <noreply@github.com>` only when the author already passes that check.
-- **Outside contributors** use their own name and email and need no trailers; the signed CLA line in the pull request covers the contribution.
-- A commit title must not start with `WIP` or `Draft`.
-- `ci/check-commits.sh` checks this for every commit of a pull request (`ci/test-check-commits.sh` holds its failing fixtures).
-- No AI or tool attribution in a commit message or a pull request body.
+- Release tags (`vX.Y.Z`) go on `main`, on the merge commit of the version bump. The tag must equal `v<[workspace.package] version>` (`ci/release.sh`).
+- Work is a short branch from `main`, one issue slice, merged by pull request.
+- A fix branch is merged or closed within 14 days. Its commit stays reachable from the pull request.
+- `Refs #n` leaves rows of the issue open. `Closes #n` is the pull request that makes the last row hold.
+- Show the evidence for each acceptance row. On the final commit, run `make premerge` (with `PYTHON=` an interpreter that has pytest and fastjsonschema, if `python3` lacks them) and paste its output; it must end with `premerge: PASS`. It runs fmt, clippy `-D warnings` with `xone/evm2-backend` (a default feature of `xone`) and without it (`-p xone --no-default-features --features jemalloc`), both through `ci/gate.sh`, `cargo test -p xone-evm` with default features, with `--features pq-devnet` and with `--features pq-devnet,evm2-backend`, `ci/check-public-ids.py`, `ci/agent-text-inventory.py`, `ci/check-cbom.sh` (CBOM drift and CycloneDX 1.7 schema; `PYTHON` needs `fastjsonschema`), `pytest ci/tests` and `ci/check-commits.sh origin/main..HEAD`. Add the crate tests and checks of the pull request template for the crates you touch. While Actions is on hold, that log is the gate.
+- A stale agent-text inventory fails `make premerge`. Run `make inventory` and commit the updated CSV. To view the Markdown report, run `python3 ci/agent-text-inventory.py --markdown`. The check leaves the CSV untouched.
+- State the ponytail rung and why no lower rung holds (`docs/process/README.md`). The reviewer blocks a missing or false rung.
 - No force-push to a branch that has a pull request open, and never to `main`.
 
-## Dependency updates
+## Licence
 
-- Automatic version-update pull requests are off. Dependency bumps for Cargo, GitHub Actions and the `Dockerfile` base are batched weekly into one maintainer commit that lands after the local gates (`cargo deny --locked check`, `cargo audit`, the full gate above).
-- An urgent security advisory is not held for the weekly batch. Security alerts stay on in the repository settings.
-- Workflow actions keep the 40-character hash pins that `ci/check-workflows.sh` requires.
+- xOneRS is AGPL-3.0-or-later, and xOneSH also offers it under a commercial license ([LICENSING.md](LICENSING.md)).
+- A contribution from outside the maintainers needs the signed line from [CLA.md](CLA.md) in the first pull request. Without it the pull request cannot be merged.
+- Do not add code copied from another project unless its license is permissive (MIT, Apache-2.0, BSD or similar) and the pull request names the source and the license. GPL, LGPL and AGPL code cannot be accepted.
 
-## Version stamp
+## Dependencies
 
-`xone --version` is the one version string: `xone/v<semver>-<commit8>[-dirty]-<DDMMYYYY>/<os>-<arch>/rustc<version>`. The p2p client name, `web3_clientVersion`, the ethstats `node` and `client` fields and the `xone_build_info` label read the same string. The word `unknown` must not appear in it. A release build refuses a stamp with `unknown` or `-dirty`. Before v0.3.0 the client name was `xOneRS`; the Engine `engine_getClientVersionV1` `name` is `xone` and its `code` stays `XR`.
+- Dependency bumps are a weekly maintainer batch after the local gates. A security advisory is not held for the batch. Security alerts stay on.
 
-## Scope and conduct
+## Scope
 
-- A pull request that changes `xone-chainspec`, `xone-consensus`, `xone-evm` or `xone-state` links its specification page and shows the differential result (range, mismatches, commit). The planning tier reviews every consensus pull request (plan K3).
-- Build only code that an XDC network executes today (plan K9).
-- Do not change a consensus RLP encoding, a header hash or a wire format (plan B10, line 3).
-- No C or C++ EVM through FFI, no JIT and no parallel EVM without a measurement and an owner decision. No git-revision tracking of an upstream branch for a consensus dependency (plan C13).
+- A pull request that changes `xone-chainspec`, `xone-consensus`, `xone-evm` or `xone-state` links its specification page and shows the differential result. The planning tier reviews every consensus pull request.
+- Build only code that an XDC network executes today.
+- Do not change a consensus RLP encoding, a header hash or a wire format.
+- No C or C++ EVM through FFI, no JIT and no parallel EVM without a measurement and an owner decision. No git-revision tracking of an upstream branch for a consensus dependency.
 - No direct push to `main`. The owner enables branch protection with `check` and `assurance` as required checks.

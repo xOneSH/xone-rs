@@ -14,11 +14,30 @@ const APOTHEM: [(u64, B256); 1] = [(
     b256!("2432ce6433608954ef6eaf2feba8f9a2fe90f5a913401eb07d5fa2f1bb499c3f"),
 )];
 
+/// Canonical Apothem blocks above [`APOTHEM`]'s reset block, oldest first. Read on 3 Dec 2026
+/// from four public Apothem RPC endpoints, which all answered the same hash at each height and
+/// the reset block's hash at 83,665,617. A snap sync uses one only to stand in for a built-in
+/// required block that no peer serves (snap-synced peers hold no headers below their own pivot),
+/// never to replace a required block that is served. Add a newer entry with each release.
+const APOTHEM_CHECKPOINTS: [(u64, B256); 1] = [(
+    86_170_000,
+    b256!("1e775efe13884b6f07c59f6b697a0da0f25b4489176a4b34382abc98bab9827c"),
+)];
+
 impl Network {
     /// The entries every node of this network checks unless the operator replaces them.
     pub fn required_blocks(self) -> &'static [(u64, B256)] {
         match self {
             Self::Apothem => &APOTHEM,
+            _ => &[],
+        }
+    }
+
+    /// Built-in checkpoints: canonical blocks above every entry of [`Self::required_blocks`],
+    /// so a chain that holds one also holds those entries. Oldest first.
+    pub fn checkpoints(self) -> &'static [(u64, B256)] {
+        match self {
+            Self::Apothem => &APOTHEM_CHECKPOINTS,
             _ => &[],
         }
     }
@@ -87,6 +106,24 @@ mod tests {
             assert_eq!(n.required_blocks().len(), want, "{}", n.name());
         }
         assert_eq!(Network::Apothem.required_blocks()[0].0, 83_665_617);
+    }
+
+    /// Every checkpoint sits above every built-in required block of its network (it can only
+    /// stand in for a lower one), and the list is sorted and has no repeated height.
+    #[test]
+    fn checkpoints_are_above_the_required_blocks_and_sorted() {
+        for n in Network::ALL {
+            let top = n.required_blocks().iter().map(|r| r.0).max().unwrap_or(0);
+            let c = n.checkpoints();
+            assert!(c.iter().all(|c| c.0 > top), "{}", n.name());
+            assert!(c.windows(2).all(|w| w[0].0 < w[1].0), "{}", n.name());
+            assert!(
+                c.is_empty() || !n.required_blocks().is_empty(),
+                "{}",
+                n.name()
+            );
+        }
+        assert_eq!(Network::Apothem.checkpoints()[0].0, 86_170_000);
     }
 
     #[test]

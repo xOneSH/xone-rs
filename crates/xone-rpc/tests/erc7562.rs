@@ -24,62 +24,19 @@
 //! * the root frame has `gas` = the transaction gas limit and `gasUsed` = the receipt's; it never
 //!   sets `outOfGas`.
 
-use std::collections::BTreeMap;
-
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use serde_json::Value;
+use std::sync::Mutex;
 use xone_chainspec::ChainSpec;
-use xone_consensus::chain::{BlockReader, HeaderView, SignTx};
 use xone_executor::call::{call_traced, CallMsg};
 use xone_executor::erc7562::Erc7562Config;
+use xone_executor::test_env::MemEnv as Mem;
 use xone_executor::trace::TraceKind;
-use xone_executor::Env;
 use xone_primitives::{Header, WideBalance};
-use xone_state::{Account, StateRead};
+use xone_state::Account;
 
-#[derive(Default)]
-struct Mem {
-    accounts: BTreeMap<Address, Account>,
-    storage: BTreeMap<(Address, B256), U256>,
-    codes: BTreeMap<B256, Bytes>,
-}
-
-impl StateRead for Mem {
-    fn account(&self, a: Address) -> Option<Account> {
-        self.accounts.get(&a).cloned()
-    }
-    fn storage(&self, a: Address, k: B256) -> U256 {
-        self.storage.get(&(a, k)).copied().unwrap_or(U256::ZERO)
-    }
-}
-impl BlockReader for Mem {
-    fn header(&self, _: B256, _: u64) -> Option<HeaderView> {
-        None
-    }
-    fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<SignTx>> {
-        None
-    }
-}
-impl Env for Mem {
-    fn hash_of(&self, _: u64) -> Option<B256> {
-        None
-    }
-    fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
-        None
-    }
-    fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
-        vec![]
-    }
-    fn code(&self, h: B256) -> Option<Bytes> {
-        self.codes.get(&h).cloned()
-    }
-    fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
-        None
-    }
-    fn burn(&self, _: u64) -> Option<U256> {
-        None
-    }
-}
+/// The execution backend of `xone_executor` is process-wide: one traced test at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn num(v: &Value) -> U256 {
     let s = v.as_str().unwrap();
@@ -114,7 +71,7 @@ fn load(name: &str) -> (Value, ChainSpec, Mem, Header) {
         }
         for (k, val) in acct["storage"].as_object().into_iter().flatten() {
             let k: B256 = k.parse().unwrap();
-            m.storage.insert((a, k), num(val));
+            m.slots.insert((a, k), num(val));
         }
         m.accounts.insert(a, x);
     }
@@ -151,6 +108,9 @@ fn run(name: &str, cfg: Erc7562Config) -> (Value, Value) {
 
 #[test]
 fn the_tracer_matches_geth_on_its_three_vectors() {
+    let _one = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for name in ["test_simple", "test_deployer", "test_paymaster"] {
         let (got, want) = run(name, Erc7562Config::default());
         assert_eq!(got, want, "{name}");
@@ -188,6 +148,9 @@ fn word(n: u64) -> String {
 /// MSTORE 0x52, KECCAK256 0x20 twice and STOP 0x00.
 #[test]
 fn a_hand_made_contract_shows_each_rule_of_the_tracer() {
+    let _one = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_, spec, mut m, h) = load("test_simple");
     let (a, b, c) = (
         Address::repeat_byte(0xa0),
@@ -222,7 +185,7 @@ fn a_hand_made_contract_shows_each_rule_of_the_tracer() {
     code.extend_from_slice(&[0x60, 0xaa, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0x20, 0x50]);
     code.extend_from_slice(&[0x60, 0, 0x60, 0, 0x20, 0x50, 0x00]);
     put(&mut m, a, &code);
-    m.storage
+    m.slots
         .insert((a, B256::from(U256::from(2))), U256::from(0x2a));
     let msg = CallMsg {
         to: Some(a),
@@ -300,4 +263,163 @@ fn a_hand_made_contract_shows_each_rule_of_the_tracer() {
     let all = xone_rpc::debug::trace_json(&xone_rpc::exec::trace_out(t));
     assert!(all["usedOpcodes"]["0x60"].as_u64().unwrap() > 10, "{all}");
     assert_eq!(all["usedOpcodes"]["0x50"], 9, "POP");
+}
+
+/// The account of a `validateUserOp` call: it `STATICCALL`s `callee` with `len` zero bytes of
+/// input, and returns the 32 bytes the callee answers.
+///
+/// ```text
+/// PUSH1 0x20 PUSH2 len PUSH2 len PUSH1 0 PUSH20 callee GAS STATICCALL POP   retSize retOffset argsSize argsOffset
+/// PUSH1 0x20 PUSH2 len RETURN
+/// ```
+fn account_calling(callee: Address, len: u16) -> Vec<u8> {
+    let mut c = vec![0x60, 0x20, 0x61];
+    c.extend(len.to_be_bytes());
+    c.push(0x61);
+    c.extend(len.to_be_bytes());
+    c.extend([0x60, 0, 0x73]);
+    c.extend_from_slice(callee.as_slice());
+    c.extend([0x5a, 0xfa, 0x50, 0x60, 0x20, 0x61]);
+    c.extend(len.to_be_bytes());
+    c.push(0xf3);
+    c
+}
+
+/// One `debug_traceCall` of the account with `erc7562Tracer`, as the RPC prints it, on `engine`.
+fn trace_account(
+    spec: &ChainSpec,
+    callee: Address,
+    engine: xone_evm::api::Engine,
+) -> (xone_executor::call::CallResult, Value) {
+    let (_, _, mut m, h) = load("test_simple");
+    let (entry_point, account) = (
+        "0x0000000071727de22e5e9d8baf0edac6f37da032"
+            .parse::<Address>()
+            .unwrap(),
+        Address::repeat_byte(0xa0),
+    );
+    let code = account_calling(callee, 100);
+    let hash = keccak256(&code);
+    m.codes.insert(hash, Bytes::from(code));
+    m.accounts.insert(
+        account,
+        Account {
+            code_hash: hash,
+            ..Account::default()
+        },
+    );
+    let msg = CallMsg {
+        from: entry_point,
+        to: Some(account),
+        gas: 1_000_000,
+        // `validateUserOp(PackedUserOperation,bytes32,uint256)`
+        data: Bytes::from_static(&[0x19, 0x82, 0x2f, 0x7c]),
+        ..CallMsg::default()
+    };
+    xone_executor::set_exec_backend(engine).unwrap();
+    let out = call_traced(
+        spec,
+        &m,
+        &h,
+        &m,
+        &msg,
+        TraceKind::Erc7562(Erc7562Config::default()),
+    );
+    xone_executor::set_exec_backend(xone_evm::api::Engine::Revm).unwrap();
+    let (res, t) = out.unwrap();
+    (
+        res,
+        xone_rpc::debug::trace_json(&xone_rpc::exec::trace_out(t)),
+    )
+}
+
+/// The callee of the account's `STATICCALL`, and every field that tells a precompile from a
+/// contract, with the callee address and the gas left out so that two callees compare.
+fn shape(root: &Value, callee: Address) -> Value {
+    let at = format!("{callee:#x}");
+    let child = &root["calls"][0];
+    serde_json::json!({
+        "calls": root["calls"].as_array().unwrap().len(),
+        "childType": child["type"],
+        "childTo": child["to"] == at.as_str(),
+        "childError": child.get("error"),
+        "childOutOfGas": child["outOfGas"],
+        "childCalls": child.get("calls"),
+        "childOpcodes": child["usedOpcodes"],
+        "contractSize": root["contractSize"][&at],
+        "contractSizeCount": root["contractSize"].as_object().unwrap().len(),
+        "extCodeAccessInfo": root.get("extCodeAccessInfo"),
+        "usedOpcodes": root["usedOpcodes"],
+    })
+}
+
+/// A `STATICCALL` from a `validateUserOp`-shaped account to a verify precompile is traced as the
+/// same call to `ECRECOVER` (`0x01`): a `STATICCALL` child frame without opcodes or error, one
+/// `contractSize` entry of size 0 (the tracer reads the code size of the address, and a precompile
+/// has none), no `extCodeAccessInfo`. A bundler tells a precompile from an empty address by the list
+/// of `eth_getPqPrecompiles`, not by the trace. Each trace is the same on revm and on evm2. Where
+/// the row is off the same address is an empty account: it costs nothing and the frame shows 0 gas.
+#[test]
+fn a_precompile_callee_is_traced_like_ecrecover_on_both_engines() {
+    use xone_evm::api::Engine;
+    let _one = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, mut spec, ..) = load("test_simple");
+    spec.set_pq_devnet(true);
+    let ecrecover = Address::with_last_byte(1);
+    let mut callees = vec![(ecrecover, 3_000)];
+    let row = xone_evm::precompiles::row(&spec, &xone_evm::spec::rules(&spec, 87).unwrap(), 87);
+    callees.extend(
+        row.pq_verify_precompiles()
+            .iter()
+            .map(|v| (v.address, v.base_gas)),
+    );
+    assert_eq!(callees.len(), if xone_evm::PQ_DEVNET_BUILD { 3 } else { 1 });
+    let mut shapes = Vec::new();
+    for (callee, gas) in &callees {
+        let (r_revm, on_revm) = trace_account(&spec, *callee, Engine::Revm);
+        assert!(!r_revm.failed(), "{callee}: {on_revm}");
+        assert_eq!(
+            on_revm["calls"][0]["gasUsed"],
+            format!("{gas:#x}"),
+            "{callee}"
+        );
+        shapes.push(shape(&on_revm, *callee));
+        if cfg!(feature = "evm2-backend") {
+            let before = xone_executor::evm2_counts().evm2;
+            let (r_evm2, on_evm2) = trace_account(&spec, *callee, Engine::Evm2);
+            assert!(
+                xone_executor::evm2_counts().evm2 > before,
+                "{callee} did not run on evm2"
+            );
+            assert_eq!(on_evm2, on_revm, "{callee}");
+            assert_eq!(r_evm2.output, r_revm.output, "{callee}");
+        }
+        // the row off: an empty account, the same frame at no cost, no precompile ran
+        let (_, mut off, ..) = load("test_simple");
+        off.set_pq_devnet(false);
+        let (_, none) = trace_account(&off, *callee, Engine::Revm);
+        let expected_gas = if *callee == ecrecover {
+            format!("{gas:#x}")
+        } else {
+            "0x0".to_owned()
+        };
+        assert_eq!(none["calls"][0]["gasUsed"], expected_gas, "{callee}");
+    }
+    for (s, (callee, _)) in shapes.iter().zip(&callees) {
+        assert_eq!(
+            s["contractSize"],
+            serde_json::json!({"contractSize": 0, "opcode": 0xfa}),
+            "{callee}"
+        );
+        assert_eq!(s["childType"], "STATICCALL");
+        assert_eq!(s["childTo"], true);
+        assert!(s["childError"].is_null(), "{s}");
+        assert_eq!(s["extCodeAccessInfo"], serde_json::json!([]), "{s}");
+        assert_eq!(s["childOutOfGas"], false);
+        assert_eq!(s["contractSizeCount"], 1);
+        // the same kind of entry as the ECRECOVER callee, whole
+        assert_eq!(s, &shapes[0], "{callee}");
+    }
 }

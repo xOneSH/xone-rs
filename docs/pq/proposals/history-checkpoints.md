@@ -96,3 +96,5 @@ The geth-XDC light verifier at the pin has empty bodies (inventory T56), so ther
 2. Registry root in the anchor `provenance`, or in the header.
 3. Attestation cadence (per epoch is assumed above).
 4. Whether the geth-XDC `TrustedSyncCheckpoints` list needs signatures too, or only xOne's anchor.
+
+See also: [qc-sidecar-pruning.md](qc-sidecar-pruning.md) for the cost of keeping QC history and the pruning rule that keeps each epoch commit proof.

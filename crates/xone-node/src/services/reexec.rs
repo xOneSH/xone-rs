@@ -7,12 +7,12 @@ use xone_consensus::verify::Body;
 use xone_executor::execute_unsealed;
 use xone_primitives::Header;
 use xone_rpc::{reexec, types::RpcError};
-use xone_state::OverlayRead;
+use xone_state::{Missing, OverlayRead};
 use xone_sync::{bootstrap::retention::Class, chain::ChainRead};
 
 use super::{
     core::{Core, Dyn},
-    hist::HistInner,
+    hist::HistEnv,
 };
 
 /// Runs `f` on the post-state of `parent` (the parent of `header`), reconstructing it
@@ -22,7 +22,7 @@ pub fn with_parent<R>(
     header: &Header,
     reexec: u64,
     cancel: &AtomicBool,
-    f: impl FnOnce(&Dyn<'_>, &Header, &HistInner) -> R,
+    f: impl FnOnce(&Dyn<'_>, &Header, &HistEnv<'_>) -> R,
 ) -> Result<R, RpcError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(RpcError::server("request cancelled"));
@@ -127,16 +127,24 @@ fn body_of(core: &Core, header: &Header, hash: B256) -> Result<Body, RpcError> {
 fn with_hash<R>(
     core: &Core,
     hash: B256,
-    f: impl FnOnce(&Dyn<'_>, &HistInner) -> Result<R, RpcError>,
+    f: impl FnOnce(&Dyn<'_>, &HistEnv<'_>) -> Result<R, RpcError>,
 ) -> Result<R, RpcError> {
+    // no lock across the replay, as `RpcState::with_block`
+    let env = HistEnv::new(&core.hist);
+    if let Some(view) = core.owned_state(hash) {
+        let out = f(&Dyn(&view), &env);
+        if view.read_failed() {
+            return Err(RpcError::server(Missing::ReadFailed.to_string()));
+        }
+        return out;
+    }
     let mut f = Some(f);
     let mut out = None;
     core.chain
         .reader()
         .with_state(hash, &mut |s| {
             if let Some(f) = f.take() {
-                let hist = core.hist.read();
-                out = Some(f(&Dyn(s), &hist));
+                out = Some(f(&Dyn(s), &env));
             }
         })
         .map_err(|e| RpcError::server(e.to_string()))?;

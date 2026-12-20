@@ -7,7 +7,7 @@
 use std::{
     io,
     net::TcpListener,
-    os::unix::net::UnixListener,
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -27,7 +27,7 @@ struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
     fn take(live: &Arc<AtomicUsize>) -> Option<Self> {
-        live.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        live.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_SESSIONS).then_some(n + 1)
         })
         .ok()
@@ -109,8 +109,23 @@ impl StateService {
 fn bind_addr(listen: &str) -> Result<(Bind, String), String> {
     if listen.contains('/') || listen.starts_with('.') {
         let path = PathBuf::from(listen);
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
+        // Replace only a stale socket: never a data file, never a socket that still answers.
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_socket() => {
+                if UnixStream::connect(&path).is_ok() {
+                    return Err(format!("{}: another process is listening", path.display()));
+                }
+                std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{}: exists and is not a socket; refusing to replace it",
+                    path.display()
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
@@ -563,6 +578,38 @@ mod token_tests {
         assert!(a.iter().zip(&b).filter(|(x, y)| x != y).count() > 8);
     }
 
+    /// The old clock generator ties byte `i` to byte `i + 16`: their XOR depends only on the low
+    /// byte of `t << 1`. True when one of those 128 values explains all 16 pairs.
+    fn clock_shaped(b: &[u8]) -> bool {
+        (0..=255u8).step_by(2).any(|low| {
+            (0..16u8).all(|i| {
+                let j = i + 16;
+                let add = |k: u8| k.wrapping_mul(0x9e).wrapping_add(low);
+                b[usize::from(i)] ^ b[usize::from(j)]
+                    == add(i) ^ add(j) ^ i.wrapping_mul(0x5d) ^ j.wrapping_mul(0x5d)
+            })
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        /// Every token is 32 bytes, tokens made one after another differ, and none has
+        /// the structure of the old clock generator.
+        #[test]
+        fn prop_tokens_are_32_random_bytes(n in 2usize..8) {
+            let toks: Vec<Vec<u8>> = (0..n)
+                .map(|_| alloy_primitives::hex::decode(generate_token().unwrap()).unwrap())
+                .collect();
+            for (i, a) in toks.iter().enumerate() {
+                proptest::prop_assert_eq!(a.len(), 32);
+                proptest::prop_assert!(!clock_shaped(a), "clock-shaped token {:?}", a);
+                for b in &toks[i + 1..] {
+                    proptest::prop_assert_ne!(a, b);
+                }
+            }
+        }
+    }
+
     /// A token file left with a wide mode is replaced by a 0600 one.
     #[test]
     fn token_file_is_0600_even_over_a_wider_file() {
@@ -576,6 +623,45 @@ mod token_tests {
         let m = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(m, 0o600);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    fn dir(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("xone-sbind-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_free_path_binds_and_a_stale_socket_is_replaced() {
+        let d = dir("free");
+        let p = d.join("s.sock");
+        drop(bind_addr(p.to_str().unwrap()).unwrap()); // the socket file stays behind
+        assert!(p.exists());
+        bind_addr(p.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_data_file_and_a_live_socket_are_kept_and_bind_fails() {
+        let d = dir("keep");
+        let f = d.join("data");
+        std::fs::write(&f, "x").unwrap();
+        let e = bind_addr(f.to_str().unwrap()).err().unwrap();
+        assert!(e.contains("not a socket"), "{e}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "x");
+        let live = d.join("live.sock");
+        let l = UnixListener::bind(&live).unwrap();
+        let e = bind_addr(live.to_str().unwrap()).err().unwrap();
+        assert!(e.contains("another process is listening"), "{e}");
+        UnixStream::connect(&live).unwrap();
+        drop(l);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

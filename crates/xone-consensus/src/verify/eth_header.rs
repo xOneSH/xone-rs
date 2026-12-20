@@ -1,8 +1,9 @@
-//! Post-Merge Ethereum header validation: ethereum/execution-specs `validate_header`
-//! (Paris to Osaka, plus the EIP-7840 BPO schedule). Runs only under `ethereum_rules`;
+//! Ethereum header validation: pre-Merge difficulty, ommers and DAO extra-data, and post-Merge
+//! ethereum/execution-specs `validate_header` (Paris to Osaka, plus the EIP-7840 BPO schedule).
+//! Runs only under `ethereum_rules`;
 //! the XDPoS path never calls it.
 
-use alloy_primitives::{b256, B256, U256};
+use alloy_primitives::{b256, B256, U256, U512};
 use xone_chainspec::{eip7910::active_blob_schedule, ChainSpec};
 use xone_evm::basefee::eip1559_next_base_fee;
 use xone_primitives::Header;
@@ -74,49 +75,75 @@ fn blob_params(spec: &ChainSpec, n: u64, time: u64) -> (u64, u64, u64) {
     }
 }
 
-/// EIP-4844 `fake_exponential(1, excess, fraction)`: the blob gas price.
-fn blob_gas_price(excess: u64, fraction: u64) -> u128 {
-    let (f, mut i, mut out, mut acc) = (u128::from(fraction), 1u128, 0u128, u128::from(fraction));
-    while acc > 0 {
-        out += acc;
-        acc = acc.saturating_mul(u128::from(excess)) / (f * i);
-        i += 1;
+/// EIP-4844 `fake_exponential(1, excess, fraction)`: the blob gas price in unbounded-width
+/// integers, or some value of at least `cap` once the running sum has passed it. The sum only
+/// grows, so stopping there decides every comparison against `cap`, and no term can leave 512
+/// bits (each is below `cap * fraction * 2^64`). `None` for a zero `fraction`: the spec divides
+/// by it and fails, so there is no price.
+fn blob_gas_price(excess: u64, fraction: u64, cap: U512) -> Option<U512> {
+    if fraction == 0 {
+        return None;
     }
-    out / f
+    let (f, num) = (U512::from(fraction), U512::from(excess));
+    let (mut i, mut out, mut acc) = (U512::from(1u8), U512::ZERO, f);
+    while !acc.is_zero() {
+        out += acc;
+        if out / f >= cap {
+            break;
+        }
+        acc = acc * num / (f * i);
+        i += U512::from(1u8);
+    }
+    Some(out / f)
 }
 
-/// EIP-4844 `calc_excess_blob_gas`, with the EIP-7918 reserve price from Osaka on.
+/// EIP-4844 `calc_excess_blob_gas`, with the EIP-7918 reserve price from Osaka on. The reserve
+/// cost `parent_base_fee * BLOB_BASE_COST` and the blob price are compared in unbounded-width
+/// integers (neither fits 128 bits for a large parent base fee or excess). `None` where
+/// execution-specs fails, so no child is accepted: the parent's excess plus blob gas used does not
+/// fit 64 bits (the spec adds them as `U64`), the price has a zero update fraction, or the reserve
+/// rule divides by a zero blob maximum.
 fn calc_excess_blob_gas(
     parent: &Header,
     osaka: bool,
     (target, max, fraction): (u64, u64, u64),
-) -> u64 {
+) -> Option<u64> {
     let (excess, used) = (
         parent.excess_blob_gas.unwrap_or(0),
         parent.blob_gas_used.unwrap_or(0),
     );
-    let target_gas = target * GAS_PER_BLOB;
-    if excess + used < target_gas {
-        return 0;
+    let sum = excess.checked_add(used)?;
+    let target_gas = target.checked_mul(GAS_PER_BLOB)?;
+    if sum < target_gas {
+        return Some(0);
     }
-    let base_fee = u128::try_from(parent.base_fee.unwrap_or(U256::ZERO)).unwrap_or(u128::MAX);
-    if osaka
-        && u128::from(BLOB_BASE_COST) * base_fee
-            > u128::from(GAS_PER_BLOB) * blob_gas_price(excess, fraction)
-    {
-        return excess + used * (max - target) / max;
+    if !osaka {
+        return Some(sum - target_gas);
     }
-    excess + used - target_gas
+    let reserve = U512::from(BLOB_BASE_COST) * U512::from(parent.base_fee.unwrap_or(U256::ZERO));
+    // `reserve > GAS_PER_BLOB * price` cannot hold once the price reaches this
+    let cap = reserve / U512::from(GAS_PER_BLOB) + U512::from(1u8);
+    if reserve > U512::from(GAS_PER_BLOB) * blob_gas_price(excess, fraction, cap)? {
+        let grown = (u128::from(used) * u128::from(max.saturating_sub(target)))
+            .checked_div(u128::from(max))?;
+        // at most `used`, so the sum with `excess` fits 64 bits
+        u64::try_from(u128::from(excess) + grown).ok()
+    } else {
+        Some(sum - target_gas)
+    }
 }
 
 /// `excessBlobGas` of a child of `parent` at block `number` and `time`: the value
 /// [`validate_header`] requires. Payload builders must use this so their blocks pass import.
+/// A value no header can carry (beyond 64 bits) comes back as `u64::MAX`, which
+/// [`validate_header`] refuses.
 pub fn next_excess_blob_gas(spec: &ChainSpec, parent: &Header, number: u64, time: u64) -> u64 {
     calc_excess_blob_gas(
         parent,
         osaka_on(spec, number, time),
         blob_params(spec, number, time),
     )
+    .unwrap_or(u64::MAX)
 }
 
 /// Gas used within the limit, the limit within 1/1024 of the parent's and at least 5000, and from
@@ -203,27 +230,55 @@ fn bomb_delay(spec: &ChainSpec, n: u64) -> Option<u64> {
 /// execution-specs `calculate_block_difficulty` (Frontier, Homestead, Byzantium and the bomb
 /// delays after it): the proof-of-work difficulty `h` must carry.
 pub fn calc_difficulty(spec: &ChainSpec, h: &Header, parent: &Header) -> U256 {
+    let rule = match bomb_delay(spec, h.number) {
+        Some(delay) => Rule::Byzantium {
+            delay,
+            ommers: parent.uncle_hash != EMPTY_OMMERS,
+        },
+        None if spec.homestead.is_active(h.number) => Rule::Homestead,
+        None => Rule::Frontier,
+    };
+    difficulty(
+        parent.difficulty,
+        h.timestamp.saturating_sub(parent.timestamp),
+        h.number,
+        rule,
+    )
+}
+
+/// The difficulty adjustment rule of a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    Frontier,
+    Homestead,
+    /// Byzantium and later: the bomb delay, and whether the parent has ommers.
+    Byzantium {
+        delay: u64,
+        ommers: bool,
+    },
+}
+
+/// [`calc_difficulty`] as arithmetic: the parent's difficulty, the time since the parent, the block number.
+fn difficulty(parent: U256, dt: u64, number: u64, rule: Rule) -> U256 {
     const MINIMUM_DIFFICULTY: i128 = 131_072;
-    let pd = i128::try_from(parent.difficulty).unwrap_or(i128::MAX / 4);
-    let dt = i128::from(h.timestamp.saturating_sub(parent.timestamp));
-    let n = i128::from(h.number);
+    let pd = i128::try_from(parent).unwrap_or(i128::MAX / 4);
+    let dt = i128::from(dt);
+    let n = i128::from(number);
     let step = pd / 2048;
-    let (offset, delay) = match bomb_delay(spec, h.number) {
-        Some(delay) => {
-            let ommers = if parent.uncle_hash == EMPTY_OMMERS {
-                1
-            } else {
-                2
-            };
+    let (offset, delay) = match rule {
+        Rule::Byzantium { delay, ommers } => {
+            let ommers = if ommers { 2 } else { 1 };
             (step * (ommers - dt / 9).max(-99), i128::from(delay))
         }
-        None if spec.homestead.is_active(h.number) => (step * (1 - dt / 10).max(-99), 0),
-        None => (if dt < 13 { step } else { -step }, 0),
+        Rule::Homestead => (step * (1 - dt / 10).max(-99), 0),
+        Rule::Frontier => (if dt < 13 { step } else { -step }, 0),
     };
-    let mut d = pd + offset;
+    // saturating: a parent difficulty near i128::MAX overflowed here (panic in a debug build, a
+    // wrap to the minimum in a release build); no real chain is within 2^100 of it
+    let mut d = pd.saturating_add(offset);
     let periods = (n - delay).div_euclid(100_000) - 2;
     if periods >= 0 {
-        d += 1i128 << periods.min(120);
+        d = d.saturating_add(1i128 << periods.min(120));
     }
     U256::from(u128::try_from(d.max(MINIMUM_DIFFICULTY)).unwrap_or(u128::MAX))
 }
@@ -369,9 +424,13 @@ pub fn validate_header(spec: &ChainSpec, h: &Header, parent: &Header) -> Result<
                 osaka_on(spec, n, h.timestamp),
                 blob_params(spec, n, h.timestamp),
             );
-            (have == want)
+            // `u64::MAX` in the error stands for a value beyond 64 bits
+            (want == Some(have))
                 .then_some(())
-                .ok_or(HeaderError::InvalidExcessBlobGas { have, want })
+                .ok_or(HeaderError::InvalidExcessBlobGas {
+                    have,
+                    want: want.unwrap_or(u64::MAX),
+                })
         }
         _ => Err(HeaderError::BlobFields),
     }
@@ -389,6 +448,31 @@ mod tests {
         EthereumNetwork::Hoodi.spec().unwrap()
     }
 
+    /// Row 51 counterexample (Kani, `difficulty_never_overflows`): a parent difficulty that fits
+    /// i128 but sits near its top made `pd + offset` overflow: a panic in a debug build, a wrap to
+    /// a negative value (then the minimum difficulty) in a release build. It now saturates.
+    #[test]
+    fn a_huge_parent_difficulty_saturates_instead_of_wrapping() {
+        let top = U256::from(u128::try_from(i128::MAX).unwrap());
+        for rule in [
+            Rule::Frontier,
+            Rule::Homestead,
+            Rule::Byzantium {
+                delay: 0,
+                ommers: true,
+            },
+        ] {
+            assert_eq!(difficulty(top, 0, 0, rule), top, "{rule:?}");
+            assert_eq!(difficulty(top, 0, 30_000_000, rule), top, "{rule:?}");
+        }
+        // below the top nothing changes: parent + parent / 2048 (Frontier, dt < 13)
+        let p = U256::from(1u128 << 100);
+        assert_eq!(
+            difficulty(p, 0, 0, Rule::Frontier),
+            p + p / U256::from(2048u64)
+        );
+    }
+
     fn parent() -> Header {
         Header {
             number: 100,
@@ -397,7 +481,7 @@ mod tests {
             timestamp: OSAKA + 100,
             base_fee: Some(U256::from(1_000_000_000u64)),
             uncle_hash: EMPTY_OMMERS,
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             blob_gas_used: Some(0),
             excess_blob_gas: Some(0),
             withdrawals_hash: Some(B256::with_last_byte(1)),
@@ -776,7 +860,7 @@ mod tests {
             gas_limit: 5_000_000,
             difficulty: U256::from(131_072),
             uncle_hash: EMPTY_OMMERS,
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             ..Default::default()
         }];
         for i in 1..=8u64 {
@@ -896,15 +980,15 @@ mod tests {
         let mut p = parent();
         p.blob_gas_used = Some(7 * GAS_PER_BLOB);
         let want = |p: &Header, osaka| calc_excess_blob_gas(p, osaka, (6, 9, 5_007_716));
-        assert_eq!(want(&p, true), 7 * GAS_PER_BLOB * 3 / 9); // 305_834
-        assert_eq!(want(&p, true), 305_834);
-        assert_eq!(want(&p, false), 7 * GAS_PER_BLOB - 6 * GAS_PER_BLOB); // 131_072, pre-Osaka rule
-                                                                          // A high blob price (excess 10M, price 7) is above the reserve: the old rule stands.
+        assert_eq!(want(&p, true), Some(7 * GAS_PER_BLOB * 3 / 9)); // 305_834
+        assert_eq!(want(&p, true), Some(305_834));
+        assert_eq!(want(&p, false), Some(7 * GAS_PER_BLOB - 6 * GAS_PER_BLOB)); // 131_072, pre-Osaka rule
+                                                                                // A high blob price (excess 10M, price 7) is above the reserve: the old rule stands.
         p.base_fee = Some(U256::from(7));
         p.excess_blob_gas = Some(10_000_000);
         assert_eq!(
             want(&p, true),
-            10_000_000 + 7 * GAS_PER_BLOB - 6 * GAS_PER_BLOB
+            Some(10_000_000 + 7 * GAS_PER_BLOB - 6 * GAS_PER_BLOB)
         );
     }
 
@@ -931,8 +1015,15 @@ mod tests {
 
     #[test]
     fn blob_gas_price_matches_eip4844_vectors() {
-        assert_eq!(blob_gas_price(0, 3_338_477), 1);
-        assert_eq!(blob_gas_price(10_000_000, 5_007_716), 7);
+        let uncapped = U512::MAX;
+        assert_eq!(
+            blob_gas_price(0, 3_338_477, uncapped),
+            Some(U512::from(1u8))
+        );
+        assert_eq!(
+            blob_gas_price(10_000_000, 5_007_716, uncapped),
+            Some(U512::from(7u8))
+        );
     }
 
     /// XDC chains never reach this function: their headers go the XDPoS way.
@@ -962,7 +1053,135 @@ mod tests {
         p.blob_gas_used = Some(7 * GAS_PER_BLOB);
         assert_eq!(
             calc_excess_blob_gas(&p, true, (6, 9, 5_007_716)),
-            10_000_000 + 7 * GAS_PER_BLOB * 3 / 9
+            Some(10_000_000 + 7 * GAS_PER_BLOB * 3 / 9)
         );
+    }
+
+    /// The reserve price term `BLOB_BASE_COST * base_fee` is compared in full width: a parent base
+    /// fee of 2^120 (or the largest 256-bit value) still takes the reserve branch and never
+    /// wraps or panics.
+    #[test]
+    fn a_huge_parent_base_fee_takes_the_reserve_branch() {
+        let mut p = parent();
+        p.blob_gas_used = Some(7 * GAS_PER_BLOB);
+        for fee in [U256::from(1u8) << 120, U256::MAX] {
+            p.base_fee = Some(fee);
+            assert_eq!(
+                calc_excess_blob_gas(&p, true, (6, 9, 5_007_716)),
+                Some(7 * GAS_PER_BLOB * 3 / 9)
+            );
+            assert_eq!(
+                calc_excess_blob_gas(&p, false, (6, 9, 5_007_716)),
+                Some(GAS_PER_BLOB)
+            );
+        }
+    }
+
+    /// A parent excess so large that the blob price has no 128-bit value: the price dwarfs the
+    /// reserve, so the plain rule applies (execution-specs `fake_exponential` is unbounded).
+    #[test]
+    fn a_huge_parent_excess_keeps_the_plain_rule() {
+        let mut p = parent();
+        p.blob_gas_used = Some(7 * GAS_PER_BLOB);
+        for excess in [5_000_000_000u64, u64::MAX / 4] {
+            p.excess_blob_gas = Some(excess);
+            assert_eq!(
+                calc_excess_blob_gas(&p, true, (6, 9, 5_007_716)),
+                Some(excess + GAS_PER_BLOB)
+            );
+        }
+    }
+
+    /// An excess beyond the 64-bit header field is refused, never wrapped: the child cannot carry
+    /// the exact value, and a builder gets the value `validate_header` refuses.
+    #[test]
+    fn an_excess_beyond_the_header_field_is_refused() {
+        let mut p = parent();
+        p.blob_gas_used = Some(7 * GAS_PER_BLOB);
+        p.excess_blob_gas = Some(u64::MAX - 1_000);
+        assert_eq!(calc_excess_blob_gas(&p, true, (6, 9, 5_007_716)), None);
+        let mut h = child();
+        h.blob_gas_used = Some(7 * GAS_PER_BLOB);
+        for have in [u64::MAX, 130] {
+            h.excess_blob_gas = Some(have);
+            assert_eq!(
+                validate_header(&spec(), &h, &p),
+                Err(HeaderError::InvalidExcessBlobGas {
+                    have,
+                    want: u64::MAX
+                })
+            );
+        }
+        assert_eq!(
+            next_excess_blob_gas(&spec(), &p, h.number, h.timestamp),
+            u64::MAX
+        );
+    }
+
+    /// A blob schedule with a zero update fraction or no blob slots has no value where the spec
+    /// divides by it: the child is refused, and nothing panics.
+    #[test]
+    fn a_degenerate_blob_schedule_is_refused_without_a_panic() {
+        let mut p = parent();
+        p.blob_gas_used = Some(7 * GAS_PER_BLOB);
+        assert_eq!(calc_excess_blob_gas(&p, true, (6, 9, 0)), None);
+        assert_eq!(calc_excess_blob_gas(&p, true, (0, 0, 5_007_716)), None);
+        // before Osaka the price is never computed, so a zero fraction does not matter
+        assert_eq!(
+            calc_excess_blob_gas(&p, false, (6, 9, 0)),
+            Some(GAS_PER_BLOB)
+        );
+    }
+
+    /// The spec adds the parent's excess and blob gas used as 64-bit values: when the sum does
+    /// not fit, no child is valid, even where the final value would fit (2^64 - 368,928 here)
+    /// or where a wrapped sum would fall below the target (0).
+    #[test]
+    fn an_excess_plus_used_beyond_64_bits_has_no_child() {
+        let mut p = parent();
+        p.blob_gas_used = Some(7 * GAS_PER_BLOB);
+        p.excess_blob_gas = Some(u64::MAX - 499_999);
+        assert_eq!(calc_excess_blob_gas(&p, true, (6, 9, 5_007_716)), None);
+        assert_eq!(calc_excess_blob_gas(&p, false, (6, 9, 5_007_716)), None);
+        let mut h = child();
+        h.blob_gas_used = Some(7 * GAS_PER_BLOB);
+        for have in [u64::MAX - 368_927, 0] {
+            h.excess_blob_gas = Some(have);
+            assert_eq!(
+                validate_header(&spec(), &h, &p),
+                Err(HeaderError::InvalidExcessBlobGas {
+                    have,
+                    want: u64::MAX
+                })
+            );
+        }
+    }
+}
+
+/// Bounded proofs (`ci/kani.sh xone-consensus`), row 51 of `docs/assurance/invariants.tsv`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_rule() -> Rule {
+        match kani::any::<u8>() % 3 {
+            0 => Rule::Frontier,
+            1 => Rule::Homestead,
+            _ => Rule::Byzantium {
+                delay: kani::any(),
+                ommers: kani::any(),
+            },
+        }
+    }
+
+    /// Row 51. The difficulty arithmetic never overflows, for every parent difficulty below 2^128,
+    /// every time gap, block number and rule; the result is at least the minimum difficulty.
+    #[kani::proof]
+    fn difficulty_never_overflows() {
+        let pd = U256::from(kani::any::<u128>());
+        let d = difficulty(pd, kani::any(), kani::any(), any_rule());
+        // compared by limbs: a U256 comparison calls an LLVM intrinsic Kani does not model
+        let l = d.as_limbs();
+        assert!(l[2] == 0 && l[3] == 0 && (l[1] > 0 || l[0] >= 131_072));
     }
 }

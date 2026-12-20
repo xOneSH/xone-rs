@@ -80,3 +80,82 @@ groups:
           severity: critical
         annotations:
           summary: "{{ $labels.instance }}: /metrics does not answer"
+  - name: xone-pq
+    rules:
+      - alert: XonePqLegacyPeersInStrictMode
+        expr: >
+          xone_p2p_peers_by_transport{transport="legacy"} > 0
+          and ignoring (transport, mode) (xone_p2p_rlpx_mode{mode="strict"} == 1)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: legacy peers connected in strict PQ mode"
+      - alert: XonePqStrictModeLost
+        expr: >
+          xone_p2p_rlpx_mode{mode="strict",pq_expected="true"} == 0
+          and on (job, instance) (up{job="xone"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: expected strict PQ mode is disabled"
+      # A positive first sample also matters when there was no earlier scrape for increase().
+      # The 3-minute grace window covers the 1-minute hold even with 1-minute evaluations.
+      - alert: XonePqRlpxRefusals
+        expr: >
+          increase(xone_p2p_rlpx_refusals_total{reason=~"pq_required|invalid_pq_extension"}[10m]) > 0
+          or (
+            xone_p2p_rlpx_refusals_total{reason=~"pq_required|invalid_pq_extension"} > 0
+            unless present_over_time(xone_p2p_rlpx_refusals_total{reason=~"pq_required|invalid_pq_extension"}[10m] offset 3m)
+          )
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: RLPx PQ handshake refused ({{ $labels.reason }}); check the rollout"
+      - alert: XonePqRlpxDowngrades
+        expr: >
+          increase(xone_p2p_rlpx_downgrade_total[10m]) > 0
+          or (
+            xone_p2p_rlpx_downgrade_total > 0
+            unless present_over_time(xone_p2p_rlpx_downgrade_total[10m] offset 3m)
+          )
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: an advertised PQ peer negotiated legacy RLPx"
+      - alert: XonePqRlpxHandshakeFailureRatio
+        expr: >
+          sum without (kind) (rate(xone_p2p_rlpx_handshakes_total{kind="failed"}[5m]))
+          / sum without (kind) (rate(xone_p2p_rlpx_handshakes_total{kind=~"pq|legacy|failed"}[5m])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: more than 10% of RLPx handshakes are failing"
+      - alert: XonePqTlsRefusals
+        expr: >
+          increase(xone_tls_refusals_total{pq_tls_expected="true"}[10m]) > 0
+          or (
+            xone_tls_refusals_total{pq_tls_expected="true"} > 0
+            unless present_over_time(xone_tls_refusals_total{pq_tls_expected="true"}[10m] offset 3m)
+          )
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: TLS handshake refused on {{ $labels.endpoint }}; check the rollout"
+      - alert: XonePqVerifyErrors
+        expr: >
+          increase(xone_evm_pq_verify_total{outcome=~"malformed|out_of_gas"}[10m]) > 0
+          or (
+            xone_evm_pq_verify_total{outcome=~"malformed|out_of_gas"} > 0
+            unless present_over_time(xone_evm_pq_verify_total{outcome=~"malformed|out_of_gas"}[10m] offset 3m)
+          )
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: PQ verifier {{ $labels.precompile }} returned {{ $labels.outcome }}"

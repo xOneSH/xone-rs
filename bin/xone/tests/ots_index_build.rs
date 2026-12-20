@@ -41,8 +41,13 @@ fn db_ots_index_build_indexes_a_stopped_dev_datadir() {
     };
     let chain = hexnum(n.rpc("eth_chainId", "[]"));
     let price = u128::from(hexnum(n.rpc("eth_gasPrice", "[]"))) * 2;
-    let key =
-        secp256k1::SecretKey::from_slice(&alloy_primitives::hex::decode(KEY).unwrap()).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes(
+        alloy_primitives::hex::decode(KEY)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    )
+    .unwrap();
     let sender: Address = SENDER.parse().unwrap();
     let to = Address::repeat_byte(0xa1);
     // nonce 0: a transfer; nonce 1: a creation whose init code returns no code

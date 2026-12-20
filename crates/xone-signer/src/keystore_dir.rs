@@ -108,7 +108,7 @@ pub fn encrypt(key: &KeyBytes, password: &Password, kdf: Kdf) -> Result<String, 
     let (log_n, r, p) = kdf.params();
     let salt: [u8; 32] = random()?;
     let iv: [u8; 16] = random()?;
-    let params = scrypt::Params::new(log_n, r, p)
+    let params = scrypt::Params::new(log_n, r, p, scrypt::Params::RECOMMENDED_LEN)
         .map_err(|_| KeystoreError::Malformed("scrypt parameters out of range"))?;
     let mut dk = Zeroizing::new([0u8; 32]);
     scrypt::scrypt(password.as_bytes(), &salt, &params, dk.as_mut_slice())
@@ -181,23 +181,39 @@ fn ensure_dir(dir: &Path) -> Result<(), KeystoreError> {
         .map_err(io_err(dir))
 }
 
-/// Writes `text` to `path` with mode 0600; the file must not exist.
-fn write_new(path: &Path, text: &str) -> Result<(), KeystoreError> {
+/// Writes `bytes` to `path` with mode 0600; the file must not exist.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), KeystoreError> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
         .map_err(io_err(path))?;
-    f.write_all(text.as_bytes()).map_err(io_err(path))?;
+    f.write_all(bytes).map_err(io_err(path))?;
     f.sync_all().map_err(io_err(path))
 }
 
 /// fsync `dir` so a file created or renamed in it survives a power cut.
 fn sync_dir(dir: &Path) -> Result<(), KeystoreError> {
+    #[cfg(test)]
+    if tests::FAIL_SYNC.with(|f| f.get()) {
+        return Err(io_err(dir)(io::ErrorKind::Other.into()));
+    }
     fs::File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(io_err(dir))
+}
+
+/// `sync_dir` after the commit point (`path` exists under its final name): a failure is
+/// `NotDurable`, which says the change is in effect, not a plain I/O error.
+fn sync_committed(dir: &Path, path: &Path) -> Result<(), KeystoreError> {
+    sync_dir(dir).map_err(|e| match e {
+        KeystoreError::Io { kind, .. } => KeystoreError::NotDurable {
+            path: path.to_owned(),
+            kind,
+        },
+        e => e,
+    })
 }
 
 /// The temporary file `update` writes before the rename: the whole key file name behind a dot, so
@@ -265,18 +281,34 @@ pub fn store(
     if list(dir)?.iter().any(|a| a.address == address) {
         return Err(KeystoreError::AccountExists(address));
     }
+    let text = encrypt(key, password, kdf)?;
+    install(dir, text.as_bytes(), address)
+}
+
+/// Installs the keystore file `raw` of `address` in `dir` under its geth name: a hidden
+/// temporary file (0600, synced) renamed into place, then the directory (and its parent when it
+/// was just made) synced. Refuses an address the directory already holds.
+pub fn install(dir: &Path, raw: &[u8], address: Address) -> Result<Account, KeystoreError> {
+    if list(dir)?.iter().any(|a| a.address == address) {
+        return Err(KeystoreError::AccountExists(address));
+    }
     let created = !dir.is_dir();
     ensure_dir(dir)?;
-    let text = encrypt(key, password, kdf)?;
     let (s, n) = now();
     let path = dir.join(file_name(address, s, n));
-    write_new(&path, &text)?;
-    sync_dir(dir)?;
+    let tmp = dir.join(format!(".install-{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    write_new(&tmp, raw)?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(&path)(e));
+    }
+    sync_committed(dir, &path)?;
     if let Some(parent) = dir
         .parent()
         .filter(|p| created && !p.as_os_str().is_empty())
     {
-        sync_dir(parent)?;
+        sync_committed(parent, &path)?;
     }
     Ok(Account { address, path })
 }
@@ -287,19 +319,14 @@ pub fn create(dir: &Path, password: &Password, kdf: Kdf) -> Result<Account, Keys
     store(dir, &key, password, kdf)
 }
 
-/// `account import <keyfile>`: a hex private key file (mode 0600 unless `allow`).
+/// `account import <keyfile>`: a hex private key file (mode 0600 or narrower).
 pub fn import(
     dir: &Path,
     keyfile: &Path,
     password: &Password,
     kdf: Kdf,
-    allow: Option<crate::AllowInsecurePermissions>,
 ) -> Result<Account, KeystoreError> {
-    let text = Zeroizing::new(crate::secure_file::read_secret_file(
-        keyfile,
-        allow,
-        MAX_KEYFILE,
-    )?);
+    let text = Zeroizing::new(crate::secure_file::read_secret_file(keyfile, MAX_KEYFILE)?);
     let (key, _) = parse_hex_key(&text)?;
     store(dir, &key, password, kdf)
 }
@@ -317,20 +344,92 @@ pub fn update(
         .into_iter()
         .find(|a| a.address == address)
         .ok_or(KeystoreError::NoSuchAccount(address))?;
-    let text = crate::secure_file::read_secret_file(&acct.path, None, 64 * 1024)?;
+    let text = crate::secure_file::read_secret_file(&acct.path, 64 * 1024)?;
     let (key, _) = decrypt_key(&text, old)?;
     let json = encrypt(&key, new, kdf)?;
     let tmp = update_tmp(&acct.path);
     let _ = fs::remove_file(&tmp);
-    write_new(&tmp, &json)?;
+    write_new(&tmp, json.as_bytes())?;
     fs::rename(&tmp, &acct.path).map_err(io_err(&acct.path))?;
-    sync_dir(dir)?;
+    sync_committed(dir, &acct.path)?;
     Ok(acct)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Makes `sync_dir` fail on this thread (crash-point hook for the directory fsync).
+        pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// `install` keeps the bytes under the geth name, refuses a second copy of the address, and
+    /// syncs the directory (a failed sync is `NotDurable`, the file stays).
+    #[test]
+    fn install_names_the_file_refuses_a_duplicate_and_syncs_the_directory() {
+        let root = std::env::temp_dir().join(format!("xone-ks-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let pw = Password::new(b"p".to_vec());
+        let a = create(&src, &pw, Kdf::Light).unwrap();
+        let raw = fs::read(&a.path).unwrap();
+        let dir = root.join("new").join("ks");
+
+        let i = install(&dir, &raw, a.address).unwrap();
+        assert_eq!(fs::read(&i.path).unwrap(), raw);
+        assert!(i
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("UTC--"));
+        assert!(matches!(
+            install(&dir, &raw, a.address),
+            Err(KeystoreError::AccountExists(x)) if x == a.address
+        ));
+        assert_eq!(list(&dir).unwrap().len(), 1);
+
+        let dir2 = root.join("ks2");
+        FAIL_SYNC.with(|f| f.set(true));
+        let e = install(&dir2, &raw, a.address).unwrap_err();
+        FAIL_SYNC.with(|f| f.set(false));
+        let KeystoreError::NotDurable { path, .. } = e else {
+            panic!("{e}")
+        };
+        assert!(path.is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A directory-sync failure after the rename (or after `store` wrote the file)
+    /// reports `NotDurable`, which says the new file is in use, not a plain I/O failure.
+    #[test]
+    fn a_failed_dir_sync_after_the_commit_point_says_the_change_is_in_effect() {
+        let root = std::env::temp_dir().join(format!("xone-ks-519-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("ks");
+        let pw = |s: &str| Password::new(s.as_bytes().to_vec());
+        let a = create(&dir, &pw("old"), Kdf::Light).unwrap();
+
+        FAIL_SYNC.with(|f| f.set(true));
+        let e = update(&dir, a.address, &pw("old"), &pw("new"), Kdf::Light).unwrap_err();
+        let (key, _) = generate().unwrap();
+        let s = store(&dir, &key, &pw("k"), Kdf::Light).unwrap_err();
+        FAIL_SYNC.with(|f| f.set(false));
+
+        assert!(
+            matches!(e, KeystoreError::NotDurable { ref path, .. } if *path == a.path),
+            "{e}"
+        );
+        let text = fs::read(&a.path).unwrap();
+        assert!(decrypt_key(&text, &pw("new")).is_ok());
+        assert!(decrypt_key(&text, &pw("old")).is_err());
+        let KeystoreError::NotDurable { path, .. } = s else {
+            panic!("{s}")
+        };
+        assert!(path.is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn geth_file_names() {

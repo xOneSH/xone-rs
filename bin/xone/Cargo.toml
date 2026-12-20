@@ -28,6 +28,8 @@ xone-evm.workspace = true
 xone-node.workspace = true
 xone-rpc.workspace = true
 xone-rpc-client.workspace = true
+xone-signer.workspace = true
+xone-pq-profile = { path = "../../crates/xone-pq-profile", optional = true }
 xone-primitives.workspace = true
 xone-state.workspace = true
 xone-sync.workspace = true
@@ -40,19 +42,37 @@ tikv-jemallocator = { version = "=0.7.0", optional = true, features = ["backgrou
 tikv-jemalloc-ctl = { version = "=0.7.0", optional = true, features = ["stats"] }
 # heap profiles of a `profiling` build: jemalloc's sampler dumped as profile.proto
 jemalloc_pprof = { version = "0.9", optional = true }
+# Allocation profile of `xone evm blocktest`. Off by default, and not with jemalloc:
+# both set the global allocator.
+dhat = { version = "0.3.3", optional = true }
 
 [features]
-default = ["jemalloc"]
+default = ["jemalloc", "evm2-backend"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # CPU profiles on `--pprof`. Off by default so the release binary does not link pprof.
 profiling = ["xone-node/profiling", "tikv-jemallocator?/profiling", "dep:jemalloc_pprof"]
 # `account ledger-address` over Linux hidraw. Off by default.
 ledger = ["xone-node/ledger"]
-# Geth-compatible JS tracers. Off by default; see xone-rpc/js-tracer.
-js-tracer = ["xone-rpc/js-tracer"]
+# BEP-708 RLPx v5 hybrid handshake behind `--rlpx.pq`, devnet-only. Off by default, in no release profile.
+rlpx-pq = ["xone-node/rlpx-pq"]
+# Devnet-only hybrid ECDSA + ML-DSA-65 consensus, PQ precompiles and type 0x50 on a chain spec with
+# `pqDevnet`; forwards xone-node/pq-devnet only. Off by default, in no release profile.
+pq-devnet = ["xone-node/pq-devnet"]
+# Lab only: a binary that signs under a post-quantum signature profile row of a custom genesis, with
+# `--mine.pq-profile-key`. Off by default, in no release profile, never with `pq-devnet`.
+pq-profiles-lab = ["xone-node/pq-profiles-lab", "dep:xone-pq-profile"]
+# The evm2 backend of `--exec.backend evm2` (the node, `xone evm statetest`, and the block
+# executor's transactions in `xone evm blocktest` and `xone bench sync`). On by default: the node
+# runs evm2 on every chain, the XDC networks included, unless `--exec.backend revm` is given (`Config::exec_engine`).
+evm2-backend = ["xone-evm/evm2-backend", "xone-executor/evm2-backend"]
+# `xone evm blocktest` prints dhat allocation counts. Build with
+# `--no-default-features --features dhat-heap,evm2-backend` so jemalloc is off.
+dhat-heap = ["dep:dhat", "xone-executor/dhat-heap"]
 
 [dev-dependencies]
 tempfile = "3"
+socket2 = "0.6"
+proptest.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [lints.rust]

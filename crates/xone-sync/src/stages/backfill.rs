@@ -165,4 +165,69 @@ mod tests {
         bad.number = 0;
         assert!(verify_header_chain(&held, &[bad]).is_err());
     }
+
+    /// A receipt list or body a peer tampers with is refused against the verified header
+    /// (the root checks a history-follow node relies on instead of execution).
+    #[test]
+    fn tampered_receipts_and_bodies_are_refused() {
+        use alloy_primitives::{Address, Log};
+        use xone_consensus::verify::Receipt;
+        let spec = xone_chainspec::mainnet();
+        // a legacy transaction shape: nine fields, empty recipient
+        let raw_tx = |n: u8| {
+            let mut f = vec![Bytes::from(vec![n]); 9];
+            f[3] = Bytes::new();
+            Bytes::from(alloy_rlp::encode(f))
+        };
+        let tx = raw_tx(1);
+        let receipt = |data: &'static [u8]| Receipt {
+            tx_type: 0,
+            post_state_or_status: Bytes::from_static(&[1]),
+            cumulative_gas_used: 21_000,
+            logs: vec![Log::new_unchecked(
+                Address::repeat_byte(7),
+                vec![B256::repeat_byte(1)],
+                Bytes::from_static(data),
+            )],
+            frame: None,
+        };
+        let good = receipt(b"ok");
+        let mut header = h(1, B256::ZERO);
+        header.tx_root = alloy_trie::root::ordered_trie_root_encoded(std::slice::from_ref(&tx));
+        header.receipt_root =
+            alloy_trie::root::ordered_trie_root_encoded(&[good.encode_consensus()]);
+        header.bloom = good.bloom();
+        header.uncle_hash = alloy_primitives::keccak256([alloy_rlp::EMPTY_LIST_CODE]);
+        let headers = [header];
+        let bodies = [Body {
+            transactions: vec![tx],
+            ..Body::empty_for(&headers[0])
+        }];
+        verify_bodies(&spec, &headers, &bodies).unwrap();
+        let rs = |r: &Receipt| vec![vec![Bytes::from(r.encode_consensus())]];
+        verify_receipts(&spec, &headers, &bodies, &rs(&good)).unwrap();
+
+        // same bloom, different log data: only the receipts root catches it
+        let err = verify_receipts(&spec, &headers, &bodies, &rs(&receipt(b"no"))).unwrap_err();
+        assert!(matches!(
+            err,
+            BackfillError::Body {
+                number: 1,
+                error: BodyError::ReceiptRootMismatch { .. }
+            }
+        ));
+        // a dropped receipt and a swapped transaction are refused too
+        assert!(verify_receipts(&spec, &headers, &bodies, &[vec![]]).is_err());
+        let swapped = [Body {
+            transactions: vec![raw_tx(2)],
+            ..Body::empty_for(&headers[0])
+        }];
+        assert!(matches!(
+            verify_bodies(&spec, &headers, &swapped),
+            Err(BackfillError::Body {
+                number: 1,
+                error: BodyError::TxRootMismatch { .. }
+            })
+        ));
+    }
 }

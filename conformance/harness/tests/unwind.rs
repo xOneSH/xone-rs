@@ -38,6 +38,8 @@ fn opts(to: u64, state_dir: PathBuf, resume: bool, every: u64) -> Opts {
         progress: 0,
         gap_offset: 0,
         dump_state: None,
+        exec_diff: false,
+        exec_trace: false,
     }
 }
 

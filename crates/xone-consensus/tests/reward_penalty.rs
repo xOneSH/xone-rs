@@ -13,11 +13,10 @@ use std::sync::Arc;
 
 use alloy_primitives::{keccak256, Address, B256, U256};
 use xone_chainspec::{apothem, ChainSpec, ForkBlock};
-use xone_consensus::chain::{
-    BlockReader, Error, HeaderView, PenaltyHistory, SignTx, SignTxCounter, SignedBlock,
-};
+use xone_consensus::chain::{BlockReader, Error, HeaderView, SignTx, SignTxCounter, SignedBlock};
 use xone_consensus::penalty::{v1 as pv1, v2 as pv2};
 use xone_consensus::reward::{self, proportional, tiered, v1, v2, Holders, RewardWindow, Rule};
+use xone_consensus::testkit::MemChain;
 
 fn a(i: u8) -> Address {
     Address::repeat_byte(i)
@@ -28,14 +27,21 @@ fn hash(n: u64, fork: u8) -> B256 {
 }
 
 /// A chain by hash: headers, optional bodies, and the previous epochs' penalty lists.
-#[derive(Default)]
-struct Chain {
-    headers: BTreeMap<B256, HeaderView>,
-    bodies: BTreeMap<B256, Vec<SignTx>>,
-    history: Vec<Vec<Address>>,
+type Chain = MemChain;
+
+trait Build {
+    fn extend(
+        &mut self,
+        from: u64,
+        to: u64,
+        fork: u8,
+        switch: impl Fn(u64) -> bool,
+        miner: impl Fn(u64) -> Address,
+    );
+    fn sign(&mut self, in_block: u64, signer: Address, signed_block: u64);
 }
 
-impl Chain {
+impl Build for Chain {
     /// Blocks `from..=to` on branch `fork`; `switch` marks the epoch-switch blocks.
     fn extend(
         &mut self,
@@ -67,21 +73,6 @@ impl Chain {
                 signed: hash(signed_block, 0),
                 ok: true,
             });
-    }
-}
-
-impl BlockReader for Chain {
-    fn header(&self, h: B256, _: u64) -> Option<HeaderView> {
-        self.headers.get(&h).copied()
-    }
-    fn sign_txs(&self, h: B256, _: u64) -> Option<Vec<SignTx>> {
-        self.bodies.get(&h).cloned()
-    }
-}
-
-impl PenaltyHistory for Chain {
-    fn penalties(&self, _: B256, back: usize) -> Option<Vec<Address>> {
-        self.history.get(back).cloned()
     }
 }
 
@@ -870,17 +861,8 @@ fn holders_are_read_from_the_validator_contract_slots() {
     use alloy_primitives::{keccak256, U256};
     use std::collections::HashMap;
     use xone_state::system_contracts::{dyn_array_slot, mapping_slot, validator_0x88 as v88};
-    use xone_state::{Account, StateRead};
+    use xone_state::testkit::MemState;
 
-    struct Mem(HashMap<(Address, B256), U256>);
-    impl StateRead for Mem {
-        fn account(&self, _: Address) -> Option<Account> {
-            None
-        }
-        fn storage(&self, address: Address, slot: B256) -> U256 {
-            self.0.get(&(address, slot)).copied().unwrap_or(U256::ZERO)
-        }
-    }
     let put = |m: &mut HashMap<(Address, B256), U256>, slot: U256, v: U256| {
         m.insert((v88::ADDRESS, B256::from(slot.to_be_bytes::<32>())), v);
     };
@@ -905,7 +887,7 @@ fn holders_are_read_from_the_validator_contract_slots() {
         U256::from(7u64),
     );
     let root = hash(1, 9);
-    let h = Holders::read(root, &Mem(m), [node, a(9)]);
+    let h = Holders::read(root, &MemState::slots(m), [node, a(9)]);
     let expect = Holders::new(
         root,
         [
@@ -948,4 +930,101 @@ fn flat_counts_drop_failed_sign_txs_only_under_the_receipt_rule() {
     assert_eq!(all.signs.get(&a(2)), Some(&1));
     let root = B256::repeat_byte(0x5a);
     assert_eq!(Holders::new(root, vec![]).root(), root);
+}
+
+// ---- QNet (5051) round 50,000 config change ----
+
+/// The QNet epoch switch at block 9,900: the epoch that ends is 9,001..=9,899 after the switch at
+/// 9,000. `low` mines its first `k` blocks, a(1), a(2) and a(3) the rest.
+fn qnet_epoch(k: u64, history: Vec<Vec<Address>>) -> Chain {
+    let mut c = Chain {
+        history,
+        ..Chain::default()
+    };
+    c.extend(
+        9_000,
+        9_899,
+        0,
+        |n| n == 9_000,
+        |n| {
+            if n <= 9_000 + k {
+                a(4)
+            } else {
+                a(1 + (n % 3) as u8)
+            }
+        },
+    );
+    c
+}
+
+/// The built-in chain 5051 spec with the previous QNet V2 schedule: epoch 900, gap 450, switch at
+/// block 900 and the
+/// config of round 50,000 (minimum 5 blocks, 5 listed epochs, 30 sign transactions).
+fn qnet_previous_schedule() -> xone_chainspec::ChainSpec {
+    let mut spec = xone_chainspec::qnet();
+    spec.xdpos.epoch = 900;
+    spec.xdpos.gap = 450;
+    spec.xdpos.reward_checkpoint = 900;
+    let v2 = spec.xdpos.v2.as_mut().unwrap();
+    v2.switch_block = 900;
+    let base = v2.configs[&0].clone();
+    v2.configs.insert(
+        50_000,
+        xone_chainspec::V2Config {
+            max_protector_nodes: 324,
+            max_observer_nodes: 2000,
+            masternode_reward: 63.42,
+            protector_reward: 50.27,
+            observer_reward: 25.13,
+            minimum_miner_block_per_epoch: 5,
+            limit_penalty_epoch: 5,
+            minimum_signing_tx: 30,
+            ..base
+        },
+    );
+    spec
+}
+
+fn qnet_penalties(c: &Chain, parent_round: u64) -> Vec<Address> {
+    let nodes = [a(1), a(2), a(3), a(4)];
+    let cands = [a(1), a(2), a(3), a(4), a(5)];
+    let input = pv2::Input {
+        number: 9_900,
+        parent: hash(9_899, 0),
+        round: parent_round,
+        parent_masternodes: &nodes,
+        candidates: &cands,
+    };
+    pv2::penalties(&qnet_previous_schedule(), c, &input).unwrap()
+}
+
+/// The penalty of a QNet epoch switch takes the config of the parent's round (geth `HookPenalty`):
+/// from round 50,000 a masternode that mined fewer than 5 blocks is penalised (5 is enough), and a
+/// node penalised before is released only after 5 listed epochs and 30 sign transactions. Under
+/// config 0 (round 49,999) the minimum is 0 blocks and one listed epoch with no sign releases it.
+#[test]
+fn qnet_penalties_follow_the_round_50000_config() {
+    let clean = || vec![Vec::new(); 5];
+    assert_eq!(qnet_penalties(&qnet_epoch(4, clean()), 50_399), vec![a(4)]);
+    assert_eq!(qnet_penalties(&qnet_epoch(4, clean()), 50_000), vec![a(4)]);
+    assert!(qnet_penalties(&qnet_epoch(5, clean()), 50_399).is_empty());
+    assert!(qnet_penalties(&qnet_epoch(4, clean()), 49_999).is_empty());
+    // mined nothing: penalised under either config
+    assert_eq!(qnet_penalties(&qnet_epoch(0, clean()), 49_999), vec![a(4)]);
+    assert_eq!(qnet_penalties(&qnet_epoch(0, clean()), 50_399), vec![a(4)]);
+
+    // a(5), listed at the previous switch only, with 30 signs for multiples of 15
+    let mut listed_once = vec![vec![a(5)]];
+    listed_once.extend(clean().into_iter().skip(1));
+    let mut c = qnet_epoch(5, listed_once);
+    for k in 0..30u64 {
+        c.sign(9_016 + 15 * k, a(5), 9_015 + 15 * k);
+    }
+    assert!(qnet_penalties(&c, 49_999).is_empty());
+    assert_eq!(qnet_penalties(&c, 50_399), vec![a(5)]);
+    // listed 5 epochs in a row: released with 30 signs, kept with 29
+    c.history = vec![vec![a(5)]; 5];
+    assert!(qnet_penalties(&c, 50_399).is_empty());
+    c.bodies.get_mut(&hash(9_016, 0)).unwrap().clear();
+    assert_eq!(qnet_penalties(&c, 50_399), vec![a(5)]);
 }

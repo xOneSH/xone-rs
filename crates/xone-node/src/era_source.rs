@@ -322,7 +322,7 @@ mod tests {
                 number: start + i,
                 gas_limit: 5000,
                 timestamp: 1_700_000_000 + i,
-                ethereum_layout: true,
+                layout: xone_primitives::HeaderLayout::Ethereum,
                 ..Header::default()
             };
             if let Some(p) = out.last() {

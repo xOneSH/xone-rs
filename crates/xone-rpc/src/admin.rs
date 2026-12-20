@@ -2,11 +2,12 @@
 //! `addTrustedPeer`, `removePeer`, `removeTrustedPeer`; the operator bans (reth
 //! `admin_banPeer`/`admin_unbanPeer`): `banPeer`, `unbanPeer`, `bannedPeers`. Bans are by node id,
 //! refuse the node in and out whatever its address or marks, do not change its reputation score,
-//! hold at most 4096 ids and last until the node restarts. And `txPoolGeneration` (how many
+//! hold at most 4096 ids and last until the node restarts (a `--peers-denylist` file is read
+//! again at start; `--peers-denylist.persist` writes runtime bans back to that file). And `txPoolGeneration` (how many
 //! transactions the pool has admitted) and `clearTxPool([generation])`, which removes the pool
 //! transactions admitted up to that generation (all held now without one) and returns
 //! `{generation, removed}`; and `removePendingTransaction(hash)`, which drops one held
-//! transaction and returns whether the pool had it; and `logging`, a read-only view of the active global and per-module log levels; and it fills `nodeInfo`/`peers` from the bound sockets and sessions and adds `rpcEndpoints` for the live HTTP and WebSocket URLs (secrets redacted); and `setGasFloor` updates the producer gas-floor target and returns the effective value; and `setGasCeil` updates the producer gas ceiling the same way; and `setMinTip` updates the pool minimum tip for future admission, optionally revalidating already held transactions; and `miner_start` / `miner_stop` pause and resume block production (served only with the admin namespace, using the already validated signer). Like every admin method they are served only where the admin
+//! transaction and returns whether the pool had it; and `logging`, a read-only view of the active global and per-module log levels; and it fills `nodeInfo`/`peers` from the bound sockets and sessions and adds `rpcEndpoints` for the live HTTP and WebSocket URLs (secrets redacted); and `setGasFloor` updates the producer gas-floor target and returns the effective value; and `setGasCeil` updates the producer gas ceiling the same way; and `setMinTip` updates the pool minimum tip for future admission, optionally revalidating already held transactions; and `quit` (nimbus-eth1) starts the clean stop of SIGTERM after its reply, only over IPC or a JWT-authenticated endpoint, and refuses while a producer is in its signing window unless forced; and `miner_start` / `miner_stop` pause and resume block production (served only with the admin namespace, using the already validated signer). Like every admin method they are served only where the admin
 //! namespace is enabled (authenticated or local transports).
 
 use crate::{
@@ -83,10 +84,14 @@ pub fn register(r: &mut Registry) {
                     if let Some(asn) = p.asn {
                         network["asn"] = json!(asn);
                     }
+                    let enr_client = p
+                        .enr_client
+                        .map(|(name, version)| json!({"name": name, "version": version}));
                     json!({
                         "id": p.id, "name": p.name, "enode": p.enode, "caps": p.caps,
                         "network": network,
                         "protocols": protocols,
+                        "enrClient": enr_client,
                     })
                 })
                 .collect(),
@@ -135,7 +140,11 @@ pub fn register(r: &mut Registry) {
         Ok(key_json(c.be.net.disable_validator_key(p.address(0)?)?))
     });
     r.add("admin_enableValidatorKey", Cost::C1, |c, p| {
-        Ok(key_json(c.be.net.enable_validator_key(p.address(0)?)?))
+        // params[1]: optional force, enable without a safety record of this key (logged)
+        Ok(key_json(c.be.net.enable_validator_key(
+            p.address(0)?,
+            p.bool_or(1, false)?,
+        )?))
     });
     r.add("admin_rotateValidatorKey", Cost::C2, |c, p| {
         Ok(key_json(
@@ -159,6 +168,24 @@ pub fn register(r: &mut Registry) {
     });
     r.add("admin_acceptNonReservedPeers", Cost::C0, |c, _| {
         Ok(Value::Bool(c.be.net.accept_non_reserved()?))
+    });
+    // nimbus-eth1 `admin_quit`: the clean stop of SIGTERM. Beyond the admin namespace gate, only
+    // the local IPC socket or a JWT-authenticated HTTP/WS caller (the ACL has already passed it).
+    r.add("admin_quit", Cost::C0, |c, p| {
+        let authenticated = crate::policy::current_principal().is_some();
+        if c.transport != "ipc" && !authenticated {
+            return Err(crate::types::RpcError::new(
+                -32601,
+                "method admin_quit is not allowed: IPC or a JWT-authenticated endpoint only",
+            ));
+        }
+        let force = p.bool_or(0, false)?;
+        let caller = crate::api::QuitCaller {
+            transport: c.transport,
+            authenticated,
+            client: crate::server::current_client(),
+        };
+        Ok(json!(c.be.net.quit(force, &caller)?))
     });
     r.add("admin_chainStatus", Cost::C0, |c, _| {
         let s = c.be.chain.chain_status();
@@ -253,6 +280,18 @@ pub fn register(r: &mut Registry) {
     });
     r.add("admin_banPeer", Cost::C0, |c, p| {
         Ok(json!(c.be.net.ban_peer(p.str(0)?)?))
+    });
+    r.add("admin_setMaxPeers", Cost::C0, |c, p| {
+        let n = match p.opt(0) {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(s)) => Some(crate::types::parse_quantity(s)?),
+            _ => None,
+        }
+        .ok_or_else(|| crate::types::RpcError::invalid_params("expected the peer cap"))?;
+        Ok(json!(c.be.net.set_max_peers(n)?))
+    });
+    r.add("admin_getMaxPeers", Cost::C0, |c, _| {
+        Ok(json!(c.be.net.max_peers()?))
     });
     r.add("admin_unbanPeer", Cost::C0, |c, p| {
         Ok(json!(c.be.net.unban_peer(p.str(0)?)?))

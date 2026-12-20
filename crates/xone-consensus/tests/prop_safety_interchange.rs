@@ -4,14 +4,15 @@
 //!    a record that `dominates` the input, at any `seq` including u64::MAX (an old
 //!    `seq += 1` wrapped or panicked; since fixed).
 //! 2. Importing a document whose signing history is at or above ours is accepted whatever its
-//!    network observations (highest TC, highest QC, lock QC) say, and the result dominates ours
+//!    network observations (highest TC, highest QC, lock QC) say, or a same-round timeout over a
+//!    new digest, and the result dominates ours
 //!    (an old import let a lower observation veto it; since fixed).
 
 use alloy_primitives::{Address, B256};
 use proptest::prelude::*;
 use xone_consensus::v2::interchange::{export, import};
 use xone_consensus::v2::safety::{decide, BlockRef, Intent, Kind, SafetyRecord, Slot};
-use xone_db::Durability;
+use xone_primitives::Durability;
 
 const ID: Address = Address::repeat_byte(0x11);
 const GENESIS: B256 = B256::repeat_byte(0x22);
@@ -129,14 +130,21 @@ proptest! {
         raise in proptest::array::uniform4(proptest::option::of((1..R, any::<[u8; 32]>()))),
         lower_tc in any::<bool>(),
         lower_qc in any::<bool>(),
+        same_round_timeout in proptest::option::of((any::<[u8; 32]>(), any::<bool>())),
     ) {
         let mut have = have;
         have.seq %= R; // watermark bound applies to documents
+        have.signed[1].round = have.signed[1].round.max(1);
         let mut doc = have.clone();
         for (s, up) in doc.signed.iter_mut().zip(raise) {
             if let Some((by, d)) = up {
                 *s = Slot { round: s.round + by, digest: B256::from(d) };
             }
+        }
+        if let Some((d, newer)) = same_round_timeout {
+            // the same timeout round signed again over a new digest: merged, not a conflict
+            doc.signed[1] = Slot { round: have.signed[1].round, digest: B256::from(d) };
+            if newer { doc.seq = have.seq + 1; }
         }
         doc.highest_voted_round = doc.highest_voted_round.max(doc.signed[0].round);
         if lower_tc { doc.highest_tc /= 2; }

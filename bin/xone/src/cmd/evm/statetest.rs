@@ -26,12 +26,14 @@ use std::{collections::BTreeMap, process::ExitCode};
 use alloy_primitives::{keccak256, Address, Bytes, U256};
 use alloy_rlp::Encodable;
 use clap::ArgMatches;
-use secp256k1::{Message, Secp256k1, SecretKey};
+use secp256k1::{ecdsa::RecoverableSignature, Message, SecretKey};
 use serde_json::Value;
 
+use xone_evm::api::Engine;
+
 use super::{
-    arg, eth_rules_fork, network_spec, num, run, spec, Fail, PreAccount, StEnv, ERR_CONFIG, ERR_IO,
-    ERR_JSON, LADDER,
+    apitest, arg, eth_rules_fork, network_spec, num, run, spec, Fail, PreAccount, StEnv,
+    ERR_CONFIG, ERR_IO, ERR_JSON, LADDER,
 };
 
 pub fn statetest(m: &ArgMatches) -> ExitCode {
@@ -45,7 +47,73 @@ pub fn statetest(m: &ArgMatches) -> ExitCode {
     }
 }
 
+/// `--exec.api` / `--exec.backend` / `--exec.diff`: the api path, its engine, and the
+/// divergences of the second engine when `--exec.diff` runs both.
+pub(super) struct ApiRun {
+    pub engine: Engine,
+    pub diff: bool,
+    pub compared: usize,
+    pub divergences: Vec<String>,
+    pub other_skips: BTreeMap<String, usize>,
+    /// Cases evm2 handed to revm, by the wide-balance guard's reason.
+    pub wide_fallbacks: BTreeMap<&'static str, usize>,
+    /// `--exec.trace call`: trace each case with the `callTracer` and compare the trees.
+    pub trace: bool,
+    /// Cases whose trees were compared on both engines.
+    pub traced: usize,
+    /// `--exec.trace.out`: where each case's traces go.
+    pub trace_out: Option<std::io::BufWriter<std::fs::File>>,
+    /// EIP-8141 frame transactions (no api transaction) compared on the block executor.
+    pub frames: usize,
+}
+
+/// The api path asked for on the command line, `None` for the block executor (the default).
+fn api_run(m: &ArgMatches) -> Result<Option<ApiRun>, Fail> {
+    let engine = Engine::select(arg(m, "exec.backend", "revm")).map_err(|e| Fail(ERR_CONFIG, e))?;
+    if m.get_flag("exec.block") {
+        // the default path, with the block executor on `engine`
+        xone_executor::set_exec_backend(engine).map_err(|e| Fail(ERR_CONFIG, e))?;
+        return Ok(None);
+    }
+    let diff = m.get_flag("exec.diff");
+    let trace = m.get_one::<String>("exec.trace").is_some();
+    if diff && !Engine::Evm2.built() {
+        return Err(Fail(
+            ERR_CONFIG,
+            "--exec.diff: this build has no evm2 backend; rebuild with `--features evm2-backend`"
+                .into(),
+        ));
+    }
+    if engine == Engine::Revm && !m.get_flag("exec.api") && !diff && !trace {
+        return Ok(None);
+    }
+    if m.get_flag("json") {
+        return Err(Fail(
+            ERR_CONFIG,
+            "--json traces the block executor (revm); it does not combine with the api path".into(),
+        ));
+    }
+    Ok(Some(ApiRun {
+        engine,
+        diff,
+        compared: 0,
+        divergences: vec![],
+        other_skips: BTreeMap::new(),
+        wide_fallbacks: BTreeMap::new(),
+        trace,
+        traced: 0,
+        trace_out: match m.get_one::<String>("exec.trace.out") {
+            None => None,
+            Some(p) => Some(std::io::BufWriter::new(
+                std::fs::File::create(p).map_err(|e| Fail(ERR_CONFIG, format!("{p}: {e}")))?,
+            )),
+        },
+        frames: 0,
+    }))
+}
+
 fn go(m: &ArgMatches) -> Result<bool, Fail> {
+    let mut api = api_run(m)?;
     let path = arg(m, "file", "");
     let chain_id: u64 = num(&Value::String(arg(m, "state.chainid", "1").into()))
         .ok_or_else(|| Fail(ERR_CONFIG, "--state.chainid: not a number".into()))?;
@@ -73,6 +141,7 @@ fn go(m: &ArgMatches) -> Result<bool, Fail> {
             m.get_flag("state.eth"),
             m.get_flag("json").then_some(&mut trace),
             &mut skips,
+            api.as_mut(),
         ) {
             Ok(r) => r,
             Err(Fail(_, why)) => {
@@ -104,6 +173,50 @@ fn go(m: &ArgMatches) -> Result<bool, Fail> {
     for (why, n) in &skips {
         eprintln!("statetest: skipped {n} x {why}");
     }
+    if api.is_none() && xone_executor::exec_backend() == Engine::Evm2 {
+        eprintln!("statetest: path block executor on evm2");
+        let c = xone_executor::evm2_counts();
+        eprintln!("{c}");
+        ok &= c.diverged.is_empty();
+    }
+    if let Some(a) = &api {
+        eprintln!("statetest: path xone_evm::api::run_tx on {}", a.engine);
+        if a.diff || a.engine == Engine::Evm2 {
+            let n: usize = a.wide_fallbacks.values().sum();
+            eprintln!("statetest: evm2 handed {n} case(s) to revm (wide-balance guard)");
+            for (why, n) in &a.wide_fallbacks {
+                eprintln!("statetest: wide-balance fallback {n} x {why}");
+            }
+        }
+        if a.diff {
+            eprintln!(
+                "statetest: diff compared {} case(s) on both engines, {} divergence(s)",
+                a.compared,
+                a.divergences.len()
+            );
+            if a.trace {
+                eprintln!(
+                    "statetest: diff compared the callTracer tree of {} case(s)",
+                    a.traced
+                );
+            }
+            eprintln!(
+                "statetest: diff compared {} EIP-8141 frame transaction(s) on the block executor (both engines)",
+                a.frames
+            );
+            if a.frames > 0 {
+                // where the block executor ran them with evm2 selected
+                eprintln!("{}", xone_executor::evm2_counts());
+            }
+            for (why, n) in &a.other_skips {
+                eprintln!("statetest: diff not compared {n} x the second engine skipped: {why}");
+            }
+            for d in &a.divergences {
+                eprintln!("statetest: divergence {d}");
+            }
+            ok &= a.divergences.is_empty();
+        }
+    }
     Ok(ok && ran > 0)
 }
 
@@ -128,13 +241,13 @@ pub fn check_traced(
     chain_id: u64,
     out: &mut Vec<String>,
 ) -> Result<(Vec<String>, bool), Fail> {
-    check_with(doc, chain_id, false, Some(out), &mut BTreeMap::new())
+    check_with(doc, chain_id, false, Some(out), &mut BTreeMap::new(), None)
 }
 
 /// Runs every supported case of a fixture document; the result rows and whether all passed.
 #[cfg(test)]
 pub fn check(doc: &Value, chain_id: u64) -> Result<(Vec<String>, bool), Fail> {
-    check_with(doc, chain_id, false, None, &mut BTreeMap::new())
+    check_with(doc, chain_id, false, None, &mut BTreeMap::new(), None)
 }
 
 /// [`check`] under Ethereum rules (`--state.eth`), counting each skip by its reason.
@@ -144,7 +257,7 @@ pub fn check_eth(
     chain_id: u64,
     skips: &mut BTreeMap<String, usize>,
 ) -> Result<(Vec<String>, bool), Fail> {
-    check_with(doc, chain_id, true, None, skips)
+    check_with(doc, chain_id, true, None, skips, None)
 }
 
 /// [`check`], counting each skip by its reason.
@@ -154,6 +267,7 @@ fn check_with(
     eth: bool,
     mut json: Option<&mut Vec<String>>,
     skips: &mut BTreeMap<String, usize>,
+    mut api: Option<&mut ApiRun>,
 ) -> Result<(Vec<String>, bool), Fail> {
     let tests = doc
         .as_object()
@@ -236,13 +350,98 @@ fn check_with(
                 if let Some(j) = json.as_deref_mut() {
                     j.extend(super::trace_3155(&spec, &alloc, &env, raw.clone())?);
                 }
-                let out = run(&spec, &alloc, &env, vec![raw])?;
-                let res: Value =
-                    serde_json::from_str(&out.result).map_err(|x| Fail(ERR_JSON, x.to_string()))?;
-                let root = res["stateRoot"].as_str().unwrap_or_default();
-                let logs = res["logsHash"].as_str().unwrap_or_default();
+                let (root, logs, rejected) = match api.as_deref_mut() {
+                    None => {
+                        let out = run(&spec, &alloc, &env, vec![raw])?;
+                        let res: Value = serde_json::from_str(&out.result)
+                            .map_err(|x| Fail(ERR_JSON, x.to_string()))?;
+                        (
+                            res["stateRoot"].as_str().unwrap_or_default().to_owned(),
+                            res["logsHash"].as_str().unwrap_or_default().to_owned(),
+                            res["rejected"].as_array().map_or(0, Vec::len),
+                        )
+                    }
+                    // an EIP-8141 frame transaction is no api transaction: `--exec.diff` runs it on
+                    // the block executor on both engines and compares the results
+                    Some(a) if a.diff && raw.first() == Some(&FRAME_TX_TYPE) => {
+                        let other = match a.engine {
+                            Engine::Revm => Engine::Evm2,
+                            Engine::Evm2 => Engine::Revm,
+                        };
+                        let mine = on_executor(a.engine, &spec, &alloc, &env, &raw)?;
+                        let theirs = on_executor(other, &spec, &alloc, &env, &raw)?;
+                        a.compared += 1;
+                        a.frames += 1;
+                        if mine != theirs {
+                            a.divergences.push(format!(
+                                "{name} {fork} {}: block executor {mine:?} on {} but {theirs:?} on {other}",
+                                e["indexes"], a.engine
+                            ));
+                        }
+                        mine
+                    }
+                    Some(a) => {
+                        let case = || format!("{name} {fork} {}", e["indexes"]);
+                        let mine = match apitest::run(a.engine, &spec, &alloc, &env, &raw, a.trace)?
+                        {
+                            apitest::Outcome::Ran(r) => r,
+                            apitest::Outcome::Skip(why) => {
+                                *skips.entry(why).or_default() += 1;
+                                continue;
+                            }
+                        };
+                        if let Some(w) = a.trace_out.as_mut() {
+                            let [pre, diff] = mine.prestate.clone().unwrap_or_default();
+                            let line = serde_json::json!({
+                                "name": name, "fork": fork, "index": e["indexes"],
+                                "callTrace": mine.call_trace, "prestate": pre, "prestateDiff": diff,
+                                "structHash": mine.struct_trace,
+                            });
+                            std::io::Write::write_all(w, format!("{line}\n").as_bytes())
+                                .map_err(|x| Fail(ERR_CONFIG, x.to_string()))?;
+                        }
+                        if let Some(why) = mine.wide_fallback {
+                            *a.wide_fallbacks.entry(why).or_default() += 1;
+                        }
+                        if a.diff {
+                            let other = match a.engine {
+                                Engine::Revm => Engine::Evm2,
+                                Engine::Evm2 => Engine::Revm,
+                            };
+                            match apitest::run(other, &spec, &alloc, &env, &raw, a.trace)? {
+                                apitest::Outcome::Ran(r) => {
+                                    a.compared += 1;
+                                    if mine.call_trace.is_some() && r.call_trace.is_some() {
+                                        a.traced += 1;
+                                    }
+                                    if let Some(why) = r.wide_fallback {
+                                        *a.wide_fallbacks.entry(why).or_default() += 1;
+                                    }
+                                    let d = mine.diff(&r);
+                                    if !d.is_empty() {
+                                        a.divergences.push(format!(
+                                            "{}: {} ({} then {})",
+                                            case(),
+                                            d.join("; "),
+                                            a.engine,
+                                            other
+                                        ));
+                                    }
+                                }
+                                apitest::Outcome::Skip(why) => {
+                                    *a.other_skips.entry(why).or_default() += 1;
+                                }
+                            }
+                        }
+                        (
+                            format!("{:#x}", mine.root),
+                            format!("{:#x}", mine.logs),
+                            usize::from(mine.rejected),
+                        )
+                    }
+                };
+                let (root, logs) = (root.as_str(), logs.as_str());
                 // an expected exception means the transaction is rejected and the state is untouched
-                let rejected = res["rejected"].as_array().map_or(0, Vec::len);
                 let rejection_ok = e.get("expectException").is_none() || rejected == 1;
                 let pass = rejection_ok
                     && root.eq_ignore_ascii_case(e["hash"].as_str().unwrap_or("-"))
@@ -264,6 +463,30 @@ fn check_with(
         ok = false;
     }
     Ok((rows, ok))
+}
+
+/// The EIP-2718 type of an EIP-8141 frame transaction.
+const FRAME_TX_TYPE: u8 = 6;
+
+/// One case on the block executor with `engine` (the default path's run): state root, logs hash
+/// and how many transactions it rejected. The executor goes back to revm, its default, after.
+fn on_executor(
+    engine: Engine,
+    spec: &xone_chainspec::ChainSpec,
+    alloc: &BTreeMap<Address, PreAccount>,
+    env: &StEnv,
+    raw: &Bytes,
+) -> Result<(String, String, usize), Fail> {
+    xone_executor::set_exec_backend(engine).map_err(|e| Fail(ERR_CONFIG, e))?;
+    let out = run(spec, alloc, env, vec![raw.clone()]);
+    xone_executor::set_exec_backend(Engine::Revm).map_err(|e| Fail(ERR_CONFIG, e))?;
+    let res: Value =
+        serde_json::from_str(&out?.result).map_err(|x| Fail(ERR_JSON, x.to_string()))?;
+    Ok((
+        res["stateRoot"].as_str().unwrap_or_default().to_owned(),
+        res["logsHash"].as_str().unwrap_or_default().to_owned(),
+        res["rejected"].as_array().map_or(0, Vec::len),
+    ))
 }
 
 /// The BLOCKHASH answers of a state test, the same as geth's `vmTestBlockHash`: block `n` hashes
@@ -299,7 +522,9 @@ fn tx(t: &Value, idx: &Value, chain: Option<u64>, chain_id: u64) -> Result<Bytes
     );
     let key = alloy_primitives::hex::decode(t["secretKey"].as_str().ok_or("no secretKey")?)
         .map_err(|e| format!("secretKey: {e}"))?;
-    let sk = SecretKey::from_slice(&key).map_err(|e| e.to_string())?;
+    let key = <[u8; 32]>::try_from(key.as_slice())
+        .map_err(|_| secp256k1::Error::InvalidSecretKey.to_string())?;
+    let sk = SecretKey::from_secret_bytes(key).map_err(|e| e.to_string())?;
     let blob = t.get("blobVersionedHashes").filter(|v| !v.is_null());
     let auth = t.get("authorizationList").filter(|v| !v.is_null());
     let fee_market = t.get("maxFeePerGas").filter(|v| !v.is_null());
@@ -431,10 +656,10 @@ fn tx(t: &Value, idx: &Value, chain: Option<u64>, chain_id: u64) -> Result<Bytes
     let mut pre = if ty == 0 { vec![] } else { vec![ty] };
     rlp_list(&mut pre, &unsigned);
     let digest = keccak256(&pre);
-    let (rid, sig) = Secp256k1::new()
-        .sign_ecdsa_recoverable(&Message::from_digest(digest.0), &sk)
-        .serialize_compact();
-    let rid = u64::try_from(i32::from(rid)).map_err(|e| e.to_string())?;
+    let (rid, sig) =
+        RecoverableSignature::sign_ecdsa_recoverable(Message::from_digest(digest.0), &sk)
+            .serialize_compact();
+    let rid = u64::from(u8::from(rid));
     let v = match (ty, chain) {
         (0, Some(c)) => 35 + 2 * c + rid,
         (0, None) => 27 + rid,
@@ -506,8 +731,8 @@ mod tests {
         sig[32..].copy_from_slice(&s.to_be_bytes::<32>());
         let sig =
             RecoverableSignature::from_compact(&sig, RecoveryId::try_from(rid).unwrap()).unwrap();
-        let pk = Secp256k1::new()
-            .recover_ecdsa(&Message::from_digest(keccak256(&pre).0), &sig)
+        let pk = sig
+            .recover_ecdsa(Message::from_digest(keccak256(&pre).0))
             .unwrap();
         let k = keccak256(&pk.serialize_uncompressed()[1..]);
         (ty, Address::from_slice(&k[12..]))

@@ -244,12 +244,12 @@ impl OtsIndex {
             .get_in(META, COVER)
             .map_err(|e| e.to_string())?
             .and_then(|raw| parse_cover(&raw));
-        for a in old.iter().flat_map(|b| b.chunks_exact(20)) {
+        for a in old.iter().flat_map(|b| b.as_chunks::<20>().0) {
             let k = key(Address::from_slice(a), number);
             wr.del_in(ADDR, &k).map_err(|e| e.to_string())?;
         }
         wr.del_in(BLK, &bk).map_err(|e| e.to_string())?;
-        for p in old_f.iter().flat_map(|b| b.chunks_exact(24)) {
+        for p in old_f.iter().flat_map(|b| b.as_chunks::<24>().0) {
             let (a, i) = p.split_at(20);
             let i = u32::from_be_bytes(i.try_into().map_err(|_| "bad frame row".to_string())?);
             wr.del_in(FRM, &frm_key(Address::from_slice(a), number, i))

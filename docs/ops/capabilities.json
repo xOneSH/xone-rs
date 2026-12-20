@@ -3,13 +3,13 @@
   "note": "Source of the onboarding status. docs/ops/support-matrix.md is generated from it (ci/check-onboarding.py --write). A capability is 'working' only with a command and evidence a reader can open; 'planned' and 'not-qualified' never appear as a quickstart.",
   "capabilities": [
     {"id": "follow-apothem", "status": "working", "command": "xone --network", "guide": "docs/ops/apothem-follow.md", "evidence": ["conformance/harness/RUNS.md"]},
-    {"id": "follow-net2040", "status": "working", "command": "xone --network", "guide": "docs/ops/net2040-follow.md", "evidence": ["docs/ops/net2040-follow.md"]},
-    {"id": "snap-sync", "status": "working", "command": "xone --syncmode", "guide": "docs/ops/net2040-sync-modes.md", "evidence": ["docs/ops/net2040-sync-modes.md"]},
+    {"id": "follow-net2040", "status": "not-qualified", "command": "xone --net2040", "guide": "docs/ops/net2040-follow.md", "evidence": ["docs/ops/net2040-follow.md"]},
+    {"id": "snap-sync", "status": "not-qualified", "command": "xone --syncmode", "guide": "docs/ops/net2040-sync-modes.md", "evidence": ["docs/ops/net2040-sync-modes.md"]},
     {"id": "snapshot", "status": "working", "command": "xone snapshot", "guide": "docs/ops/snapshot.md", "evidence": ["docs/ops/snapshot.md"]},
     {"id": "archive", "status": "working", "command": "xone --gcmode", "guide": "docs/ops/archive.md", "evidence": ["docs/ops/archive.md"]},
     {"id": "host-check", "status": "working", "command": "xone doctor", "guide": "docs/ops/first-node.md", "evidence": ["docs/cli/flags.md"]},
     {"id": "follow-mainnet", "status": "not-qualified", "command": "xone --network mainnet", "guide": "docs/ops/first-node.md", "evidence": []},
-    {"id": "guided-setup", "status": "planned", "command": "xone setup", "guide": "docs/ops/first-node.md", "evidence": []}
+    {"id": "guided-setup", "status": "not-qualified", "command": "xone setup", "guide": "docs/ops/first-node.md", "evidence": []}
   ],
   "networks": ["mainnet", "apothem", "net2040", "private"],
   "roles": ["follow", "sync-modes", "archive", "rpc", "signing"],
@@ -19,7 +19,7 @@
       "sync-modes": ["not-qualified", "README.md"],
       "archive": ["not-qualified", "docs/ops/archive.md"],
       "rpc": ["not-qualified", "docs/rpc/methods.md"],
-      "signing": ["refused", "docs/ops/first-mint-local.md"]
+      "signing": ["not-qualified", "docs/ops/mainnet-signing-ladder.md"]
     },
     "apothem": {
       "follow": ["working", "docs/ops/apothem-follow.md"],
@@ -29,7 +29,7 @@
       "signing": ["owner-approval", "docs/ops/first-mint-local.md"]
     },
     "net2040": {
-      "follow": ["working", "docs/ops/net2040-follow.md"],
+      "follow": ["not-qualified", "docs/ops/net2040-follow.md"],
       "sync-modes": ["working", "docs/ops/net2040-sync-modes.md"],
       "archive": ["working", "docs/ops/archive.md"],
       "rpc": ["working", "docs/rpc/methods.md"],
@@ -41,6 +41,75 @@
       "archive": ["working", "docs/ops/archive.md"],
       "rpc": ["working", "docs/rpc/methods.md"],
       "signing": ["working", "docs/ops/first-mint-local.md"]
+    }
+  },
+  "ethereum": {
+    "networks": [
+      "hoodi",
+      "sepolia",
+      "mainnet"
+    ],
+    "roles": [
+      "follow",
+      "sync",
+      "validate-attest",
+      "validate-propose"
+    ],
+    "matrix": {
+      "hoodi": {
+        "follow": [
+          "not-qualified",
+          "docs/ops/hoodi-follow.md"
+        ],
+        "sync": [
+          "not-qualified",
+          "docs/ops/hoodi-follow.md"
+        ],
+        "validate-attest": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ],
+        "validate-propose": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ]
+      },
+      "sepolia": {
+        "follow": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ],
+        "sync": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ],
+        "validate-attest": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ],
+        "validate-propose": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ]
+      },
+      "mainnet": {
+        "follow": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ],
+        "sync": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ],
+        "validate-attest": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ],
+        "validate-propose": [
+          "not-qualified",
+          "docs/ops/ethereum.md"
+        ]
+      }
     }
   }
 }

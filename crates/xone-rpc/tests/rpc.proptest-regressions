@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ac726aa47d534410732ccc773015cdeef3bf297b00ec7b7aee7b2be2b11d4911 # shrinks to prices = 1, blocks = [GqlBlock { parents: 0, nested: 1, codes: [], scalars: 9 }, GqlBlock { parents: 5, nested: 0, codes: [0], scalars: 4 }], limit = 1
+cc b2927bec54bc6ba04b4fa90ad76af14b13558c3b5c43730d1b1b11b6f5138c37 # shrinks to prices = 3, blocks = [GqlBlock { parents: 0, nested: 1, codes: [], scalars: 0 }, GqlBlock { parents: 5, nested: 0, codes: [2, 5], scalars: 0 }, GqlBlock { parents: 3, nested: 0, codes: [], scalars: 0 }], limit = 1

@@ -15,7 +15,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256};
@@ -147,19 +147,90 @@ fn connect(url: &str, token: &str) -> Result<Client<Box<dyn Stream>>, String> {
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
-fn serve_http(s: &mut std::net::TcpStream, url: &str, token: &str) -> Result<(), String> {
-    let mut buf = vec![0u8; 16 << 10];
-    let n = s.read(&mut buf).map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Ok(());
+/// largest request header block, and largest request body, that the daemon accepts.
+const MAX_HEADERS: usize = 16 << 10;
+const MAX_BODY: usize = 1 << 20;
+
+/// Reads one HTTP request: headers up to CRLFCRLF, then exactly Content-Length body bytes.
+/// `Ok(None)` is a client that closed without sending. `Err` is a status and a message.
+fn read_request(
+    s: &mut (impl Read + Write),
+    deadline: Instant,
+) -> Result<Option<Vec<u8>>, (u16, String)> {
+    let late = || (408, "request took too long".to_string());
+    let bad = |m: &str| (400, m.to_string());
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if buf.len() > MAX_HEADERS {
+            return Err(bad("request headers too large"));
+        }
+        let n = s.read(&mut chunk).map_err(|e| bad(&e.to_string()))?;
+        if Instant::now() > deadline {
+            return Err(late());
+        }
+        if n == 0 {
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                Err(bad("incomplete HTTP request"))
+            };
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = std::str::from_utf8(&buf[..end]).map_err(|_| bad("request is not utf-8"))?;
+    let (mut len, mut expect) = (None, false);
+    for line in head.split("\r\n").skip(1) {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k.eq_ignore_ascii_case("content-length") {
+            len = Some(v.parse::<usize>().map_err(|_| bad("bad Content-Length"))?);
+        } else if k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue") {
+            expect = true;
+        }
     }
-    let raw = std::str::from_utf8(&buf[..n]).map_err(|_| "request is not utf-8")?;
-    let body = raw
-        .split("\r\n\r\n")
-        .nth(1)
-        .ok_or_else(|| "incomplete HTTP request".to_string())?;
-    let req: Value = serde_json::from_str(body.trim_end_matches('\0').trim())
-        .map_err(|e| format!("json: {e}"))?;
+    let len = len.ok_or((411, "Content-Length required".to_string()))?;
+    if len > MAX_BODY {
+        return Err((413, "request body too large".to_string()));
+    }
+    if expect && buf.len() - end < len {
+        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .map_err(|e| bad(&e.to_string()))?;
+    }
+    let mut body = buf.split_off(end);
+    while body.len() < len {
+        let n = s.read(&mut chunk).map_err(|e| bad(&e.to_string()))?;
+        if Instant::now() > deadline {
+            return Err(late());
+        }
+        if n == 0 {
+            return Err(bad("incomplete HTTP request"));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(len);
+    Ok(Some(body))
+}
+
+fn serve_http(s: &mut std::net::TcpStream, url: &str, token: &str) -> Result<(), String> {
+    let body = match read_request(s, Instant::now() + CLIENT_DEADLINE) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(()),
+        Err((status, msg)) => {
+            let out = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":msg}});
+            return write_http(s, status, &out.to_string()).map_err(|e| e.to_string());
+        }
+    };
+    let req: Value = serde_json::from_slice(&body).map_err(|e| format!("json: {e}"))?;
+    if req.is_array() {
+        let out = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch not supported"}});
+        return write_http(s, 200, &out.to_string()).map_err(|e| e.to_string());
+    }
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!([]));
@@ -171,9 +242,17 @@ fn serve_http(s: &mut std::net::TcpStream, url: &str, token: &str) -> Result<(),
 }
 
 fn write_http(s: &mut impl Write, status: u16, body: &str) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        411 => "Length Required",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        _ => "Error",
+    };
     write!(
         s,
-        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -341,5 +420,114 @@ mod tests {
         c.read_to_string(&mut out)
             .expect("a reply while the silent client is open");
         assert!(out.contains("\"jsonrpc\":\"2.0\""), "{out}");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4))]
+        /// Property: with any number of silent clients open, below the connection
+        /// cap, the next client still gets its reply.
+        #[test]
+        fn prop_silent_clients_never_block_the_next(silent in 1usize..8) {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let at = l.local_addr().expect("addr");
+            std::thread::spawn(move || serve(l, "127.0.0.1:1".into(), "t".into()));
+            let held: Vec<_> = (0..silent)
+                .map(|_| std::net::TcpStream::connect(at).expect("connect"))
+                .collect();
+            std::thread::sleep(Duration::from_millis(100));
+            let mut c = std::net::TcpStream::connect(at).expect("connect");
+            c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#;
+            write!(c, "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).expect("write");
+            let mut out = String::new();
+            proptest::prop_assert!(c.read_to_string(&mut out).is_ok());
+            proptest::prop_assert!(out.contains("\"jsonrpc\":\"2.0\""), "{}", out);
+            drop(held);
+        }
+    }
+
+    fn roundtrip(parts: &[&[u8]]) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let at = l.local_addr().expect("addr");
+        std::thread::spawn(move || serve(l, "127.0.0.1:1".into(), "t".into()));
+        let mut c = std::net::TcpStream::connect(at).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        for p in parts {
+            c.write_all(p).expect("write");
+            c.flush().expect("flush");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut out = String::new();
+        c.read_to_string(&mut out).expect("reply");
+        out
+    }
+
+    /// One byte per read, 30 ms apart: each read is fast, the whole request is not.
+    struct Drip;
+    impl Read for Drip {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(30));
+            b[0] = b'a';
+            Ok(1)
+        }
+    }
+    impl Write for Drip {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn audit_4447_slow_drip_hits_the_whole_request_deadline() {
+        let r = read_request(&mut Drip, Instant::now() + Duration::from_millis(200));
+        assert_eq!(r.unwrap_err().0, 408);
+    }
+
+    #[test]
+    fn audit_4447_headers_and_body_in_separate_writes() {
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"nope","params":[]}"#;
+        let head = format!("POST / HTTP/1.1\r\ncontent-length: {}\r\n\r\n", body.len());
+        let out = roundtrip(&[
+            head.as_bytes(),
+            &body.as_bytes()[..10],
+            &body.as_bytes()[10..],
+        ]);
+        assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+        assert!(out.contains("\"id\":7"), "{out}");
+    }
+
+    #[test]
+    fn audit_4447_error_statuses_and_reasons() {
+        let big = format!(
+            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY + 1
+        );
+        assert!(roundtrip(&[big.as_bytes()]).starts_with("HTTP/1.1 413 Payload Too Large"));
+        let none = roundtrip(&[b"POST / HTTP/1.1\r\nHost: x\r\n\r\n{}"]);
+        assert!(none.starts_with("HTTP/1.1 411 Length Required"), "{none}");
+        let bad = roundtrip(&[b"POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n"]);
+        assert!(bad.starts_with("HTTP/1.1 400 Bad Request"), "{bad}");
+    }
+
+    #[test]
+    fn audit_4447_expect_continue_and_batch() {
+        let body = b"[{\"id\":1}]";
+        let head = format!(
+            "POST / HTTP/1.1\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+            body.len()
+        );
+        let out = roundtrip(&[head.as_bytes(), body]);
+        assert!(
+            out.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK"),
+            "{out}"
+        );
+        assert!(
+            out.contains("-32600") && out.contains("batch not supported"),
+            "{out}"
+        );
     }
 }

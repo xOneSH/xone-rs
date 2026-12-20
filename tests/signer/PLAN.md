@@ -1,6 +1,6 @@
 # Signer safety test plan (ADR-010)
 
-Status: plan for Gate B and Gate D. Only the pure rules and the simulator exist (`crates/xone-consensus/src/v2/safety.rs`, `sim/`). Rules: throwaway keys and local simulated validators only; never a real validator key or host; no expected value edited by hand; fault code only under the `fault-injection` feature and absent from release artifacts.
+Status: plan for Gate B and Gate D. The pure rules (`crates/xone-consensus/src/v2/safety.rs`), the simulator (`sim/`), the safety unit with its `Authorized` token (`crates/xone-consensus/src/unit.rs`) and the real-store tests (`crates/xone-node/tests/safety_store.rs`) exist. Rules: throwaway keys and local simulated validators only; never a real validator key or host; no expected value edited by hand; fault code only under the `fault-injection` feature and absent from release artifacts.
 
 ## 1. Simulator gate (exists)
 
@@ -45,12 +45,11 @@ Devnet with throwaway keys. Hosts A and B hold the same key. Each case runs with
 | MH8 | clock jump (wall clock) | no effect; the window uses a monotonic clock |
 | MH9 | storage degraded (ADR-005) on the signer | no signature of any kind; resumes only after restart and reconcile |
 
-## 4. Layering fixture
+## 4. Layering and the type guarantee (exist)
 
-- `tests/signer/check-layering.sh`: runs `cargo metadata`, builds the dependency graph, and fails if any workspace crate other than the safety-unit crate depends on `xone-keys` (direct, dev, build or through a re-export), or if `xone-sim` or the `fault-injection` feature appears in the graph of `bin/xone`.
-- Fixture `tests/signer/fixtures/bypass/` (not a workspace member): a crate that depends on `xone-keys` and calls `sign` directly. CI runs the script on the fixture and requires a non-zero exit. A check that passes on the fixture fails CI.
-- Compile-time fixture: a second crate that builds an `Authorized` without an `Ack` must fail to compile (private constructor). CI runs `cargo check` on it and requires failure.
-- Both fixtures wait for `xone-keys` (later item). Until then the script covers the `xone-sim` and `fault-injection` rule only.
+- Only `xone-consensus` and `xone-node` may depend on `xone-signer`: `RESTRICTED` in `ci/layering.py`, run by `ci/check-layering.sh` over `cargo metadata`. `ci/check-layering.sh --fixtures` proves each case in `ci/fixtures/layering` is judged as declared.
+- A signature needs an `Authorized` token that only `crates/xone-consensus/src/unit.rs` builds, after the record is on disk. The `compile_fail,E0451` doctest at the top of that file proves the token cannot be built outside the unit.
+- The rule that `xone-sim` and the `fault-injection` feature stay out of `bin/xone` is the release-tree check (`ci/check-release-tree.sh`).
 
 ## 5. Status of section 2 (real store)
 

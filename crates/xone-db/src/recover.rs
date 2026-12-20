@@ -98,19 +98,10 @@ pub fn reconcile(
         let Some(t) = tails.iter().find(|t| t.segment == e.segment && t.present) else {
             return No(Refuse::SegmentMissing(e.segment));
         };
-        if t.file_len < e.len {
-            return No(Refuse::SegmentShort(e.segment));
-        }
-        if !t.committed_tail_ok {
-            return No(Refuse::SegmentCorrupt(e.segment));
-        }
-        if t.file_len > e.len {
-            actions.push(Action {
-                segment: e.segment,
-                to_len: e.len,
-                dropped_frames: t.ahead_frames,
-                quarantine: t.ahead_frames > QUARANTINE_OVER_FRAMES,
-            });
+        match segment_action(e, t) {
+            Ok(Some(a)) => actions.push(a),
+            Ok(None) => {}
+            Err(r) => return No(r),
         }
     }
     if actions.is_empty() {
@@ -118,6 +109,26 @@ pub fn reconcile(
     } else {
         Recovery::Repair(actions)
     }
+}
+
+/// The repair one present segment needs: none when its file ends at the committed `len`, a
+/// truncation to `len` when it is longer, a refusal when it is shorter or its committed tail is bad.
+fn segment_action(
+    e: &crate::manifest::SegmentEntry,
+    t: &SegmentTail,
+) -> Result<Option<Action>, Refuse> {
+    if t.file_len < e.len {
+        return Err(Refuse::SegmentShort(e.segment));
+    }
+    if !t.committed_tail_ok {
+        return Err(Refuse::SegmentCorrupt(e.segment));
+    }
+    Ok((t.file_len > e.len).then_some(Action {
+        segment: e.segment,
+        to_len: e.len,
+        dropped_frames: t.ahead_frames,
+        quarantine: t.ahead_frames > QUARANTINE_OVER_FRAMES,
+    }))
 }
 
 #[cfg(test)]
@@ -394,8 +405,8 @@ mod proofs {
         }
     }
 
-    /// Invariant 14: an accepted manifest has `first_block <= last_block`. Fails (Kani counterexample, 24 s):
-    /// `reconcile` checks only `last_block == head_number`; that is one of the counterexamples Kani found.
+    /// Invariant 14: an accepted manifest has `first_block <= last_block`. Proved (23 s) since `reconcile` refuses an entry
+    /// with `first_block > last_block`.
     #[kani::proof]
     #[kani::unwind(5)]
     #[kani::solver(cadical)]
@@ -407,20 +418,30 @@ mod proofs {
     }
 
     /// Invariant 15: a repair truncates a segment to its committed `len`, and only a file longer than it.
+    /// Bound: none; one symbolic entry and tail (`reconcile` applies this per segment, no loop).
     #[kani::proof]
-    #[kani::unwind(5)]
     #[kani::solver(cadical)]
     fn repair_truncates_only_above_len() {
-        let (m, tails, r) = run();
-        if let Recovery::Repair(actions) = r {
-            for a in &actions {
-                let e = m.entries.iter().find(|e| e.segment == a.segment);
-                let t = tails.iter().find(|t| t.segment == a.segment && t.present);
-                let (Some(e), Some(t)) = (e, t) else {
-                    panic!("action for an unknown segment");
-                };
-                assert!(a.to_len == e.len && t.file_len > e.len);
-            }
+        let segment = Segment::Headers;
+        let e = crate::manifest::SegmentEntry {
+            segment,
+            first_block: kani::any(),
+            last_block: kani::any(),
+            len: kani::any(),
+            tail_digest: Default::default(),
+        };
+        let t = SegmentTail {
+            segment,
+            present: true,
+            file_len: kani::any(),
+            committed_tail_ok: kani::any(),
+            ahead_frames: kani::any(),
+        };
+        if let Ok(Some(a)) = segment_action(&e, &t) {
+            assert!(a.to_len == e.len && t.file_len > e.len);
+        }
+        if let Ok(None) = segment_action(&e, &t) {
+            assert!(t.file_len == e.len);
         }
     }
 }

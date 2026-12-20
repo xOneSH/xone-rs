@@ -8,7 +8,7 @@ use crate::{
     api::{EngineAttrs, EngineBuilt, EngineNewPayload, EngineStatus},
     json::h256,
     server::{Cost, Ctx, Registry},
-    types::{parse_hash, parse_quantity, RpcError},
+    types::{parse_address, parse_hash, parse_quantity, RpcError},
 };
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::Decodable;
@@ -147,7 +147,7 @@ fn exchange_capabilities(c: &Ctx, _p: &crate::types::Params) -> Result<Value, Rp
 
 /// 4-byte Engine API `commit` as `0x` plus eight hex characters.
 fn four_byte_hex(s: &str) -> String {
-    let h = s.trim_start_matches("0x");
+    let h = s.strip_prefix("0x").unwrap_or(s);
     let mut out = String::with_capacity(8);
     for c in h.chars() {
         if out.len() == 8 {
@@ -217,24 +217,62 @@ fn payload_status_v2(s: EngineStatus, satisfied: Option<bool>) -> Value {
     o
 }
 
-/// Whether block `hash` satisfies `list` (EIP-7805), judged on the state after the block. A block
-/// the node cannot read is not judged (`None`).
-fn il_satisfied(c: &Ctx, hash: B256, list: &[Bytes]) -> Option<bool> {
+/// Whether block `hash` satisfies `list` (EIP-7805), judged on the state after the block's
+/// transactions and before its withdrawals, with `size` its `payload_size`. A block the node
+/// cannot read is not judged (`None`).
+fn il_satisfied(c: &Ctx, hash: B256, list: &[Bytes], size: usize) -> Option<bool> {
     let b = c.be.chain.block(hash)?;
-    let chain_id = c.be.chain.spec().chain_id;
-    let acct = |a: Address| {
-        c.be.state
-            .query(hash, |s| s.account(a).map(|x| (x.nonce, x.balance.low())))
-            .ok()
-            .flatten()
+    let h = &b.header;
+    let spec = c.be.chain.spec();
+    let rules = xone_evm::spec::rules_at(spec, h.number, h.timestamp, h.difficulty).ok()?;
+    let gas = xone_evm::gas::IntrinsicTables::new(&rules);
+    // EIP-3860, and EIP-7954 from Amsterdam
+    let max_initcode = if spec.is_amsterdam_at(h.number, h.timestamp) {
+        2 * 65_536
+    } else {
+        2 * 24_576
     };
+    let withdrawn: Vec<(Address, U256)> = b
+        .withdrawals
+        .iter()
+        .flatten()
+        .filter_map(decode_withdrawal)
+        .map(|w| {
+            (
+                w.address,
+                U256::from(w.amount) * U256::from(1_000_000_000u64),
+            )
+        })
+        .collect();
+    let sender = |a: Address| {
+        let acct = c.be.state.query(hash, |s| s.account(a)).ok().flatten()?;
+        let paid: U256 = withdrawn.iter().filter(|w| w.0 == a).map(|w| w.1).sum();
+        let has_code = acct.code_hash != alloy_primitives::KECCAK256_EMPTY
+            && c.be
+                .state
+                .code(acct.code_hash)
+                .is_none_or(|code| !(code.len() == 23 && code.starts_with(&[0xef, 0x01, 0x00])));
+        Some(crate::focil::Sender {
+            nonce: acct.nonce,
+            balance: acct.balance.low().saturating_sub(paid),
+            has_code,
+        })
+    };
+    // the header holds max(execution, state) gas only; the node keeps the two counters of the
+    // blocks it executed recently, and the header value stands in for both when it has none
+    let room = crate::focil::Room::of(
+        h.gas_limit,
+        h.gas_used,
+        c.be.chain.block_gas_dims(hash),
+        h.base_fee?,
+        size,
+    );
     Some(crate::focil::satisfied(
         list,
         &b.txs,
-        b.header.gas_used,
-        b.header.gas_limit,
-        |r| crate::focil::decode(r, chain_id),
-        acct,
+        &room,
+        |r| crate::focil::decode(r, spec.chain_id, &rules, &gas, max_initcode),
+        sender,
     ))
 }
 
@@ -258,9 +296,40 @@ fn get_inclusion_list(c: &Ctx, _p: &crate::types::Params) -> Result<Value, RpcEr
             .into_values()
             .filter_map(|v| v.into_iter().next())
             .collect();
+    // --engine.vops-profiles (devnets only, off by default): drop what EIP-8369 Profile 1 does not
+    // cover, judged on the node's own state at the head. Off: the list is as before.
+    let vops = c.limits.vops_profiles;
+    let (_, head_hash) = c.be.chain.head();
+    let head_base_fee = c.be.chain.block(head_hash).and_then(|b| b.header.base_fee);
     let list = crate::focil::build(pending, |r| {
-        let t = xone_executor::tx::decode(r, chain_id).ok()?;
-        Some((t.gas_price_u128(), t.ty == 3))
+        let t = xone_executor::tx::decode_stored(r, chain_id, None).ok()?;
+        let mut skip = crate::focil::skipped(t.ty, t.blob_hashes.len());
+        if vops && !skip {
+            let sender =
+                c.be.state
+                    .query(head_hash, |s| s.account(t.from))
+                    .ok()
+                    .flatten()
+                    .map(|acct| crate::focil::Sender {
+                        nonce: acct.nonce,
+                        balance: acct.balance.low(),
+                        has_code: acct.code_hash != alloy_primitives::KECCAK256_EMPTY
+                            && c.be.state.code(acct.code_hash).is_none_or(|code| {
+                                !(code.len() == 23 && code.starts_with(&[0xef, 0x01, 0x00]))
+                            }),
+                    });
+            let cand = crate::vops::Candidate {
+                ty: t.ty,
+                blob_hashes: t.blob_hashes.len(),
+                nonce: t.nonce,
+                cost: U256::from(t.gas)
+                    .saturating_mul(t.gas_price)
+                    .saturating_add(t.value),
+                fee_cap: t.gas_price,
+            };
+            skip = !crate::vops::keep(&cand, sender, head_base_fee);
+        }
+        Some((t.gas_price_u128(), skip))
     });
     Ok(Value::Array(
         list.iter()
@@ -319,7 +388,7 @@ pub(crate) fn forkchoice(
         return legacy_forkchoice(c, head, safe, finalized);
     }
     if deferred_err.is_none() {
-        if let (Some(a), Some(h)) = (&attrs, c.be.chain.header(head)) {
+        if let (Some(a), Some(h)) = (&attrs, c.be.chain.engine_header(head)) {
             let spec = c.be.chain.spec();
             if let Err(e) = check_fork(fcu_fork_ok(
                 fork_of(spec, h.number.saturating_add(1), a.timestamp),
@@ -348,7 +417,7 @@ pub(crate) fn forkchoice(
         let sat = match &status {
             EngineStatus::Valid { latest_valid } => Some(
                 crate::focil::retained(*latest_valid)
-                    .and_then(|l| il_satisfied(c, *latest_valid, &l))
+                    .and_then(|(l, n)| il_satisfied(c, *latest_valid, &l, n))
                     .unwrap_or(true),
             ),
             _ => None,
@@ -434,6 +503,11 @@ pub(crate) fn new_payload(
         }));
     }
     let (hash, list) = (payload.claimed_hash, payload.inclusion_list.clone());
+    let size = crate::focil::payload_size(
+        &payload.transactions,
+        payload.block_access_list.as_ref(),
+        payload.execution_requests.as_deref().unwrap_or(&[]),
+    );
     let status = c.be.chain.engine_new_payload(payload)?;
     if version < 6 {
         return Ok(payload_status(status));
@@ -442,11 +516,11 @@ pub(crate) fn new_payload(
     let held = matches!(status, EngineStatus::Valid { .. } | EngineStatus::Accepted);
     let list = list.unwrap_or_else(Vec::new);
     let sat = match status {
-        EngineStatus::Valid { .. } => il_satisfied(c, hash, &list),
+        EngineStatus::Valid { .. } => il_satisfied(c, hash, &list, size),
         _ => None,
     };
     if held {
-        crate::focil::retain(hash, list);
+        crate::focil::retain(hash, list, size);
     }
     Ok(payload_status_v2(status, sat))
 }
@@ -826,8 +900,8 @@ fn body_json(body: Option<(Vec<Bytes>, Option<Vec<Bytes>>)>) -> Value {
 }
 
 fn parse_payload_id(s: &str) -> Result<[u8; 8], RpcError> {
-    let raw = alloy_primitives::hex::decode(s.trim_start_matches("0x"))
-        .map_err(|_| RpcError::invalid_params("invalid payload id"))?;
+    let raw =
+        crate::types::parse_bytes(s).map_err(|_| RpcError::invalid_params("invalid payload id"))?;
     if raw.len() != 8 {
         return Err(RpcError::invalid_params("payload id must be 8 bytes"));
     }
@@ -913,8 +987,7 @@ pub fn parse_payload(p: &crate::types::Params, version: u8) -> Result<EngineNewP
                 let t = v
                     .as_str()
                     .ok_or_else(|| RpcError::invalid_params("transaction must be hex"))?;
-                let raw = alloy_primitives::hex::decode(t.trim_start_matches("0x"))
-                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let raw = crate::types::parse_bytes(t)?;
                 Ok(Bytes::from(raw))
             })
             .collect::<Result<Vec<_>, RpcError>>()?,
@@ -986,11 +1059,11 @@ pub fn parse_payload(p: &crate::types::Params, version: u8) -> Result<EngineNewP
                     let t = v
                         .as_str()
                         .ok_or_else(|| RpcError::invalid_params("request must be hex"))?;
-                    let raw = alloy_primitives::hex::decode(t.trim_start_matches("0x"))
-                        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                    let raw = crate::types::parse_bytes(t)?;
                     Ok(Bytes::from(raw))
                 })
-                .collect::<Result<Vec<_>, RpcError>>()?,
+                .collect::<Result<Vec<_>, RpcError>>()
+                .and_then(check_request_order)?,
         )
     } else {
         None
@@ -1005,6 +1078,10 @@ pub fn parse_payload(p: &crate::types::Params, version: u8) -> Result<EngineNewP
     } else {
         None
     };
+    if version < 5 && obj.contains_key("slotNumber") {
+        // EIP-7843: `slotNumber` belongs to the Amsterdam payload only; earlier versions reject it
+        return Err(RpcError::invalid_params("unexpected slotNumber"));
+    }
     let slot_number = if version >= 5 {
         Some(
             opt_qty(obj.get("slotNumber"))?
@@ -1041,7 +1118,7 @@ pub fn parse_payload(p: &crate::types::Params, version: u8) -> Result<EngineNewP
         validators: Bytes::new(),
         validator: Bytes::new(),
         penalties: Bytes::new(),
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         base_fee: Some(parse_u256(s("baseFeePerGas")?)?),
         withdrawals_hash: withdrawals.as_ref().map(|w| withdrawals_root(w)),
         blob_gas_used,
@@ -1051,7 +1128,6 @@ pub fn parse_payload(p: &crate::types::Params, version: u8) -> Result<EngineNewP
         block_access_list_hash: block_access_list.as_ref().map(keccak256),
         slot_number,
         next_validators: Bytes::new(),
-        subnet_layout: false,
     };
     // Recompute the tx root from the provided transactions so hash checks use the body.
     header.tx_root = tx_root(&transactions);
@@ -1173,16 +1249,21 @@ pub(crate) fn encode_withdrawal(
     Bytes::from(out)
 }
 
+#[derive(alloy_rlp::RlpDecodable)]
+struct Withdrawal {
+    index: u64,
+    validator_index: u64,
+    address: Address,
+    /// Gwei.
+    amount: u64,
+}
+
+fn decode_withdrawal(raw: &Bytes) -> Option<Withdrawal> {
+    Withdrawal::decode(&mut raw.as_ref()).ok()
+}
+
 fn decode_withdrawal_json(raw: &Bytes) -> Option<Value> {
-    #[derive(alloy_rlp::RlpDecodable)]
-    struct W {
-        index: u64,
-        validator_index: u64,
-        address: Address,
-        amount: u64,
-    }
-    let mut s = raw.as_ref();
-    let w = W::decode(&mut s).ok()?;
+    let w = decode_withdrawal(raw)?;
     Some(json!({
         "index": qty(w.index),
         "validatorIndex": qty(w.validator_index),
@@ -1199,23 +1280,37 @@ pub(crate) fn tx_root(txs: &[Bytes]) -> B256 {
     alloy_trie::root::ordered_trie_root_encoded(txs)
 }
 
+/// `engine_newPayloadV4` rule 3 (prague.md), kept by V5: -32602 when an `executionRequests`
+/// element is 1 byte or shorter, or the type bytes are not strictly ascending (out of order or a
+/// repeated type). Without this a malformed list only surfaces later as a block hash mismatch.
+fn check_request_order(requests: Vec<Bytes>) -> Result<Vec<Bytes>, RpcError> {
+    let mut last: Option<u8> = None;
+    for r in &requests {
+        if r.len() <= 1 {
+            return Err(RpcError::invalid_params(
+                "execution request with empty data",
+            ));
+        }
+        if last.is_some_and(|t| r[0] <= t) {
+            return Err(RpcError::invalid_params(
+                "execution requests not in strictly ascending type order",
+            ));
+        }
+        last = Some(r[0]);
+    }
+    Ok(requests)
+}
+
 fn requests_hash(requests: &[Bytes]) -> B256 {
     xone_executor::requests::requests_hash(requests)
 }
 
-fn parse_address(s: &str) -> Result<Address, RpcError> {
-    let raw = alloy_primitives::hex::decode(s.trim_start_matches("0x"))
-        .map_err(|_| RpcError::invalid_params("invalid address"))?;
-    if raw.len() != 20 {
-        return Err(RpcError::invalid_params("address must be 20 bytes"));
-    }
-    Ok(Address::from_slice(&raw))
-}
-
 fn parse_u256(s: &str) -> Result<U256, RpcError> {
-    let h = s.trim().trim_start_matches("0x").trim_start_matches("0X");
-    U256::from_str_radix(if h.is_empty() { "0" } else { h }, 16)
-        .map_err(|_| RpcError::invalid_params("expected a quantity"))
+    let s = s.trim();
+    if matches!(s, "" | "0x" | "0X") {
+        return Ok(U256::ZERO);
+    }
+    crate::types::parse_u256_hex(s).ok_or_else(|| RpcError::invalid_params("expected a quantity"))
 }
 
 fn parse_quantity_value(v: &Value) -> Result<u64, RpcError> {
@@ -1241,14 +1336,13 @@ fn opt_qty(v: Option<&Value>) -> Result<Option<u64>, RpcError> {
 }
 
 pub(crate) fn decode_bytes(s: &str) -> Result<Bytes, RpcError> {
-    let raw = alloy_primitives::hex::decode(s.trim_start_matches("0x"))
-        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let raw = crate::types::parse_bytes(s)?;
     Ok(Bytes::from(raw))
 }
 
 pub(crate) fn decode_bloom(s: &str) -> Result<alloy_primitives::Bloom, RpcError> {
-    let raw = alloy_primitives::hex::decode(s.trim_start_matches("0x"))
-        .map_err(|_| RpcError::invalid_params("invalid logsBloom"))?;
+    let raw =
+        crate::types::parse_bytes(s).map_err(|_| RpcError::invalid_params("invalid logsBloom"))?;
     if raw.len() != 256 {
         return Err(RpcError::invalid_params("logsBloom must be 256 bytes"));
     }
@@ -1530,6 +1624,9 @@ mod tests {
         // a `blockAccessList` in a V4 payload is -32602 (Hive `bal_invalid_engine_payload_field_before_fork`)
         let v = args(payload_json(json!({"blockAccessList": bal})));
         assert_eq!(parse_payload(&params(&v), 4).unwrap_err().code, -32602);
+        // so is a `slotNumber` (EEST `test_invalid_pre_fork_block_with_slot_number`)
+        let v = args(payload_json(json!({"slotNumber": "0x1"})));
+        assert_eq!(parse_payload(&params(&v), 4).unwrap_err().code, -32602);
     }
 
     /// `newPayloadV6` takes `inclusionList` as its fifth parameter (DATA entries, any bytes);
@@ -1619,6 +1716,24 @@ mod tests {
                 payload_status_v2(s, Some(true))["inclusionListSatisfied"],
                 Value::Null
             );
+        }
+    }
+
+    /// The PQ devnet call set (Gloas on the beacon side, Amsterdam on the EL side, Bogota not
+    /// scheduled) is offered, and none of it is gated on Bogota.
+    #[test]
+    fn pq_devnet_call_set_is_offered_without_bogota() {
+        let offered: Vec<_> = capabilities_at(Fork::Amsterdam, false).collect();
+        for m in [
+            "engine_exchangeCapabilities",
+            "engine_getClientVersionV1",
+            "engine_forkchoiceUpdatedV4",
+            "engine_newPayloadV5",
+            "engine_getPayloadV6",
+            "engine_getBlobsV2",
+        ] {
+            assert!(offered.contains(&m), "{m} not offered at Amsterdam");
+            assert!(!BOGOTA.contains(&m), "{m} gated on Bogota");
         }
     }
 
@@ -1814,6 +1929,36 @@ mod tests {
         );
     }
 
+    /// prague.md `engine_newPayloadV4` rule 3, kept by V5: requests 1 byte or shorter, out of
+    /// order, or with a repeated type are -32602; strictly ascending types such as the Amsterdam
+    /// builder deposit (0x03) and exit (0x04) pass.
+    #[test]
+    fn new_payload_rejects_short_unordered_or_repeated_requests() {
+        let cancun = paris_payload(json!({
+            "withdrawals": [], "blobGasUsed": "0x0", "excessBlobGas": "0x0",
+        }));
+        let beacon = json!(h256(B256::repeat_byte(6)));
+        let with = |reqs: Value| vec![cancun.clone(), json!([]), beacon.clone(), reqs];
+        for ok in [
+            json!([]),
+            json!(["0x00aa", "0x01bb", "0x02cc", "0x03dd", "0x04ee"]),
+        ] {
+            assert!(parse_payload(&params(&with(ok.clone())), 4).is_ok(), "{ok}");
+        }
+        for bad in [
+            json!(["0x00"]),
+            json!(["0x"]),
+            json!(["0x00aa", "0x02"]),
+            json!(["0x01aa", "0x00bb"]),
+            json!(["0x04aa", "0x03bb"]),
+            json!(["0x00aa", "0x00bb"]),
+            json!(["0x03aa", "0x03bb"]),
+        ] {
+            let e = parse_payload(&params(&with(bad.clone())), 4).unwrap_err();
+            assert_eq!(e.code, -32602, "{bad}");
+        }
+    }
+
     #[test]
     fn client_version_code_and_commit_are_four_byte_hex() {
         assert_eq!(CLIENT_CODE, "XO");
@@ -1830,5 +1975,82 @@ mod tests {
         assert_eq!(v["index"], "0x1");
         assert_eq!(v["validatorIndex"], "0x2");
         assert_eq!(v["amount"], "0x64");
+    }
+
+    /// geth `hexutil` takes one `0x` and hex digits only: no `0x0x`, no `+`.
+    #[test]
+    fn engine_hex_decoders_are_strict() {
+        assert!(decode_bytes("0x0xdead").is_err());
+        assert!(decode_bytes("0xdead").is_ok());
+        assert!(parse_payload_id("0x0x0102030405060708").is_err());
+        assert!(parse_payload_id("0x0102030405060708").is_ok());
+        assert!(parse_address(&format!("0x0x{}", "11".repeat(20))).is_err());
+        assert!(decode_bloom(&format!("0x0x{}", "00".repeat(256))).is_err());
+        assert!(parse_u256("0x+1").is_err());
+        assert!(parse_u256("0x0x1").is_err());
+        assert_eq!(parse_u256("0x1f").unwrap(), U256::from(31));
+    }
+
+    /// P1c: the Engine API method windows equal the version tables of execution-apis
+    /// (paris/shanghai/cancun/prague/amsterdam/bogota `.md`), for every fork and method version.
+    /// The model is a table of the forks each version serves, not the `match` under test; the
+    /// Bogota rows follow the Gloas-consensus-client note on `new_payload_fork_ok`.
+    mod windows {
+        use super::super::{fcu_fork_ok, new_payload_fork_ok, Fork};
+        use proptest::prelude::*;
+
+        const ALL: [Fork; 7] = [
+            Fork::Paris,
+            Fork::Shanghai,
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+            Fork::Bogota,
+        ];
+
+        /// `newPayloadVn`: the forks that serve version `n`; V1 is left to the field checks.
+        fn new_payload_forks(n: u8) -> &'static [Fork] {
+            use Fork::*;
+            match n {
+                1 => &ALL,
+                2 => &[Paris, Shanghai],
+                3 => &[Cancun],
+                4 => &[Prague, Osaka],
+                5 => &[Amsterdam, Bogota],
+                _ => &[Bogota],
+            }
+        }
+
+        /// `forkchoiceUpdatedVn` attributes.
+        fn fcu_forks(n: u8) -> &'static [Fork] {
+            use Fork::*;
+            match n {
+                1 => &ALL,
+                2 => &[Paris, Shanghai],
+                3 => &[Cancun, Prague, Osaka],
+                4 => &[Amsterdam, Bogota],
+                _ => &[Bogota],
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1_000))]
+
+            #[test]
+            fn engine_windows_follow_the_version_tables(i in 0..ALL.len(), version in 1u8..=7) {
+                let f = ALL[i];
+                prop_assert_eq!(
+                    new_payload_fork_ok(f, version),
+                    new_payload_forks(version).contains(&f),
+                    "newPayloadV{} at {:?}", version, f
+                );
+                prop_assert_eq!(
+                    fcu_fork_ok(f, version),
+                    fcu_forks(version).contains(&f),
+                    "forkchoiceUpdatedV{} at {:?}", version, f
+                );
+            }
+        }
     }
 }

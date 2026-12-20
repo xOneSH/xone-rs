@@ -3,8 +3,6 @@
 //! then signal the running node with SIGTERM (or print the window with `--dry-run`).
 
 use std::{
-    io::{BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     time::{Duration, Instant},
@@ -13,36 +11,9 @@ use std::{
 use clap::ArgMatches;
 use serde_json::{json, Value};
 
-fn ipc_call(path: &Path, method: &str, timeout: Duration) -> Result<Value, String> {
-    let mut s = UnixStream::connect(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    s.set_read_timeout(Some(timeout)).ok();
-    s.set_write_timeout(Some(timeout)).ok();
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": [],
-    });
-    let body = format!(
-        "{req}
-"
-    );
-    s.write_all(body.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(s);
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let v: Value =
-        serde_json::from_str(line.trim()).map_err(|e| format!("invalid json-rpc reply: {e}"))?;
-    if let Some(err) = v.get("error") {
-        return Err(format!("rpc error: {err}"));
-    }
-    v.get("result")
-        .cloned()
-        .ok_or_else(|| "missing result in json-rpc reply".to_owned())
-}
+use super::{ipc_call, resolve_ipc_path};
+
+use crate::GuardedSpawn;
 
 fn parse_u64(m: &ArgMatches, name: &str) -> Result<u64, String> {
     let raw = m
@@ -52,18 +23,11 @@ fn parse_u64(m: &ArgMatches, name: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid --{name}: {raw}"))
 }
 
-fn resolve_ipc_path(m: &ArgMatches) -> PathBuf {
-    if let Some(p) = m.get_one::<String>("ipcpath") {
-        return PathBuf::from(p);
-    }
-    let datadir = m
-        .get_one::<String>("datadir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("xone-data"));
-    datadir.join("xone.ipc")
-}
-
 fn resolve_pid(m: &ArgMatches, reply: &Value, datadir: &Path) -> Result<u32, String> {
+    // the node's `--pidfile` (the same path), else the default <datadir>/xone.pid
+    let pid_file = m
+        .get_one::<String>("pidfile")
+        .map_or_else(|| datadir.join("xone.pid"), PathBuf::from);
     if let Some(p) = m.get_one::<String>("pid") {
         let pid = p
             .parse::<u32>()
@@ -81,7 +45,6 @@ fn resolve_pid(m: &ArgMatches, reply: &Value, datadir: &Path) -> Result<u32, Str
     {
         return Ok(pid);
     }
-    let pid_file = datadir.join("xone.pid");
     if let Ok(raw) = std::fs::read_to_string(&pid_file) {
         if let Ok(pid) = raw.trim().parse::<u32>() {
             if pid > 0 {
@@ -89,13 +52,13 @@ fn resolve_pid(m: &ArgMatches, reply: &Value, datadir: &Path) -> Result<u32, Str
             }
         }
     }
-    Err("could not determine node pid (pass --pid or ensure xone.pid exists)".to_owned())
+    Err("could not determine node pid (pass --pid or --pidfile, or ensure <datadir>/xone.pid exists)".to_owned())
 }
 
 fn send_sigterm(pid: u32) -> Result<(), String> {
     let st = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
-        .status()
+        .guarded_status()
         .map_err(|e| format!("failed to invoke kill for pid {pid}: {e}"))?;
     if !st.success() {
         return Err(format!("kill -TERM {pid} exited with {st}"));
@@ -177,7 +140,7 @@ fn run_exit_loop(
 ) -> ExitCode {
     let deadline = Instant::now() + timeout;
     loop {
-        match ipc_call(ipc, "xone_restartWindow", Duration::from_secs(5)) {
+        match ipc_call(ipc, "xone_restartWindow", json!([]), Duration::from_secs(5)) {
             Ok(reply) => {
                 let open = if wait_window {
                     match is_window_open(&reply, min_idle) {
@@ -231,6 +194,7 @@ fn run_exit_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
     use std::{
         os::unix::net::UnixListener,
         sync::{
@@ -288,7 +252,7 @@ mod tests {
     fn scripted_schedule_waits_for_min_idle_and_signals_child() {
         let dir = scratch("window");
         let sock = dir.join("xone.ipc");
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = Command::new("sleep").arg("30").guarded_spawn().unwrap();
         let child_pid = child.id();
 
         let _srv = spawn_mock_ipc(

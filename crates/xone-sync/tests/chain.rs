@@ -869,7 +869,7 @@ fn pre_merge_ommers_are_checked_against_stored_ancestors() {
     chain.insert(t.block("m2"), 0).unwrap();
     let with = |uncle: xone_primitives::Header| {
         let mut h = t.block("m3").header;
-        h.ethereum_layout = true;
+        h.layout = xone_primitives::HeaderLayout::Ethereum;
         h.extra_data = Default::default();
         let uncles = vec![uncle];
         h.uncle_hash = alloy_primitives::keccak256(alloy_rlp::encode(&uncles));
@@ -884,7 +884,7 @@ fn pre_merge_ommers_are_checked_against_stored_ancestors() {
     let stranger = xone_primitives::Header {
         number: 2,
         parent_hash: B256::repeat_byte(9),
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         ..Default::default()
     };
     let r = chain.insert(with(stranger.clone()), 0);
@@ -899,7 +899,7 @@ fn pre_merge_ommers_are_checked_against_stored_ancestors() {
         number: 2,
         parent_hash: m1.hash(),
         timestamp: m1.timestamp + 1,
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         ..Default::default()
     };
     let r = chain.insert(with(child_of_m1), 0);

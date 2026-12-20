@@ -52,7 +52,7 @@ fn proof_call(c: &Ctx, p: &Params) -> R {
     let proofs = if targets.is_empty() {
         Vec::new()
     } else {
-        c.be.state.get_multi_proof(hash, &targets)?
+        c.be.state.get_multi_proof(hash, &targets, c.cancel)?
     };
     let mut state = BTreeSet::new();
     for (_, pr) in &proofs {

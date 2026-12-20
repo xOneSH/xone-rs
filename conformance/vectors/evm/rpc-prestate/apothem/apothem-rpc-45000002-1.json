@@ -1,0 +1,55 @@
+{
+ "name": "apothem-rpc-45000002-1",
+ "network": "apothem",
+ "block": {
+  "number": 45000002,
+  "timestamp": 1675874154,
+  "miner": "0x4f7900282f3d371d585ab1361205b0940ab1789c",
+  "gas_limit": 420000000,
+  "difficulty": "0x6",
+  "base_fee": null
+ },
+ "owner": "0xa65010026b83368ca05df6e8b467985d6de3eac5",
+ "tx": {
+  "hash": "0xb731116c8e67a3bdc18f44b05d77b6830d3a3854cb2f11311cacc8d7f3997ba2",
+  "index": 1,
+  "ty": 0,
+  "from": "0x03c0d9bc556be68870b96976e81d32ebb49d335d",
+  "to": "0x8cbe9190a87a0b8a22874035b3324ef0e6e5170d",
+  "input": "0x00",
+  "value": "0x3635c9adc5dea00000",
+  "gas": 31500,
+  "nonce": 302634,
+  "gas_price": "0x3b9aca00",
+  "max_priority_fee": null,
+  "access_list": []
+ },
+ "receipt": {
+  "status": 1,
+  "gas_used": 21004,
+  "contract_address": null,
+  "logs": []
+ },
+ "pre": {
+  "0x03c0d9bc556be68870b96976e81d32ebb49d335d": {
+   "balance": "0xffffffffffffffffffffffffffffffffffffffffd995122ce7e198334e69d29c",
+   "nonce": 302634
+  },
+  "0x4f7900282f3d371d585ab1361205b0940ab1789c": {
+   "balance": "0x929cc6",
+   "nonce": 5151697
+  },
+  "0x8cbe9190a87a0b8a22874035b3324ef0e6e5170d": {
+   "balance": "0x3bf253e80db79649eacc75",
+   "nonce": 4
+  },
+  "0xa65010026b83368ca05df6e8b467985d6de3eac5": {
+   "balance": "0x74b9311cca7d33470c01df",
+   "wide_balance": "0x0100000000000000000000000000000000000000000074b9311cca7d33470c01df",
+   "nonce": 813
+  }
+ },
+ "diff_pre": {},
+ "diff_post": {},
+ "hashes": {}
+}

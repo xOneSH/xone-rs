@@ -1,0 +1,15 @@
+# model	config	from	to	must break
+SnapRepivot	SnapRepivot	IF ~Durable \/ waited1 >= Limit	IF TRUE	DurableWaitsOutTheLimit
+SnapRepivot	SnapRepivot	wait' = Min(wait1 * 2, StallCap)	wait' = wait1 * 2	WaitIsCapped
+SnapRepivot	SnapRepivotMemory	IF idle1 >= MaxRepivots	IF idle1 >= 0	MemoryStopsAfterRepivots
+ForkChoice	ForkChoiceV2	IF num[anc] < num[committed]	IF FALSE	CommittedIsCanonical
+ForkChoice	ForkChoiceV2Mono	IF V2 /\ p # head /\ n <= num[head] THEN	IF FALSE THEN	V2HeadNeverLowers
+CommitPipeline	CommitPipeline	wclone' = FALSE /\ acks'	wclone' = wclone /\ acks'	StoreMutNeverPanics
+CommitPipeline	CommitPipeline	IF head = rpar THEN	IF TRUE THEN	ReaderSeesTheBlockState
+CommitPipeline	CommitPipeline	/\ inflight = 0\n  /\ chan = <<>>	/\ chan = <<>>	OneBlockInFlight
+SnapRepivot	SnapRepivotQuestion	stop == over /\ (~Durable \/ waited1 >= Limit)	stop == over	DurableNeverGivesUpEarly
+PqRegistry	PqRegistryFast	RotateAt == Eff	RotateAt == Epoch	SameCountedSet
+PqRegistry	PqRegistryFast	/\ (rec.to = 0 \/ e < rec.to)	/\ TRUE	NoRevokedOrUnregisteredInQC
+PqRegistry	PqRegistryFast	ClassicalValid(vt) /\ PqValid(vt, v, e)	ClassicalValid(vt) \/ PqValid(vt, v, e)	NoRevokedOrUnregisteredInQC
+PqRegistry	PqRegistryFast	to |-> Eff] ELSE	to |-> Eff + MaxEpoch] ELSE	TypeOK
+PqRegistry	PqRegistryFast	/\ lastChg[v][ro] # Epoch      \* one	/\ TRUE      \* one	AtMostOnePending

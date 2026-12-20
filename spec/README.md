@@ -10,7 +10,7 @@ Every `file:line` in this directory refers to `XDCIndia/go-ethereum` at
 6fc8e8c2088b7f18264f5663036669d04fa7becf
 ```
 
-The same SHA is in `conformance/PIN` (read by the exporter and `conformance/fetch-geth.sh`) and in `crates/xone-chainspec/genesis/PIN` (checked by a test against `generated/forks.json`). Moving the pin means: change `conformance/PIN`, run `conformance/fetch-geth.sh`, run the exporter, review the diff of `crates/xone-chainspec/generated/forks.json`, and re-read every page for moved lines.
+The same SHA is in `conformance/PIN` (read by the exporter and `conformance/fetch-geth.sh`) and in `generated/forks.json` (checked by a chainspec test). Moving the pin means: change `conformance/PIN`, run `conformance/fetch-geth.sh`, run the exporter, review the diff of `crates/xone-chainspec/generated/forks.json`, and re-read every page for moved lines.
 
 ## Page format
 
@@ -56,8 +56,6 @@ A rule with no source line is not a rule. A value that a page states must come f
 | [completeness](snap/completeness.md) | the pre-pivot headers, bodies, receipts and gap snapshots without which the sync is not complete |
 | [pivot](snap/pivot.md) | `--syncmode snap` in the node: head minus 64, the anchor proof, the pin, what is downloaded and checked in which order |
 | [preimages](snap/preimages.md) | xpre/1, the xOne-only preimage capability; snap sync needs an xOne peer
-| [witness](snap/witness.md) | xpre/2: block witness node hashes
-| [les](snap/les.md) | les/2: on-demand account and storage proofs |
 
 ### Keys (xone-signer)
 | Page | Rule |
@@ -92,6 +90,7 @@ A rule with no source line is not a rule. A value that a page states must come f
 | [eth-versions](net/eth-versions.md) | versions 100 and 101, bare and request-id framing, message set and size caps |
 | [bft-gossip](net/bft-gossip.md) | Vote, Timeout and SyncInfo: dedup, one delivery per peer, caps, scoring |
 | [discv4-xdc-ping](net/discv4-xdc-ping.md) | discovery v4 with the XDC ping as packet type 5, no ENR |
+| [eip-8408](net/eip-8408.md) | eth/73 indexed cell requests and `GetCells` serving, off by default (Ethereum EIP pin, not a geth-XDC rule) |
 | [admission](txpool/admission.md) | the order of the pool's admission checks against the head, tier floor, wide balance |
 | [special-txs](txpool/special-txs.md) | sign transactions: candidate pool authority (penalised included), price exemption, fast path to pending |
 | [ordering-and-eviction](txpool/ordering-and-eviction.md) | replacement, queue, promotion, demotion, slot bounds, price heaps, expiry |
@@ -104,3 +103,13 @@ A rule with no source line is not a rule. A value that a page states must come f
 | [stages](sync/stages.md) | headers, bodies, senders, execution, finish: one durable checkpoint per stage, bounded windows, resume, unwind |
 | [follow](sync/follow.md) | live follow at the tip: pushed blocks, announcements, gap fill, TD only ranks, caught up is hash equality |
 | [import-export](sync/import-export.md) | geth block files in and out, byte-equal round trip, the offline commands |
+
+### Draft (PQ)
+
+Every page here is a DRAFT extracted from the design documents under `docs/pq/`. Fork rows: none assigned; not active on any network. geth-XDC has no PQ rule, so these pages have no geth-XDC source line; the XinFinOrg/XDPoSChain reference at `03a7b9fcc2f1` recovers vote signers with `ecrecover`. They are a text for a second client to implement and for review, not a record of behaviour that the oracle shows. Vectors exist as Rust tests only; a JSON export with the oracle commit is not done.
+
+| Page | Rule |
+| --- | --- |
+| [pq-votes-qc-tc](consensus/pq-votes-qc-tc.md) | PQ vote, timeout, QC and TC byte layouts, signing domains, hybrid signature encoding (65 + pq_sizes), low-S and v rules, strict decode and failure results |
+| [pq-registry](consensus/pq-registry.md) | the role-key registry predeploy `0x...5051` (devnet genesis only): record layout and slots, roles 0 to 3, validity, revoked versus no key, fail closed on an unknown id; register, rotate and revoke by the pinned devnet contract (V-B10 to V-B13) |
+| [pq-tx](execution/pq-tx.md) | the PQ transaction type `0x50` (provisional): envelope, modes, signing bytes, account registry of the devnet slice, validity and failure results |

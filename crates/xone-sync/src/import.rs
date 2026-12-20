@@ -1,4 +1,5 @@
-//! Offline import: a geth block file feeds the staged pipeline through [`FileSource`]. The file is
+//! Offline import: a geth block file is read through [`FileSource`] (a [`Source`] of the staged
+//! pipeline; `xone import` itself imports through `Core::import_run`). The file is
 //! the `exportChain` format of geth (`cmd/utils/cmd.go:479-499`, `core/types/block.go:278-283`):
 //! the RLP of each block back to back, `[header, [transactions], [uncles]]`, plus a fourth
 //! withdrawals list when present (post-Shanghai, including XDC bodies), ascending, no

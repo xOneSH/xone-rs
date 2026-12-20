@@ -5,6 +5,7 @@
 //! the same schedule as go-ethereum.
 
 use alloy_primitives::B256;
+use alloy_rlp::{RlpDecodable, RlpEncodable};
 use serde_json::Value;
 
 /// geth `params.ChainConfig` block-fork JSON keys, in any order (we sort values).
@@ -40,6 +41,16 @@ const ETH_TIME_KEYS: &[&str] = &[
     "amsterdamTime",
     "bogotaTime",
     "ubtTime",
+    // devnet row (`crate::EIP8151_BASE_2800_TIME_KEY`): a gas change, so peers that differ split
+    "eip8151Base2800Time",
+    // devnet row (EIP-8131, `crate::EIP8131_TIME_KEY`): a rule change, so peers that differ split
+    "eip8131Time",
+    // devnet row (EIP-3298, `crate::EIP3298_TIME_KEY`): a rule change, so peers that differ split
+    "eip3298Time",
+    // devnet row (EIP-7709, `crate::EIP7709_TIME_KEY`): a rule change, so peers that differ split
+    "eip7709Time",
+    // devnet row (EIP-8116, `crate::EIP8116_TIME_KEY`): a receipt change, so peers that differ split
+    "eip8116Time",
 ];
 
 /// Passed and upcoming forks used to build a ForkID, after geth `gatherForks`.
@@ -55,7 +66,8 @@ pub struct ForkSchedule {
 
 /// EIP-2124 identifier: CRC32 of the genesis hash and passed forks, plus the
 /// next unpassed fork (or 0).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// On the wire (eth Status, ENR `eth`) it is the RLP list `[hash, next]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, RlpEncodable, RlpDecodable)]
 pub struct ForkId {
     pub hash: [u8; 4],
     pub next: u64,
@@ -223,28 +235,12 @@ fn dedup_sort(v: &mut Vec<u64>) {
     v.dedup();
 }
 
-/// IEEE CRC32, matching Go `hash/crc32.ChecksumIEEE` / `Update`.
-fn crc32_update(crc: u32, data: &[u8]) -> u32 {
-    let mut crc = !crc;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
 fn crc32_ieee(data: &[u8]) -> u32 {
-    crc32_update(0, data)
+    crate::eip7910::crc32(data, 0)
 }
 
 fn checksum_update(hash: u32, fork: u64) -> u32 {
-    crc32_update(hash, &fork.to_be_bytes())
+    crate::eip7910::crc32(&fork.to_be_bytes(), hash)
 }
 
 #[cfg(test)]
@@ -253,9 +249,25 @@ mod tests {
     use alloy_primitives::b256;
     use serde_json::json;
 
+    /// The wire form is the geth `[hash, next]` list: mainnet's Homestead id, golden bytes.
+    #[test]
+    fn fork_id_rlp_is_the_geth_list() {
+        let id = ForkId {
+            hash: [0xfc, 0x64, 0xec, 0x04],
+            next: 1_150_000,
+        };
+        let want = [0xc9, 0x84, 0xfc, 0x64, 0xec, 0x04, 0x83, 0x11, 0x8c, 0x30];
+        assert_eq!(alloy_rlp::encode(id), want);
+        assert_eq!(
+            <ForkId as alloy_rlp::Decodable>::decode(&mut &want[..]),
+            Ok(id)
+        );
+    }
+
     #[test]
     fn ieee_crc32_of_the_check_string_is_cbf43926() {
         assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crate::eip7910::crc32(b"123456789", 0), 0xcbf4_3926);
     }
 
     #[test]

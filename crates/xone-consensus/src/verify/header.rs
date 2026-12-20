@@ -3,8 +3,15 @@
 //! bulk-sync tolerance. Pure: the caller supplies the parent, the clock and the
 //! masternode data of the context; nothing is read from the environment.
 
-use alloy_primitives::{b256, keccak256, Address, B256, U256};
+#[cfg(feature = "pq-devnet")]
+use std::collections::BTreeMap;
+
+#[cfg(feature = "pq-devnet")]
+use alloy_primitives::Bytes;
+use alloy_primitives::{keccak256, Address, U256};
 use xone_chainspec::{ChainSpec, V2};
+#[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
+use xone_primitives::SealError;
 use xone_primitives::{signer_cache, Header, QuorumCert, EXTRA_SEAL};
 
 use super::error::HeaderError;
@@ -27,11 +34,6 @@ const GAS_LIMIT_BOUND_DIVISOR: u64 = 1024;
 /// Chain id of Apothem, where geth turns the V1 full verification off
 /// (`consensus/XDPoS/xdpos.go:1210`, `:1371`).
 const APOTHEM_CHAIN_ID: u64 = 51;
-/// geth `types.EmptyRootHash` and `EmptyWithdrawalsHash` (`core/types/hashes.go:26`, `:41`).
-const EMPTY_ROOT: B256 = b256!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
-/// geth `types.EmptyRequestsHash` (`core/types/hashes.go:44`).
-const EMPTY_REQUESTS_HASH: B256 =
-    b256!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 
 /// What the caller knows about a V1 block besides its parent.
 #[derive(Debug, Clone, Default)]
@@ -66,6 +68,37 @@ pub struct V2Context {
     pub parent_masternodes: Option<Vec<Address>>,
     /// Number of the epoch-switch block of the parent's epoch.
     pub parent_epoch_switch: u64,
+    /// Devnet only: the registered ML-DSA-65 keys that select the hybrid QC and seal check.
+    /// Without the `pq-devnet` feature it has no fields, so every caller writes
+    /// `pq_keys: Default::default()` whatever features the build unifies.
+    pub pq_keys: PqKeys,
+}
+
+/// Devnet only: the key maps of the hybrid scheme for one header, each from
+/// `v2::hybrid::registry_keys` at the gap post-state of its epoch. No fields without the
+/// `pq-devnet` feature. `None` keeps today's classical check before `pqConsensusBlock`.
+/// A hybrid epoch with no loaded set is refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PqKeys {
+    /// Vote keys of the parent's epoch, the epoch of the QC signers (role `Vote`). On a chain spec
+    /// with `pq_devnet`, `Some` verifies the QC with the hybrid scheme.
+    #[cfg(feature = "pq-devnet")]
+    pub vote_keys: Option<BTreeMap<Address, Bytes>>,
+    /// Seal keys of the header's epoch (role `Seal`). On a chain spec with `pq_devnet`, `Some`
+    /// recovers the proposer with the hybrid seal (`SealV2`).
+    #[cfg(feature = "pq-devnet")]
+    pub seal_keys: Option<BTreeMap<Address, Bytes>>,
+}
+
+/// Devnet only: the key map that selects the hybrid scheme, if the chain spec sets
+/// `pq_devnet` and the caller gave one. No map on a hybrid epoch is a refusal; every
+/// earlier epoch keeps the classical check.
+#[cfg(feature = "pq-devnet")]
+fn hybrid_keys<'k>(
+    spec: &ChainSpec,
+    keys: &'k Option<BTreeMap<Address, Bytes>>,
+) -> Option<&'k BTreeMap<Address, Bytes>> {
+    keys.as_ref().filter(|_| spec.pq_devnet())
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +146,7 @@ impl<'a> HeaderVerifier<'a> {
 
     /// True if the XDPoS V2 rules apply to `number` (geth `IsV2Block`: above the switch block).
     pub fn is_v2(&self, number: u64) -> bool {
-        self.v2().is_some_and(|v2| number > v2.switch_block)
+        self.spec.xdpos.is_v2(number)
     }
 
     /// Verify `header` against its `parent`. `now` is the caller's clock in seconds.
@@ -125,7 +158,7 @@ impl<'a> HeaderVerifier<'a> {
         ctx: &Context,
     ) -> Result<(), HeaderError> {
         // an Ethereum block numbered 0 is refused for its number (bcInvalidHeaderTest/wrongNumber)
-        if header.number == 0 && header.ethereum_layout && self.spec.ethereum_rules {
+        if header.number == 0 && header.is_ethereum_layout() && self.spec.ethereum_rules {
             return Err(HeaderError::EthNumber {
                 have: 0,
                 parent: parent.number,
@@ -136,7 +169,7 @@ impl<'a> HeaderVerifier<'a> {
         }
         // Hive/Ethereum headers are not XDPoS-sealed: parent link, then the
         // post-Merge or pre-Merge rules.
-        if header.ethereum_layout {
+        if header.is_ethereum_layout() {
             // on an XDC chain a header that decodes in the Ethereum layout (a short `extraData` and
             // empty validators, validator and penalties) would skip the seal, turn and QC checks. Every real
             // XDPoS header carries its seal in `validator`, so such a header is refused.
@@ -181,25 +214,18 @@ impl<'a> HeaderVerifier<'a> {
         self.verify_v2(header, parent, now, ctx, Some(derive))
     }
 
-    /// geth `verifyNoUnsealedFields` (`consensus/XDPoS/xdpos.go:766`).
+    /// geth `verifyNoUnsealedFields` (`consensus/XDPoS/xdpos.go:766`). XDC has one optional header
+    /// field, `BaseFee`: at geth-XDC tag v3.0.0-testnet-2 `core/types/block.go` declares no
+    /// withdrawals root, blob gas, beacon root, requests hash, access list hash or slot number, at
+    /// any fork (Amsterdam included).
     fn unsealed_fields(&self, h: &Header) -> Result<(), HeaderError> {
-        let ok = if self.spec.amsterdam.is_active(h.number) {
-            h.slot_number.is_none()
-                && h.block_access_list_hash.is_some()
-                && h.withdrawals_hash == Some(EMPTY_ROOT)
-                && h.blob_gas_used == Some(0)
-                && h.excess_blob_gas == Some(0)
-                && h.parent_beacon_root == Some(B256::ZERO)
-                && h.requests_hash == Some(EMPTY_REQUESTS_HASH)
-        } else {
-            h.withdrawals_hash.is_none()
-                && h.blob_gas_used.is_none()
-                && h.excess_blob_gas.is_none()
-                && h.parent_beacon_root.is_none()
-                && h.requests_hash.is_none()
-                && h.block_access_list_hash.is_none()
-                && h.slot_number.is_none()
-        };
+        let ok = h.withdrawals_hash.is_none()
+            && h.blob_gas_used.is_none()
+            && h.excess_blob_gas.is_none()
+            && h.parent_beacon_root.is_none()
+            && h.requests_hash.is_none()
+            && h.block_access_list_hash.is_none()
+            && h.slot_number.is_none();
         ok.then_some(()).ok_or(HeaderError::UnsealedFields)
     }
 
@@ -341,7 +367,25 @@ impl<'a> HeaderVerifier<'a> {
         let epoch = self.spec.xdpos.epoch;
         match h.validator.len() {
             0 => return Err(HeaderError::NoValidatorSignatureV2),
+            // lab only: on a chain with a signature profile row only the exact item length is a seal
+            // (a 65-byte classical seal is refused); a chain without a row never reaches this arm
+            #[cfg(feature = "pq-profiles-lab")]
+            n if self.spec.pq_profile().is_some() => {
+                if !self
+                    .spec
+                    .pq_profile()
+                    .is_some_and(|p| n == v2::profile::item_len(p))
+                {
+                    return Err(HeaderError::ValidatorSignatureLength(n));
+                }
+            }
             65 => {}
+            // devnet only: a hybrid seal, 65 + 3,309 bytes (65 + 4,627 for the `ecdsa+mldsa87`
+            // policy pair), where the seal keys select it (including Stage 4, where seals keep the
+            // single canonical hybrid encoding so relayers cannot create hash twins)
+            #[cfg(feature = "pq-devnet")]
+            n if Some(n) == v2::hybrid::hybrid_sig(self.spec)
+                && hybrid_keys(self.spec, &ctx.pq_keys.seal_keys).is_some() => {}
             n => return Err(HeaderError::ValidatorSignatureLength(n)),
         }
         if h.timestamp > now {
@@ -466,7 +510,7 @@ impl<'a> HeaderVerifier<'a> {
         if masternodes.is_empty() {
             return Err(HeaderError::EmptyMasternodes);
         }
-        let validator = self.v2_seal_signer(h)?;
+        let validator = self.v2_seal_signer(h, ctx)?;
         if !masternodes.contains(&validator) {
             return Err(HeaderError::ValidatorNotWithinMasternodes(validator));
         }
@@ -555,7 +599,7 @@ impl<'a> HeaderVerifier<'a> {
         if masternodes.is_empty() {
             return Err(HeaderError::EmptyMasternodes);
         }
-        let validator = self.v2_seal_signer(h)?;
+        let validator = self.v2_seal_signer(h, ctx)?;
         if !masternodes.contains(&validator) {
             return Err(HeaderError::ValidatorNotWithinMasternodes(validator));
         }
@@ -579,14 +623,83 @@ impl<'a> HeaderVerifier<'a> {
     /// The geth-XDC pin does not check it (`utils.go:55-81`; `hasLowS` is only in
     /// QC/TC signer recovery, `:201`): this is stricter than the pin, recorded in
     /// `docs/security/upstream-ledger-2026-11-20.md`. Honest seals from `crypto.Sign` are low-S.
-    fn v2_seal_signer(&self, h: &Header) -> Result<Address, HeaderError> {
+    ///
+    /// Devnet only: on a chain spec with `pq_devnet` and seal keys in `ctx`, the proposer
+    /// is recovered with the hybrid seal (`v2::hybrid::seal_signer`); the low-S rule stays.
+    /// A hybrid epoch with no loaded seal keys is refused. It is not recovered classically.
+    fn v2_seal_signer(&self, h: &Header, ctx: &V2Context) -> Result<Address, HeaderError> {
         if !cert::low_s(&h.validator) {
             return Err(HeaderError::ValidatorSignatureHighS);
         }
+        #[cfg(feature = "pq-devnet")]
+        if let Some(keys) = hybrid_keys(self.spec, &ctx.pq_keys.seal_keys) {
+            return v2::hybrid::seal_signer_at(
+                self.spec,
+                keys,
+                &self.spec.v2_sig_hash(h),
+                &h.validator,
+                Some(h.number),
+            )
+            .map_err(|e| match e {
+                v2::Error::SignatureHighS => HeaderError::ValidatorSignatureHighS,
+                v2::Error::SignatureUnrecoverable => HeaderError::Seal(SealError::Invalid),
+                v2::Error::PqSignature(a) => HeaderError::SealPqSignature(a),
+                v2::Error::PqDevnetOff => HeaderError::PqDevnetOff,
+                e => HeaderError::SwitchDerivation(e),
+            });
+        } else {
+            let gap = self.seal_gap(h, ctx)?;
+            if v2::hybrid::keys_required(self.spec, gap) {
+                return Err(HeaderError::SwitchDerivation(v2::hybrid::missing_keys(gap)));
+            }
+        }
+        // lab only: a chain with a signature profile row recovers the proposer by the profile
+        #[cfg(feature = "pq-profiles-lab")]
+        if let Some(p) = self.spec.pq_profile() {
+            let extra = h.extra_fields_v2()?;
+            return v2::profile::seal_signer(self.spec, p, h, &extra, ctx.parent_epoch_switch)
+                .map_err(|e| match e {
+                    v2::Error::SignatureHighS => HeaderError::ValidatorSignatureHighS,
+                    v2::Error::SignatureUnrecoverable => HeaderError::Seal(SealError::Invalid),
+                    e => HeaderError::SwitchDerivation(e),
+                });
+        }
+        #[cfg(not(feature = "pq-devnet"))]
+        let _ = ctx;
         Ok(signer_cache::recover(
             &self.spec.v2_sig_hash(h),
             &h.validator,
         )?)
+    }
+
+    /// The gap block of the epoch that seals `h`: the header's own epoch at a switch, else the parent's.
+    #[cfg(feature = "pq-devnet")]
+    fn seal_gap(&self, h: &Header, ctx: &V2Context) -> Result<u64, HeaderError> {
+        let epoch = self.spec.xdpos.epoch;
+        let own = if self.spec.xdpos.subnet {
+            if subnet_snapshot::is_epoch_switch(h.number, epoch) {
+                h.number
+            } else {
+                ctx.parent_epoch_switch
+            }
+        } else {
+            let v2 = self
+                .spec
+                .xdpos
+                .v2
+                .as_ref()
+                .ok_or(HeaderError::NoV2Section)?;
+            let extra = h.extra_fields_v2()?;
+            let (is_switch, _) = epoch_switch::is_epoch_switch(v2, epoch, h.number, Some(&extra))
+                .map_err(HeaderError::SwitchDerivation)?;
+            if is_switch {
+                h.number
+            } else {
+                ctx.parent_epoch_switch
+            }
+        };
+        v2::gap_snapshot::gap_number(own, epoch, self.spec.xdpos.gap)
+            .map_err(HeaderError::SwitchDerivation)
     }
 
     /// The masternodes of the parent's epoch: those of the V1 switch block's `extraData` when the
@@ -631,13 +744,52 @@ impl<'a> HeaderVerifier<'a> {
             .config_at_round(info.round)
             .ok_or(HeaderError::NoV2Config(info.round))?
             .cert_threshold;
-        cert::verify_qc(qc, &masternodes, threshold).map_err(|e| match e {
+        // devnet only: hybrid votes where the chain spec sets `pq_devnet` and the vote keys
+        // of the parent's epoch are given. A hybrid epoch with no loaded vote keys is refused.
+        // Every earlier epoch keeps today's check.
+        #[cfg(feature = "pq-devnet")]
+        let checked = match hybrid_keys(self.spec, &ctx.pq_keys.vote_keys) {
+            Some(keys) => {
+                // the family of the parent's epoch, the epoch of the QC signers, from the chain spec
+                let index = xone_primitives::pq_registry::epoch_index(
+                    ctx.parent_epoch_switch,
+                    self.spec.xdpos.epoch,
+                );
+                let family = v2::hybrid::Family::of_epoch(self.spec, index);
+                v2::hybrid::verify_qc(self.spec, family, keys, qc, &masternodes, threshold)
+            }
+            None => match v2::gap_snapshot::gap_number(ctx.parent_epoch_switch, x.epoch, x.gap) {
+                Ok(gap) if v2::hybrid::keys_required(self.spec, gap) => {
+                    Err(v2::hybrid::missing_keys(gap))
+                }
+                Ok(_) => cert::verify_qc(qc, &masternodes, threshold),
+                Err(e) => Err(e),
+            },
+        };
+        #[cfg(all(not(feature = "pq-devnet"), not(feature = "pq-profiles-lab")))]
+        let checked = cert::verify_qc(qc, &masternodes, threshold);
+        // lab only: on a chain with a signature profile row the QC is checked by the profile; a chain
+        // without one keeps today's check
+        #[cfg(feature = "pq-profiles-lab")]
+        let checked = match self.spec.pq_profile() {
+            Some(p) => v2::profile::verify_qc(self.spec, p, qc, &masternodes, threshold),
+            None => cert::verify_qc(qc, &masternodes, threshold),
+        };
+        checked.map_err(|e| match e {
             v2::Error::SignatureUnrecoverable => HeaderError::QcSignatureUnrecoverable,
             v2::Error::SignatureHighS => HeaderError::QcSignatureHighS,
             v2::Error::SignerNotMasternode(a) => HeaderError::QcSignerNotMasternode(a),
             v2::Error::BelowThreshold {
                 unique, required, ..
             } => HeaderError::QcBelowThreshold { unique, required },
+            #[cfg(feature = "pq-devnet")]
+            v2::Error::PqSignature(a) => HeaderError::QcPqSignature(a),
+            #[cfg(feature = "pq-devnet")]
+            v2::Error::SignatureBytes { bytes, cap } => {
+                HeaderError::QcSignatureBytes { bytes, cap }
+            }
+            #[cfg(feature = "pq-devnet")]
+            v2::Error::PqDevnetOff => HeaderError::PqDevnetOff,
             e => HeaderError::SwitchDerivation(e),
         })?;
 

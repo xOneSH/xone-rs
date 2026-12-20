@@ -61,7 +61,13 @@ services:
     stop_grace_period: 30s
 
   lighthouse:
-    image: ${LIGHTHOUSE_IMAGE:-sigp/lighthouse:v8.3.3}
+    # Hoodi needs this release: its Glamsterdam (Gloas) fork activates 2026-12-15 19:12:24 UTC and a
+    # beacon node without it stops following Hoodi there. v8.4.0-rc.1 is the tag the Ethereum
+    # Foundation Hoodi announcement lists, and its release notes call it required for Hoodi. It is a
+    # pre-release for testnets and its notes say not to run it with mainnet validators: for mainnet
+    # set LIGHTHOUSE_IMAGE to the stable v8.3.3 digest in ethereum.env.sample. Digests read from the
+    # Docker Hub registry on 2026-12-10 (docs/ops/ethereum.md).
+    image: ${LIGHTHOUSE_IMAGE:-sigp/lighthouse:v8.4.0-rc.1@sha256:7d5d6fe886e708bc8692d91c47c49a6b1901988e1c706d43ba6b54a5b77789c4}
     container_name: lighthouse-${CHAIN}
     restart: unless-stopped
     depends_on:

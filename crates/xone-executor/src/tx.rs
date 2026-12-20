@@ -7,7 +7,8 @@
 
 use alloy_primitives::{keccak256, Address, Bytes, TxKind, B256, U256};
 use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
-use xone_primitives::ecrecover;
+use xone_evm::frame::Profile;
+use xone_primitives::{ecrecover, SECP256K1_HALF_N as HALF_N, SECP256K1_N as N};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TxError {
@@ -56,6 +57,11 @@ pub struct Tx {
     pub blob_hashes: Vec<B256>,
     /// Type 4 (EIP-7702) only.
     pub authorizations: Vec<Auth>,
+    /// Type 4: the signer of each authorization (`None` when it does not recover), filled by
+    /// [`Tx::recover_authorities`] on the block-import paths, off the execution thread. Decode
+    /// leaves it empty (pool admission must not pay ecrecover per authorization before its cheap
+    /// checks); empty means not recovered yet and revm recovers at execution.
+    pub authorities: Vec<Option<Address>>,
     /// Type 6 (EIP-8141, Bogota) only: the frames, signatures and nonce keys. `from` is the
     /// sender, `nonce` the sequence and `gas_price` the max fee; `gas` is 0 until the
     /// executor validates the transaction.
@@ -244,22 +250,6 @@ struct T4Signing<'a> {
     authorizations: &'a Vec<Auth>,
 }
 
-/// secp256k1 N / 2 (`crypto.secp256k1halfN`): from Homestead a signature with a larger `s` is invalid.
-const HALF_N: U256 = U256::from_limbs([
-    0xdfe92f46681b20a0,
-    0x5d576e7357a4501d,
-    0xffffffffffffffff,
-    0x7fffffffffffffff,
-]);
-
-/// secp256k1 N (`crypto.secp256k1N`).
-const N: U256 = U256::from_limbs([
-    0xbfd25e8cd0364141,
-    0xbaaedce6af48a03b,
-    0xfffffffffffffffe,
-    0xffffffffffffffff,
-]);
-
 fn rlp(e: alloy_rlp::Error) -> TxError {
     TxError::Rlp(e.to_string())
 }
@@ -371,6 +361,41 @@ fn kind(to: TxKind) -> Option<Address> {
         TxKind::Call(a) => Some(a),
         TxKind::Create => None,
     }
+}
+
+impl Tx {
+    /// Recover every EIP-7702 authority once (no-op for other types or if already done).
+    pub fn recover_authorities(&mut self) {
+        if self.authorities.len() != self.authorizations.len() {
+            self.authorities = self.authorizations.iter().map(recover_authority).collect();
+        }
+    }
+}
+
+/// The signer of one EIP-7702 authorization: `ecrecover(keccak(0x05 || rlp([chain_id, address,
+/// nonce])), y, r, s)` with `y` in {0, 1} and a low `s`; `None` when it does not recover (the
+/// state transition skips such an authorization).
+pub fn recover_authority(a: &Auth) -> Option<Address> {
+    use alloy_rlp::Encodable;
+    if a.y > 1 || a.s > HALF_N || a.r.is_zero() || a.s.is_zero() {
+        return None;
+    }
+    let mut payload = Vec::new();
+    a.chain_id.encode(&mut payload);
+    a.address.encode(&mut payload);
+    a.nonce.encode(&mut payload);
+    let mut msg = vec![0x05];
+    alloy_rlp::Header {
+        list: true,
+        payload_length: payload.len(),
+    }
+    .encode(&mut msg);
+    msg.extend_from_slice(&payload);
+    let mut sig = [0u8; 65];
+    sig[..32].copy_from_slice(&a.r.to_be_bytes::<32>());
+    sig[32..64].copy_from_slice(&a.s.to_be_bytes::<32>());
+    sig[64] = a.y;
+    ecrecover(&keccak256(&msg), &sig).ok()
 }
 
 fn recover(
@@ -609,6 +634,23 @@ pub fn consensus_encoding(raw: &[u8]) -> Result<Vec<u8>, TxError> {
     }
 }
 
+/// The hash that names a consensus-encoded transaction in the pool, the transaction index and
+/// JSON-RPC (submission, lookup, `transactionHash`). It is keccak of `raw`, except for a type-6
+/// transaction in the hegota-devnet-0 payload: there it is EIP-8141's identifying hash
+/// ([`xone_evm::frame::FrameTx::identifying_hash`]), which binds the signature hash to each
+/// proof's digest. The block's transaction trie still holds `raw`. [`Profile::Hegota0`] is the one
+/// frame profile any rules select ([`xone_evm::spec::frame_profile`]), so it names a pooled or stored
+/// type-6 payload. A bogota/2 payload (eight fields) and a payload of the retired proof profile
+/// (six fields) do not decode under it, so their hash stays keccak of their encoding.
+pub fn tx_hash(raw: &[u8]) -> B256 {
+    if let Some(payload) = raw.strip_prefix(&[6]) {
+        if let Ok(f) = xone_evm::frame::FrameTx::decode_with(payload, Profile::Hegota0) {
+            return f.identifying_hash();
+        }
+    }
+    keccak256(raw)
+}
+
 /// Blobs, commitments and proofs of a type-3 network wrapper.
 type Sidecar = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
 
@@ -740,10 +782,10 @@ pub fn upcast_sidecar(raw: &[u8]) -> Result<Option<Vec<u8>>, TxError> {
 /// timestamp). The commitments must hash to the versioned hashes. With `kzg` (RPC submissions)
 /// every blob must be there and its proofs must verify; without it (a p2p delivery, which
 /// [`check_blob_delivery`] has verified) the blobs may be absent (eth/72 cells follow).
-fn blob_hashes_of(cons: &[u8]) -> Result<Vec<B256>, TxError> {
+fn blob_hashes_of(cons: &[u8], profile: Profile) -> Result<Vec<B256>, TxError> {
     match cons.first() {
         Some(3) => Ok(T3::decode(&mut &cons[1..]).map_err(rlp)?.blob_hashes),
-        Some(6) => Ok(xone_evm::frame::FrameTx::decode(&cons[1..])
+        Some(6) => Ok(xone_evm::frame::FrameTx::decode_with(&cons[1..], profile)
             .map_err(TxError::Frame)?
             .blob_hashes),
         _ => Ok(vec![]),
@@ -751,11 +793,21 @@ fn blob_hashes_of(cons: &[u8]) -> Result<Vec<B256>, TxError> {
 }
 
 pub fn check_sidecar(raw: &[u8], osaka: bool, kzg: bool) -> Result<(), TxError> {
+    check_sidecar_in(raw, osaka, kzg, Profile::Hegota0)
+}
+
+/// [`check_sidecar`] with the frame-transaction [`Profile`] the pool head's rules select.
+pub fn check_sidecar_in(
+    raw: &[u8],
+    osaka: bool,
+    kzg: bool,
+    profile: Profile,
+) -> Result<(), TxError> {
     if raw.first().copied().is_none_or(|t| !is_blob_type(t)) {
         return Ok(());
     }
     let cons = consensus_encoding(raw)?;
-    let hashes = blob_hashes_of(&cons)?;
+    let hashes = blob_hashes_of(&cons, profile)?;
     let n = hashes.len();
     if n == 0 {
         // a frame transaction need not carry blobs, and then has no wrapper
@@ -805,20 +857,29 @@ pub fn check_sidecar(raw: &[u8], osaka: bool, kzg: bool) -> Result<(), TxError> 
 /// blob payload itself must be empty (cells are fetched separately). Missing or
 /// mismatched sidecars are a disconnect.
 pub fn check_blob_delivery(raw: &[u8], eth_version: u64) -> Result<(), TxError> {
+    check_blob_delivery_in(raw, eth_version, Profile::Hegota0)
+}
+
+/// [`check_blob_delivery`] with the frame-transaction [`Profile`] the pool head's rules select.
+pub fn check_blob_delivery_in(
+    raw: &[u8],
+    eth_version: u64,
+    profile: Profile,
+) -> Result<(), TxError> {
     if raw.first().copied().is_none_or(|t| !is_blob_type(t)) {
         return Ok(());
     }
     let cons = consensus_encoding(raw)?;
-    let hashes = blob_hashes_of(&cons)?;
+    let hashes = blob_hashes_of(&cons, profile)?;
     if hashes.is_empty() {
         return Ok(());
     }
-    let sidecar = match type3_sidecar(raw) {
+    let sidecar = match versioned_sidecar(raw) {
         Ok(s) => s,
         // An encoding we do not recognise is not a protocol violation by itself.
         Err(_) => return Ok(()),
     };
-    let Some((blobs, commitments, proofs)) = sidecar else {
+    let Some((version, (blobs, commitments, proofs))) = sidecar else {
         return Err(TxError::Rlp(
             "received sidecar-less blob transaction".into(),
         ));
@@ -829,6 +890,16 @@ pub fn check_blob_delivery(raw: &[u8], eth_version: u64) -> Result<(), TxError> 
     let _ = eth_version;
     if commitments.len() != hashes.len() {
         return Err(TxError::BlobProof);
+    }
+    let per = if version == 0 {
+        1
+    } else {
+        xone_evm::kzg::CELLS_PER_EXT_BLOB
+    };
+    if proofs.len() != hashes.len() * per
+        || commitments.iter().chain(&proofs).any(|b| b.len() != 48)
+    {
+        return Err(TxError::Sidecar("blob sidecar length mismatch".into()));
     }
     for (c, want) in commitments.iter().zip(hashes.iter()) {
         if xone_evm::kzg::versioned_hash(c) != *want {
@@ -848,12 +919,21 @@ pub fn check_blob_delivery(raw: &[u8], eth_version: u64) -> Result<(), TxError> 
 /// adds none and is not decoded, which skips one serial signature recovery per transaction. A
 /// type-3 transaction that does not decode adds none, as before.
 pub fn payload_blob_hashes(raws: &[impl AsRef<[u8]>], chain_id: u64) -> Vec<B256> {
+    payload_blob_hashes_in(raws, chain_id, Profile::Hegota0)
+}
+
+/// [`payload_blob_hashes`] with the frame-transaction [`Profile`] of the payload's block.
+pub fn payload_blob_hashes_in(
+    raws: &[impl AsRef<[u8]>],
+    chain_id: u64,
+    profile: Profile,
+) -> Vec<B256> {
     raws.iter()
         .map(AsRef::as_ref)
         .filter(|raw| raw.first().copied().is_some_and(is_blob_type))
         // a wrapper is not a block transaction: no hashes, and no KZG work for it
         .filter(|raw| !is_network_wrapper(raw))
-        .filter_map(|raw| decode(raw, chain_id).ok())
+        .filter_map(|raw| decode_in(raw, chain_id, None, true, profile).ok())
         .flat_map(|t| t.blob_hashes)
         .collect()
 }
@@ -879,6 +959,52 @@ pub fn decode_at(
     sender: Option<Address>,
     homestead: bool,
 ) -> Result<Tx, TxError> {
+    decode_in(raw, chain_id, sender, homestead, Profile::Hegota0)
+}
+
+/// [`decode_from`] for a transaction read back from a stored block or from the pool, where it was
+/// already admitted: RPC answers, history scans, and sender hints. A type-6 payload is read as
+/// [`Profile::Hegota0`]; a bogota/2 payload (eight fields) and a payload of the retired proof
+/// profile (six fields) are decode errors. A type `0x50` is in a stored block only from its
+/// `pqTxBlock`, so a `pq-devnet` build reads it back ([`decode_rules`] with the rule on; without
+/// the feature it stays an unknown type).
+pub fn decode_stored(raw: &[u8], chain_id: u64, sender: Option<Address>) -> Result<Tx, TxError> {
+    let first = decode_rules(raw, chain_id, sender, true, Profile::Hegota0, true);
+    if first.is_ok() || raw.first() != Some(&6) {
+        return first;
+    }
+    decode_in(raw, chain_id, sender, true, Profile::Hegota0).or(first)
+}
+
+/// [`decode_at`] under the frame-transaction [`Profile`] of the block (or pool head) the
+/// transaction belongs to. Only a type-6 transaction reads it. Type `0x50` is refused as an
+/// unknown type; [`decode_rules`] is the decode that may admit it.
+pub fn decode_in(
+    raw: &[u8],
+    chain_id: u64,
+    sender: Option<Address>,
+    homestead: bool,
+    profile: Profile,
+) -> Result<Tx, TxError> {
+    decode_rules(raw, chain_id, sender, homestead, profile, false)
+}
+
+/// [`decode_in`] under a block's PQ transaction rule `pq_tx` ([`xone_evm::spec::pq_tx_at`], from
+/// the devnet row `pqTxBlock`). With it, in a `pq-devnet` build, type `0x50` decodes
+/// through [`crate::pq_devnet::decode`]; without it, or without the feature, `0x50` is refused as
+/// an unknown type exactly as [`decode_in`] refuses it. Block execution and block-import sender
+/// recovery decode with this, and [`decode_stored`] with the rule on; the pool keeps
+/// [`decode_in`] until its slice.
+pub fn decode_rules(
+    raw: &[u8],
+    chain_id: u64,
+    sender: Option<Address>,
+    homestead: bool,
+    profile: Profile,
+    pq_tx: bool,
+) -> Result<Tx, TxError> {
+    #[cfg(not(feature = "pq-devnet"))]
+    let _ = pq_tx;
     match raw.first() {
         Some(0xc0..) => legacy(raw, chain_id, sender, homestead),
         Some(1) => {
@@ -913,6 +1039,7 @@ pub fn decode_at(
                 blob_fee_cap: None,
                 blob_hashes: vec![],
                 authorizations: vec![],
+                authorities: vec![],
                 frame: None,
             })
         }
@@ -949,6 +1076,7 @@ pub fn decode_at(
                 blob_fee_cap: None,
                 blob_hashes: vec![],
                 authorizations: vec![],
+                authorities: vec![],
                 frame: None,
             })
         }
@@ -994,6 +1122,7 @@ pub fn decode_at(
                 blob_fee_cap: Some(t.blob_fee_cap),
                 blob_hashes: t.blob_hashes,
                 authorizations: vec![],
+                authorities: vec![],
                 frame: None,
             })
         }
@@ -1033,12 +1162,14 @@ pub fn decode_at(
                 access_list: t.access_list,
                 blob_fee_cap: None,
                 blob_hashes: vec![],
+                authorities: vec![],
                 authorizations: t.authorizations,
                 frame: None,
             })
         }
         Some(6) => {
-            let f = xone_evm::frame::FrameTx::decode(&raw[1..]).map_err(TxError::Frame)?;
+            let f = xone_evm::frame::FrameTx::decode_with(&raw[1..], profile)
+                .map_err(TxError::Frame)?;
             check_chain(f.chain_id, chain_id)?;
             Ok(Tx {
                 ty: 6,
@@ -1055,8 +1186,15 @@ pub fn decode_at(
                 blob_fee_cap: None,
                 blob_hashes: f.blob_hashes.clone(),
                 authorizations: vec![],
+                authorities: vec![],
                 frame: Some(Box::new(f)),
             })
+        }
+        // shortcut: the sender comes from the secp256k1 part even with a `sender` hint; the
+        // hint skips recovery only for the classical types. Revisit with the pool slice.
+        #[cfg(feature = "pq-devnet")]
+        Some(&xone_primitives::pq_tx::PQ_TX_TYPE) if pq_tx => {
+            crate::pq_devnet::decode(raw, chain_id).map(|(t, _)| t)
         }
         Some(t) => Err(TxError::Type(*t)),
         None => Err(TxError::Rlp("empty".into())),
@@ -1149,12 +1287,47 @@ fn legacy(
         blob_fee_cap: None,
         blob_hashes: vec![],
         authorizations: vec![],
+        authorities: vec![],
         frame: None,
     })
 }
 
 #[cfg(test)]
 mod consensus_tests {
+    /// Decode leaves the authorities empty (pool admission pays no ecrecover); the import paths
+    /// fill them once.
+    #[test]
+    fn authorities_recovered_on_request_only() {
+        let a = Auth {
+            chain_id: U256::from(1),
+            address: Address::ZERO,
+            nonce: 0,
+            y: 2,
+            r: U256::from(1),
+            s: U256::from(1),
+        };
+        let mut t = Tx {
+            ty: 4,
+            chain_id: Some(551),
+            nonce: 0,
+            gas_price: U256::ZERO,
+            priority_fee: None,
+            gas: 0,
+            to: None,
+            value: U256::ZERO,
+            data: Bytes::new(),
+            access_list: vec![],
+            from: Address::ZERO,
+            blob_fee_cap: None,
+            blob_hashes: vec![],
+            authorizations: vec![a],
+            authorities: vec![],
+            frame: None,
+        };
+        assert!(t.authorities.is_empty());
+        t.recover_authorities();
+        assert_eq!(t.authorities, vec![None]);
+    }
     use super::*;
     use alloy_rlp::Header;
 
@@ -1243,6 +1416,7 @@ mod consensus_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         };
         let raw = t.unsigned_raw();
@@ -1455,6 +1629,7 @@ mod consensus_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         }
         .unsigned_raw();

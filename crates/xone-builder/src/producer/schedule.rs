@@ -86,89 +86,6 @@ pub fn v2_turn<S: Sealer>(unit: &S, round: u64, epoch: u64, list: &[Address]) ->
     }
 }
 
-/// Role of the configured validator in a future round.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DutyRole {
-    Propose,
-    Vote,
-    None,
-}
-
-/// One upcoming duty window derived from the active masternode list and canonical root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Duty {
-    pub round: u64,
-    pub leader: Address,
-    pub role: DutyRole,
-    pub earliest: u64,
-    pub dependent_root: alloy_primitives::B256,
-}
-
-/// Upcoming propose and vote windows for `me`, starting after `current_round`.
-/// `count` is capped at 128. Earliest signing time is `parent_time + mine_period * steps`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the validator, the list, the round, the epoch and the timing of one schedule query; a struct would be a redesign of the schedule API"
-)]
-pub fn upcoming_duties(
-    me: Option<Address>,
-    list: &[Address],
-    epoch: u64,
-    current_round: u64,
-    count: usize,
-    parent_time: u64,
-    mine_period: u64,
-    dependent_root: alloy_primitives::B256,
-) -> Result<Vec<Duty>, xone_consensus::v2::Error> {
-    let n = count.min(128);
-    let mut out = Vec::with_capacity(n);
-    for i in 1..=n {
-        let round = current_round.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
-        let leader = masternodes::leader(round, epoch, list)?;
-        let role = match me {
-            Some(a) if a == leader => DutyRole::Propose,
-            Some(a) if list.contains(&a) => DutyRole::Vote,
-            _ => DutyRole::None,
-        };
-        let earliest = parent_time
-            .saturating_add(mine_period.saturating_mul(u64::try_from(i).unwrap_or(u64::MAX)));
-        out.push(Duty {
-            round,
-            leader,
-            role,
-            earliest,
-            dependent_root,
-        });
-    }
-    Ok(out)
-}
-
-/// Typed reasons why `me` may or may not sign at the current root, without sending a probe.
-pub fn eligibility_reasons(
-    me: Option<Address>,
-    list: &[Address],
-    penalties: &[Address],
-    current_leader: Option<Address>,
-) -> (bool, Vec<&'static str>) {
-    let mut reasons = Vec::new();
-    let Some(a) = me else {
-        reasons.push("notConfigured");
-        return (false, reasons);
-    };
-    if penalties.contains(&a) {
-        reasons.push("penalised");
-    }
-    if !list.contains(&a) {
-        reasons.push("notMasternode");
-        return (false, reasons);
-    }
-    reasons.push("eligibleToVote");
-    if current_leader == Some(a) {
-        reasons.push("eligibleToPropose");
-    }
-    (true, reasons)
-}
-
 /// Safe restart window report for `xone_restartWindow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartWindow {
@@ -203,20 +120,26 @@ pub fn restart_window(
     now_s: u64,
 ) -> RestartWindow {
     let p = period.max(1);
-    let next_epoch_switch = if epoch == 0 {
-        0
-    } else {
-        (head_number / epoch + 1).saturating_mul(epoch)
+    // V2 counts epochs in rounds (one round per period at best, so the window is a lower
+    // bound under timeouts); V1 counts blocks. On V2 `next_epoch_switch` is a round.
+    let (next_epoch_switch, switch_steps) = match current_round {
+        Some(cur) if epoch > 0 => {
+            let left = epoch - cur % epoch;
+            (cur.saturating_add(left), left)
+        }
+        _ => {
+            let sw = head_number
+                .checked_div(epoch)
+                .map_or(0, |q| (q + 1).saturating_mul(epoch));
+            (sw, sw.saturating_sub(head_number))
+        }
     };
     let next_epoch_switch_seconds = if epoch == 0 {
         FOLLOWER_IDLE_SECONDS
     } else {
-        let switch_time = head_timestamp.saturating_add(
-            next_epoch_switch
-                .saturating_sub(head_number)
-                .saturating_mul(p),
-        );
-        switch_time.saturating_sub(now_s)
+        head_timestamp
+            .saturating_add(switch_steps.saturating_mul(p))
+            .saturating_sub(now_s)
     };
 
     let active_signer = signer.filter(|me| masternodes.contains(me));
@@ -290,33 +213,8 @@ pub fn restart_window(
 }
 
 #[cfg(test)]
-mod duty_tests {
+mod restart_window_tests {
     use super::*;
-    use alloy_primitives::B256;
-
-    #[test]
-    fn upcoming_duties_mark_the_leader_and_voters() {
-        let a = Address::repeat_byte(1);
-        let b = Address::repeat_byte(2);
-        let list = [a, b];
-        let root = B256::repeat_byte(9);
-        let duties = upcoming_duties(Some(a), &list, 900, 5, 2, 100, 2, root).expect("duties");
-        assert_eq!(duties.len(), 2);
-        assert_eq!(duties[0].round, 6);
-        assert_eq!(duties[0].earliest, 102);
-        assert_eq!(duties[0].dependent_root, root);
-        let (ok, why) = eligibility_reasons(Some(a), &list, &[], Some(b));
-        assert!(ok);
-        assert!(why.contains(&"eligibleToVote"));
-        assert!(!why.contains(&"eligibleToPropose"));
-        let (no, why) = eligibility_reasons(Some(Address::repeat_byte(3)), &list, &[], None);
-        assert!(!no);
-        assert_eq!(why, vec!["notMasternode"]);
-        let (no, why) = eligibility_reasons(None, &list, &[], None);
-        assert!(!no);
-        assert_eq!(why, vec!["notConfigured"]);
-    }
-
     #[test]
     fn restart_window_picks_gap_above_min_idle_and_follower_returns_idle_immediately() {
         let mns: Vec<Address> = (1u8..=21).map(Address::repeat_byte).collect();
@@ -337,9 +235,18 @@ mod duty_tests {
         assert_eq!(safe.idle_seconds, 42);
 
         // Approaching epoch switch caps idle_seconds.
-        let near_switch = restart_window(Some(me), 898, 1000, Some(21), None, &mns, 900, 2, 1000);
+        let near_switch = restart_window(Some(me), 898, 1000, Some(898), None, &mns, 900, 2, 1000);
         assert_eq!(near_switch.next_epoch_switch_seconds, 4);
         assert_eq!(near_switch.idle_seconds, 4);
+
+        // V2 counts rounds: head block 100 but round 5100 (timeouts) is 300 rounds from the switch at round 5400.
+        let jumped = restart_window(Some(me), 100, 1000, Some(5100), None, &mns, 900, 2, 1000);
+        assert_eq!(jumped.next_epoch_switch, 5400);
+        assert_eq!(jumped.next_epoch_switch_seconds, 600);
+        // V1 (no round) keeps the block formula.
+        let v1 = restart_window(Some(me), 100, 1000, None, None, &mns, 900, 2, 1000);
+        assert_eq!(v1.next_epoch_switch, 900);
+        assert_eq!(v1.next_epoch_switch_seconds, 1600);
 
         // Non-validator / follower returns idle at once.
         let follower = restart_window(None, 100, 1000, Some(20), None, &mns, 900, 2, 1000);

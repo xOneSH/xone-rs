@@ -10,11 +10,14 @@
 //! after that is any state changed. A forged or under-threshold certificate changes nothing and the
 //! sender is scored.
 
-use xone_primitives::{BlockInfo, QuorumCert, SyncInfo, TimeoutCert};
+use xone_primitives::{pq_registry::Role, BlockInfo, QuorumCert, SyncInfo, TimeoutCert};
 
 use crate::v2::{
     bft::{score, Bft, Chain, Effect, Peer},
-    cert::{is_blank_tc, verify_qc_with, verify_sync_info_tc_with, Scheme, TcContext},
+    cert::{
+        is_blank_tc, timeout_payload, verify_qc_with, verify_sync_info_tc_with, vote_payload,
+        Scheme, TcContext,
+    },
     Error,
 };
 
@@ -52,7 +55,7 @@ pub(crate) fn on_sync_info<S: Scheme, C: Chain>(
     }
 }
 
-fn verify<S: Scheme, C: Chain>(
+pub(crate) fn verify<S: Scheme, C: Chain>(
     m: &Bft<S>,
     c: &C,
     qc: &QuorumCert,
@@ -92,7 +95,22 @@ fn verify<S: Scheme, C: Chain>(
         masternodes: &epoch.masternodes,
         threshold: row.cert_threshold,
     };
-    verify_sync_info_tc_with(&m.scheme, tc, &ctx)
+    // lab only: a chain with a profile row checks the TC by the profile, against the committee the profile
+    // names for a timeout; a missing input is pending and the TC is not counted
+    #[cfg(feature = "pq-profiles-lab")]
+    if let Some(spec) = c.pq_profile() {
+        let p = spec.pq_profile().ok_or(Error::NoV2)?;
+        let com = crate::v2::profile::timeout_committee(c, spec, p, tc.round)?;
+        let ctx = TcContext {
+            masternodes: &com.facts.masternodes,
+            ..ctx
+        };
+        return crate::v2::profile::verify_tc(spec, p, tc, &ctx, com.epoch);
+    }
+    let scheme = m.pick(c, Role::Timeout, tc.gap_number, || {
+        timeout_payload(tc.round, tc.gap_number)
+    })?;
+    verify_sync_info_tc_with(&scheme, tc, &ctx)
 }
 
 /// geth `verifyQC` (`utils.go:315-460`): the signatures against the masternodes of the epoch of the
@@ -107,7 +125,23 @@ fn verify_qc<S: Scheme, C: Chain>(m: &Bft<S>, c: &C, qc: &QuorumCert) -> Result<
         .v2
         .config_at_round(info.round)
         .ok_or(Error::NoV2Config(info.round))?;
-    verify_qc_with(&m.scheme, qc, &epoch.masternodes, row.cert_threshold)?;
+    // lab only: a chain with a profile row checks the QC by the profile, then the same gap and block rules
+    #[cfg(feature = "pq-profiles-lab")]
+    if let Some(spec) = c.pq_profile() {
+        let p = spec.pq_profile().ok_or(Error::NoV2)?;
+        crate::v2::profile::verify_qc(spec, p, qc, &epoch.masternodes, row.cert_threshold)?;
+        if epoch.gap != qc.gap_number {
+            return Err(Error::GapMismatch {
+                expected: epoch.gap,
+                got: qc.gap_number,
+            });
+        }
+        return m.verify_block_info(c, info).map(|_| ());
+    }
+    let scheme = m.pick(c, Role::Vote, qc.gap_number, || {
+        vote_payload(info, qc.gap_number)
+    })?;
+    verify_qc_with(&scheme, qc, &epoch.masternodes, row.cert_threshold)?;
     if epoch.gap != qc.gap_number {
         return Err(Error::GapMismatch {
             expected: epoch.gap,

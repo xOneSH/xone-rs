@@ -1,0 +1,317 @@
+# hegota-devnet-0 Ethereum parity manifest: the one runner (parity.py) reads only this file.
+# Source of record: https://notes.ethereum.org/@ethpandaops/hegota-devnet-0 (read 11 Dec 2026, 14:13 IST).
+# Lab and test input only. No XDC network (50, 51, 5051) reads this file, no public peer, no fork date.
+# Status words the runner writes: pass, fail, blocked, source-read. Only an executed check can pass.
+# A source-read row compares upstream bytes or text; it is never an interop pass.
+
+[meta]
+profile = "hegota-devnet-0"
+mode = "ethereum"
+# EIPs this profile turns on in Ethereum mode (notes: Heze CL + PQ-only Bogota EL subset).
+ethereum_mode_eips = [8483, 8015, 8365, 8141, 7851, 8151]
+# EIP-8355 (ML-DSA precompiles) belongs to the XDC PQ lab. The runner refuses a manifest that lists it here.
+forbidden_in_ethereum_mode = [8355]
+# xOneRS builds request types 0x05 and 0x06 on Ethereum-rules chains from Bogota
+# (docs/pq-ethereum/eip-8483-registration-requests.md).
+xoners_eip8483 = true
+
+[spec]
+eip_repo = "ethereum/EIPs"
+# Latest commit touching EIPS/eip-8483.md on master, read 12 Dec 2026 (EIP text commit c589aaac, 19:32 IST).
+# Only change from the previous pin: a new section "Block access list size" (see README).
+eip8483_commit = "c589aaac4f1efe01237401e7e0be517eda256ce3"
+eip8483_sha256 = "54a8fcba684edc6d5fa1daf45d8f80a3c5048c230b721da6a7ea8e64245123e0"
+# Previous pin, kept so a diff stays possible.
+eip8483_commit_previous = "03b1c726e1f3c8a2a3ad3a9793e7253c110bb811"
+eip8483_sha256_previous = "55083df36a09d9bbe13bcc2f40ff51454628c9d61a1e260cffb30726bcc1e4cc"
+# EIP-7851 (SETSELFDELEGATE), read 12 Dec 2026. Changes since the previous pin: a same-transaction
+# install-sweep-revert statement and a wallet note about ecRecover under EIP-8151 (see README).
+eip7851_commit = "7620737a0a26514306408f51e55d6f00160a5d4a"
+eip7851_sha256 = "7d8589ca4e81643684dd132860940a6031de91713dad2765f10f2115f1395e0a"
+eip7851_commit_previous = "3e077bf4a72708a04cf0afeb98eabf66eeabe190"
+eip7851_sha256_previous = "9924f42457334310799ef0665dbd40fe788600f793abae39a9688008d4b76085"
+# Other pins qualification runs verify directly against this file.
+eip8141_commit = "2a8d5a46622e01fe04eb602965c33fdd1cc6d57f"
+lean_sphincs_repo = "ethereum/lean-sphincs"
+lean_sphincs_commit = "e03316dff00781c6e11a9ddaba15d3f6b63a87d5"
+# The devnet notes as downloaded at 14:13 IST on 11 Dec 2026 (16,995 bytes), committed as
+# notes/hegota-devnet-0-2026-12-11-1413IST.md.
+devnet_notes_sha256 = "ee0f24478ceda6cc5212f8a2e54405ac9b79ce442b8297e519162870842d2a52"
+# The notes pin this earlier text; kept so a re-pin can be diffed.
+eip8483_notes_commit = "05c188b0d3a1181b7c2d24331ce8cf2db4089c1a"
+eip8483_notes_sha256 = "ac42de56efa87e9032e7f9b91417616d37f10cda3140636b45d1eb8a6426fa9a"
+eels_repo = "ethereum/execution-specs"
+eels_branch = "eips/bogota/eip-8483"
+# Branch head read 11 Dec 2026, after ethereum/execution-specs#4084 merged into it.
+eels_commit = "a8fb5d463ba3aee0d8df4f7838699997d0a04d60"
+eels_fork_file = "packages/testing/src/execution_testing/forks/forks/eips/bogota/eip_8483.py"
+eels_fork_file_sha256 = "66c267688efd33e9565c65f6b8263fcfb24f0131b18a7ca726bdef1801cda758"
+sysasm_repo = "ethereum/sys-asm"
+# Head of ethereum/sys-asm#60 (open) read 11 Dec 2026.
+sysasm_commit = "fa4dbd67441bbf3ef0dacccb1dbc3b3759b3bb1a"
+consensus_specs = "v1.7.0-beta.6"
+
+[fixtures]
+# Published 11 Dec 2026 20:56 UTC as a pre-release, at ethereum/execution-specs 58942c65b3f1e13b4fc513d5a0b0ab22455ae252.
+# sha256 of fixtures_hegota-devnet.tar.gz (1,863,606,261 bytes), checked on a download of 12 Dec 2026.
+release_tag = "tests-hegota-devnet@v0.1.0"
+release_sha256 = "481361a8c4e6accde005a3bf47bd14576a31c9dc331aa5d7bc9533c41a6e1f39"
+source_dir = "tests/bogota/eip8483_pq_material_registration"
+
+# One row per upstream test function at eels_commit, unexpanded (parametrisation is counted only after a fill).
+[[fixture]]
+file = "test_pq_registrations.py"
+sha256 = "208cccdd78ed7bb4443629a4c4c4575daed68f575e925a39920bb222a43d77ee"
+tests = ["test_registrations", "test_invalid_request_rejected", "test_wrong_size_rejected",
+  "test_unsigned_validator_pq_data", "test_fixed_fee_beyond_target", "test_excess_below_pre_fork",
+  "test_registration_inhibited", "test_callers_next_to_system_address", "test_backlog_drains_first",
+  "test_queue_around_max_per_block", "test_registrations_exhaust_block_state_gas"]
+
+[[fixture]]
+file = "test_pq_registrations_during_fork.py"
+sha256 = "51cc5832c2f5476a4fdb82b81db0223983373c070c1c7b42812176129e1a9d10"
+tests = ["test_registrations_during_fork"]
+
+[[fixture]]
+file = "test_contract_deployment.py"
+sha256 = "16b826ef1750f5c5ffab82e34c932f4436819200db37ce17a8306440591a8b1c"
+tests = ["test_pq_validator_registration_contract_deployment", "test_pq_builder_registration_contract_deployment"]
+
+[[fixture]]
+file = "test_modified_pq_contracts.py"
+sha256 = "15dbc04213d514ec6812495223fdd404329c9f10e98588f9d74a54d81e19d133"
+tests = ["test_system_contract_errors", "test_more_records_than_max_per_block", "test_system_call_order"]
+
+[[fixture]]
+file = "test_block_access_lists.py"
+sha256 = "9f815e3ae9d6ec19242b8337f1df6afd9dac53eee93ca93ccaa8f17fdc017883"
+tests = ["test_bal_registration", "test_bal_dequeues_at_item_cap"]
+
+# EIP-8483 predeploys. sha256 is of the raw bytes. Every source must give the same bytes.
+[[contract]]
+name = "validator"
+request_type = 5
+# Provisional, set by the EELS fork file at eels_commit (the EIP still says TBD).
+address = "0x0000A087E18201ADFAB5F03B33CB571F7E158344"
+runtime_len = 1297
+runtime_sha256 = "207e4854ac2d0bfd4750722eaaec8485712f5dd369f91812ef84e5542aea524b"
+initcode_len = 1342
+initcode_sha256 = "2bb22e59cb508f37e34e97f8047c27b5879f6fce624e24bedeac1a214887e104"
+sysasm_runtime = "bytecode/pq_validator_registrations/main.hex"
+sysasm_initcode = "bytecode/pq_validator_registrations/ctor.hex"
+eels_deploy = "validator_pq_registration_factory_deploy.json"
+
+[[contract]]
+name = "builder"
+request_type = 6
+address = "0x00001D225E8C1148B8F9C412A514727F9808EE20"
+runtime_len = 1275
+runtime_sha256 = "025ef80bd6c59b9983b57cf85f280a13340e52db5ac766b9bd08148e1c17b9f5"
+initcode_len = 1320
+initcode_sha256 = "443b6ffd36e8e9315853765cbd357591416399f935ba62fa7324fd9798c81df2"
+sysasm_runtime = "bytecode/pq_builder_registrations/main.hex"
+sysasm_initcode = "bytecode/pq_builder_registrations/ctor.hex"
+eels_deploy = "builder_pq_registration_factory_deploy.json"
+
+# Reference clients: Docker Hub tag hegota-devnet-0, index digest read 11 Dec 2026. Empty = tag not published.
+[[client]]
+name = "geth"
+layer = "el"
+image = "ethpandaops/geth:hegota-devnet-0"
+# Index digest of the current profile (commit 94a7e8fa45a7: 21,200-gas, 36-byte-key leanSPHINCS), from the A0 run.
+digest = "sha256:7a4400ebb31247409df23b66da9c9bd9695cee519631315d7f198df3bf4867a5"
+# Previous pin (commit e49c0b6: 13,200-gas, 32-byte-key profile), kept for diff.
+digest_previous = "sha256:18e6a2c3c7714c2d3140e6df75d1abbb8869eb6c9d7f1292fe14b0d97d86a958"
+
+[[client]]
+name = "besu"
+layer = "el"
+image = "ethpandaops/besu:hegota-devnet-0"
+digest = "sha256:9868a919b5495bb3fccb3314ff6c41f760a24c5606ad9afdd9da85ad84782108"
+
+[[client]]
+name = "nethermind"
+layer = "el"
+image = "ethpandaops/nethermind:hegota-devnet-0"
+digest = "sha256:8563bd3dbd69b467710a4d3ddba8aaaacd67d79dee0b09f704173b39bd706e8b"
+
+[[client]]
+name = "reth"
+layer = "el"
+image = "ethpandaops/reth:hegota-devnet-0"
+digest = "sha256:1457d7280a85f8067937ad642fc4fde232e9b828c6c5ebf6f47e90ca9ee0ca96"
+
+[[client]]
+name = "erigon"
+layer = "el"
+image = "ethpandaops/erigon:hegota-devnet-0"
+digest = "sha256:7bed82106e38dab75dbbd8964ba1a80e3e2e2db43f8eb319b28aadf5d4d1668a"
+
+[[client]]
+name = "ethrex"
+layer = "el"
+image = "ethpandaops/ethrex:hegota-devnet-0"
+digest = "sha256:d5fcf3aff5a1f2ccf5ff59efdc293995dd0b23fba4212902d1c8d294629013fe"
+
+[[client]]
+name = "teku"
+layer = "cl"
+image = "ethpandaops/teku:hegota-devnet-0"
+digest = "sha256:137f6b146277b4e073fc916339de4c434b6771775607a98a71a9a10576fb162e"
+
+[[client]]
+name = "lodestar"
+layer = "cl"
+image = "ethpandaops/lodestar:hegota-devnet-0"
+digest = "sha256:cfe7cde40296ff458f60d9601db4aab7ea24e20ba7919c50207cfea4914de579"
+
+[[client]]
+name = "lighthouse"
+layer = "cl"
+image = "ethpandaops/lighthouse:hegota-devnet-0"
+digest = ""
+
+[[client]]
+name = "prysm"
+layer = "cl"
+image = "ethpandaops/prysm:hegota-devnet-0"
+digest = ""
+
+[[client]]
+name = "nimbus"
+layer = "cl"
+image = "ethpandaops/nimbus-eth2:hegota-devnet-0"
+digest = ""
+
+[[client]]
+name = "grandine"
+layer = "cl"
+image = "ethpandaops/grandine:hegota-devnet-0"
+digest = ""
+
+[genesis]
+# From the notes' Kurtosis template. No published hegota-devnet-0 genesis.json yet: empty = not published.
+gloas_fork_epoch = 0
+heze_fork_epoch = 1
+genesis_sha256 = ""
+
+# The EIP-8483 comparison: reference EL vs xOneRS, both paired with the same CL.
+[comparison]
+reference_el = "geth"
+cl = "lodestar"
+cases = ["pre-fork-empty", "pre-fork-nonempty", "activation-empty", "activation-nonempty"]
+
+# Open EIP drafts tracked here, not implemented (a draft that is not merged is never implemented).
+[[draft]]
+pr = "ethereum/EIPs#12880"
+topic = "EIP-7851: refuse precompile and same-transaction delegates in SETSELFDELEGATE"
+[[draft]]
+pr = "ethereum/EIPs#12787"
+topic = "EIP-8288"
+[[draft]]
+pr = "ethereum/EIPs#12822"
+topic = "EIP-8272"
+[[draft]]
+pr = "ethereum/EIPs#12845"
+topic = "EIP-8141 SSZ hashing, deferred to the next devnet"
+[[draft]]
+pr = "ethereum/EIPs#12854"
+topic = "EIP-8151 gas"
+
+# Engine API: which payload-attribute and inclusionListTransactions shape the paired CL sends.
+# The Heze consensus specs no longer carry EIP-7805 (consensus-specs#5927).
+[engine_api]
+status = "blocked"
+detail = "needs the paired consensus client's sent method versions from a paired run; none done yet. The tests-hegota-devnet@v0.1.0 engine fixtures use engine_newPayloadV5 and engine_forkchoiceUpdatedV4 only, both served (source-read, receipts/engine-fixture-versions.md); no Hive consume run is recorded (conformance/hive/run-hegota.sh)"
+# Read from the fixture archive with conformance/eest/engine_versions.py (Bogota and AmsterdamToBogotaAtTime15k
+# directories of blockchain_tests_engine, _engine_x and _sync; _engine_reorg steps carry no version). Not a run.
+fixture_versions = ["engine_newPayloadV5", "engine_forkchoiceUpdatedV4"]
+
+# Test cases from the newest EIP text. Each has a stable id and an expected result. The runner counts every
+# one as a row: a case with a test passes or fails under --run-cases, a finding is source-read; none is skipped.
+# EIP-8483 gas math in this repo: item cap = header.gas_limit / ITEM_COST, ITEM_COST = 2000 (crates/xone-executor/src/bal.rs),
+# so a 9,226-item dequeue alone needs gas_limit >= 18,452,000. The EIP text gives about gas_limit / 42000 as the buffer for system contracts.
+[[case]]
+id = "H0-8483-BAL-01"
+eip = 8483
+title = "block drains full validator (5,125) and full builder (4,101) backlog: 9,226 items"
+expected = "accepted when bal_items <= gas_limit // ITEM_COST, else refused with AccessListTooLarge. The 9,226 dequeue items alone need gas limit >= 18,452,000. The block that drains both backlogs is accepted at 2,000 x its items and refused one gas below. At the lowest gas limit of the fixtures, 141,999 (cap 70; below_cap of bal_dequeues_at_item_cap.json), it is refused. At 60,000,000 it is accepted"
+test = "cargo test -p xone-executor --lib --test hegota_bal_dequeue h0_8483_bal_01"
+note = "rule level in crates/xone-executor/src/bal.rs; block level in crates/xone-executor/tests/hegota_bal_dequeue.rs, where each registration contract is a stand-in that reads as many slots as a full dequeue. The release fixture bal_dequeues_at_item_cap.json (at_cap 142,000 valid, below_cap 141,999 invalid) drains a short backlog through the real predeploys; it runs with xone evm blocktest."
+
+[[case]]
+id = "H0-8483-BAL-02"
+eip = 8483
+title = "block builder leaves item budget for the dequeue reads while a backlog drains"
+expected = "built block passes the item cap; builder defers user transactions before it exceeds the cap"
+test = "cargo test -p xone-executor -p xone-node --lib h0_8483_bal_02"
+note = "rule half: h0_8483_bal_02_cap_boundary (xone-executor). Builder half: h0_8483_bal_02_builder_leaves_room_for_the_dequeue, registrations_pack_up_to_the_block_gas_limit and registrations_pack_until_the_system_call_list_fills_the_cap (xone-node). The Engine API payload build keeps the longest prefix when the executor refuses it with AccessListTooLarge, so a block that drains a full backlog defers transactions instead of failing the build and still fills the gas that remains."
+
+[[case]]
+id = "H0-8483-BAL-03"
+eip = 8483
+title = "early feasibility check on storage reads, if any exists, ignores unpaid system-call reads"
+expected = "a valid block with a full dequeue is not rejected; if no such check exists the row says so"
+finding = "no such check exists in xOneRS: the only access-list size check is the post-execution cap in crates/xone-executor/src/lib.rs (run_block, bal::within_cap); nothing rejects early on storage reads, so unpaid system-call reads cannot reject a valid block before that cap"
+
+[[case]]
+id = "H0-7851-01"
+eip = 7851
+title = "one transaction: 7702 install of 0xef0100, sweep, SETSELFDELEGATE, top-level revert"
+expected = "sweep and pending update roll back; indicator stays 0xef0100"
+test = "cargo test -p xone-evm --features evm2-backend --test evm2_bogota h0_7851_01"
+
+[[case]]
+id = "H0-7851-02"
+eip = 7851
+title = "same sequence without the revert"
+expected = "final indicator 0xef0101 || delegate; ECDSA transactions from the account are refused in the next block"
+test = "cargo test -p xone-evm --features evm2-backend --test evm2_bogota h0_7851_02"
+
+[[case]]
+id = "H0-7851-03"
+eip = 7851
+title = "wallet that authorizes only through ecRecover of its own one-time key, EIP-8151 active"
+expected = "ecRecover returns empty output, funds cannot move; expected and documented failure of that wallet pattern, not a client bug"
+test = "cargo test -p xone-evm --features evm2-backend --test evm2_bogota h0_7851_03"
+expected_failure = true
+
+# Devnet-1 profile. Source-read on 16 Dec 2026. Not a fixture run and not an interop pass.
+# parity.py does not read this table. The [spec] and [[contract]] rows above stay the devnet-0 pins.
+# Drafts: sys-asm#62 and ethereum/EIPs#12927. Read again before treating a number as frozen.
+[devnet1]
+# Draft pin keys carry a _pr_ infix so each [spec] pin key appears once in the file.
+status = "source-read"
+eip8483_pr = "ethereum/EIPs#12927"
+eip8483_pr_commit = "93d91e25ceee9477516b06cf3d06ea48c583279f"
+eip8483_pr_sha256 = "b6a54f38e13da70d1a64099cfdefe58178e8aa65760ed7736900913575d583c6"
+sysasm_pr = "ethereum/sys-asm#62"
+sysasm_pr_commit = "bc5fa024efe8aa08387923604ddd988ad457782d"
+validator_runtime_len = 562
+validator_runtime_sha256 = "a529f4ff9d3eaf06d3d3ede0e166412449e228cb7492cc458d1eb3e377ad9d71"
+validator_initcode_len = 572
+validator_initcode_sha256 = "b85d9b843a96244b8999a27266757f4d875f1aab3dc815a9863c9e7cfb193798"
+builder_runtime_len = 496
+builder_runtime_sha256 = "5addebafccef9dbe5c1762850f048c412787613e3eede30f2b538eeb76a5ab6c"
+builder_initcode_len = 506
+builder_initcode_sha256 = "f8ff81d9c8dfef829e8225d81009c8d616cbe4779ae224ff0dbb0778194f1cfe"
+validator_calldata = 2394
+consolidation_calldata = 128
+builder_calldata = 2352
+validator_record = 150
+builder_record = 108
+validator_slots = 5
+builder_slots = 4
+# Slot 0 is the inhibitor. Slot 1 is unused. The queue head is slot 2, the tail slot 3, and items start at slot 4.
+fixed_slots = "0 inhibitor, 1 unused, 2 head, 3 tail"
+verifier_repo = "ethereum/lean-xmss"
+verifier_commit = "681639474482cf4128fc6699243ff5d56a82d11b"
+verifier_runtime_len = 781
+verifier_runtime_sha256 = "d43db6343a94ebf33c41097cb8fec6bd257579a9ba08c8e4adf56e9c96e457af"
+verifier_initcode_len = 791
+verifier_initcode_sha256 = "ac19efcdd2e13f8a4ba61140d21b06624b8fe5fa72703f1a8ad5d3eb06196129"
+# Placeholder salt 42 inside the runtime. Not a node constant. It can change.
+verifier_address_lab = "0x55A0529f56631235589839885Be55f8a40f704f8"
+selector = "0xfa09dd53"
+# Lab genesis places the runtimes at the provisional predeploys the Bogota system calls already use.
+genesis = "genesis/devnet1-lab.json"

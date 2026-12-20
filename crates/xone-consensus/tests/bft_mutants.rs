@@ -24,9 +24,9 @@ const MUTANTS: &[(&str, &[Edit], &str, &str)] = &[
     ("voting rule: a vote in a round already voted", &[("v2/bft/rule.rs", "    if round <= highest_voted_round {", "    if false {")], "xone-consensus", "bft_vectors"),
     ("voting rule: the block's round is not compared", &[("v2/bft/rule.rs", "    if block.round != round {", "    if false {")], "xone-consensus", "bft_vectors"),
     ("voting rule: a QC round equal to the lock's passes", &[("v2/bft/rule.rs", "    if qc_round > lock.round {", "    if qc_round >= lock.round {")], "xone-consensus", "bft_vectors"),
-    ("pool: a signer's second message is kept", &[("v2/pool.rs", "        if entries.iter().any(|(a, _)| *a == signer) {", "        if false {")], "xone-consensus", "bft_machine"),
+    ("pool: a signer's second message is kept", &[("v2/pool.rs", "        if entries.iter().any(|(a, m)| *a == signer && same(m, &msg)) {", "        if false {")], "xone-consensus", "bft_machine"),
     ("syncinfo: applied before it is verified", &[("v2/syncinfo.rs", "    if let Err(e) = verify(m, c, qc, tc) {", "    let _ = m.process_qc(c, qc, fx);\n    if let Err(e) = verify(m, c, qc, tc) {")], "xone-consensus", "bft_machine"),
-    ("syncinfo: the TC is not verified", &[("v2/syncinfo.rs", "    verify_sync_info_tc_with(&m.scheme, tc, &ctx)\n}", "    let _ = (&m.scheme, tc, &ctx);\n    Ok(())\n}")], "xone-consensus", "bft_machine"),
+    ("syncinfo: the TC is not verified", &[("v2/syncinfo.rs", "    verify_sync_info_tc_with(&scheme, tc, &ctx)\n}", "    let _ = (&scheme, tc, &ctx);\n    Ok(())\n}")], "xone-consensus", "bft_machine"),
     ("syncinfo: no cap on the signatures", &[("v2/syncinfo.rs", "(n > MAX_PEER_SIGNATURES).then_some(", "(n > 1000 * MAX_PEER_SIGNATURES).then_some(")], "xone-consensus", "bft_machine"),
     ("timer: the exponent is not capped", &[("v2/timer.rs", "diff.min(u64::from(self.max_exp))", "diff")], "xone-consensus", "bft_vectors"),
     ("timer: a base below 1 replaces the base", &[("v2/timer.rs", "        if row.exp_timeout.base >= 1.0 {", "        if true {")], "xone-consensus", "bft_vectors"),
@@ -54,7 +54,7 @@ const MUTANTS: &[(&str, &[Edit], &str, &str)] = &[
     ),
     // the simulator
     ("sim: the lock check is dropped (rule and safety unit)", &[("v2/bft/rule.rs", "        Ok(Verdict::No(Why::NotExtended))", "        Ok(Verdict::Vote { extends_lock: true })"), ("v2/safety.rs", "                if !(i.ctx.qc_round > l.round || i.ctx.extends_lock) {", "                if false {")], "xone-sim", "bft_seeds"),
-    ("sim: duplicate votes are counted", &[("v2/pool.rs", "        if entries.iter().any(|(a, _)| *a == signer) {", "        if false {")], "xone-sim", "bft_seeds"),
+    ("sim: duplicate votes are counted", &[("v2/pool.rs", "        if entries.iter().any(|(a, m)| *a == signer && same(m, &msg)) {", "        if false {")], "xone-sim", "bft_seeds"),
     ("sim: send before persist", &[("v2/bft/mod.rs", "                if next != self.rec {\n                    fx.push(Effect::PersistIntent {\n                        intent,\n                        record: next.clone(),\n                    });\n                    self.rec = next;\n                }\n                fx.push(Effect::Sign(intent));\n                fx.push(Effect::Send(out));", "                fx.push(Effect::Sign(intent));\n                fx.push(Effect::Send(out));\n                if next != self.rec {\n                    fx.push(Effect::PersistIntent {\n                        intent,\n                        record: next.clone(),\n                    });\n                    self.rec = next;\n                }")], "xone-sim", "bft_seeds"),
     ("sim: a forged SyncInfo is accepted", &[("v2/syncinfo.rs", "    if let Err(e) = verify(m, c, qc, tc) {", "    let checked = verify(m, c, qc, tc);\n    let checked: Result<(), Error> = if checked.is_err() { Ok(()) } else { checked };\n    if let Err(e) = checked {")], "xone-sim", "bft_seeds"),
 ];
@@ -66,6 +66,30 @@ impl Drop for Restore {
             fs::write(p, s).unwrap();
         }
     }
+}
+
+/// Every row names text that occurs once in its file, so the slow run below does not stop at a
+/// stale row. Reads the sources only; no build.
+#[test]
+fn every_row_names_text_that_occurs_once() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stale = vec![];
+    for (name, edits, ..) in MUTANTS {
+        // a mutant's later edit of the same file applies to the text its earlier edits left
+        let mut files: Vec<(&str, String)> = vec![];
+        for (file, from, to) in *edits {
+            let text = match files.iter().position(|(f, _)| f == file) {
+                Some(i) => files.remove(i).1,
+                None => fs::read_to_string(src.join(file)).unwrap(),
+            };
+            let n = text.matches(from).count();
+            if n != 1 {
+                stale.push(format!("{name}: `{from}` occurs {n} times in {file}"));
+            }
+            files.push((file, text.replace(from, to)));
+        }
+    }
+    assert!(stale.is_empty(), "stale rows:\n{}", stale.join("\n"));
 }
 
 #[test]

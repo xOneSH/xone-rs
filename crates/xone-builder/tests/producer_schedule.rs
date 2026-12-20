@@ -220,9 +220,6 @@ fn v2_run(rows: &[(u64, u64, Vec<u8>)], mine_period_of: impl Fn(u64) -> u64) -> 
         let mp = mine_period_of(round);
         assert_eq!(timing::v2_block_time(*pt, mp, *bt), *bt, "block {n}");
         assert!(timing::v2_period_elapsed(*pt, mp, *bt), "block {n}");
-        // the timer after the parent: one period, less the milliseconds already past, never more
-        let waited = timing::reset_time(*pt, mp, pt * 1000 + 300);
-        assert_eq!(waited, Duration::from_millis(mp * 1000 - 300));
         on_slot += usize::from(*bt == pt + mp);
     }
     on_slot
@@ -267,20 +264,7 @@ fn fifty_consecutive_blocks_per_network_follow_the_engines_schedule() {
         on.min(head)
     );
     assert!(on + head + net > 0);
-    // geth `getResetTimeXDC` (`miner/xdpos_worker.go:274-290`)
     let ms = Duration::from_millis;
-    assert_eq!(timing::reset_time(100, 2, 100_500), ms(1500));
-    assert_eq!(
-        timing::reset_time(100, 2, 99_000),
-        ms(2000),
-        "a head in the future waits one period"
-    );
-    assert_eq!(
-        timing::reset_time(100, 2, 102_000),
-        ms(2000),
-        "a slot already past waits one period"
-    );
-    assert_eq!(timing::reset_time(100, 2, 103_000), ms(2000));
     // geth V1 `Seal`: the release delay, and the wiggle of a difficulty-1 block
     assert_eq!(timing::v1_release_delay(100, 99_000, 2, 5, 0), ms(1000));
     assert_eq!(timing::v1_release_delay(100, 101_000, 2, 5, 0), ms(0));

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c79eb7f7e6002e05bda364288aa3eb22148328df948e4aec72bb494d48e17c78 # shrinks to id = 0, method = "eth_getThzprdc"

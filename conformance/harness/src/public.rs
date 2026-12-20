@@ -137,6 +137,8 @@ pub fn compare(
         progress: 0,
         gap_offset: 0,
         dump_state: None,
+        exec_diff: false,
+        exec_trace: false,
     };
     let replay = replay::run(net, &spec, &blocks, &opts)?;
 

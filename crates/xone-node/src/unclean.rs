@@ -30,9 +30,7 @@ fn read(path: &Path) -> Vec<u64> {
 }
 
 fn write(path: &Path, v: &[u64]) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(v).map_err(std::io::Error::other)?)?;
-    std::fs::rename(tmp, path)
+    crate::fsutil::write_durable(path, &serde_json::to_vec(v).map_err(std::io::Error::other)?)
 }
 
 /// Push `now`: returns the earlier boot times (each an unclean shutdown).

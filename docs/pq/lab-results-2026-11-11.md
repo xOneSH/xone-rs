@@ -4,7 +4,7 @@ Work item: the PQ standards register and cost lab issue, post-quantum track A. R
 
 **This is a single-host measurement taken under the contract in [`docs/perf.md`](../perf.md). It is not a target and not a requirement.** It was taken on a shared host that was busy with other work (section 2), so it does not meet the contract's "no other load" rule. The numbers are valid for this binary, this host and this day only. Use them to compare schemes on one loop, not to size a node.
 
-All libraries are **lab input until reviewed** (see [`implementations.md`](implementations.md)). Timing a library says nothing about its security. "Quantum-resistant under stated assumptions" is the only claim NIST makes for these algorithms (see [`standards.md`](standards.md)).
+All libraries are **lab input until reviewed** (see [`implementations.md`](implementations.md)). Timing a library says nothing about its security. NIST makes only a conditional claim for these post-quantum algorithms, under stated assumptions (see [`standards.md`](standards.md)).
 
 ## 1. What was measured
 

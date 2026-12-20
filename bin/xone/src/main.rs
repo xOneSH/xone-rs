@@ -54,9 +54,15 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     for w in warnings {
         eprintln!("xone: warning: {w}");
     }
-    let m = match flags::command().try_get_matches_from(args) {
+    let m = match flags::command().try_get_matches_from(args.clone()) {
         Ok(m) => m,
-        Err(e) => e.exit(), // usage errors exit 2, --help exits 0
+        Err(e) => match flags::unsupported_geth_xdc(&e) {
+            Some(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(2);
+            }
+            None => e.exit(), // usage errors exit 2, --help exits 0
+        },
     };
     let on = |k: &str| m.get_one::<String>(k).is_some_and(|v| v == "true");
     if on("version") || matches!(m.subcommand_name(), Some("version")) {
@@ -100,10 +106,16 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             Err(e) => fail(e),
         };
     }
+    if let Some(msg) =
+        early_ignored_flag(&m, |k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+    {
+        eprintln!("error: {msg}");
+        return ExitCode::from(2);
+    }
     match m.subcommand() {
-        // the verification-only forms run on an in-memory chain and read no config
-        Some(("import", s)) if s.get_flag("verify-only") => return cmd::import(s),
-        Some(("export", s)) if s.contains_id("input") => return cmd::export(s),
+        // the verification forms run on a temporary datadir and read no config
+        Some(("import", s)) if s.get_flag("verify-only") => return cmd::import(s, &m),
+        Some(("export", s)) if s.contains_id("input") => return cmd::export(s, &m),
         Some(("snapshot", s)) => return cmd::snapshot(s),
         Some(("account", s)) => return cmd::account(s),
         Some(("db", s)) => return cmd::db(s),
@@ -129,6 +141,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some(("tasks", s)) => return cmd::tasks(s),
         Some(("profile", s)) => return cmd::profile(s),
         Some(("wallet-info", s)) => return cmd::wallet_info(s),
+        Some(("pq", s)) => return cmd::pq(s),
         Some(("config-diff", s)) => return cmd::config_diff(s),
         _ => {}
     }
@@ -157,16 +170,28 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         },
         None => Config::default(),
     };
+    if cfg.datadir_staging.is_some() {
+        eprintln!("WARN config key datadir_staging is ignored");
+    }
+    if cfg.sync.commit_per_run {
+        eprintln!("WARN config key sync.commit-per-run is deprecated and ignored");
+    }
     // a misspelled XONE_ variable is reported before anything long starts; `checkconfig`
     // (the unattended validation) refuses it
-    let unknown = flags::unknown_env(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
+    let env_names: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .collect();
+    for w in flags::ignored_env_warnings(env_names.clone()) {
+        eprintln!("WARN {w}");
+    }
+    let unknown = flags::unknown_env(env_names);
     for u in &unknown {
         eprintln!("xone: {u}");
     }
     if !unknown.is_empty() && matches!(m.subcommand(), Some(("checkconfig", _))) {
         return ExitCode::from(2);
     }
-    // the environment wins over the file (XONE_<FLAG>, or GETH_<FLAG> for a geth flag)
+    // the environment wins over the file (XONE_<FLAG>, else XDC_<FLAG>, else the deprecated GETH_<FLAG>)
     let on_cli = |n: &str| m.value_source(n) == Some(ValueSource::CommandLine);
     match flags::apply_env(&mut cfg, on_cli, env) {
         Ok(warns) => {
@@ -193,6 +218,17 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
         }
     }
+    match flags::ignored_warnings(&m, args) {
+        Ok(warns) => {
+            for w in warns {
+                eprintln!("WARN {w}");
+            }
+        }
+        Err(e) => {
+            errid::report(&e);
+            return ExitCode::from(2);
+        }
+    }
     // one core count for every compute pool, logged once
     if let Some(n) = cfg.sync.cpu_cores {
         xone_primitives::cpus::set_cpus(n);
@@ -210,11 +246,12 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     // v1, parent slices, else host RAM); an explicit one above a third of it is lowered
     let cache_given = m.value_source("cache") == Some(ValueSource::CommandLine)
         || env(&flags::env_name("cache")).is_some()
-        || env("GETH_CACHE").is_some()
+        || env("XDC_CACHE").is_some_and(|v| v.parse::<u64>().is_ok())
+        || env("GETH_CACHE").is_some_and(|v| v.parse::<u64>().is_ok())
         || cfg.sync.cache_mb != Config::default().sync.cache_mb;
-    if let Some((l, src)) =
-        xone_node::doctor::effective_memory_limit(&xone_node::doctor::Host::default())
-    {
+    let host = xone_node::doctor::Host::default();
+    let limit = xone_node::doctor::effective_memory_limit(&host);
+    if let Some((l, src)) = limit {
         if !cache_given {
             let c = xone_node::config::default_cache_mb(Some(l));
             if c != cfg.sync.cache_mb {
@@ -237,10 +274,39 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
         }
     }
+    let read_only = matches!(
+        m.subcommand_name(),
+        // `init` takes its chain from the genesis file, so it must not record a mode
+        Some("dumpconfig" | "doctor" | "checkconfig" | "init")
+    );
+    // a new datadir's mode is recorded only once its command is accepted
+    let record_mode = cfg.resolve_state_disk() && !read_only;
+    if let Some(w) = cfg.overlap_warning() {
+        eprintln!("WARN {w}");
+    }
+    if let Some(w) = cfg.sunset_warning() {
+        eprintln!("WARN {w}");
+    }
+    // a memory-state snap sync under a small memory limit is OOM-killed: refuse it
+    if let Some(e) = xone_node::doctor::snap_memory_state_refusal(&cfg, limit.map(|(l, _)| l)) {
+        if !read_only {
+            return fail(e);
+        }
+        eprintln!("WARN {e}");
+    }
+    if let Some(w) = xone_node::doctor::tmpfs_datadir_warning(&cfg, &host, limit.map(|(_, s)| s)) {
+        eprintln!("WARN {w}");
+    }
     // the merged config, before anything is opened
     if let Err(e) = cfg.validate() {
         errid::report(&e.to_string());
         return ExitCode::from(2);
+    }
+    // a subcommand records it here; a node start records it once `Config::check` passes
+    if record_mode && m.subcommand_name().is_some() {
+        if let Err(e) = cfg.record_state_mode() {
+            return fail(format!("datadir {}: {e}", cfg.datadir.display()));
+        }
     }
     match m.subcommand() {
         Some(("dumpconfig", _)) => match cfg
@@ -272,6 +338,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some(("checkconfig", _)) => checkconfig(&cfg),
         Some(("import", s)) => cmd::import_datadir(s, &cfg),
         Some(("export", s)) => cmd::export_datadir(s, &cfg),
+        Some(("engine", s)) => cmd::engine(s, &cfg),
         Some(("import-era", s)) => cmd::import_era(s, &cfg),
         Some(("import-erae", s)) => cmd::import_erae(s, &cfg),
         Some(("import-era-cl", s)) => cmd::import_era_cl(s, &cfg),
@@ -285,7 +352,10 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             let path = s.get_one::<String>("genesis").map_or("", String::as_str);
             let marker = std::fs::read_to_string(path)
                 .map_err(|e| format!("{path}: {e}"))
-                .and_then(|json| datadir::init(&cfg.datadir, &json).map_err(|e| e.to_string()));
+                .and_then(|json| {
+                    datadir::init_checked(&cfg.datadir, &json, cfg.chainspec_strict)
+                        .map_err(|e| e.to_string())
+                });
             match marker {
                 Ok(m) => {
                     println!("chain id: {}\ngenesis hash: {}", m.chain_id, m.genesis_hash);
@@ -300,13 +370,97 @@ fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             match xone_node::dev::prepare(&mut cfg, given) {
                 Ok(d) => {
                     println!("{}", d.banner);
-                    start(&cfg, Some(d))
+                    start(&cfg, Some(d), false)
                 }
                 Err(e) => fail(e),
             }
         }
-        _ => start(&cfg, None),
+        _ => start(&cfg, None, record_mode && m.subcommand_name().is_none()),
     }
+}
+
+/// Subcommands that run before any `Config` is built, so the top-level `--datadir`, `--config` and
+/// `XONE_DATADIR` do not reach them. `rpc` is early only for `rpc check`.
+const EARLY: &[&str] = &[
+    "snapshot",
+    "account",
+    "db",
+    "evm",
+    "p2p",
+    "network",
+    "dumpgenesis",
+    "wait-ready",
+    "exit",
+    "signer",
+    "upgrade",
+    "attach",
+    "rpcdaemon",
+    "setup",
+    "sync-status",
+    "verify",
+    "invariants",
+    "tasks",
+    "profile",
+    "wallet-info",
+    "pq",
+    "config-diff",
+    "rpc",
+];
+
+/// The refusal for an early-dispatch subcommand given a top-level `--datadir` or `--config` it would
+/// ignore, or `XONE_DATADIR` (read through `env`) when it takes a `--datadir` and was not given one.
+/// A subcommand's own `--datadir` is the one it uses, so it is never refused.
+fn early_ignored_flag(m: &clap::ArgMatches, env: impl Fn(&str) -> bool) -> Option<String> {
+    let (name, mut s) = m.subcommand().filter(|(n, _)| EARLY.contains(n))?;
+    if name == "rpc" && s.subcommand_name() != Some("check") {
+        return None;
+    }
+    let root = flags::command();
+    let mut c = root.find_subcommand(name)?;
+    let (mut defines, mut own, mut target, mut exit_pid) = (false, false, false, false);
+    loop {
+        let given = |k: &&str| {
+            defines_arg(c, k) && s.value_source(k) == Some(clap::parser::ValueSource::CommandLine)
+        };
+        exit_pid |= ["pid", "pidfile"].iter().any(given);
+        // an explicit endpoint or socket: the run does not read the datadir
+        target |= ["endpoint", "rpc", "ipcpath"].iter().any(given);
+        if defines_arg(c, "datadir") {
+            defines = true;
+            own |= s.value_source("datadir") == Some(clap::parser::ValueSource::CommandLine);
+        }
+        match s.subcommand() {
+            Some((n, sm)) => {
+                s = sm;
+                c = c.find_subcommand(n)?;
+            }
+            None => break,
+        }
+    }
+    // `exit` also falls back to `<datadir>/xone.pid`: its socket alone is not enough
+    let target = target && (name != "exit" || exit_pid);
+    let on_cli = |k| m.value_source(k) == Some(clap::parser::ValueSource::CommandLine);
+    let flag = if on_cli("datadir") && !own {
+        "--datadir"
+    } else if on_cli("config") {
+        "--config"
+    } else if defines && !own && !target && env("XONE_DATADIR") {
+        "XONE_DATADIR"
+    } else {
+        return None;
+    };
+    Some(if flag == "--config" {
+        format!("`xone {name}` reads no config file; remove the top-level --config")
+    } else {
+        format!("give --datadir after {name}: `xone {name}` ignores {flag} before the subcommand")
+    })
+}
+
+/// Whether the command `c` itself defines the argument `id`. Read from the definition, not from
+/// `ArgMatches`: clap's `try_contains_id` rejects an unknown id only in debug builds, and in a
+/// release build returns `Ok` for any id.
+fn defines_arg(c: &clap::Command, id: &str) -> bool {
+    c.get_arguments().any(|a| a.get_id() == id)
 }
 
 /// `xone checkconfig`: every configuration check a start makes before it opens anything,
@@ -324,14 +478,12 @@ fn checkconfig(cfg: &Config) -> ExitCode {
         errid::report(&e.to_string());
         return ExitCode::from(2);
     }
-    // claim the pid file before services start, so a second start is refused first.
-    let _pidfile = match cfg.pid_file.as_ref() {
-        Some(path) => match xone_node::pidfile::PidFile::create(path) {
-            Ok(f) => Some(f),
-            Err(e) => return fail(format!("--pidfile: {e}")),
-        },
-        None => None,
-    };
+    // read-only: the file is written by a node start (`run_node`), not here
+    if let Some(path) = cfg.pid_file.as_ref() {
+        if let Err(e) = xone_node::pidfile::PidFile::check(path) {
+            return fail(format!("--pidfile: {e}"));
+        }
+    }
     if let Err(e) = cfg.sync_stop() {
         return fail(e);
     }
@@ -370,16 +522,42 @@ fn checkconfig(cfg: &Config) -> ExitCode {
                     "no chain marker yet; a start writes it"
                 }
             );
+            match datadir::fork_override_changes(cfg) {
+                Ok(changes) => {
+                    for line in override_lines(&changes) {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => return fail(e),
+            }
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
     }
 }
 
+/// One `checkconfig` line per `--override.<fork>`: the time a start uses and the bundled one.
+fn override_lines(changes: &[xone_chainspec::TimeChange]) -> Vec<String> {
+    changes
+        .iter()
+        .map(|(fork, old, new)| {
+            let bundled = old.map_or_else(|| "unset".to_owned(), |t| t.to_string());
+            format!("fork {fork}: {new} (--override.{fork}; bundled {bundled}; not saved, give it on every start)")
+        })
+        .collect()
+}
+
 /// Check the datadir marker, open the chain (a restart replays what is stored), then run net, chain,
 /// pool and rpc until SIGTERM or SIGINT.
-fn start(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
+fn start(cfg: &Config, dev: Option<xone_node::dev::Started>, record_mode: bool) -> ExitCode {
     xone_executor::set_parallel_execution(cfg.exec_parallel);
+    let engine = match cfg
+        .exec_engine()
+        .and_then(|e| xone_executor::set_exec_backend(e).map(|()| e))
+    {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
     xone_executor::set_tx_state_history(cfg.history_tx_state);
     xone_executor::set_store_reward(cfg.store_reward);
     // a dev datadir xone created itself is removed when the node stops or fails to start;
@@ -429,7 +607,20 @@ fn start(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
         Ok(l) => l,
         Err(e) => return fail(e),
     };
-    let code = run_node(cfg, dev);
+    // said here, not where the engine is chosen: no subscriber is installed before `logs`
+    match engine {
+        xone_evm::api::Engine::Revm => {}
+        e if cfg.exec_backend.is_some() => {
+            tracing::info!(backend = %e, "block executor runs plain EVM transactions on {e} (--exec.backend); revm keeps system calls, frame, special and traced transactions")
+        }
+        // ponytail: warns on every start without `--exec.backend`, for one release after the XDC
+        // default moved to evm2 (an existing XDC node or validator changes engine at its next
+        // restart); demote it to info after that.
+        e => {
+            tracing::warn!(backend = %e, "block executor runs plain EVM transactions on {e}, the default on every chain, XDC networks included: an existing XDC node, a validator too, runs evm2 from this restart. `--exec.backend revm` restores revm (same datadir)")
+        }
+    }
+    let code = run_node(cfg, dev, record_mode);
     logs.0.stop();
     if let Some(mut o) = logs.2 {
         o.stop();
@@ -525,14 +716,44 @@ fn note(cfg: &Config, m: &str) {
     }
 }
 
-fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
+/// Preflight validation for `--pq.epoch-prover` before opening the datadir or P2P: refuses
+/// validator/masternode signers (`--mine` / `--mine.shadow`) and unconfigured backends.
+/// The daemon itself is started inside `services::build` and wired into `ChainService`.
+fn validate_epoch_prover(cfg: &Config) -> Result<(), String> {
+    use xone_node::services::pq_epoch_prover as prover;
+    let signer = cfg.mining.mine || cfg.mining.shadow;
+    prover::validate_epoch_prover_startup(&cfg.pq_epoch_prover, signer, false)
+        .map_err(|e| e.to_string())
+}
+
+fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>, record_mode: bool) -> ExitCode {
     if let Err(e) = cfg.check() {
         errid::report(&e.to_string());
         return ExitCode::from(2);
     }
+    // `--pq.epoch-prover`: refused before anything opens on a validator/masternode signer, and while
+    // `--pq.epoch-prover.backend` is `none` or unregistered `external`. Off by default.
+    if let Err(e) = validate_epoch_prover(cfg) {
+        return fail(e);
+    }
     // `--synctarget` / `--exitwhensynced` with `--mine` or snap sync: refused before anything opens
     if let Err(e) = cfg.sync_stop() {
         return fail(e);
+    }
+    // claim the pid file before anything opens, so a second start is refused first; the guard lives
+    // until this function returns and removes the file on a clean stop
+    let _pidfile = match cfg.pid_file.as_ref() {
+        Some(path) => match xone_node::pidfile::PidFile::create(path) {
+            Ok(f) => Some(f),
+            Err(e) => return fail(format!("--pidfile: {e}")),
+        },
+        None => None,
+    };
+    // the start is accepted: a new datadir records its state mode now, not before
+    if record_mode {
+        if let Err(e) = cfg.record_state_mode() {
+            return fail(format!("datadir {}: {e}", cfg.datadir.display()));
+        }
     }
     let (marker, spec, genesis) = match datadir::prepare_chain(cfg) {
         Ok(m) => m,
@@ -606,14 +827,45 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
         eprintln!("xone: {}", xone_node::NodeError::DiskFull);
         return ExitCode::from(xone_node::NodeError::DiskFull.exit_code());
     }
-    match snap {
-        Ok(()) => {}
-        Err(services::snapsync::SnapSyncError::Stopped) => {
-            note(cfg, "stopped during snap sync; the datadir is still empty");
-            return ExitCode::SUCCESS;
+    // --snap.fallback-full-after: the waits without a usable snap/1 pivot reached the flag before
+    // any state was downloaded; the start goes on in full sync on the same (empty) datadir
+    let full_after_snap;
+    let cfg = match snap {
+        Ok(()) => cfg,
+        Err(e @ services::snapsync::SnapSyncError::FallbackFull(_)) => {
+            match services::full_fallback(cfg) {
+                Ok(c) => {
+                    eprintln!(
+                        "WARN snap: {e}. Going on with --syncmode full on the empty datadir: it needs no snap/1 server and executes from genesis"
+                    );
+                    full_after_snap = c;
+                    &full_after_snap
+                }
+                Err(why) => {
+                    errid::report(&format!("{e}; full sync refused: {why}"));
+                    return ExitCode::from(e.exit_code());
+                }
+            }
         }
-        Err(e) => return fail(format!("snap sync: {e}")),
-    }
+        // 0 only for an operator stop (SIGTERM, SIGINT); a pivot wait that gave up is 9
+        Err(e) => match e.exit_code() {
+            0 => {
+                note(cfg, "stopped during snap sync; the datadir is still empty");
+                return ExitCode::SUCCESS;
+            }
+            code @ (services::snapsync::NO_SOURCE_EXIT_CODE
+            | services::snapsync::STALE_PINS_EXIT_CODE
+            | services::snapsync::NO_PEER_EXIT_CODE) => {
+                // one line with the reason, then its own status
+                errid::report(&e.to_string());
+                if code == services::snapsync::NO_PEER_EXIT_CODE {
+                    eprintln!("xone: {}", services::snapsync::NO_PEER_ADVICE);
+                }
+                return ExitCode::from(code);
+            }
+            _ => return fail(format!("snap sync ended with status 1: {e}")),
+        },
+    };
     let fixture = dev.as_ref().map(|d| d.connection.clone());
     let built = match dev {
         Some(d) => services::build_dev(cfg, &marker, spec, &genesis, stamp(), d.key),
@@ -660,6 +912,16 @@ fn run_node(cfg: &Config, dev: Option<xone_node::dev::Started>) -> ExitCode {
         }
     }
 }
+
+#[cfg(all(feature = "dhat-heap", feature = "jemalloc"))]
+compile_error!(
+    "dhat-heap and jemalloc each set the global allocator; build dhat-heap with --no-default-features"
+);
+
+/// dhat heap profile. Only a `dhat-heap` build, which leaves jemalloc off.
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
 
 /// jemalloc: ethrex measured the inline purge at about 12 % of block execution CPU before
 /// it moved purging to a background thread, as here.
@@ -740,6 +1002,42 @@ fn main() -> ExitCode {
     run(std::env::args_os())
 }
 
+/// Starts child processes. In tests the start takes a shared hold on `SPAWNS`: a child holds a
+/// copy of every open descriptor between its fork and its exec, flock locks included, so a test that
+/// checks a datadir lock takes `no_spawns_during_test` to keep such copies out of its way.
+pub(crate) trait GuardedSpawn {
+    fn guarded_spawn(&mut self) -> std::io::Result<std::process::Child>;
+    fn guarded_output(&mut self) -> std::io::Result<std::process::Output>;
+    fn guarded_status(&mut self) -> std::io::Result<std::process::ExitStatus>;
+}
+
+impl GuardedSpawn for std::process::Command {
+    fn guarded_spawn(&mut self) -> std::io::Result<std::process::Child> {
+        #[cfg(test)]
+        let _g = SPAWNS.read().unwrap_or_else(|e| e.into_inner());
+        self.spawn()
+    }
+    fn guarded_output(&mut self) -> std::io::Result<std::process::Output> {
+        #[cfg(test)]
+        let _g = SPAWNS.read().unwrap_or_else(|e| e.into_inner());
+        self.output()
+    }
+    fn guarded_status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(test)]
+        let _g = SPAWNS.read().unwrap_or_else(|e| e.into_inner());
+        self.status()
+    }
+}
+
+#[cfg(test)]
+static SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Held by a test that checks a datadir flock: no child process starts while it is held.
+#[cfg(test)]
+pub(crate) fn no_spawns_during_test() -> std::sync::RwLockWriteGuard<'static, ()> {
+    SPAWNS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,6 +1077,19 @@ mod tests {
             );
         }
         assert_eq!(flags::unknown_env(names), Vec::<String>::new());
+    }
+
+    #[test]
+    fn variables_read_outside_the_flag_table_are_not_unknown() {
+        let names = [
+            "XONE_LANG",
+            "XONE_SNAPSHOT_ACCESS_KEY",
+            "XONE_SNAPSHOT_SECRET_KEY",
+            "XONE_SNAPSHOT_SESSION_TOKEN",
+            "XONE_BLOCKTEST_DUMP",
+        ];
+        let u = flags::unknown_env(names.map(String::from));
+        assert!(u.is_empty(), "{u:?}");
     }
 
     #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
@@ -948,6 +1259,12 @@ mod tests {
                 "unknown environment variable XONE_ZZZZZZZZZZ; it sets nothing".to_owned(),
             ]
         );
+        // an ignored flag's variable is known (checkconfig accepts it) and warns like the flag
+        assert!(flags::unknown_env(["XONE_SYNC_COMMIT_PER_RUN".to_owned()]).is_empty());
+        assert_eq!(
+            flags::ignored_env_warnings(["XONE_SYNC_COMMIT_PER_RUN".to_owned(), "PATH".to_owned()]),
+            ["variable XONE_SYNC_COMMIT_PER_RUN is ignored; deprecated, it has no effect (the commit journal is gone); removal in a later release"]
+        );
         assert_eq!(flags::env_name("snap.gap-rpc"), "XONE_SNAP_GAP_RPC");
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |k: &str| {
@@ -972,6 +1289,59 @@ mod tests {
         assert_eq!(c.p2p.max_peers, 7);
         assert_eq!(c.http.port, 9545);
         assert_eq!(w.map(|w| w.len()), Ok(1));
+        // XDC_ (canonical XDPoSChain) applies, beats GETH_, and loses to XONE_
+        let mut c = Config::default();
+        let w = flags::apply_env(
+            &mut c,
+            |_| false,
+            env(&[
+                ("XDC_MAXPEERS", "8"),
+                ("GETH_MAXPEERS", "9"),
+                ("XDC_HTTP_PORT", "9546"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!((c.p2p.max_peers, c.http.port), (8, 9546));
+        assert!(w.iter().all(|w| w.contains("XDC_")), "{w:?}");
+        // a canonical flag outside the old GETH_ set (txpool.pricebump) reads XDC_ too
+        let mut c = Config::default();
+        flags::apply_env(&mut c, |_| false, env(&[("XDC_TXPOOL_PRICEBUMP", "15")])).unwrap();
+        assert_eq!(c.txpool.price_bump, 15);
+        let mut c = Config::default();
+        flags::apply_env(
+            &mut c,
+            |_| false,
+            env(&[
+                ("XONE_MAXPEERS", "7"),
+                ("XDC_MAXPEERS", "8"),
+                ("GETH_MAXPEERS", "9"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(c.p2p.max_peers, 7);
+        // a GETH_ value still applies and its warning says deprecated
+        let mut c = Config::default();
+        let w = flags::apply_env(&mut c, |_| false, env(&[("GETH_MAXPEERS", "9")])).unwrap();
+        assert_eq!(c.p2p.max_peers, 9);
+        assert!(w[0].contains("deprecated"), "{w:?}");
+        // a bad XDC_ or GETH_ value warns and is ignored; a bad XONE_ value is an error
+        let mut c = Config::default();
+        let w = flags::apply_env(
+            &mut c,
+            |_| false,
+            env(&[("XDC_MAXPEERS", "many"), ("GETH_HTTP_PORT", "x")]),
+        )
+        .unwrap();
+        assert_eq!(c.p2p.max_peers, Config::default().p2p.max_peers);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w.iter().all(|w| w.starts_with("ignoring ")), "{w:?}");
+        // eligibility is the explicit field, not the Source text
+        let mut x = *flags::FLAGS.iter().find(|x| x.name == "maxpeers").unwrap();
+        x.source = "edited text";
+        assert_eq!(flags::xdc_env_name(&x).as_deref(), Some("XDC_MAXPEERS"));
+        assert_eq!(flags::geth_env_name(&x).as_deref(), Some("GETH_MAXPEERS"));
+        x.canonical = false;
+        assert!(flags::xdc_env_name(&x).is_none() && flags::geth_env_name(&x).is_none());
         // a flag on the command line is left to the command line
         let mut c = Config::default();
         assert!(
@@ -1024,6 +1394,853 @@ mod tests {
         );
     }
 
+    /// A top-level --datadir or --config before an early-dispatch subcommand is refused (it
+    /// would read ./xone-data); the subcommand's own --datadir still works, and XONE_DATADIR is
+    /// refused only when the subcommand takes a --datadir it was not given.
+    #[test]
+    fn early_subcommands_refuse_a_top_level_datadir_config_or_env() {
+        let check = |argv: &[&str], env: bool| {
+            let (args, _) = flags::normalise(argv.iter().map(OsString::from));
+            let m = flags::command().try_get_matches_from(args).unwrap();
+            early_ignored_flag(&m, |k| env && k == "XONE_DATADIR")
+        };
+        for sub in [
+            &["db", "stats"][..],
+            &["account", "list"],
+            &["upgrade", "prepare", "--at", "1", "bin"], // its own --datadir has a default value
+            &[
+                "snapshot",
+                "verify",
+                "--in",
+                "f",
+                "--pins",
+                "p",
+                "--network",
+                "apothem",
+            ],
+        ] {
+            let with = |top: &[&'static str]| {
+                let mut v = vec!["xone"];
+                v.extend(top);
+                v.extend(sub);
+                v
+            };
+            let msg =
+                check(&with(&["--datadir", "/x"]), false).unwrap_or_else(|| panic!("{sub:?}"));
+            assert!(
+                msg.starts_with(&format!("give --datadir after {}", sub[0])),
+                "{msg}"
+            );
+            assert!(
+                check(&with(&["--config", "/c.toml"]), false).is_some(),
+                "{sub:?}"
+            );
+            // nothing set: nothing refused
+            assert_eq!(check(&with(&[]), false), None, "{sub:?}");
+        }
+        // the subcommand's own --datadir works, also next to a top-level one
+        assert_eq!(
+            check(&["xone", "db", "stats", "--datadir", "/x"], true),
+            None
+        );
+        assert_eq!(
+            check(
+                &["xone", "--datadir", "/y", "db", "stats", "--datadir", "/x"],
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            check(
+                &[
+                    "xone",
+                    "upgrade",
+                    "prepare",
+                    "--at",
+                    "1",
+                    "bin",
+                    "--datadir",
+                    "/x"
+                ],
+                true
+            ),
+            None
+        );
+        // ambient XONE_DATADIR: refused for a command that takes --datadir, not for one that does not
+        assert!(check(&["xone", "db", "stats"], true).is_some());
+        assert_eq!(check(&["xone", "wait-ready"], true), None);
+        // ... nor when the run was given its own endpoint or socket (`exit` also needs a pid source)
+        for argv in [
+            &["xone", "exit", "--ipcpath", "/p", "--pid", "1"][..],
+            &[
+                "xone",
+                "exit",
+                "--ipcpath",
+                "/p",
+                "--pidfile",
+                "/run/xone.pid",
+            ],
+            &["xone", "attach", "--rpc", "http://127.0.0.1:1"],
+            &["xone", "attach", "/p/xone.ipc"],
+        ] {
+            assert_eq!(check(argv, true), None, "{argv:?}");
+        }
+        // the systemd ExecStop shape: a pid source does not stand in for the socket, which would be
+        // ./xone-data/xone.ipc; and a socket alone leaves the pid file at <datadir>/xone.pid
+        for argv in [
+            &[
+                "xone",
+                "exit",
+                "--wait-for-restart-window",
+                "--pidfile",
+                "/run/xone.pid",
+            ][..],
+            &["xone", "exit", "--pid", "1"],
+            &["xone", "exit", "--ipcpath", "/p"],
+        ] {
+            assert_eq!(
+                check(argv, true).as_deref(),
+                Some("give --datadir after exit: `xone exit` ignores XONE_DATADIR before the subcommand"),
+                "{argv:?}"
+            );
+        }
+        // a node start is not an early subcommand
+        assert_eq!(
+            check(&["xone", "--datadir", "/x", "checkconfig"], true),
+            None
+        );
+    }
+
+    /// "Takes a --datadir" comes from the command definition, so a debug build checks what a
+    /// release build does: `ArgMatches::try_contains_id` accepts any id in a release build.
+    #[test]
+    fn early_subcommand_arguments_are_read_from_the_definition() {
+        let root = flags::command();
+        let sub = |path: &[&str]| {
+            path.iter().fold(&root, |c, n| {
+                c.find_subcommand(n).unwrap_or_else(|| panic!("{path:?}"))
+            })
+        };
+        for (path, id, want) in [
+            (&["wait-ready"][..], "datadir", false),
+            (&["wait-ready"], "pid", false),
+            (&["attach"], "datadir", true),
+            (&["db", "stats"], "datadir", true),
+            (&["upgrade", "prepare"], "datadir", true),
+            (&["exit"], "pid", true),
+            (&["exit"], "pidfile", true),
+            (&["exit"], "ipcpath", true),
+            (&["attach"], "rpc", true),
+        ] {
+            assert_eq!(defines_arg(sub(path), id), want, "{path:?} {id}");
+        }
+    }
+
+    fn parse_cli(argv: &[&str]) -> Result<(Config, Vec<String>, Vec<String>), String> {
+        let (args, dep) = flags::normalise(argv.iter().map(OsString::from));
+        let m = flags::command()
+            .try_get_matches_from(args.clone())
+            .map_err(|e| e.to_string())?;
+        let mut cfg = Config::default();
+        for x in flags::FLAGS
+            .iter()
+            .filter(|x| !matches!(x.name, "config" | "version"))
+        {
+            if m.value_source(x.name) == Some(ValueSource::CommandLine) {
+                if let Some(v) = m.get_one::<String>(x.name) {
+                    cfg.set(x.name, v).map_err(|e| format!("{}: {e}", x.name))?;
+                }
+            }
+        }
+        let ignored = flags::ignored_warnings(&m, args)?;
+        Ok((cfg, dep, ignored))
+    }
+
+    fn config_from_cli(args: &[&str]) -> Config {
+        let (cfg, _, _) = parse_cli(args).unwrap_or_else(|e| panic!("{e}"));
+        cfg
+    }
+
+    #[test]
+    fn tls_policy_options_accept_named_modes_and_reject_old_flags() {
+        for flag in ["--rpc.tls.policy", "--signer.tls.policy"] {
+            for name in ["compatible", "tls13", "pq-only", "mlkem1024"] {
+                assert!(parse_cli(&["xone", flag, name, "dumpconfig"]).is_ok());
+            }
+            let error = parse_cli(&["xone", flag, "unknown", "dumpconfig"])
+                .expect_err("invalid TLS policy");
+            assert!(error.contains("expected compatible, tls13, pq-only or mlkem1024"));
+        }
+        assert!(parse_cli(&[
+            "xone",
+            "--rpc.tls.policy=pq-only",
+            "--rpc.tls.min-version",
+            "1.3",
+            "dumpconfig",
+        ])
+        .is_err());
+    }
+
+    /// `--builder.max-blobs` and its geth spelling `--miner.maxblobs` set the per-payload blob
+    /// cap; unset leaves the fork's maximum.
+    #[test]
+    fn builder_max_blobs_flag_sets_the_payload_blob_cap() {
+        let c = config_from_cli(&["xone", "--builder.max-blobs", "3", "dumpconfig"]);
+        assert_eq!(c.mining.builder_max_blobs, Some(3));
+        let c = config_from_cli(&["xone", "--miner.maxblobs=0", "dumpconfig"]);
+        assert_eq!(c.mining.builder_max_blobs, Some(0));
+        let c = config_from_cli(&["xone", "dumpconfig"]);
+        assert_eq!(c.mining.builder_max_blobs, None);
+        assert!(parse_cli(&["xone", "--builder.max-blobs", "-1", "dumpconfig"]).is_err());
+        assert!(parse_cli(&["xone", "--builder.max-blobs", "many", "dumpconfig"]).is_err());
+    }
+
+    /// `--maxpendpeers` is a start flag, also as the geth-XDC env `XDC_MAXPENDPEERS`.
+    #[test]
+    fn maxpendpeers_flag_sets_the_inbound_handshake_pool() {
+        let c = config_from_cli(&["xone", "--maxpendpeers", "128", "dumpconfig"]);
+        assert_eq!(c.p2p.max_pending_peers, 128);
+        let c = config_from_cli(&["xone", "dumpconfig"]);
+        assert_eq!(c.p2p.max_pending_peers, 64);
+        assert!(parse_cli(&["xone", "--maxpendpeers", "many", "dumpconfig"]).is_err());
+        let x = *flags::FLAGS
+            .iter()
+            .find(|x| x.name == "maxpendpeers")
+            .unwrap();
+        assert_eq!(flags::xdc_env_name(&x).as_deref(), Some("XDC_MAXPENDPEERS"));
+    }
+
+    #[test]
+    fn each_geth_xdc_flag_spelling_maps_to_its_primary() {
+        let mut seen = std::collections::HashSet::new();
+        for f in flags::FLAGS {
+            assert!(seen.insert(f.name), "{} used twice", f.name);
+            for a in f.aliases.iter().chain(f.deprecated) {
+                assert!(seen.insert(*a), "{a} used twice");
+            }
+        }
+        for s in flags::GETH_SPELLINGS {
+            assert!(
+                flags::FLAGS.iter().any(|f| f.name == s.name),
+                "{} is not a primary flag",
+                s.name
+            );
+            assert!(
+                !s.aliases.is_empty() || !s.deprecated.is_empty(),
+                "{} has no extra spellings",
+                s.name
+            );
+            for a in s.aliases.iter().chain(s.deprecated) {
+                assert!(seen.insert(*a), "{a} used twice");
+                let f = flags::lookup_flag(a).unwrap_or_else(|| panic!("{a}"));
+                assert_eq!(f.name, s.name, "{a}");
+            }
+        }
+        for x in flags::IGNORED_FLAGS {
+            assert!(seen.insert(x.name), "{} used twice", x.name);
+            for a in x.aliases {
+                assert!(seen.insert(*a), "{a} used twice");
+                assert_eq!(
+                    flags::lookup_ignored(a).map(|f| f.name),
+                    Some(x.name),
+                    "{a}"
+                );
+            }
+        }
+        // a hyphenated spelling and the primary name accept the same value
+        for s in flags::GETH_SPELLINGS {
+            let f = flags::FLAGS.iter().find(|f| f.name == s.name).unwrap();
+            for a in s.aliases.iter().chain(s.deprecated) {
+                let (via_alias, via_primary) = if f.value.is_some() {
+                    (
+                        config_from_cli(&["xone", &format!("--{a}"), f.example, "dumpconfig"]),
+                        config_from_cli(&[
+                            "xone",
+                            &format!("--{}", s.name),
+                            f.example,
+                            "dumpconfig",
+                        ]),
+                    )
+                } else {
+                    (
+                        config_from_cli(&["xone", &format!("--{a}"), "dumpconfig"]),
+                        config_from_cli(&["xone", &format!("--{}", s.name), "dumpconfig"]),
+                    )
+                };
+                assert_eq!(via_alias, via_primary, "{a} -> {}", s.name);
+            }
+        }
+    }
+
+    /// The hyphenated launch line of XinFinOrg/XDPoSChain `cicd/local/start.sh`
+    /// at 03a7b9f (LGPL; names and layout cited, not copied), with placeholder
+    /// values, including `--miner-gasprice` (maps to `--txpool.pricelimit`)
+    /// and `--debugdatadir` (accepted and ignored).
+    #[test]
+    fn a_hyphenated_stock_launch_line_matches_the_primary_names() {
+        let hyphen = [
+            "xone",
+            "--gcmode",
+            "archive",
+            "--syncmode",
+            "full",
+            "--ethstats",
+            "node:secret@127.0.0.1:3000",
+            "--nat",
+            "extip:127.0.0.1",
+            "--bootnodes",
+            "enode://abcd@127.0.0.1:30303",
+            "--datadir",
+            "/tmp/xone-stock-flags",
+            "--port",
+            "30303",
+            "--http",
+            "--http-corsdomain",
+            "*",
+            "--http-addr",
+            "0.0.0.0",
+            "--http-port",
+            "8545",
+            "--http-api",
+            "db,eth,net,txpool,web3,XDPoS",
+            "--http-vhosts",
+            "*",
+            "--unlock",
+            "0x0000000000000000000000000000000000000001",
+            "--password",
+            "/tmp/xone-stock-flags.pwd",
+            "--mine",
+            "--miner-gasprice",
+            "1",
+            "--miner-gaslimit",
+            "50000000",
+            "--verbosity",
+            "3",
+            "--debugdatadir",
+            "/tmp/xone-stock-flags/debug",
+            "--store-reward",
+            "--ws",
+            "--ws-addr=0.0.0.0",
+            "--ws-port",
+            "8555",
+            "--ws-origins",
+            "*",
+        ];
+        let primary = [
+            "xone",
+            "--gcmode",
+            "archive",
+            "--syncmode",
+            "full",
+            "--ethstats",
+            "node:secret@127.0.0.1:3000",
+            "--nat",
+            "extip:127.0.0.1",
+            "--bootnodes",
+            "enode://abcd@127.0.0.1:30303",
+            "--datadir",
+            "/tmp/xone-stock-flags",
+            "--port",
+            "30303",
+            "--http",
+            "--http.corsdomain",
+            "*",
+            "--http.addr",
+            "0.0.0.0",
+            "--http.port",
+            "8545",
+            "--http.api",
+            "db,eth,net,txpool,web3,XDPoS",
+            "--http.vhosts",
+            "*",
+            "--unlock",
+            "0x0000000000000000000000000000000000000001",
+            "--password",
+            "/tmp/xone-stock-flags.pwd",
+            "--mine",
+            "--txpool.pricelimit",
+            "1",
+            "--miner.gaslimit",
+            "50000000",
+            "--verbosity",
+            "3",
+            "--debugdatadir",
+            "/tmp/xone-stock-flags/debug",
+            "--store-reward",
+            "--ws",
+            "--ws.addr=0.0.0.0",
+            "--ws.port",
+            "8555",
+            "--ws.origins",
+            "*",
+        ];
+        let (cfg_h, _, ign_h) = parse_cli(&hyphen).expect("hyphenated line");
+        let (cfg_p, _, ign_p) = parse_cli(&primary).expect("primary line");
+        assert_eq!(cfg_h, cfg_p);
+        assert_eq!(cfg_h.txpool.price_limit, 1);
+        assert_eq!(ign_h, ["flag --debugdatadir is ignored"]);
+        assert_eq!(ign_h, ign_p);
+        // a compact legacy spelling of the same launch line also resolves
+        let (args, warns) = flags::normalise(
+            [
+                "xone",
+                "--http",
+                "--rpcapi",
+                "eth,net",
+                "--wsport",
+                "8555",
+                "--targetgaslimit",
+                "50000000",
+            ]
+            .iter()
+            .map(OsString::from),
+        );
+        let _ = args;
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("rpcapi") && w.contains("http.api")),
+            "{warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("wsport") && w.contains("ws.port")),
+            "{warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("targetgaslimit") && w.contains("miner.gaslimit")),
+            "{warns:?}"
+        );
+        for flag in ["--usb", "--no-such-flag"] {
+            assert!(
+                flags::command()
+                    .try_get_matches_from(["xone", flag])
+                    .is_err(),
+                "{flag} must stay unknown"
+            );
+        }
+        // a refused geth-XDC flag names its reason; any other unknown flag keeps clap's text
+        let reason = |argv: &[&str]| {
+            let e = flags::command().try_get_matches_from(argv).err()?;
+            flags::unsupported_geth_xdc(&e)
+        };
+        let usb = reason(&["xone", "--usb"]).unwrap_or_default();
+        assert!(
+            usb.starts_with("--usb ") && usb.contains("no local USB wallet"),
+            "{usb}"
+        );
+        let alias = reason(&["xone", "--rpcidletimeout=5s"]).unwrap_or_default();
+        assert!(
+            alias.starts_with("--rpcidletimeout ") && alias.contains("no equivalent"),
+            "{alias}"
+        );
+        assert_eq!(reason(&["xone", "--no-such-flag"]), None);
+        assert_eq!(
+            reason(&["xone", "--http-port", "x", "--http-port", "y"]),
+            None
+        );
+    }
+
+    /// The refused geth-XDC flags in code are the second table of the migration guide, row
+    /// for row, and none of them is an xone flag.
+    #[test]
+    fn the_unsupported_geth_xdc_table_matches_the_migration_guide() {
+        let doc = include_str!("../../../docs/ops/migrate-from-geth-xdc.md");
+        let rows: Vec<(String, Vec<String>, String)> = doc
+            .lines()
+            .skip_while(|l| *l != "| geth-XDC | aliases and legacy | reason |")
+            .skip(2)
+            .take_while(|l| l.starts_with('|'))
+            .map(|l| {
+                let c: Vec<&str> = l.trim_matches('|').split('|').map(str::trim).collect();
+                let flag = |f: &str| f.trim_matches('`').trim_start_matches('-').to_owned();
+                let aliases = c[1]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(flag)
+                    .collect();
+                (flag(c[0]), aliases, c[2].to_owned())
+            })
+            .collect();
+        let code: Vec<(String, Vec<String>, String)> = flags::UNSUPPORTED_GETH_XDC
+            .iter()
+            .map(|(n, a, r)| {
+                let aliases = a.iter().map(|x| (*x).to_owned()).collect();
+                ((*n).to_owned(), aliases, (*r).to_owned())
+            })
+            .collect();
+        assert_eq!(code, rows);
+        for (n, _, _) in flags::UNSUPPORTED_GETH_XDC {
+            let flag = format!("--{n}");
+            assert!(
+                flags::command()
+                    .try_get_matches_from(["xone", flag.as_str()])
+                    .is_err(),
+                "{flag} is an xone flag but listed as unsupported"
+            );
+        }
+    }
+
+    /// Full launch line of XinFinOrg/XinFin-Node `mainnet/start-node.sh`
+    /// (names and layout cited, not copied), with RPC, WebSocket and the fast
+    /// pivot flags present, and placeholder values.
+    #[test]
+    fn a_mainnet_stock_launch_line_parses_with_ignored_flag_warnings() {
+        let args = [
+            "xone",
+            "--ethstats",
+            "node:secret@127.0.0.1:3000",
+            "--bootnodes",
+            "enode://abcd@127.0.0.1:30303",
+            "--syncmode",
+            "fast",
+            "--gcmode",
+            "archive",
+            "--datadir",
+            "/tmp/xone-stock-flags",
+            "--XDCx.datadir",
+            "/tmp/xone-stock-flags/XDCx",
+            "--networkid",
+            "50",
+            "--port",
+            "30303",
+            "--unlock",
+            "0x0000000000000000000000000000000000000001",
+            "--password",
+            "/tmp/xone-stock-flags.pwd",
+            "--mine",
+            "--gasprice",
+            "1",
+            "--targetgaslimit",
+            "420000000",
+            "--verbosity",
+            "2",
+            "--store-reward",
+            "--nat",
+            "extip:127.0.0.1",
+            "--fastsyncpivotnumber",
+            "1",
+            "--fastsyncpivothash",
+            "0x0000000000000000000000000000000000000000000000000000000000000001",
+            "--fastsyncpivotroot",
+            "0x0000000000000000000000000000000000000000000000000000000000000002",
+            "--http",
+            "--http-addr",
+            "0.0.0.0",
+            "--http-port",
+            "8545",
+            "--http-api",
+            "eth,net,web3,txpool,XDPoS",
+            "--http-corsdomain",
+            "*",
+            "--http-vhosts",
+            "*",
+            "--ws",
+            "--ws-addr",
+            "0.0.0.0",
+            "--ws-port",
+            "8546",
+            "--ws-api",
+            "eth,net,web3,txpool,XDPoS",
+            "--ws-origins",
+            "*",
+        ];
+        let (cfg, dep, ignored) = parse_cli(&args).expect("stock mainnet line");
+        assert!(
+            dep.iter()
+                .any(|w| w.contains("gasprice") && w.contains("txpool.pricelimit")),
+            "{dep:?}"
+        );
+        assert_eq!(
+            ignored,
+            [
+                "flag --fastsyncpivothash is ignored; the pivot is chosen by snap sync",
+                "flag --fastsyncpivotnumber is ignored; the pivot is chosen by snap sync",
+                "flag --fastsyncpivotroot is ignored; the pivot is chosen by snap sync",
+                "flag --XDCx.datadir is ignored",
+            ]
+        );
+        assert_eq!(cfg.txpool.price_limit, 1);
+        assert_eq!(cfg.mining.gas_limit, Some(420_000_000));
+        assert_eq!(cfg.network_id, Some(50));
+        assert!(cfg.http.enabled);
+        assert!(cfg.ws.enabled);
+        assert_eq!(cfg.sync.mode, xone_node::config::SyncMode::Snap);
+    }
+
+    /// Full launch line of XinFinOrg/XinFin-Node `testnet/start-apothem.sh`
+    /// (names and layout cited, not copied), with RPC, WebSocket, the
+    /// mismatch policy and the fast pivot flags present, and placeholder
+    /// values.
+    #[test]
+    fn an_apothem_stock_launch_line_parses_with_ignored_flag_warnings() {
+        let args = [
+            "xone",
+            "--ethstats",
+            "node:secret@127.0.0.1:2000",
+            "--bootnodes",
+            "enode://abcd@127.0.0.1:30312",
+            "--syncmode",
+            "fast",
+            "--gcmode",
+            "archive",
+            "--chain-config-mismatch-policy",
+            "update-config-only",
+            "--datadir",
+            "/tmp/xone-stock-flags",
+            "--XDCx.datadir",
+            "/tmp/xone-stock-flags/XDCx",
+            "--networkid",
+            "51",
+            "--port",
+            "30312",
+            "--unlock",
+            "0x0000000000000000000000000000000000000001",
+            "--password",
+            "/tmp/xone-stock-flags.pwd",
+            "--mine",
+            "--gasprice",
+            "1",
+            "--targetgaslimit",
+            "420000000",
+            "--verbosity",
+            "2",
+            "--fastsyncpivotnumber",
+            "1",
+            "--fastsyncpivothash",
+            "0x0000000000000000000000000000000000000000000000000000000000000001",
+            "--fastsyncpivotroot",
+            "0x0000000000000000000000000000000000000000000000000000000000000002",
+            "--http",
+            "--http-addr",
+            "0.0.0.0",
+            "--http-port",
+            "8545",
+            "--http-api",
+            "eth,net,web3,txpool,XDPoS",
+            "--http-corsdomain",
+            "*",
+            "--http-vhosts",
+            "*",
+            "--ws",
+            "--ws-addr",
+            "0.0.0.0",
+            "--ws-port",
+            "8546",
+            "--ws-api",
+            "eth,net,web3,txpool,XDPoS",
+            "--ws-origins",
+            "*",
+        ];
+        let (cfg, dep, ignored) = parse_cli(&args).expect("stock apothem line");
+        assert!(
+            dep.iter()
+                .any(|w| w.contains("gasprice") && w.contains("txpool.pricelimit")),
+            "{dep:?}"
+        );
+        assert_eq!(
+            ignored,
+            [
+                "flag --chain-config-mismatch-policy is ignored",
+                "flag --fastsyncpivothash is ignored; the pivot is chosen by snap sync",
+                "flag --fastsyncpivotnumber is ignored; the pivot is chosen by snap sync",
+                "flag --fastsyncpivotroot is ignored; the pivot is chosen by snap sync",
+                "flag --XDCx.datadir is ignored",
+            ]
+        );
+        assert_eq!(cfg.txpool.price_limit, 1);
+        assert_eq!(cfg.mining.gas_limit, Some(420_000_000));
+        assert_eq!(cfg.network_id, Some(51));
+        assert_eq!(cfg.p2p.port, 30312);
+    }
+
+    #[test]
+    fn a_malformed_value_for_an_ignored_flag_is_refused() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "xone",
+                    "--fastsyncpivotnumber",
+                    "not-a-number",
+                    "dumpconfig",
+                ],
+                &["fastsyncpivotnumber", "not-a-number"],
+            ),
+            (
+                &["xone", "--fastsyncpivotnumber", "0", "dumpconfig"],
+                &["fastsyncpivotnumber", "greater than 0"],
+            ),
+            (
+                &[
+                    "xone",
+                    "--chain-config-mismatch-policy",
+                    "keep-going",
+                    "dumpconfig",
+                ],
+                &["chain-config-mismatch-policy", "keep-going"],
+            ),
+            (
+                &["xone", "--fastsyncpivothash", "0xab", "dumpconfig"],
+                &["fastsyncpivothash", "0xab"],
+            ),
+            (
+                &[
+                    "xone",
+                    "--fastsyncpivothash",
+                    "0000000000000000000000000000000000000000000000000000000000000001",
+                    "dumpconfig",
+                ],
+                &["fastsyncpivothash"],
+            ),
+            (
+                &[
+                    "xone",
+                    "--fastsyncpivotroot",
+                    "0xzzzz000000000000000000000000000000000000000000000000000000000000",
+                    "dumpconfig",
+                ],
+                &["fastsyncpivotroot", "0xzzzz"],
+            ),
+        ];
+        for (args, needles) in cases {
+            let err = parse_cli(args).expect_err(&format!("{args:?}"));
+            for n in *needles {
+                assert!(err.contains(n), "{args:?} => {err}");
+            }
+        }
+    }
+
+    /// The commit journal is gone, so `--sync.commit-per-run` does nothing. The flag and the
+    /// config key stay one release: both are accepted, the flag warns, the value is not kept as a flag.
+    #[test]
+    fn sync_commit_per_run_is_accepted_with_a_warning() {
+        let (_, _, ignored) =
+            parse_cli(&["xone", "--sync.commit-per-run", "dumpconfig"]).expect("accepted");
+        assert_eq!(
+            ignored,
+            ["flag --sync.commit-per-run is ignored; deprecated, it has no effect (the commit journal is gone); removal in a later release"]
+        );
+        let mut cfg = Config::default();
+        cfg.set("sync.commit-per-run", "true")
+            .expect("key accepted");
+        assert!(cfg.sync.commit_per_run);
+    }
+
+    /// The node-level `--datadir.staging` set a field nothing read. It shipped in v0.2.7 to
+    /// v0.2.9, so a start script that still passes it is accepted with a warning and the value has
+    /// no effect; `xone snapshot import --datadir.staging` is its own flag and works.
+    #[test]
+    fn node_level_datadir_staging_is_accepted_with_a_warning() {
+        let (cfg, _, ignored) =
+            parse_cli(&["xone", "--datadir.staging", "/s", "dumpconfig"]).expect("accepted");
+        assert_eq!(
+            ignored,
+            ["flag --datadir.staging is ignored; deprecated, it has no effect; removal in a later release"]
+        );
+        assert_eq!(cfg, Config::default());
+        let sub = flags::command().try_get_matches_from([
+            "xone",
+            "snapshot",
+            "import",
+            "--datadir.staging",
+            "/s",
+            "--datadir",
+            "/d",
+            "--in",
+            "/x",
+        ]);
+        assert!(sub.is_ok(), "{sub:?}");
+    }
+
+    /// Geth-XDC's cache sizing, `--fdlimit` and `--nocompaction` do nothing here, so an
+    /// unchanged geth-XDC start script keeps them: each is accepted, in any spelling, with one
+    /// warning, and its value is still checked against the geth-XDC type.
+    #[test]
+    fn no_op_geth_xdc_flags_are_accepted_with_a_warning() {
+        let (_, _, ignored) = parse_cli(&[
+            "xone",
+            "--cache-database",
+            "17",
+            "--cache.gc=34",
+            "--cache-trie",
+            "0x5",
+            "-cache.blocklogs",
+            "32",
+            "--cache-prefetch",
+            "--cache-preimages=false",
+            "--fdlimit",
+            "+4096",
+            "--nocompaction",
+            "dumpconfig",
+        ])
+        .expect("no-op geth-XDC flags");
+        let caches = "xone sizes its caches with --cache and its own cache flags";
+        assert_eq!(
+            ignored,
+            [
+                format!("flag --cache.blocklogs is ignored; {caches}"),
+                format!("flag --cache-database is ignored; {caches}"),
+                format!("flag --cache.gc is ignored; {caches}"),
+                format!("flag --cache-prefetch is ignored; {caches}"),
+                format!("flag --cache-preimages is ignored; {caches}"),
+                format!("flag --cache-trie is ignored; {caches}"),
+                "flag --fdlimit is ignored; the open-file limit is raised to the hard limit at start"
+                    .to_owned(),
+                "flag --nocompaction is ignored".to_owned(),
+            ]
+        );
+        let bad: &[(&[&str], &str)] = &[
+            (&["xone", "--cache-gc", "lots", "dumpconfig"], "cache-gc"),
+            (&["xone", "--fdlimit=--4", "dumpconfig"], "fdlimit"),
+            (
+                &["xone", "--fdlimit", "9223372036854775808", "dumpconfig"],
+                "fdlimit",
+            ),
+            (
+                &["xone", "--nocompaction=maybe", "dumpconfig"],
+                "nocompaction",
+            ),
+        ];
+        for (args, flag) in bad {
+            let err = parse_cli(args).expect_err(&format!("{args:?}"));
+            assert!(err.contains(flag), "{args:?} => {err}");
+        }
+        parse_cli(&["xone", "--fdlimit=-1", "dumpconfig"]).expect("geth IntFlag takes a sign");
+    }
+
+    #[test]
+    fn an_xdc_prefixed_pivot_hash_is_accepted() {
+        let hash = "xdc0000000000000000000000000000000000000000000000000000000000000001";
+        let (_, _, ignored) = parse_cli(&["xone", "--fastsyncpivothash", hash, "dumpconfig"])
+            .expect("xdc-prefixed hash");
+        assert_eq!(
+            ignored,
+            ["flag --fastsyncpivothash is ignored; the pivot is chosen by snap sync"]
+        );
+    }
+
+    #[test]
+    fn a_stock_launch_line_with_http_and_ws_off_parses() {
+        let (cfg, _, ignored) = parse_cli(&[
+            "xone",
+            "--datadir",
+            "/tmp/xone-stock-flags",
+            "--networkid",
+            "50",
+            "--http=false",
+            "--ws=false",
+            "dumpconfig",
+        ])
+        .expect("http and ws off");
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert!(!cfg.http.enabled);
+        assert!(!cfg.ws.enabled);
+    }
+
     #[test]
     fn config_schema_is_current() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/config/schema.json");
@@ -1054,8 +2271,100 @@ mod tests {
         );
     }
 
+    /// `docs/compat/geth-xdc-flags.md` lists every flag of geth-XDC's `cmd/utils/flags.go` at
+    /// the pin. Each name and alias must be an xone flag, an ignored flag or a refused one, and the
+    /// xone column is what the code does (an alias that maps apart from its name is named there).
+    #[test]
+    fn geth_xdc_flag_table_is_current() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/compat/geth-xdc-flags.md"
+        );
+        let doc = std::fs::read_to_string(path).unwrap();
+        let resolve = |n: &str| -> Option<String> {
+            if let Some(f) = flags::lookup_flag(n) {
+                return Some(format!("`--{}`", f.name));
+            }
+            if let Some(x) = flags::lookup_ignored(n) {
+                return Some(if x.note.is_empty() {
+                    "ignored".to_owned()
+                } else {
+                    format!("ignored; {}", x.note)
+                });
+            }
+            flags::UNSUPPORTED_GETH_XDC
+                .iter()
+                .find(|(m, a, _)| *m == n || a.contains(&n))
+                .map(|(_, _, why)| format!("refused: {why}"))
+        };
+        let flag = |c: &str| c.trim_matches('`').trim_start_matches("--").to_owned();
+        let (mut want, mut missing, mut rows) = (String::new(), Vec::new(), 0);
+        for line in doc.lines() {
+            if !line.starts_with("| `--") {
+                want.push_str(line);
+                want.push('\n');
+                continue;
+            }
+            rows += 1;
+            let c: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+            let name = flag(c[0]);
+            let mut got = resolve(&name).unwrap_or_else(|| {
+                missing.push(name.clone());
+                String::new()
+            });
+            // an alias that xone treats apart from its name (geth-XDC `--testnet` is refused, its
+            // alias `--apothem` is xone's Apothem profile) is written after the name's mapping
+            for a in c[1].split(',').map(str::trim).filter(|a| !a.is_empty()) {
+                match resolve(&flag(a)) {
+                    None => missing.push(format!("{} (alias of {name})", flag(a))),
+                    Some(m) if m != got && !got.is_empty() => {
+                        got = format!("{got}; {a} is {m}");
+                    }
+                    Some(_) => {}
+                }
+            }
+            want.push_str(&format!("| {} | {} | {} | {got} |\n", c[0], c[1], c[2]));
+        }
+        assert!(rows > 100, "{rows} rows: the table is missing");
+        assert!(
+            missing.is_empty(),
+            "geth-XDC flags with no mapping: {missing:?}"
+        );
+        if std::env::var_os("UPDATE_DOCS").is_some() {
+            std::fs::write(path, &want).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            want,
+            "run UPDATE_DOCS=1 cargo test -p xone --bin xone geth_xdc_flag_table"
+        );
+    }
+
+    /// the verification forms say they use a temporary datadir that is removed.
+    #[test]
+    fn verify_only_and_export_input_state_their_datadir() {
+        let pages = flags::command_pages();
+        let page = |name: &str| {
+            pages
+                .iter()
+                .find(|(p, _)| p.ends_with(name))
+                .map(|(_, b)| b.clone())
+                .unwrap_or_default()
+        };
+        for p in ["commands/xone-import.md", "commands/xone-export.md"] {
+            let body = page(p);
+            assert!(body.contains("temporary datadir"), "{p}: {body}");
+            assert!(body.contains("removed afterwards"), "{p}: {body}");
+            assert!(!body.contains("in memory"), "{p}: {body}");
+        }
+    }
+
     /// one committed page per subcommand, and no page for a command that is gone.
     #[test]
+    #[cfg_attr(
+        feature = "pq-profiles-lab",
+        ignore = "the pages are generated for the default build; a lab build adds lab-only commands"
+    )]
     fn command_pages_are_current() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cli");
         let pages = flags::command_pages();
@@ -1120,36 +2429,8 @@ mod tests {
         assert!(matches!(m.subcommand(), Some(("account", _))));
     }
 
-    /// the committed completions and manual page are what the command tree generates.
-    #[test]
-    fn completions_and_manpage_are_current() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cli");
-        let files: Vec<(String, Vec<u8>)> = [
-            ("bash", "xone.bash"),
-            ("zsh", "_xone"),
-            ("fish", "xone.fish"),
-        ]
-        .iter()
-        .map(|(sh, f)| {
-            (
-                format!("{dir}/completions/{f}"),
-                flags::completion(sh).unwrap(),
-            )
-        })
-        .chain([(format!("{dir}/xone.1"), flags::manpage())])
-        .collect();
-        for (path, want) in &files {
-            if std::env::var_os("UPDATE_DOCS").is_some() {
-                std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-                std::fs::write(path, want).unwrap();
-            }
-            assert!(
-                std::fs::read(path).unwrap_or_default() == *want,
-                "{path} is stale: run UPDATE_DOCS=1 cargo test -p xone completions_and_manpage"
-            );
-        }
-    }
-
+    /// every flag and subcommand is in each completion script and in the manual page; the output is
+    /// deterministic (the release script generates both from the built binary).
     #[test]
     fn every_flag_and_subcommand_is_completed_deterministically() {
         let text = |b: Option<Vec<u8>>| String::from_utf8(b.unwrap()).unwrap();
@@ -1184,5 +2465,90 @@ mod tests {
         assert_eq!(flags::completion("bash"), flags::completion("bash"));
         assert_eq!(flags::manpage(), flags::manpage());
         assert!(flags::completion("tcsh").is_none());
+    }
+
+    #[test]
+    fn epoch_prover_flags_are_off_by_default_and_validated() {
+        let c = config_from_cli(&["xone"]);
+        assert!(!c.pq_epoch_prover.enabled);
+        assert_eq!(c.pq_epoch_prover.threads, 1);
+        assert_eq!(
+            c.pq_epoch_prover.backend,
+            xone_node::services::pq_epoch_prover::EpochProverBackendKind::None
+        );
+        assert!(validate_epoch_prover(&c).is_ok());
+        let c = config_from_cli(&[
+            "xone",
+            "--pq.epoch-prover",
+            "--pq.epoch-prover.threads",
+            "4",
+            "--pq.epoch-prover.backend",
+            "option-b",
+        ]);
+        assert!(c.pq_epoch_prover.enabled);
+        assert_eq!(c.pq_epoch_prover.threads, 4);
+        assert_eq!(
+            c.pq_epoch_prover.backend,
+            xone_node::services::pq_epoch_prover::EpochProverBackendKind::OptionB
+        );
+        assert!(validate_epoch_prover(&c).is_ok());
+        let mut cfg = config_from_cli(&["xone"]);
+        for bad in ["0", "5"] {
+            assert!(cfg.set("pq.epoch-prover.threads", bad).is_err(), "{bad}");
+        }
+        assert!(cfg.set("pq.epoch-prover.backend", "stub").is_err());
+    }
+
+    #[test]
+    fn epoch_prover_startup_refuses_validator_and_missing_backend() {
+        #[inline(never)]
+        fn check_err(args: &[&str], needle: &str) {
+            let cfg = Box::new(config_from_cli(args));
+            let e = validate_epoch_prover(&cfg).expect_err(needle);
+            assert!(e.contains(needle), "{e}");
+        }
+        #[inline(never)]
+        fn check_ok(args: &[&str]) {
+            let cfg = Box::new(config_from_cli(args));
+            assert!(validate_epoch_prover(&cfg).is_ok());
+        }
+        check_err(&["xone", "--pq.epoch-prover"], "backend=none");
+        check_ok(&[
+            "xone",
+            "--pq.epoch-prover",
+            "--pq.epoch-prover.backend",
+            "option-b",
+        ]);
+        check_err(
+            &[
+                "xone",
+                "--pq.epoch-prover",
+                "--pq.epoch-prover.backend",
+                "external",
+            ],
+            "none is registered",
+        );
+        check_err(
+            &[
+                "xone",
+                "--pq.epoch-prover",
+                "--pq.epoch-prover.backend",
+                "option-b",
+                "--mine",
+            ],
+            "validator/masternode signer",
+        );
+        check_err(
+            &[
+                "xone",
+                "--pq.epoch-prover",
+                "--pq.epoch-prover.backend",
+                "option-b",
+                "--mine.shadow",
+            ],
+            "validator/masternode signer",
+        );
+        // a validator without the flag is unaffected
+        check_ok(&["xone", "--mine"]);
     }
 }

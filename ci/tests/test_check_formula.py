@@ -1,5 +1,6 @@
 """Failing fixtures of ci/check-formula.sh: each breach in a copy of the formula must fail."""
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +16,8 @@ def run(text):
         return subprocess.run([str(ROOT / "ci/check-formula.sh"), str(p)], capture_output=True, text=True)
 
 
+# check-formula.sh parses the formula with `ruby -c`; a box without ruby skips, so `make check` goes on
+@unittest.skipUnless(shutil.which("ruby"), "ruby is not installed")
 class Formula(unittest.TestCase):
     def test_real_formula_passes(self):
         self.assertEqual(run(FORMULA).returncode, 0)

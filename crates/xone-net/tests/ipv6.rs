@@ -20,7 +20,7 @@ use xone_net::{
 };
 
 fn key(i: u8) -> SecretKey {
-    SecretKey::from_slice(&[i; 32]).unwrap()
+    SecretKey::from_secret_bytes([i; 32]).unwrap()
 }
 
 fn now_ms() -> u64 {

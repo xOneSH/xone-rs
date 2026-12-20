@@ -65,10 +65,7 @@ pub fn register(r: &mut Registry) {
         let side = |txs: Option<&Vec<Bytes>>| -> R {
             let mut by = Map::new();
             for raw in txs.into_iter().flatten() {
-                let nonce = xone_executor::tx::decode(raw, id)
-                    .map_err(|e| RpcError::internal(e.to_string()))?
-                    .nonce;
-                by.insert(nonce.to_string(), tx_json(raw, id, None)?);
+                by.insert(entry_key(raw, id)?, tx_json(raw, id, None)?);
             }
             Ok(Value::Object(by))
         };
@@ -76,10 +73,31 @@ pub fn register(r: &mut Registry) {
     });
 }
 
-/// `geth` `fmt.Sprintf("%s: %v wei + %v gas x %v wei", to, value, gas, gasPrice)`.
+/// The key of a pool transaction under its sender: the nonce as a decimal string (geth).
+fn entry_key(raw: &Bytes, chain_id: u64) -> Result<String, RpcError> {
+    let t = xone_executor::tx::decode_stored(raw, chain_id, None)
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(t.nonce.to_string())
+}
+
+/// `geth` `fmt.Sprintf("%s: %v wei + %v gas x %v wei", to, value, gas, gasPrice)`. An EIP-8141
+/// frame transaction has no single `to`, gas limit or gas price: it reads `<n> frames: <sum of the
+/// frame values> wei + <max gas> gas × <maxFee / max gas> wei`, the most it can use and the fee cap
+/// per gas that `maxFee` gives over it.
 fn inspect_line(raw: &Bytes, chain_id: u64) -> R {
-    let t =
-        xone_executor::tx::decode(raw, chain_id).map_err(|e| RpcError::internal(e.to_string()))?;
+    let t = xone_executor::tx::decode_stored(raw, chain_id, None)
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    if let Some(f) = t.frame.as_deref() {
+        let gas = f.max_gas();
+        let value = f.frames.iter().fold(alloy_primitives::U256::ZERO, |a, fr| {
+            a.saturating_add(fr.value)
+        });
+        let price = f.max_fee() / alloy_primitives::U256::from(gas.max(1));
+        return Ok(Value::String(format!(
+            "{} frames: {value} wei + {gas} gas \u{d7} {price} wei",
+            f.frames.len()
+        )));
+    }
     let to =
         t.to.map_or_else(|| "contract creation".to_owned(), |a| format!("{a:#x}"));
     Ok(Value::String(format!(
@@ -97,10 +115,7 @@ fn render(c: &Ctx, f: fn(&Bytes, u64) -> R) -> R {
         for (from, txs) in m {
             let mut by = Map::new();
             for raw in txs {
-                let nonce = xone_executor::tx::decode(&raw, id)
-                    .map_err(|e| RpcError::internal(e.to_string()))?
-                    .nonce;
-                by.insert(nonce.to_string(), f(&raw, id)?);
+                by.insert(entry_key(&raw, id)?, f(&raw, id)?);
             }
             o.insert(format!("{from:#x}"), Value::Object(by));
         }

@@ -7589,6 +7589,2531 @@
      }
     }
    ]
+  },
+  "qnet": {
+   "chainId": 5051,
+   "rows": [
+    {
+     "number": 0,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 1,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 2,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 59,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 60,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 61,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 199,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 200,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 201,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 299,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 300,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 301,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 399,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 400,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 401,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 899,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": false
+     }
+    },
+    {
+     "number": 900,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 901,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 999,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1000,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1001,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1099,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55240
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57352
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": false,
+      "eip2929": false,
+      "eip3860": false,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1100,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55244
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57356
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1101,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55244
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57356
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1199,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55244
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57356
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": false,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1200,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55244
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57356
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1201,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55244
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57356
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1399,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55244
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57356
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1400,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55244
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57356
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1401,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55244
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57356
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1499,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21272
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21516
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 55244
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 57356
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": false,
+      "preEip2028": true,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1500,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 53632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 54028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1501,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 53632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 54028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1649,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 53632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 54028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1650,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 53632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 54028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1651,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 53632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 54028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1749,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 21064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 21152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 53000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 53632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 54028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 53000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1750,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 15000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 15064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 15152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 24000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 24632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 25028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 24000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1751,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 15000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 15064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 15152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 24000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 24632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 25028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 24000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1899,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 15000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 15064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 15152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 24000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 24632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 25028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 24000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1900,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 15000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 15064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 15152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 24000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 24632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 25028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 24000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    },
+    {
+     "number": 1901,
+     "executing": null,
+     "intrinsic": [
+      {
+       "case": "call-empty-",
+       "gas": 15000
+      },
+      {
+       "case": "call-4nz-01010101",
+       "gas": 15064
+      },
+      {
+       "case": "call-10z-7nz-0000000000000000000001010101010101",
+       "gas": 15152
+      },
+      {
+       "case": "create-empty-",
+       "gas": 24000
+      },
+      {
+       "case": "create-33z-31nz-00000000000000000000000000000000000000000000000000000000000000000001010101010101010101010101010101010101010101010101010101010101",
+       "gas": 24632
+      },
+      {
+       "case": "create-64nz-01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+       "gas": 25028
+      },
+      {
+       "case": "callv-empty-",
+       "gas": 21000
+      },
+      {
+       "case": "self-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "selfz-empty-",
+       "gas": 12000
+      },
+      {
+       "case": "createv-empty-",
+       "gas": 24000
+      }
+     ],
+     "flags": {
+      "cancun": true,
+      "eip1559": true,
+      "eip2929": true,
+      "eip3860": true,
+      "istanbul": true,
+      "london": true,
+      "merge": true,
+      "petersburg": true,
+      "prague": true,
+      "preEip2028": false,
+      "shanghai": true,
+      "xdcxMinerDisable": true
+     }
+    }
+   ]
   }
  },
  "pin": "6fc8e8c2088b7f18264f5663036669d04fa7becf"

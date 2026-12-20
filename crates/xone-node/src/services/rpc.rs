@@ -8,7 +8,8 @@
 //! below it. The native tracers re-execute the block on its parent's state
 //! (`xone_executor::trace_block`). `XDPoS_getMissedRoundsInEpochByBlockNum` walks the epoch back to its switch. `newHeads` and `logs`
 //! are published by `Core` on each canonical block; `newPendingTransactions` by the pool, for
-//! each transaction it makes executable (geth `NewTxsEvent`), as a hash or, when asked, an object.
+//! each transaction it makes executable (geth `NewTxsEvent`), as a hash or, when asked, an object,
+//! under `--rpc.pending-block full` only.
 
 use std::{
     cell::RefCell,
@@ -37,11 +38,11 @@ use xone_executor::live::{LiveHooks, LiveTxOutcome};
 use xone_primitives::Header;
 use xone_rpc::{
     api::{
-        AccessListOut, AccountPage, Backend, BlobsBundle, BlockView, CallOutput, CallRequest,
-        ChainApi, ChainStatus, ChainView, ConsensusApi, DebugAccount, EngineAttrs, EngineBuilt,
-        EngineNewPayload, EngineStatus, EpochInfo, LivenessSight, MissedRound, MissedRounds,
-        NetApi, NodeInfo, PeerInfo, RestartWindowInfo, SignerSwapInfo, StateApi, StoragePage,
-        TraceOut, Tracer, ValidatorKeyInfo,
+        AccessListOut, AccountPage, Backend, BannedPeer, BlobsBundle, BlockView, CallOutput,
+        CallRequest, ChainApi, ChainStatus, ChainView, ConsensusApi, DebugAccount, EngineAttrs,
+        EngineBuilt, EngineNewPayload, EngineStatus, EpochInfo, LivenessSight, MissedRound,
+        MissedRounds, NetApi, NodeInfo, PeerInfo, RestartWindowInfo, SignerSwapInfo, StateApi,
+        StoragePage, TraceOut, Tracer, ValidatorKeyInfo,
     },
     policy::{registry, Policy},
     server::{Limits, Rpc},
@@ -64,7 +65,7 @@ use xone_sync::{
 use super::{
     chain::Progress,
     core::{Core, Dyn},
-    hist::HistInner,
+    hist::HistEnv,
     net::NetHandle,
     pool::PoolShared,
     to_wire,
@@ -77,6 +78,57 @@ use crate::{
 
 /// Side blocks this far below the head are dropped when the consensus client sends no finalized block.
 const SIDE_KEEP: u64 = 512;
+
+/// `--rpc.send-policy`: SIGHUP reads the rule file again (same hook as `--permissions.nodes`).
+/// A bad file logs the error and refuses the guarded senders until a good reload (fail closed).
+fn spawn_send_policy_hook(path: std::path::PathBuf, sp: Arc<xone_rpc::send_policy::SendPolicy>) {
+    let watch = sp.clone();
+    let watch_path = path.clone();
+    let _ = std::thread::Builder::new()
+        .name("send-policy-sighup".into())
+        .spawn(move || {
+            use signal_hook::consts::SIGHUP;
+            let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGHUP]) else {
+                return;
+            };
+            for _ in signals.forever() {
+                log_send_policy_reload(&path, &sp, "on SIGHUP");
+            }
+        });
+    // The rule file is also read again when its contents change (an atomic replace), about once
+    // a second. `file_stamp` is the whole file, so a rewrite that keeps the same length is seen.
+    let _ = std::thread::Builder::new()
+        .name("send-policy-watch".into())
+        .spawn(move || {
+            let mut prev = xone_rpc::send_policy::SendPolicy::file_stamp(&watch_path);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = xone_rpc::send_policy::SendPolicy::file_stamp(&watch_path);
+                if now == prev {
+                    continue;
+                }
+                prev = now;
+                log_send_policy_reload(&watch_path, &watch, "after the file changed");
+            }
+        });
+}
+
+fn log_send_policy_reload(
+    path: &std::path::Path,
+    sp: &xone_rpc::send_policy::SendPolicy,
+    how: &str,
+) {
+    match sp.reload(path) {
+        Ok(n) => tracing::info!(
+            target: "rpc",
+            "reloaded --rpc.send-policy {how}: {n} guarded senders"
+        ),
+        Err(e) => tracing::error!(
+            target: "rpc",
+            "--rpc.send-policy reload failed ({how}), guarded senders are refused until a valid file is loaded: {e}"
+        ),
+    }
+}
 
 /// the `(safe, finalized)` numbers saved by the last run, if their blocks are canonical now.
 /// Safe is finalized when only that one was saved (geth).
@@ -106,6 +158,7 @@ struct RpcChain {
     /// Payloads built after `forkchoiceUpdated` with attributes, keyed by payload id
     /// (the CL-grade payload builder).
     builder: EngineBuilder,
+    last_state_size: Mutex<Option<(B256, xone_sync::store::StateSize)>>,
 }
 
 impl ChainApi for RpcChain {
@@ -122,6 +175,9 @@ impl ChainApi for RpcChain {
             .chain
             .with_store(|s| xone_sync::store::Store::record(s, hash))?;
         Some(rec.diff)
+    }
+    fn block_gas_dims(&self, hash: B256) -> Option<(u64, u64)> {
+        self.core.hist.recent_gas_dims(hash)
     }
     fn spec(&self) -> &xone_chainspec::ChainSpec {
         &self.core.spec
@@ -201,6 +257,9 @@ impl ChainApi for RpcChain {
     fn header(&self, hash: B256) -> Option<xone_primitives::Header> {
         let header = self.core.hist.read().header_by_hash(hash)?.into_owned();
         (!self.core.hist.unpublished(header.number)).then_some(header)
+    }
+    fn engine_header(&self, hash: B256) -> Option<xone_primitives::Header> {
+        self.core.engine_header(hash)
     }
     fn receipts(&self, hash: B256) -> Option<Vec<Bytes>> {
         let n = self.core.hist.read().number_of(hash)?;
@@ -325,10 +384,11 @@ impl ChainApi for RpcChain {
         if let Some(n) = safe {
             g.0 = Some(n);
         }
-        // the finalized number never moves backward
+        // EIP-3675 and paris.md step 7: finalized is the block the update names, an ancestor of the
+        // head on the canonical chain; a lower number than before is applied (geth SetFinalized)
         if let Some(n) = finalized {
-            g.1 = Some(g.1.map_or(n, |old| old.max(n)));
-            self.pool.finalize(g.1.unwrap_or(n));
+            g.1 = Some(n);
+            self.pool.finalize(n);
         }
         // the tags go to the store when they change, under the engine lock
         if *g != old {
@@ -471,35 +531,6 @@ impl ChainApi for RpcChain {
     }
     fn bad_blocks(&self) -> Vec<(B256, u64, String)> {
         self.core.chain.bad_blocks()
-    }
-    /// `wasProcessed` is whether the store holds the block's execution record (false below
-    /// a snapshot anchor or a pruned floor, and for a side block stored without state).
-    fn chain_level(&self, number: u64) -> Result<Option<Vec<xone_rpc::api::LevelBlock>>, RpcError> {
-        let canonical = self.core.hist.read().hash_at(number);
-        let (has_record, sides) = self.core.chain.with_store(|s| {
-            (
-                canonical.is_some_and(|h| s.record(h).is_some()),
-                s.side_hashes_at(number),
-            )
-        });
-        let mut v = Vec::new();
-        if let Some(h) = canonical {
-            v.push(xone_rpc::api::LevelBlock {
-                hash: h,
-                total_difficulty: self.core.td(number, h),
-                processed: has_record,
-                canonical: true,
-            });
-        }
-        for (h, processed) in sides {
-            v.push(xone_rpc::api::LevelBlock {
-                hash: h,
-                total_difficulty: self.core.td(number, h),
-                processed,
-                canonical: false,
-            });
-        }
-        Ok((!v.is_empty()).then_some(v))
     }
     fn set_head(&self, number: u64) -> Result<(), RpcError> {
         if self.mining.signing() {
@@ -656,6 +687,45 @@ impl ChainApi for RpcChain {
             }
         }
         Ok(page)
+    }
+    fn state_size(
+        &self,
+        block: B256,
+        cancel: &AtomicBool,
+    ) -> Result<xone_sync::store::StateSize, RpcError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RpcError::server("request cancelled"));
+        }
+        let header = self
+            .header(block)
+            .ok_or_else(|| RpcError::server("unknown block"))?;
+        self.history(Class::State, header.number)?;
+        if let Some((cached_block, size)) = *self
+            .last_state_size
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            if cached_block == block {
+                return Ok(size);
+            }
+        }
+        // one page per store read lock, so a block commit waits for a page, not the whole walk
+        let z = xone_sync::store::state_size_paged(
+            &|start, f| {
+                self.core.chain.with_store(|s| {
+                    s.walk_state_page(block, start, xone_sync::store::STATE_SIZE_PAGE, f)
+                })
+            },
+            &|| cancel.load(Ordering::Relaxed),
+            &|h| self.core.code(h).map(|c| c.len()),
+        )
+        .map_err(|e| RpcError::server(e.to_string()))?
+        .ok_or_else(|| RpcError::server("request cancelled"))?;
+        *self
+            .last_state_size
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((block, z));
+        Ok(z)
     }
     fn storage_page(
         &self,
@@ -838,32 +908,47 @@ impl WitnessCache {
 }
 
 impl RpcState {
-    /// an archive proves a block below its state window from the rows of its history tables.
-    fn archived_rows(
+    /// The view `eth_getProof` proves from at `block` below the state window: the archived state
+    /// ([`Core::history_view`]). `None` in the window, which proves from the state trie instead
+    /// ([`window_proofs`]).
+    fn proof_view(
         &self,
         block: B256,
-        number: u64,
-    ) -> Result<Option<xone_sync::store::StateRows>, RpcError> {
-        if self
+        header: &Header,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Arc<xone_sync::mdbx::rowsnap::RowSnap>>, RpcError> {
+        let below = self
             .core
             .held()
-            .is_none_or(|h| h.is_within(Class::State, number).is_ok())
-        {
+            .is_some_and(|h| h.is_within(Class::State, header.number).is_err());
+        if !below {
             return Ok(None);
         }
         self.core
-            .history_state_rows(number, block)
-            .map_err(|e| RpcError::server(format!("history of block {block}: {e}")))
+            .history_view(header.number, block, header.state_root, cancel)
+            .map(Some)
+            .map_err(RpcError::server)
     }
 }
 
 impl RpcState {
-    /// Runs `f` on the post-state of `block` with its header and the node's history as `Env`, the
-    /// chain's read lock held throughout (the order of block import: chain, then history).
+    /// Runs `f` on the post-state of `block` with its header and the node's history as `Env`.
     ///
-    /// Lock order: the store `RwLock` (`Reader::with_state`), then `History.inner`, both
-    /// held for the whole of `f`. Every state read that also needs the history takes them in this
-    /// order: `with_block`, `pending::with_pending`, `pending::execute_on`, `reexec::with_hash`,
+    /// `f` runs on an owned view ([`Core::owned_state`]: memory state, or one pinned MDBX read
+    /// transaction on disk state) taken under the store read lock and released before `f`, and the
+    /// `Env` ([`HistEnv`]) takes `History.inner` for each lookup only: no lock is held across the
+    /// EVM, so a long call does not delay a block import. Under `--dev.fork` `f` runs under the
+    /// store read lock (`Reader::with_state`), still with no `History.inner` guard held across it.
+    ///
+    /// A state root on the owned view (a trace that re-executes, `eth_simulateV1`) resolves the
+    /// block in the store again at hashing time: if imports pushed it out of the retained window
+    /// meanwhile, the root returns `Missing` and the request fails ("historical replay failed")
+    /// where the old store lock kept it. Only a request that starts at the window floor and
+    /// outlives `retention` imports sees this; its reads are never wrong.
+    ///
+    /// Lock order: the store `RwLock`, then `History.inner`. Every state read that also needs the
+    /// history takes them in this order: `with_block` (the store lock, then `HistEnv` lookups),
+    /// `pending::with_pending`, `pending::execute_on`, `reexec::with_hash`,
     /// `producer::Worker::execute_body`, and `Core::head_ckpt` (which drops the history guard before the
     /// store and takes it again after). The offline `bloat` and `build_bench` tools hold the
     /// history first; they run with no commit thread, so there is no queued writer to deadlock. A
@@ -874,11 +959,10 @@ impl RpcState {
     /// `stage_history`/`publish_history`/`unwind_to_with` after it), never nested. `f` takes no lock
     /// of its own: it reads only `view` and `hist`, and `HistInner::code` reads MDBX without the
     /// store lock. `state_view_build` and the view slot mutex are never taken inside `f`.
-    /// What remains of the lock-order hazard: `f` still runs with both guards held, so a long call delays an import.
     fn with_block<R>(
         &self,
         block: B256,
-        f: impl FnOnce(&Dyn<'_>, &Header, &HistInner) -> R,
+        f: impl FnOnce(&Dyn<'_>, &Header, &HistEnv<'_>) -> R,
     ) -> Result<R, RpcError> {
         let header = self
             .core
@@ -887,12 +971,19 @@ impl RpcState {
             .header_by_hash(block)
             .map(|h| h.into_owned())
             .ok_or_else(|| RpcError::server("header not found"))?;
+        let env = HistEnv::new(&self.core.hist);
+        if let Some(view) = self.core.owned_state(block) {
+            let out = f(&Dyn(&view), &header, &env);
+            if view.read_failed() {
+                return Err(Missing::StorageFailure(format!("state of block {block}")).into());
+            }
+            return Ok(out);
+        }
         let mut f = Some(f);
         let mut out = None;
         self.state(block, &mut |view| {
             if let Some(f) = f.take() {
-                let hist = self.core.hist.read();
-                out = Some(f(&Dyn(view), &header, &hist));
+                out = Some(f(&Dyn(view), &header, &env));
             }
         })?;
         out.ok_or_else(|| RpcError::internal("state not read"))
@@ -932,8 +1023,13 @@ impl RpcChain {
             });
         }
         if let Some(want) = &p.versioned_hashes {
-            let got =
-                xone_executor::tx::payload_blob_hashes(&p.transactions, self.core.spec.chain_id);
+            let profile =
+                xone_evm::spec::frame_profile(&self.core.spec, p.header.number, p.header.timestamp);
+            let got = xone_executor::tx::payload_blob_hashes_in(
+                &p.transactions,
+                self.core.spec.chain_id,
+                profile,
+            );
             if &got != want {
                 return Ok(EngineStatus::Invalid {
                     latest_valid: None,
@@ -1031,6 +1127,11 @@ impl RpcChain {
             return Ok((st, None));
         }
         if !self.core.engine_has_block(head) {
+            // a branch pruned at finalization (or past the window) is not downloaded again:
+            // SYNCING would leave the consensus client waiting for ever
+            if self.core.hist.side_was_pruned(head) {
+                return Err(RpcError::new(-38006, "Too deep reorg"));
+            }
             self.core.engine_request_backfill(head);
             return Ok((EngineStatus::Syncing, None));
         }
@@ -1157,19 +1258,27 @@ impl RpcState {
 }
 
 /// geth `rlp.DecodeBytes(blob, &types.Block{})`.
-/// `eth_getProof` on `--state.disk`: from the trie rows of the head state, or, for a block of the
-/// state window below it, from the head's rows with the retained changesets undone in memory.
-/// A block the rows cannot give is refused as the memory state refuses one it does not hold.
-fn disk_proof(
+/// `eth_getProof` at a block of the state window, for each target. On `--state.disk` from the trie
+/// rows of the head state, with the retained changesets above the block undone in memory; on memory
+/// state from the in-memory head trie, undone the same way. Neither copies the state. A block the
+/// trie cannot give is refused as one the node does not hold.
+fn window_proofs(
     core: &Core,
     block: B256,
     number: u64,
     state_root: B256,
-    address: Address,
-    slots: &[B256],
-) -> Result<xone_state::trie::AccountProof, RpcError> {
+    targets: &[(Address, Vec<B256>)],
+    cancel: &AtomicBool,
+) -> Result<Vec<(Address, xone_state::trie::AccountProof)>, RpcError> {
     core.chain
-        .with_store(|s| s.disk_proof_at(number, state_root, address, slots))
+        .with_store(|s| {
+            if s.disk_state() {
+                s.disk_proofs_at(number, state_root, targets, &Default::default())
+                    .map(|o| o.map(|(v, _)| v))
+            } else {
+                s.mem_proofs_at(block, state_root, targets, cancel)
+            }
+        })
         .map_err(|e| RpcError::server(e.to_string()))?
         .ok_or_else(|| RpcError::server(format!("no state for block hash {block}")))
 }
@@ -1184,6 +1293,17 @@ fn decode_block(raw: &[u8]) -> Result<xone_net::eth::Block, RpcError> {
         ));
     }
     Ok(block)
+}
+
+/// [`decode_block`], split into its header and body.
+fn decode_block_parts(raw: &[u8]) -> Result<(Header, xone_consensus::verify::Body), RpcError> {
+    let b = decode_block(raw)?;
+    let (body, _) = super::chain::to_body(xone_net::eth::BlockBody {
+        transactions: b.transactions,
+        uncles: b.uncles,
+        withdrawals: b.withdrawals,
+    });
+    Ok((b.header, body))
 }
 
 fn nonce_err(from: alloy_primitives::Address, tx: u64, state: u64) -> RpcError {
@@ -1441,7 +1561,7 @@ fn engine_build_payload_with(
     header.validators = Bytes::new();
     header.validator = Bytes::new();
     header.penalties = Bytes::new();
-    header.ethereum_layout = true;
+    header.layout = xone_primitives::HeaderLayout::Ethereum;
     header.base_fee = base_fee;
     header.withdrawals_hash = wd_hash;
     header.blob_gas_used = cancun.then_some(0);
@@ -1464,10 +1584,14 @@ fn engine_build_payload_with(
     };
 
     let max_blobs = if cancun {
-        spec.eip7910
-            .as_ref()
-            .and_then(|info| xone_chainspec::eip7910::active_blob_schedule(info, attrs.timestamp))
-            .map_or(6, |s| s.max)
+        st.blob_budget(
+            spec.eip7910
+                .as_ref()
+                .and_then(|info| {
+                    xone_chainspec::eip7910::active_blob_schedule(info, attrs.timestamp)
+                })
+                .map_or(6, |s| s.max),
+        )
     } else {
         0
     };
@@ -1487,42 +1611,7 @@ fn engine_build_payload_with(
             .unwrap_or_default(),
         fill,
     )?;
-    header.state_root = outcome.state_root;
-    header.tx_root = outcome.tx_root;
-    header.receipt_root = outcome.receipt_root;
-    header.bloom = outcome.bloom;
-    header.gas_used = outcome.gas_used;
-    if header.blob_gas_used.is_some() {
-        let blobs: u64 = txs
-            .iter()
-            .filter_map(|r| xone_executor::tx::decode(r, spec.chain_id).ok())
-            .map(|t| t.blob_hashes.len() as u64)
-            .sum();
-        header.blob_gas_used = Some(blobs.saturating_mul(131_072));
-    }
-    if let Some(h) = outcome.bal_hash {
-        header.block_access_list_hash = Some(h);
-    }
-    if let Some(r) = &outcome.requests {
-        header.requests_hash = Some(xone_executor::requests::requests_hash(r));
-    }
-    let mut value = U256::ZERO;
-    let base = header.base_fee.unwrap_or(U256::ZERO);
-    for (i, rec) in outcome.receipts.iter().enumerate() {
-        if let Some(raw) = txs.get(i) {
-            if let Ok(tx) = xone_executor::tx::decode(raw, spec.chain_id) {
-                let price = match tx.priority_fee {
-                    Some(prio) => {
-                        let cap = tx.gas_price;
-                        cap.min(base.saturating_add(prio))
-                    }
-                    None => tx.gas_price,
-                };
-                let tip = price.saturating_sub(base);
-                value = value.saturating_add(tip.saturating_mul(U256::from(rec.gas_used)));
-            }
-        }
-    }
+    let value = seal_built(&mut header, &txs, &outcome, spec.chain_id);
     let id = xone_rpc::engine::payload_id(parent_hash, &attrs);
     Ok((
         id,
@@ -1538,13 +1627,63 @@ fn engine_build_payload_with(
     ))
 }
 
+/// Copy the execution results of a built block into its header and return the
+/// block value: the sum of the priority fees its transactions pay.
+fn seal_built(
+    header: &mut Header,
+    txs: &[Bytes],
+    outcome: &xone_executor::BlockOutcome,
+    chain_id: u64,
+) -> U256 {
+    header.state_root = outcome.state_root;
+    header.tx_root = outcome.tx_root;
+    header.receipt_root = outcome.receipt_root;
+    header.bloom = outcome.bloom;
+    header.gas_used = outcome.gas_used;
+    if header.blob_gas_used.is_some() {
+        let blobs: u64 = txs
+            .iter()
+            .filter_map(|r| xone_executor::tx::decode_stored(r, chain_id, None).ok())
+            .map(|t| t.blob_hashes.len() as u64)
+            .sum();
+        header.blob_gas_used = Some(blobs.saturating_mul(131_072));
+    }
+    if let Some(h) = outcome.bal_hash {
+        header.block_access_list_hash = Some(h);
+    }
+    if let Some(r) = &outcome.requests {
+        header.requests_hash = Some(xone_executor::requests::requests_hash(r));
+    }
+    let mut value = U256::ZERO;
+    let base = header.base_fee.unwrap_or(U256::ZERO);
+    for (i, rec) in outcome.receipts.iter().enumerate() {
+        if let Some(raw) = txs.get(i) {
+            if let Ok(tx) = xone_executor::tx::decode_stored(raw, chain_id, None) {
+                let price = match tx.priority_fee {
+                    Some(prio) => {
+                        let cap = tx.gas_price;
+                        cap.min(base.saturating_add(prio))
+                    }
+                    None => tx.gas_price,
+                };
+                let tip = price.saturating_sub(base);
+                value = value.saturating_add(tip.saturating_mul(U256::from(rec.gas_used)));
+            }
+        }
+    }
+    value
+}
+
 /// The body of an Engine API payload: pool transactions by effective tip within the gas
 /// limit and the blob budget (`max_blobs`), each blob transaction only with the full sidecar the
-/// CL publishes (one proof per blob, 128 cell proofs from Osaka). A transaction the execution
-/// refuses is dropped with the later ones of its sender and the body is executed again, so one
-/// bad pool transaction never fails `forkchoiceUpdated`. Once a body has executed, the selection
-/// is made again charging what each executed transaction really used (as the producer packs by executed gas): the
-/// room the declared limits left is filled, and a larger body that fails is dropped.
+/// CL publishes (one proof per blob, 128 cell proofs from Osaka). Nonces the parent already used
+/// are skipped before selection. The pool follows the head on its own task, so a build can see a
+/// nonce that parent included; execution would refuse it and the refusal path would then drop
+/// every later nonce of that sender. A transaction the execution refuses is dropped with the
+/// later ones of its sender and the body is executed again, so one bad pool transaction never
+/// fails `forkchoiceUpdated`. Once a body has executed, the selection is made again charging what
+/// each executed transaction really used (as the producer packs by executed gas): the room the
+/// declared limits left is filled, and a larger body that fails is dropped.
 #[allow(clippy::too_many_arguments)]
 fn engine_fill(
     st: &EngineBuilder,
@@ -1563,7 +1702,7 @@ fn engine_fill(
     let base_fee = header
         .base_fee
         .map(|f| u128::try_from(f).unwrap_or(u128::MAX));
-    let (pending, raws) = match fill {
+    let (mut pending, raws) = match fill {
         Some(_) => st.pool.pending_raws(base_fee.unwrap_or(0), false),
         None => Default::default(),
     };
@@ -1586,6 +1725,19 @@ fn engine_fill(
         fifo: false,
         priority: Default::default(),
     };
+    let rpc_state = RpcState::new(st.core.clone());
+    // Until the pool resets to this parent, a sender's list still starts at a nonce the
+    // parent included. Skip those before selection so the refusal path does not drop the
+    // sender's later nonces with the stale one.
+    if !pending.is_empty() {
+        rpc_state.with_block(header.parent_hash, |view, _, _| {
+            pending.retain(|from, list| {
+                let nonce = view.account(*from).map_or(0, |a| a.nonce);
+                list.retain(|c| c.tx.tx.nonce >= nonce);
+                !list.is_empty()
+            });
+        })?;
+    }
     let pick = |executed: &HashMap<B256, u64>, refused: &[(Address, u64)]| {
         let mut pending = pending.clone();
         for (a, n) in refused {
@@ -1621,7 +1773,6 @@ fn engine_fill(
         picked.retain(|t| raws.contains_key(&t.hash));
         picked
     };
-    let rpc_state = RpcState::new(st.core.clone());
     let exec = |txs: Vec<Bytes>| {
         let body = xone_consensus::verify::Body {
             transactions: txs.clone(),
@@ -1683,6 +1834,41 @@ fn engine_fill(
                 } else {
                     cut = Some(index);
                 }
+            }
+            // EIP-7928: the unpaid reads of the system calls (an EIP-8483 backlog drain) count
+            // against the item cap too. The longest prefix that still leaves room for that list
+            // is kept. Halving the body can stop short of it, so a block that could hold five
+            // registrations would keep three.
+            (_, Err(ExecError::AccessListTooLarge { .. })) if !picked.is_empty() => {
+                if late() {
+                    return Err(RpcError::server("payload fill deadline"));
+                }
+                crate::observe::metrics::BAL_PAYLOAD_HALVINGS
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let universe = picked.clone();
+                let mut lo = 0usize;
+                let mut hi = universe.len();
+                let mut best = None;
+                while lo + 1 < hi {
+                    if late() {
+                        return Err(RpcError::server("payload fill deadline"));
+                    }
+                    let mid = lo + (hi - lo) / 2;
+                    let try_pick = universe[..mid].to_vec();
+                    match run(&try_pick)? {
+                        (txs, Ok(o)) => {
+                            lo = mid;
+                            best = Some((try_pick, txs, o));
+                        }
+                        (_, Err(ExecError::AccessListTooLarge { .. })) => hi = mid,
+                        (_, Err(e)) => return Err(RpcError::server(e.to_string())),
+                    }
+                }
+                if let Some(found) = best {
+                    break found;
+                }
+                // only the empty body is left; the next pass reports it if it too is too large
+                cut = Some(0);
             }
             (_, Err(e)) => return Err(RpcError::server(e.to_string())),
         }
@@ -1751,7 +1937,7 @@ fn include_listed(
         if raw.is_empty() || !have.insert(h) {
             continue;
         }
-        if let Ok(t) = xone_executor::tx::decode(raw, chain_id) {
+        if let Ok(t) = xone_executor::tx::decode_stored(raw, chain_id, None) {
             if t.ty != 3 {
                 cands.push((raw.clone(), h, t.from, t.nonce, t.gas));
             }
@@ -1764,7 +1950,7 @@ fn include_listed(
     let mut after: Map<Address, u64> = Map::new();
     for t in txs
         .iter()
-        .filter_map(|r| xone_executor::tx::decode(r, chain_id).ok())
+        .filter_map(|r| xone_executor::tx::decode_stored(r, chain_id, None).ok())
     {
         *after.entry(t.from).or_default() += 1;
     }
@@ -1849,6 +2035,10 @@ struct EngineBuilder {
     gas: Arc<super::producer::GasTargets>,
     /// `--builder.extradata`.
     extra: Bytes,
+    /// `--builder.max-blobs`; `None` is the active fork's maximum.
+    max_blobs: Option<u64>,
+    /// The fork maximum `max_blobs` was last clamped to, so the clamp is logged once per maximum.
+    clamped_to: Arc<std::sync::atomic::AtomicU64>,
     payloads: Arc<Mutex<BTreeMap<[u8; 8], PayloadJob>>>,
 }
 
@@ -1864,7 +2054,36 @@ impl EngineBuilder {
             pool,
             gas,
             extra,
+            max_blobs: None,
+            clamped_to: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             payloads: Default::default(),
+        }
+    }
+
+    /// `--builder.max-blobs`: at most `cap` blobs in a built payload.
+    fn with_max_blobs(mut self, cap: Option<u64>) -> Self {
+        self.max_blobs = cap;
+        self
+    }
+
+    /// The blob budget of a payload: the fork's maximum, or `--builder.max-blobs` when that is
+    /// lower. A cap above the fork maximum is clamped, logged once for each maximum it meets.
+    fn blob_budget(&self, fork_max: u64) -> u64 {
+        match self.max_blobs {
+            Some(cap) if cap > fork_max => {
+                let prev = self
+                    .clamped_to
+                    .swap(fork_max, std::sync::atomic::Ordering::Relaxed);
+                if prev != fork_max {
+                    tracing::warn!(
+                        "--builder.max-blobs {cap} is above the active fork's maximum {fork_max}; \
+                         built payloads carry at most {fork_max} blobs"
+                    );
+                }
+                fork_max
+            }
+            Some(cap) => cap,
+            None => fork_max,
         }
     }
 
@@ -2008,7 +2227,7 @@ fn testing_build(
     header.validators = Bytes::new();
     header.validator = Bytes::new();
     header.penalties = Bytes::new();
-    header.ethereum_layout = true;
+    header.layout = xone_primitives::HeaderLayout::Ethereum;
     header.base_fee = base_fee;
     header.withdrawals_hash = shanghai.then_some(EMPTY_WITHDRAWALS_HASH);
     header.blob_gas_used = cancun.then_some(0);
@@ -2027,7 +2246,7 @@ fn testing_build(
     st.with_block(parent_hash, |view, _, _| -> Result<(), RpcError> {
         let mut expect: std::collections::BTreeMap<Address, u64> = Default::default();
         for raw in &txs {
-            let tx = xone_executor::tx::decode(raw, spec.chain_id)
+            let tx = xone_executor::tx::decode_stored(raw, spec.chain_id, None)
                 .map_err(|e| RpcError::server(e.to_string()))?;
             let got = *expect
                 .entry(tx.from)
@@ -2057,42 +2276,7 @@ fn testing_build(
         )
         .map_err(|e| RpcError::server(e.to_string()))
     })??;
-    header.state_root = outcome.state_root;
-    header.tx_root = outcome.tx_root;
-    header.receipt_root = outcome.receipt_root;
-    header.bloom = outcome.bloom;
-    header.gas_used = outcome.gas_used;
-    if header.blob_gas_used.is_some() {
-        let blobs: u64 = txs
-            .iter()
-            .filter_map(|r| xone_executor::tx::decode(r, spec.chain_id).ok())
-            .map(|t| t.blob_hashes.len() as u64)
-            .sum();
-        header.blob_gas_used = Some(blobs.saturating_mul(131_072));
-    }
-    if let Some(h) = outcome.bal_hash {
-        header.block_access_list_hash = Some(h);
-    }
-    if let Some(r) = &outcome.requests {
-        header.requests_hash = Some(xone_executor::requests::requests_hash(r));
-    }
-    let mut value = U256::ZERO;
-    let base = header.base_fee.unwrap_or(U256::ZERO);
-    for (i, rec) in outcome.receipts.iter().enumerate() {
-        if let Some(raw) = txs.get(i) {
-            if let Ok(tx) = xone_executor::tx::decode(raw, spec.chain_id) {
-                let price = match tx.priority_fee {
-                    Some(prio) => {
-                        let cap = tx.gas_price;
-                        cap.min(base.saturating_add(prio))
-                    }
-                    None => tx.gas_price,
-                };
-                let tip = price.saturating_sub(base);
-                value = value.saturating_add(tip.saturating_mul(U256::from(rec.gas_used)));
-            }
-        }
-    }
+    let value = seal_built(&mut header, &txs, &outcome, spec.chain_id);
     let _ = amsterdam;
     Ok(xone_rpc::api::TestingBuilt {
         header,
@@ -2185,12 +2369,11 @@ impl RpcState {
 }
 
 impl RpcState {
-    /// [`StateApi::execution_witness`] without the cache: execute the block on its parent state.
-    fn execution_witness_uncached(
+    /// The stored header and body of block `block`.
+    fn stored_block(
         &self,
         block: B256,
-        cancel: &AtomicBool,
-    ) -> Result<xone_rpc::exec_witness::ExecutionWitness, RpcError> {
+    ) -> Result<(Header, xone_consensus::verify::Body), RpcError> {
         let header = self
             .core
             .hist
@@ -2202,6 +2385,16 @@ impl RpcState {
             .core
             .records(header.number, block)
             .ok_or_else(|| RpcError::server("block body not found"))?;
+        Ok((header, body))
+    }
+
+    /// [`StateApi::execution_witness`] without the cache: execute the block on its parent state.
+    fn execution_witness_uncached(
+        &self,
+        block: B256,
+        cancel: &AtomicBool,
+    ) -> Result<xone_rpc::exec_witness::ExecutionWitness, RpcError> {
+        let (header, body) = self.stored_block(block)?;
         self.witness_for(&header, &body, cancel)
     }
 }
@@ -2251,10 +2444,6 @@ impl RpcState {
         crate::observe::metrics::WITNESS_TALLIES.recorded(start.elapsed());
         Ok(true)
     }
-
-    pub fn witness_cache(&self) -> Option<&Arc<WitnessCache>> {
-        self.witnesses.as_ref()
-    }
 }
 
 impl StateApi for RpcState {
@@ -2299,6 +2488,7 @@ impl StateApi for RpcState {
         block: B256,
         address: Address,
         slots: &[B256],
+        cancel: &AtomicBool,
     ) -> Result<xone_state::trie::AccountProof, RpcError> {
         let header = self
             .core
@@ -2308,39 +2498,29 @@ impl StateApi for RpcState {
             .ok_or_else(|| RpcError::server("header not found"))?
             .into_owned();
         self.core.state_held(header.number)?;
-        let old = self.archived_rows(block, header.number)?;
-        if old.is_none() && self.core.chain.with_store(|s| s.disk_state()) {
-            return disk_proof(
+        let Some(view) = self.proof_view(block, &header, cancel)? else {
+            let one = [(address, slots.to_vec())];
+            return window_proofs(
                 &self.core,
                 block,
                 header.number,
                 header.state_root,
-                address,
-                slots,
-            );
-        }
-        match old {
-            Some(rows) => xone_state::trie::account_and_storage_proofs(
-                rows.accounts,
-                rows.storage,
-                header.state_root,
-                address,
-                slots,
-            ),
-            // the shared in-memory view of the state at `block`: no state copy per call
-            None => self
-                .core
-                .state_view(block, header.state_root)
-                .map_err(|e| RpcError::server(e.to_string()))?
-                .view()
-                .proof(header.state_root, address, slots),
-        }
-        .map_err(|e| RpcError::server(e.to_string()))
+                &one,
+                cancel,
+            )?
+            .pop()
+            .map(|(_, p)| p)
+            .ok_or_else(|| RpcError::server("no proof"));
+        };
+        view.view()
+            .proof(header.state_root, address, slots)
+            .map_err(|e| RpcError::server(e.to_string()))
     }
     fn get_multi_proof(
         &self,
         block: B256,
         targets: &[(Address, Vec<B256>)],
+        cancel: &AtomicBool,
     ) -> Result<Vec<(Address, xone_state::trie::AccountProof)>, RpcError> {
         xone_state::trie::proof_budget(targets)
             .map_err(|e| RpcError::invalid_params(e.to_string()))?;
@@ -2352,50 +2532,35 @@ impl StateApi for RpcState {
             .ok_or_else(|| RpcError::server("header not found"))?
             .into_owned();
         self.core.state_held(header.number)?;
-        let old = self.archived_rows(block, header.number)?;
-        if old.is_none() && self.core.chain.with_store(|s| s.disk_state()) {
-            let mut out = Vec::with_capacity(targets.len());
-            let mut bytes = 0usize;
-            for (addr, slots) in targets {
-                let p = disk_proof(
-                    &self.core,
-                    block,
-                    header.number,
-                    header.state_root,
-                    *addr,
-                    slots,
-                )?;
-                bytes += p.account_proof.iter().map(|n| n.len()).sum::<usize>();
-                bytes += p
-                    .storage
-                    .iter()
-                    .flat_map(|(_, _, nodes)| nodes.iter().map(|n| n.len()))
-                    .sum::<usize>();
-                if bytes > xone_state::trie::MAX_MULTI_PROOF_BYTES {
-                    return Err(RpcError::server(
-                        xone_state::trie::ProofError::OutputLimit.to_string(),
-                    ));
-                }
-                out.push((*addr, p));
-            }
-            return Ok(out);
-        }
-        match old {
-            Some(rows) => xone_state::trie::account_and_storage_proofs_many(
-                rows.accounts,
-                rows.storage,
+        let Some(view) = self.proof_view(block, &header, cancel)? else {
+            let out = window_proofs(
+                &self.core,
+                block,
+                header.number,
                 header.state_root,
                 targets,
-            ),
-            // the shared in-memory view of the state at `block`: no state copy per call
-            None => self
-                .core
-                .state_view(block, header.state_root)
-                .map_err(|e| RpcError::server(e.to_string()))?
-                .view()
-                .proofs_many(header.state_root, targets),
-        }
-        .map_err(|e| RpcError::server(e.to_string()))
+                cancel,
+            )?;
+            let bytes: usize = out
+                .iter()
+                .map(|(_, p)| {
+                    p.account_proof.iter().map(|n| n.len()).sum::<usize>()
+                        + p.storage
+                            .iter()
+                            .flat_map(|(_, _, nodes)| nodes.iter().map(|n| n.len()))
+                            .sum::<usize>()
+                })
+                .sum();
+            if bytes > xone_state::trie::MAX_MULTI_PROOF_BYTES {
+                return Err(RpcError::server(
+                    xone_state::trie::ProofError::OutputLimit.to_string(),
+                ));
+            }
+            return Ok(out);
+        };
+        view.view()
+            .proofs_many(header.state_root, targets)
+            .map_err(|e| RpcError::server(e.to_string()))
     }
     fn code(&self, code_hash: B256) -> Option<Bytes> {
         self.core.code(code_hash)
@@ -2528,18 +2693,8 @@ impl StateApi for RpcState {
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
-        let header = self
-            .core
-            .hist
-            .read()
-            .header_by_hash(block)
-            .map(|h| h.into_owned())
-            .ok_or_else(|| RpcError::server("block not found"))?;
-        let (body, _) = self
-            .core
-            .records(header.number, block)
-            .ok_or_else(|| RpcError::server("block body not found"))?;
-        let kind = xone_rpc::exec::trace_kind(tracer);
+        let (header, body) = self.stored_block(block)?;
+        let kind = xone_rpc::exec::trace_kind_for(&self.core.spec, tracer);
         let spec = &self.core.spec;
         let out = super::reexec::with_parent(
             &self.core,
@@ -2561,17 +2716,7 @@ impl StateApi for RpcState {
         overrides: std::collections::BTreeMap<Address, xone_executor::call::AccountOverride>,
         cancel: &AtomicBool,
     ) -> Result<Vec<Vec<alloy_primitives::Log>>, RpcError> {
-        let header = self
-            .core
-            .hist
-            .read()
-            .header_by_hash(block)
-            .map(|h| h.into_owned())
-            .ok_or_else(|| RpcError::server("block not found"))?;
-        let (body, _) = self
-            .core
-            .records(header.number, block)
-            .ok_or_else(|| RpcError::server("block body not found"))?;
+        let (header, body) = self.stored_block(block)?;
         let spec = &self.core.spec;
         super::reexec::with_parent(
             &self.core,
@@ -2664,23 +2809,6 @@ impl StateApi for RpcState {
             .block_access_list(block, cancel)?
             .map(|(_, raw, _)| raw))
     }
-    fn trace_each(
-        &self,
-        block: B256,
-        index: Option<usize>,
-        tracer: &Tracer,
-        cancel: &AtomicBool,
-        sink: &mut dyn FnMut(TraceOut) -> Result<(), RpcError>,
-    ) -> Result<(), RpcError> {
-        self.trace_each_reexec(
-            block,
-            index,
-            tracer,
-            xone_rpc::reexec::DEFAULT,
-            cancel,
-            sink,
-        )
-    }
     fn trace_each_reexec(
         &self,
         block: B256,
@@ -2693,18 +2821,8 @@ impl StateApi for RpcState {
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
-        let header = self
-            .core
-            .hist
-            .read()
-            .header_by_hash(block)
-            .map(|h| h.into_owned())
-            .ok_or_else(|| RpcError::server("block not found"))?;
-        let (body, _) = self
-            .core
-            .records(header.number, block)
-            .ok_or_else(|| RpcError::server("block body not found"))?;
-        let kind = xone_rpc::exec::trace_kind(tracer);
+        let (header, body) = self.stored_block(block)?;
+        let kind = xone_rpc::exec::trace_kind_for(&self.core.spec, tracer);
         let spec = &self.core.spec;
         let mut err = None;
         let run = super::reexec::with_parent(
@@ -2775,7 +2893,12 @@ impl StateApi for RpcState {
             xone_executor::simulate::simulate_full(
                 spec, view, hist, header, &blocks, gas_cap, validation, cancel,
             )
-            .map_err(|e| RpcError::server(e.to_string()))
+            .map_err(|e| match e {
+                xone_executor::ExecError::FactoryStateOverride { .. } => {
+                    RpcError::invalid_params(e.to_string())
+                }
+                _ => RpcError::server(e.to_string()),
+            })
         })?
     }
     fn decode_block(&self, raw: &[u8]) -> Result<(u64, Vec<B256>), RpcError> {
@@ -2960,17 +3083,7 @@ impl StateApi for RpcState {
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
-        let header = self
-            .core
-            .hist
-            .read()
-            .header_by_hash(block)
-            .map(|h| h.into_owned())
-            .ok_or_else(|| RpcError::server("block not found"))?;
-        let (body, _) = self
-            .core
-            .records(header.number, block)
-            .ok_or_else(|| RpcError::server("block body not found"))?;
+        let (header, body) = self.stored_block(block)?;
         let spec = &self.core.spec;
         let out = self
             .with_block(header.parent_hash, |view, parent, hist| {
@@ -3006,14 +3119,8 @@ impl StateApi for RpcState {
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
-        let b = decode_block(raw)?;
-        let header = b.header;
-        let (body, _) = super::chain::to_body(xone_net::eth::BlockBody {
-            transactions: b.transactions,
-            uncles: b.uncles,
-            withdrawals: b.withdrawals,
-        });
-        let kind = xone_rpc::exec::trace_kind(tracer);
+        let (header, body) = decode_block_parts(raw)?;
+        let kind = xone_rpc::exec::trace_kind_for(&self.core.spec, tracer);
         let spec = &self.core.spec;
         let out = self
             .with_block(header.parent_hash, |view, parent, hist| {
@@ -3033,14 +3140,8 @@ impl StateApi for RpcState {
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
-        let b = decode_block(raw)?;
-        let header = b.header;
-        let (body, _) = super::chain::to_body(xone_net::eth::BlockBody {
-            transactions: b.transactions,
-            uncles: b.uncles,
-            withdrawals: b.withdrawals,
-        });
-        let kind = xone_rpc::exec::trace_kind(tracer);
+        let (header, body) = decode_block_parts(raw)?;
+        let kind = xone_rpc::exec::trace_kind_for(&self.core.spec, tracer);
         let spec = &self.core.spec;
         let mut err = None;
         let run = self
@@ -3100,17 +3201,7 @@ impl StateApi for RpcState {
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
-        let header = self
-            .core
-            .hist
-            .read()
-            .header_by_hash(block)
-            .map(|h| h.into_owned())
-            .ok_or_else(|| RpcError::server("block not found"))?;
-        let (body, _) = self
-            .core
-            .records(header.number, block)
-            .ok_or_else(|| RpcError::server("block body not found"))?;
+        let (header, body) = self.stored_block(block)?;
         let spec = &self.core.spec;
         super::reexec::with_parent(&self.core, &header, reexec, cancel, |view, parent, hist| {
             xone_executor::trace_block_live(
@@ -3121,6 +3212,38 @@ impl StateApi for RpcState {
                 parent,
                 hist,
                 index,
+                hook,
+                budget,
+                deadline,
+                Some(cancel),
+            )
+        })?
+        .map_err(|e| RpcError::server(format!("tracing failed: {e}")))
+    }
+    fn trace_live_range(
+        &self,
+        block: B256,
+        range: std::ops::Range<usize>,
+        hook: Rc<RefCell<dyn LiveHooks>>,
+        budget: u64,
+        deadline: Option<Instant>,
+        reexec: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<LiveTxOutcome>, RpcError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RpcError::server("request cancelled"));
+        }
+        let (header, body) = self.stored_block(block)?;
+        let spec = &self.core.spec;
+        super::reexec::with_parent(&self.core, &header, reexec, cancel, |view, parent, hist| {
+            xone_executor::trace_block_live_range(
+                spec,
+                view,
+                &header,
+                &body,
+                parent,
+                hist,
+                Some(range.clone()),
                 hook,
                 budget,
                 deadline,
@@ -3162,13 +3285,7 @@ impl StateApi for RpcState {
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
-        let b = decode_block(raw)?;
-        let header = b.header;
-        let (body, _) = super::chain::to_body(xone_net::eth::BlockBody {
-            transactions: b.transactions,
-            uncles: b.uncles,
-            withdrawals: b.withdrawals,
-        });
+        let (header, body) = decode_block_parts(raw)?;
         let spec = &self.core.spec;
         self.with_block(header.parent_hash, |view, parent, hist| {
             xone_executor::trace_block_live(
@@ -3234,7 +3351,7 @@ impl StateApi for RpcState {
         cancel: &AtomicBool,
     ) -> Result<Vec<TraceOut>, RpcError> {
         let spec = &self.core.spec;
-        let kind = xone_rpc::exec::trace_kind(tracer);
+        let kind = xone_rpc::exec::trace_kind_for(&self.core.spec, tracer);
         self.with_block(block, |view, _, hist| {
             xone_executor::simulate::simulate_traced(spec, view, hist, &blocks, kind, cancel)
                 .map(|bs| {
@@ -3258,7 +3375,7 @@ impl StateApi for RpcState {
             return Err(RpcError::server("request cancelled"));
         }
         let spec = &self.core.spec;
-        let kind = xone_rpc::exec::trace_kind(tracer);
+        let kind = xone_rpc::exec::trace_kind_for(&self.core.spec, tracer);
         self.with_block(block, |view, header, hist| {
             xone_executor::simulate::trace_sequence(
                 spec,
@@ -3348,24 +3465,6 @@ impl StateApi for RpcState {
         Ok(acc.map(|a| (a, code)))
     }
 
-    fn balances_after_each(
-        &self,
-        block: B256,
-        header: xone_primitives::Header,
-        raws: Vec<Bytes>,
-        coinbase: Option<Address>,
-        gas_pool: u64,
-        cancel: &AtomicBool,
-    ) -> Result<xone_executor::simulate::BundleRun, RpcError> {
-        let spec = &self.core.spec;
-        self.with_block(block, |state, parent, hist| {
-            xone_executor::simulate::balances_after_each(
-                spec, state, parent, &header, hist, &raws, coinbase, gas_pool, cancel,
-            )
-            .map_err(|e| RpcError::server(e.to_string()))
-        })?
-    }
-
     fn testing_build_block(
         &self,
         parent: B256,
@@ -3423,6 +3522,41 @@ struct RpcNet {
     importing: Arc<AtomicBool>,
     /// The era1 file name's network (`mainnet`, `sepolia`, ...).
     era_network: &'static str,
+    /// `admin_quit` requests the node's clean stop here ([`crate::Node::finished`]: `run_with`
+    /// then stops every service in order, as on SIGTERM, and the process exits 0).
+    quit: crate::Shutdown,
+    /// An `admin_quit` has been accepted: later calls answer the same and start nothing.
+    quitting: Arc<AtomicBool>,
+}
+
+/// `admin_quit` refuses while a producer's next own turn or epoch switch is closer than this
+/// (`xone exit --min-idle`'s default) unless forced: a stop there can cost its block or vote.
+pub(crate) const QUIT_MIN_IDLE_SECS: u64 = 30;
+
+/// The class of the address an `admin_quit` came from, as the log names it: `ipc` for the local
+/// socket, else `loopback`, `private` (the rest of geth `netutil.IsLAN`, [`super::net::is_lan`]:
+/// private, link-local, unique-local) or `public`; `unknown` without an address. The address
+/// itself is not logged.
+pub(crate) fn addr_class(transport: &str, client: Option<std::net::IpAddr>) -> &'static str {
+    match (transport, client.map(|ip| ip.to_canonical())) {
+        ("ipc", _) => "ipc",
+        (_, None) => "unknown",
+        (_, Some(ip)) if ip.is_loopback() => "loopback",
+        (_, Some(ip)) if super::net::is_lan(ip) => "private",
+        (_, Some(_)) => "public",
+    }
+}
+
+/// Why `admin_quit` refuses to stop now, or `None`: a validator inside its signing window
+/// (`xone_restartWindow` `idleSeconds` below [`QUIT_MIN_IDLE_SECS`]) without `force`.
+pub(crate) fn quit_refusal(w: &RestartWindowInfo, force: bool) -> Option<String> {
+    (!force && w.validator && w.idle_seconds < QUIT_MIN_IDLE_SECS).then(|| {
+        format!(
+            "the producer is in its signing window: its next own turn or epoch switch is in {} s \
+             (under {QUIT_MIN_IDLE_SECS} s); retry later or call admin_quit with force=true",
+            w.idle_seconds
+        )
+    })
 }
 
 /// Clears a job's running flag when the job thread ends, by a panic too.
@@ -3707,8 +3841,9 @@ impl NetApi for RpcNet {
     fn enable_validator_key(
         &self,
         address: alloy_primitives::Address,
+        force: bool,
     ) -> Result<ValidatorKeyInfo, RpcError> {
-        crate::keyman::enable(crate::keyman::datadir_of(&self.core.dir), address)
+        crate::keyman::enable(crate::keyman::datadir_of(&self.core.dir), address, force)
             .map(key_info)
             .map_err(RpcError::server)
     }
@@ -3811,6 +3946,33 @@ impl NetApi for RpcNet {
             idle_seconds: w.idle_seconds,
         })
     }
+    fn quit(&self, force: bool, caller: &xone_rpc::api::QuitCaller) -> Result<String, RpcError> {
+        const STOPPING: &str = "stopping";
+        if self.quitting.load(Ordering::SeqCst) {
+            return Ok(STOPPING.into());
+        }
+        if let Some(why) = quit_refusal(&self.restart_window()?, force) {
+            return Err(RpcError::server(why));
+        }
+        if self.quitting.swap(true, Ordering::SeqCst) {
+            return Ok(STOPPING.into());
+        }
+        tracing::warn!(
+            target: "rpc",
+            transport = caller.transport,
+            authenticated = caller.authenticated,
+            remote = addr_class(caller.transport, caller.client),
+            force,
+            "admin_quit: stopping the node as on SIGTERM once the reply is written"
+        );
+        // the transport runs this once it has written and flushed the reply (the whole batch
+        // reply when admin_quit is in a batch)
+        let quit = self.quit.clone();
+        xone_rpc::server::after_reply(move || {
+            quit.request();
+        });
+        Ok(STOPPING.into())
+    }
     fn start_network(&self) -> Result<bool, RpcError> {
         self.net.start_network().map_err(RpcError::server)
     }
@@ -3902,11 +4064,25 @@ impl NetApi for RpcNet {
     fn ban_peer(&self, who: &str) -> Result<bool, RpcError> {
         self.net.ban(who).map_err(RpcError::invalid_params)
     }
+    fn set_max_peers(&self, n: u64) -> Result<bool, RpcError> {
+        self.net.set_max_peers(n).map_err(RpcError::invalid_params)
+    }
+    fn max_peers(&self) -> Result<u64, RpcError> {
+        Ok(self.net.max_peers() as u64)
+    }
     fn unban_peer(&self, who: &str) -> Result<bool, RpcError> {
         self.net.unban(who).map_err(RpcError::invalid_params)
     }
-    fn banned_peers(&self) -> Vec<String> {
-        self.net.banned()
+    fn banned_peers(&self) -> Vec<BannedPeer> {
+        self.net
+            .banned()
+            .into_iter()
+            .map(|b| BannedPeer {
+                id: b.id,
+                source: b.source.to_owned(),
+                since: b.since,
+            })
+            .collect()
     }
     fn initial_sync_done(&self) -> Option<bool> {
         self.metrics
@@ -4109,16 +4285,24 @@ impl RpcConsensus {
             .ok_or_else(|| RpcError::server("unknown block"))
     }
     fn is_v2(&self, n: u64) -> bool {
-        self.core
-            .spec
-            .xdpos
-            .v2
-            .as_ref()
-            .is_some_and(|v| n > v.switch_block)
+        self.core.spec.xdpos.is_v2(n)
     }
 }
 
 impl ConsensusApi for RpcConsensus {
+    #[cfg(feature = "pq-devnet")]
+    fn pq_epoch_proof(&self, epoch: Option<u64>) -> Option<xone_rpc::api::PqEpochProofView> {
+        let map = self
+            .core
+            .pq_epoch_proofs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match epoch {
+            Some(e) => map.get(&e).cloned(),
+            None => map.values().next_back().cloned(),
+        }
+    }
+
     fn reward_by_hash(&self, hash: B256) -> Option<serde_json::Value> {
         let n = self.number_of(hash).ok()?;
         let row = self
@@ -4231,27 +4415,22 @@ impl ConsensusApi for RpcConsensus {
         ))
     }
     fn epoch_info(&self, epoch: u64) -> Result<EpochInfo, RpcError> {
-        let all = self.core.hist.read().all_switches();
-        let Some(i) = all.iter().position(|w| w.epoch == epoch) else {
+        use super::hist::EpochLookup;
+        match self.core.hist.read().epoch_lookup(epoch) {
+            EpochLookup::Found(w, next) => Ok(EpochInfo {
+                hash: w.hash,
+                round: w.round,
+                first_block: w.number,
+                last_block: next.map(|n| n - 1),
+            }),
             // below the first known epoch the history is pruned or not backfilled yet (not "not found")
-            return Err(if all.first().is_some_and(|w| epoch < w.epoch) {
-                RpcError::new(4444, "Pruned history unavailable")
-            } else if let Some(cur) = all.last().filter(|w| epoch > w.epoch) {
-                // geth-XDC engine_v2/utils.go:454
-                RpcError::server(format!(
-                    "input epoch number > current epoch number, targetEpochNum:{epoch}, epochNum:{}",
-                    cur.epoch
-                ))
-            } else {
-                RpcError::server("epoch not found")
-            });
-        };
-        Ok(EpochInfo {
-            hash: all[i].hash,
-            round: all[i].round,
-            first_block: all[i].number,
-            last_block: all.get(i + 1).map(|w| w.number - 1),
-        })
+            EpochLookup::Pruned => Err(RpcError::new(4444, "Pruned history unavailable")),
+            // geth-XDC engine_v2/utils.go:454
+            EpochLookup::Above(cur) => Err(RpcError::server(format!(
+                "input epoch number > current epoch number, targetEpochNum:{epoch}, epochNum:{cur}"
+            ))),
+            EpochLookup::Missing => Err(RpcError::server("epoch not found")),
+        }
     }
     fn epoch_switches_between(&self, begin: B256, end: B256) -> Result<Vec<u64>, RpcError> {
         let (b, e) = (self.number_of(begin)?, self.number_of(end)?);
@@ -4445,6 +4624,16 @@ fn limits(l: &NodeLimits, cache_mb: u32) -> Limits {
         logs_blocks: l.rpc_range_limit,
         logs_results: usize::try_from(l.rpc_logs_max_results).unwrap_or(d.logs_results),
         trace_items: usize::try_from(l.rpc_trace_max_items).unwrap_or(d.trace_items),
+        // geth `--rpc.logquerylimit`: 0 = no cap.
+        log_query_limit: match l.rpc_log_query_limit {
+            0 => usize::MAX,
+            n => usize::try_from(n).unwrap_or(d.log_query_limit),
+        },
+        filters_max: usize::try_from(l.rpc_filters_max).unwrap_or(d.filters_max),
+        subs_per_conn: usize::try_from(l.rpc_subs_per_conn).unwrap_or(d.subs_per_conn),
+        http_body_timeout: std::time::Duration::from_millis(l.rpc_http_read_timeout_ms),
+        http_header_timeout: std::time::Duration::from_millis(l.rpc_http_read_header_timeout_ms),
+        http_write_timeout: std::time::Duration::from_millis(l.rpc_http_write_timeout_ms),
         bucket_burst: l.rpc_bucket_burst,
         bucket_per_sec: l.rpc_bucket_rate,
         bucket_scope: if l.rpc_bucket_scope == "transport" {
@@ -4465,6 +4654,18 @@ fn limits(l: &NodeLimits, cache_mb: u32) -> Limits {
     }
 }
 
+/// The receipt cache and the fee cache that every listener shares (`--cache` is spent once).
+type RpcCaches = (
+    Arc<std::sync::Mutex<xone_rpc::receipt_cache::ReceiptCache>>,
+    Arc<std::sync::Mutex<xone_rpc::fee_cache::FeeCache>>,
+);
+
+/// The one handle of a fresh listener. A shared handle is an error: the registry, the JWT and the
+/// vhost policy would not apply and the listener would serve the default registry (admin, debug).
+fn sole_handle<T>(rpc: &mut Arc<T>) -> Result<&mut T, String> {
+    Arc::get_mut(rpc).ok_or_else(|| "rpc: listener handle already shared".to_string())
+}
+
 /// An `Rpc` that serves only `namespaces` (geth `--http.api`) and checks `Host` against `vhosts` and
 /// `Origin` against `origins`. An unknown namespace is a startup error.
 #[allow(
@@ -4479,6 +4680,7 @@ fn rpc_for(
     (transport, recorder): (&'static str, &Option<Arc<xone_rpc::record::Recorder>>),
     dev: Option<&Arc<crate::devctl::DevControl>>,
     methods: &Arc<xone_rpc::method_stats::MethodStats>,
+    caches: &RpcCaches,
     graphql: bool,
 ) -> Result<Arc<Rpc>, String> {
     // an installed extension namespace is served where the list names it
@@ -4492,12 +4694,15 @@ fn rpc_for(
     }
     let mut rpc = Rpc::new(be.clone(), lim.clone());
     // `Rpc::new` returns the only handle, so the registry can be replaced before it is shared
-    if let Some(r) = Arc::get_mut(&mut rpc) {
+    {
+        let r = sole_handle(&mut rpc)?;
         r.reg = reg;
         r.policy = policy;
         r.transport = transport;
         r.recorder = recorder.clone();
         r.methods = methods.clone();
+        r.receipt_cache = caches.0.clone();
+        r.fee_cache = caches.1.clone();
         r.graphql = graphql && transport == "http";
         if let Some(d) = dev {
             crate::devctl::register(&mut r.reg, d);
@@ -4516,6 +4721,16 @@ fn rpc_for(
 /// leaves the endpoint open. The secret and the file content never reach an error message.
 /// On Unix, a file that the group or other users can read or write is refused.
 pub fn load_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
+    read_jwt_secret(path, jwt_mode_ok)
+}
+
+/// The shared reader of [`load_jwt_secret`] and [`authrpc_jwt_secret`]: `mode_check` gets the
+/// path and the Unix mode of the opened file before anything is read, and its error stops the load.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn read_jwt_secret(
+    path: &Path,
+    mode_check: impl FnOnce(&Path, u32) -> Result<(), String>,
+) -> Result<[u8; 32], String> {
     // Open once, then fstat and read that same fd, so a path swap cannot
     // bypass the mode check. File::open follows a symlink, as metadata +
     // read_to_string did; a linked JWT path still works.
@@ -4525,7 +4740,7 @@ pub fn load_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
         .metadata()
         .map_err(|e| format!("--rpc.jwtsecret {}: {}", path.display(), e.kind()))?;
     #[cfg(unix)]
-    jwt_mode_ok(
+    mode_check(
         path,
         std::os::unix::fs::PermissionsExt::mode(&meta.permissions()),
     )?;
@@ -4554,7 +4769,7 @@ pub fn load_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
 /// on Unix, a JWT secret file that the group or other users can read or write is
 /// refused. The error names the path and mode and the fix (`chmod 600`), never the content.
 /// Other platforms have no equivalent file mode and skip the check.
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn jwt_mode_ok(path: &Path, mode: u32) -> Result<(), String> {
     if mode & 0o077 == 0 {
         return Ok(());
@@ -4615,12 +4830,63 @@ pub fn authrpc_jwt_path(cfg: &crate::Config, ethereum_rules: bool) -> Option<Pat
 }
 
 /// [`load_jwt_secret`] for `--authrpc.jwtsecret` (or `<datadir>/jwt.hex`): the error names that flag.
+/// A file that the group or other users can read or write loads, as in geth and reth, because
+/// packagers share one secret file between the execution and the consensus client. The node then
+/// prints one warning per path (see [`authrpc_jwt_mode_warning`]); a missing, unreadable or
+/// malformed file is still refused.
 pub fn load_authrpc_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
-    load_jwt_secret(path).map_err(|e| e.replacen("--rpc.jwtsecret", "--authrpc.jwtsecret", 1))
+    let (secret, warning) = authrpc_jwt_secret(path)?;
+    if let Some(w) = warning {
+        warn_once_per_path(path, &w);
+    }
+    Ok(secret)
+}
+
+/// The authrpc secret and the warning for its mode, if any. Only the mode check differs from
+/// [`load_jwt_secret`]: a wide mode gives a warning instead of an error.
+fn authrpc_jwt_secret(path: &Path) -> Result<([u8; 32], Option<String>), String> {
+    let mut warning = None;
+    let secret = read_jwt_secret(path, |p, mode| {
+        warning = authrpc_jwt_mode_warning(p, mode);
+        Ok(())
+    })
+    .map_err(|e| e.replacen("--rpc.jwtsecret", "--authrpc.jwtsecret", 1))?;
+    Ok((secret, warning))
+}
+
+/// The warning for an authrpc secret file that the group or other users can read or write: it
+/// names the path and the mode and says to use mode 0600, never the content. `None` when only the
+/// owner has bits (0600, 0400).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn authrpc_jwt_mode_warning(path: &Path, mode: u32) -> Option<String> {
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "WARNING: --authrpc.jwtsecret {} has mode {:o}: users other than its owner can access it; the node loads it, but use mode 0600 (chmod 600 on it)",
+            path.display(),
+            mode & 0o7777
+        )
+    })
+}
+
+/// Prints `msg` to stderr the first time it is called for `path` in this process, and says
+/// whether it printed. The start loads the authrpc secret more than once (the start check, the
+/// listener), so this keeps it to one line.
+fn warn_once_per_path(path: &Path, msg: &str) -> bool {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let first = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.to_path_buf());
+    if first {
+        eprintln!("{msg}");
+    }
+    first
 }
 
 /// JWT secret mode check before anything starts: every JWT secret this start will load is loaded once, so a
-/// file others can read (or a missing or malformed one) stops the start at once, not hours later
+/// `--rpc.jwtsecret` file others can read, or a missing or malformed secret, stops the start at once
+/// (an `--authrpc.jwtsecret` file others can read only warns), not hours later
 /// when the RPC server starts after a snap download. The error names the flag that gave the file:
 /// `--rpc.jwtsecret` for HTTP and WS (checked only when that listener is enabled),
 /// `--authrpc.jwtsecret` for the Engine API (`<datadir>/jwt.hex` by default under Ethereum rules;
@@ -4670,6 +4936,22 @@ pub fn load_or_create_jwt_secret(path: &Path) -> Result<[u8; 32], String> {
     load_authrpc_jwt_secret(path)
 }
 
+/// `--debug.engine-record`: attaches the Engine API recorder to an engine transport's `Rpc`.
+fn engine_recording(
+    rpc: Result<Arc<Rpc>, String>,
+    rec: &Option<Arc<xone_rpc::record::Recorder>>,
+    skip: &Option<Arc<xone_rpc::server::EngineSkip>>,
+) -> Result<Arc<Rpc>, String> {
+    let mut rpc = rpc?;
+    if rec.is_some() || skip.is_some() {
+        let m =
+            Arc::get_mut(&mut rpc).ok_or("--debug.engine-*: the engine RPC is already shared")?;
+        m.engine_recorder = rec.clone();
+        m.engine_skip = skip.clone();
+    }
+    Ok(rpc)
+}
+
 /// `--rpc.record`: one file's size before it rotates, and the files kept.
 const RECORD_FILE_BYTES: u64 = 64 << 20;
 const RECORD_FILES: usize = 4;
@@ -4683,6 +4965,7 @@ struct ListenerCtl {
     ws_tls: Option<TlsAcceptor>,
     lim: Limits,
     methods: Arc<xone_rpc::method_stats::MethodStats>,
+    caches: RpcCaches,
     recorder: Option<Arc<xone_rpc::record::Recorder>>,
     dev: Option<Arc<crate::devctl::DevControl>>,
     core: Arc<Core>,
@@ -5116,6 +5399,7 @@ impl ListenerCtl {
             (if kind == "http" { "http" } else { "ws" }, &self.recorder),
             self.dev.as_ref(),
             &self.methods,
+            &self.caches,
             kind == "http" && self.graphql,
         )
         .map_err(RpcError::server)?;
@@ -5156,11 +5440,32 @@ impl RpcService {
         mining: std::sync::Arc<super::producer::MiningCtl>,
         bft_pool: std::sync::Arc<super::producer::BftPool>,
         metrics: Option<Arc<dyn crate::observe::metrics::MetricsSource>>,
+        quit: crate::Shutdown,
     ) -> Result<Self, String> {
         let mut lim = limits(&cfg.limits, cfg.sync.cache_mb);
+        xone_executor::call::set_call_memory_limit(cfg.limits.rpc_call_memory_bytes);
+        if cfg.trace_flags_ignored() {
+            tracing::warn!(
+                "--rpc.trace-workers and --rpc.trace-parallel-min-txs are deprecated and do nothing: JavaScript tracers were removed"
+            );
+        }
         lim.ws_compression = cfg.ws.compression;
+        lim.deny_submission = cfg.rpc_validator;
         if let Some(path) = &cfg.builder_disallow {
             lim.builder_disallow = xone_rpc::flashbots::load_disallow(path)?;
+        }
+        if let Some(path) = &cfg.rpc_send_policy {
+            let journal = cfg
+                .rpc_send_policy_journal
+                .clone()
+                .unwrap_or_else(|| xone_rpc::send_policy::SendPolicy::default_journal(path));
+            let sp = std::sync::Arc::new(xone_rpc::send_policy::SendPolicy::open(
+                path,
+                &journal,
+                cfg.rpc_send_policy_warn_only,
+            )?);
+            spawn_send_policy_hook(path.clone(), sp.clone());
+            lim.send_policy = Some(sp);
         }
         lim.xdc_prefix = cfg.limits.rpc_xdc_prefix && !core.spec.ethereum_rules;
         if let Some(url) = &cfg.rpc_historical {
@@ -5170,9 +5475,13 @@ impl RpcService {
             eprintln!("rpc: reads below the local floor are forwarded to the historical endpoint");
         }
         if let Some(url) = &cfg.rpc_txforward {
-            lim.txforward = xone_rpc::txforward::TxForward(Some(Arc::new(
-                super::historical::Archive::for_flag(url, "--rpc.txforward")?,
-            )));
+            lim.txforward = xone_rpc::txforward::TxForward(
+                Some(Arc::new(super::historical::Archive::for_flag(
+                    url,
+                    "--rpc.txforward",
+                )?)),
+                Default::default(),
+            );
             lim.txforward_local = cfg.rpc_txforward_local;
             eprintln!(
                 "rpc: accepted raw transactions are also forwarded to the upstream endpoint{}",
@@ -5209,6 +5518,33 @@ impl RpcService {
                     .map_err(|e| format!("--rpc.record {}: {e}", d.display()))
             })
             .transpose()?;
+        let engine_rec = cfg
+            .debug_engine_record
+            .then(|| {
+                let d = cfg.datadir.join("engine-record");
+                xone_rpc::record::Recorder::open_file(
+                    &d,
+                    xone_rpc::record::ENGINE_FILE,
+                    RECORD_FILE_BYTES,
+                    RECORD_FILES,
+                )
+                .map(Arc::new)
+                .map_err(|e| format!("--debug.engine-record {}: {e}", d.display()))
+            })
+            .transpose()?;
+        let engine_skip = (cfg.debug_engine_skip_fcu > 0
+            || cfg.debug_engine_skip_new_payload > 0
+            || cfg.debug_engine_reorg_every > 0)
+            .then(|| {
+                Arc::new(
+                    xone_rpc::server::EngineSkip::new(
+                        cfg.debug_engine_skip_fcu,
+                        cfg.debug_engine_skip_new_payload,
+                    )
+                    .with_reorg(cfg.debug_engine_reorg_every, cfg.debug_engine_reorg_depth),
+                )
+            });
+        let caches = RpcCaches::default();
         let listeners = Arc::new(ListenerCtl {
             rt: rt.clone(),
             http_cfg: cfg.http.clone(),
@@ -5217,6 +5553,7 @@ impl RpcService {
             ws_tls: cfg.ws_tls()?,
             lim: lim.clone(),
             methods: methods.clone(),
+            caches: caches.clone(),
             recorder: rec.clone(),
             dev: dev.clone(),
             core: core.clone(),
@@ -5244,6 +5581,7 @@ impl RpcService {
                 mining: mining.clone(),
                 engine_choice: Mutex::new(saved_choice(&core)),
                 engine_invalid: Mutex::new(InvalidTips::default()),
+                last_state_size: Mutex::new(None),
                 builder: EngineBuilder::new(
                     core.clone(),
                     pool.clone(),
@@ -5252,7 +5590,8 @@ impl RpcService {
                         cfg.mining.builder_extradata.as_deref(),
                         core.spec.ethereum_rules,
                     ),
-                ),
+                )
+                .with_max_blobs(cfg.mining.builder_max_blobs),
             }),
             state: rpc_state.clone(),
             pool,
@@ -5268,6 +5607,8 @@ impl RpcService {
                 exporting: Arc::new(AtomicBool::new(false)),
                 importing: Arc::new(AtomicBool::new(false)),
                 era_network: cfg.ethereum_chain.map_or("ethereum", |n| n.name()),
+                quit,
+                quitting: Arc::new(AtomicBool::new(false)),
                 config: Arc::new(crate::config_values::values(cfg)),
             }),
             consensus: Arc::new(RpcConsensus {
@@ -5314,6 +5655,7 @@ impl RpcService {
                         ("http", &rec),
                         dev.as_ref(),
                         &methods,
+                        &caches,
                         cfg.graphql,
                     )?,
                 ))
@@ -5346,6 +5688,7 @@ impl RpcService {
                         ("ws", &rec),
                         dev.as_ref(),
                         &methods,
+                        &caches,
                         false,
                     )?,
                 ))
@@ -5388,6 +5731,7 @@ impl RpcService {
                     (kind, &rec),
                     None,
                     &methods,
+                    &caches,
                     false,
                 )?,
             ));
@@ -5403,7 +5747,8 @@ impl RpcService {
             );
         }
         // One set of Engine API limits for the JWT port and the engine IPC socket.
-        let engine_lim = engine_limits(&lim);
+        let mut engine_lim = engine_limits(&lim);
+        engine_lim.vops_profiles = cfg.engine_vops_profiles;
         if let Some(path) = authrpc_jwt_path(cfg, core.spec.ethereum_rules) {
             let jwt = if core.spec.ethereum_rules {
                 load_or_create_jwt_secret(&path)?
@@ -5429,15 +5774,20 @@ impl RpcService {
             extra.push((
                 "http+ws",
                 at,
-                rpc_for(
-                    &be,
-                    &engine_lim,
-                    &["engine".to_owned(), "eth".to_owned()],
-                    policy,
-                    ("http", &rec),
-                    None,
-                    &methods,
-                    false,
+                engine_recording(
+                    rpc_for(
+                        &be,
+                        &engine_lim,
+                        &["engine".to_owned(), "eth".to_owned()],
+                        policy,
+                        ("http", &rec),
+                        None,
+                        &methods,
+                        &caches,
+                        false,
+                    ),
+                    &engine_rec,
+                    &engine_skip,
                 )?,
             ));
         }
@@ -5453,18 +5803,12 @@ impl RpcService {
                     rpc_for(
                         &be,
                         &lim,
-                        &if cfg.ipc.api.is_empty() {
-                            crate::config::IPC_DEFAULT_API
-                                .iter()
-                                .map(|s| (*s).to_owned())
-                                .collect::<Vec<_>>()
-                        } else {
-                            cfg.ipc.api.clone()
-                        },
+                        &cfg.ipc_api(),
                         Policy::default(),
                         ("ipc", &rec),
                         dev.as_ref(),
                         &methods,
+                        &caches,
                         false,
                     )?,
                 ))
@@ -5485,18 +5829,23 @@ impl RpcService {
             }
             ipc.push((
                 cfg.authrpc.engine_ipc_path(&cfg.datadir),
-                rpc_for(
-                    &be,
-                    &engine_lim,
-                    &["engine".to_owned(), "eth".to_owned()],
-                    Policy {
-                        engine: true,
-                        ..Policy::default()
-                    },
-                    ("engine-ipc", &rec),
-                    None,
-                    &methods,
-                    false,
+                engine_recording(
+                    rpc_for(
+                        &be,
+                        &engine_lim,
+                        &["engine".to_owned(), "eth".to_owned()],
+                        Policy {
+                            engine: true,
+                            ..Policy::default()
+                        },
+                        ("engine-ipc", &rec),
+                        None,
+                        &methods,
+                        &caches,
+                        false,
+                    ),
+                    &engine_rec,
+                    &engine_skip,
                 )?,
             ));
         }
@@ -5689,6 +6038,7 @@ fn peer_info(p: xone_net::peers::PeerSnapshot) -> PeerInfo {
         snap_version: p.snap_version,
         r#static: p.r#static,
         asn: p.asn,
+        enr_client: p.client.map(|c| (c.name, c.version)),
     }
 }
 
@@ -5706,6 +6056,66 @@ pub(crate) fn listen_addr(a: &str, port: u16) -> Result<SocketAddr, String> {
     bare.parse::<std::net::IpAddr>()
         .map(|ip| SocketAddr::new(ip, port))
         .map_err(|_| format!("{a}: not an IP address or localhost"))
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::{quit_refusal, RestartWindowInfo, QUIT_MIN_IDLE_SECS};
+
+    fn window(validator: bool, idle_seconds: u64) -> RestartWindowInfo {
+        RestartWindowInfo {
+            pid: 1,
+            validator,
+            signer: None,
+            head_number: 0,
+            current_round: None,
+            next_own_turn: None,
+            next_own_turn_seconds: None,
+            next_epoch_switch: 0,
+            next_epoch_switch_seconds: 0,
+            idle_seconds,
+        }
+    }
+
+    /// Admin_quit refuses inside a validator's signing window unless forced; a follower or a
+    /// validator with time to spare stops at once.
+    #[test]
+    fn admin_quit_refuses_inside_the_signing_window_unless_forced() {
+        let close = window(true, QUIT_MIN_IDLE_SECS - 1);
+        let why = quit_refusal(&close, false).expect("refused");
+        assert!(
+            why.contains("signing window") && why.contains("force"),
+            "{why}"
+        );
+        assert_eq!(quit_refusal(&close, true), None, "forced");
+        assert_eq!(quit_refusal(&window(true, QUIT_MIN_IDLE_SECS), false), None);
+        assert_eq!(quit_refusal(&window(false, 0), false), None, "follower");
+    }
+
+    /// The log names the class of the caller's address, never the address.
+    #[test]
+    fn admin_quit_logs_the_class_of_the_remote_address() {
+        use super::addr_class;
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(addr_class("ipc", None), "ipc");
+        assert_eq!(addr_class("http", None), "unknown");
+        assert_eq!(addr_class("http", ip("127.0.0.1")), "loopback");
+        assert_eq!(addr_class("ws", ip("::1")), "loopback");
+        assert_eq!(addr_class("http", ip("::ffff:127.0.0.1")), "loopback");
+        for p in [
+            "10.1.2.3",
+            "192.168.0.9",
+            "172.16.5.5",
+            "169.254.1.1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert_eq!(addr_class("http", ip(p)), "private", "{p}");
+        }
+        for p in ["8.8.8.8", "2001:4860::8888", "::ffff:8.8.8.8"] {
+            assert_eq!(addr_class("http", ip(p)), "public", "{p}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5748,9 +6158,20 @@ mod peer_info_tests {
             trusted: true,
             r#static: true,
             asn: Some(64_512),
+            client: None,
         };
         let p = peer_info(snap.clone());
         assert_eq!(p.asn, Some(64_512));
+        assert_eq!(p.enr_client, None, "no entry in the record");
+        let p = peer_info(xone_net::peers::PeerSnapshot {
+            client: Some(xone_net::enr_client::ClientEntry {
+                name: "Geth".into(),
+                version: "1.10.0".into(),
+            }),
+            ..snap.clone()
+        });
+        assert_eq!(p.enr_client, Some(("Geth".into(), "1.10.0".into())));
+        let p = peer_info(snap.clone());
         assert_eq!(p.name, "XDC/v2.6.8");
         assert_eq!(p.remote, "10.0.0.7:30303");
         assert!(p.inbound && p.trusted);
@@ -5809,8 +6230,8 @@ fn page_slots(
     over.retain(|hs, _| *hs >= start);
     let mut slots: Vec<(B256, U256)> = Vec::new();
     if !cleared {
-        // each overlay key can hide one base slot, so that many more are read
-        let limit = want + over.len();
+        // hidden base keys are skipped, not kept, so `want` kept slots always cover the page
+        let limit = want;
         walk(&mut |k, v| {
             if !over.contains_key(&k) {
                 slots.push((k, v));
@@ -5918,6 +6339,67 @@ mod page_slots_tests {
         let got = page_slots(Some(&other), ha, start, 10, &mut base_walk(start, &reads)).unwrap();
         assert_eq!(got, all[2..].to_vec());
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// P8: a debug state page reads at most `want` plus two slots per overlaid key (one kept, one hidden)
+        /// from the store, however large the account is, and returns the same first `want`
+        /// slots as a model that applies the diffs to the whole account.
+        #[test]
+        fn a_page_reads_at_most_want_plus_overlay_slots_and_matches_the_model(
+            base_n in 0usize..40,
+            want in 1usize..6,
+            start_n in 0usize..40,
+            diffs in proptest::collection::vec(
+                (proptest::collection::vec((0u8..48, 0u64..3), 0..4), proptest::bool::weighted(0.1)),
+                0..3,
+            ),
+        ) {
+            let a = Address::repeat_byte(0x42);
+            let ha = keccak256(a);
+            let mut base: Vec<(B256, U256)> =
+                (1..=base_n as u8).map(|n| (hs(n), U256::from(100u64 + u64::from(n)))).collect();
+            base.sort_by_key(|(k, _)| *k);
+            let start = base.get(start_n).map_or(B256::ZERO, |(k, _)| *k);
+            let ds: Vec<StateDiff> = diffs.iter().map(|(w, wipe)| diff(a, w, *wipe)).collect();
+
+            let mut model: std::collections::BTreeMap<B256, U256> = Default::default();
+            let mut keys = std::collections::BTreeSet::new();
+            for (k, v) in &base {
+                model.insert(*k, *v);
+            }
+            for (w, wipe) in &diffs {
+                if *wipe {
+                    model.clear();
+                }
+                for (n, v) in w {
+                    let k = keccak256(B256::with_last_byte(*n));
+                    keys.insert(k);
+                    model.insert(k, U256::from(*v));
+                }
+            }
+            let want_page: Vec<_> = model
+                .into_iter()
+                .filter(|(k, v)| *k >= start && !v.is_zero())
+                .take(want)
+                .collect();
+
+            let reads = std::cell::Cell::new(0usize);
+            let mut walk = |f: &mut dyn FnMut(B256, U256) -> bool| -> Result<(), RpcError> {
+                for (k, v) in base.iter().filter(|(k, _)| *k >= start) {
+                    reads.set(reads.get() + 1);
+                    if !f(*k, *v) {
+                        break;
+                    }
+                }
+                Ok(())
+            };
+            let got = page_slots(Some(&ds), ha, start, want, &mut walk).unwrap();
+            proptest::prop_assert!(reads.get() <= want + keys.len(), "{} reads", reads.get());
+            proptest::prop_assert_eq!(&got[..want.min(got.len())], &want_page[..]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5957,6 +6439,71 @@ mod head_tests {
         (header, body)
     }
 
+    /// The node side of builder block validation (`flashbots_validateBuilderSubmissionV*`): before it runs
+    /// anything, `validate_block` refuses an unknown parent, a parent outside the validation window, a
+    /// gas limit that does not move toward the registered one, and a cancelled request. Apothem block 1
+    /// on its genesis, no network; the checks after the run are in `rpc_builder_tests.rs`.
+    #[test]
+    fn validate_block_refuses_parent_window_gas_limit_and_cancel_before_running() {
+        let net = Network::Apothem;
+        let dir = std::env::temp_dir().join(format!(
+            "xone-node-rpc-validate-block-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let (header, body) = first_block();
+        core.import(header.clone(), body.clone(), crate::services::core::now())
+            .unwrap();
+        let state = RpcState::new(core.clone());
+        // the builder rule moves the gas limit at most 1/1024 of the parent's per block; Apothem
+        // block 1 jumps from the genesis limit, so the checked header keeps its parent's limit
+        let parent_limit = core
+            .hist
+            .read()
+            .header_by_hash(header.parent_hash)
+            .unwrap()
+            .into_owned()
+            .gas_limit;
+        let mut header = header;
+        header.gas_limit = parent_limit;
+        let go = AtomicBool::new(false);
+        let check = |window: u64, registered: u64| xone_rpc::api::BlockCheckArgs {
+            registered_gas_limit: registered,
+            window,
+            fee_recipient: header.coinbase,
+        };
+        let err =
+            |r: Result<xone_rpc::api::BlockChecked, RpcError>| format!("{:?}", r.unwrap_err());
+
+        let mut orphan = header.clone();
+        orphan.parent_hash = B256::repeat_byte(0x99);
+        let e = err(state.validate_block(&orphan, &body, &check(1, parent_limit), &go));
+        assert!(e.contains("parent block not found"), "{e}");
+
+        // the head is block 1 and the parent block 0: a window of 0 refuses it
+        let e = err(state.validate_block(&header, &body, &check(0, parent_limit), &go));
+        assert!(e.contains("outside validation window"), "{e}");
+
+        // a registered limit four times the parent's: the expected limit moves up one step
+        let e = err(state.validate_block(&header, &body, &check(1, parent_limit * 4), &go));
+        assert!(e.contains("block gas limit mismatch"), "{e}");
+
+        let e = err(state.validate_block(
+            &header,
+            &body,
+            &check(1, parent_limit),
+            &AtomicBool::new(true),
+        ));
+        assert!(e.contains("request cancelled"), "{e}");
+
+        drop(state);
+        drop(core);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn latest_and_header_lookup_share_history() {
         let net = Network::Apothem;
@@ -5974,13 +6521,14 @@ mod head_tests {
             progress: Arc::new(Progress::default()),
             peers: xone_net::peers::Peers::new(
                 xone_net::peers::Config::new("rpc-head-test", core.spec.chain_id, core.genesis),
-                secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+                secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap(),
             )
             .0,
             pool: Arc::new(PoolShared::new(core.clone()).unwrap()),
             mining: super::super::producer::MiningCtl::new(None, Default::default()),
             engine_choice: Mutex::new((None, None)),
             engine_invalid: Mutex::new(InvalidTips::default()),
+            last_state_size: Mutex::new(None),
             builder: EngineBuilder::new(
                 core.clone(),
                 Arc::new(PoolShared::new(core.clone()).unwrap()),
@@ -5994,7 +6542,9 @@ mod head_tests {
         assert_eq!(rpc.hash_by_number(number), Some(hash));
         assert_ne!(core.head(), (number, hash));
         // while the tip's commit is in flight `chain_view` agrees with `head()`
+        *rpc.last_state_size.lock().unwrap() = Some((hash, Default::default()));
         core.hist.mark_unpublished(1);
+        assert!(rpc.state_size(hash, &AtomicBool::new(false)).is_err());
         assert_eq!(rpc.head().0, 0);
         assert_eq!(rpc.chain_view(None).head, rpc.head());
         assert!(rpc.chain_view(Some((1, 1))).hashes.is_empty());
@@ -6028,13 +6578,14 @@ mod head_tests {
                     core.spec.chain_id,
                     core.genesis,
                 ),
-                secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+                secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap(),
             )
             .0,
             pool: Arc::new(PoolShared::new(core.clone()).unwrap()),
             mining: super::super::producer::MiningCtl::new(None, Default::default()),
             engine_choice: Mutex::new((None, None)),
             engine_invalid: Mutex::new(InvalidTips::default()),
+            last_state_size: Mutex::new(None),
             builder: EngineBuilder::new(
                 core.clone(),
                 Arc::new(PoolShared::new(core.clone()).unwrap()),
@@ -6128,6 +6679,34 @@ mod invalid_tips_tests {
         assert_eq!(t.by_hash.len(), INVALID_TIPS);
         assert!(t.hits.len() <= INVALID_TIPS, "{} hit counts", t.hits.len());
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Property: after any run of refused payloads (three payloads share a root) and
+        /// status queries, both maps stay within [`INVALID_TIPS`] and every hit count belongs to
+        /// a root that is still noted.
+        #[test]
+        fn hit_counts_never_outlive_their_root(
+            ops in proptest::collection::vec((0u64..1_600, any::<bool>()), 1..2_500),
+        ) {
+            let id = |i: u64| B256::left_padding_from(&i.to_be_bytes());
+            let mut t = InvalidTips::default();
+            for (h, hit) in ops {
+                if hit {
+                    let _ = t.status_of(id(h), B256::ZERO);
+                } else {
+                    t.note_from(id(h), None, "x".into(), id(10_000 + h / 3));
+                }
+                prop_assert!(t.by_hash.len() <= INVALID_TIPS);
+                prop_assert!(t.hits.len() <= INVALID_TIPS, "{} hit counts", t.hits.len());
+            }
+            let roots: std::collections::HashSet<B256> = t.by_hash.values().map(|v| v.2).collect();
+            prop_assert!(t.hits.keys().all(|r| roots.contains(r)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6190,14 +6769,19 @@ mod jwt_tests {
         let e = jwt_preflight(&cfg, false).expect_err("0644 --rpc.jwtsecret on WS");
         assert!(e.starts_with("--rpc.jwtsecret "), "{e}");
         cfg.ws.enabled = false;
-        // --authrpc.jwtsecret, on an XDC chain and under Ethereum rules
+        // --authrpc.jwtsecret, on an XDC chain and under Ethereum rules: a 0644 file loads (it
+        // warns), a malformed one is refused and the error names the flag
         cfg.authrpc.jwt_secret = Some(path.clone());
         for eth in [false, true] {
-            let e = jwt_preflight(&cfg, eth).expect_err("0644 --authrpc.jwtsecret");
-            assert!(
-                e.starts_with("--authrpc.jwtsecret ") && e.contains("644"),
-                "{e}"
-            );
+            jwt_preflight(&cfg, eth).expect("0644 --authrpc.jwtsecret loads");
+        }
+        let bad = dir.join("bad.hex");
+        std::fs::write(&bad, "not hex").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+        cfg.authrpc.jwt_secret = Some(bad.clone());
+        for eth in [false, true] {
+            let e = jwt_preflight(&cfg, eth).expect_err("malformed --authrpc.jwtsecret");
+            assert!(e.starts_with("--authrpc.jwtsecret "), "{e}");
         }
         // the default <datadir>/jwt.hex of an Ethereum chain is created at start when missing
         cfg.authrpc.jwt_secret = None;
@@ -6245,6 +6829,81 @@ mod jwt_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The authrpc secret (`--authrpc.jwtsecret`, `<datadir>/jwt.hex`) that the group or other
+    /// users can read loads, as in geth and reth, with one warning per path that names the path
+    /// and the mode and says to use 0600, never the secret. 0600 and 0400 load without a warning.
+    /// Malformed content is still refused, and `--rpc.jwtsecret` still refuses a readable file.
+    #[cfg(unix)]
+    #[test]
+    fn a_readable_authrpc_secret_loads_with_one_warning() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::Builder::new()
+            .prefix("xone-authrpc-warn")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path();
+        let path = dir.join("jwtsecret");
+        let hex = "11".repeat(32);
+        std::fs::write(&path, &hex).unwrap();
+        for m in [0o644, 0o666] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+            let (secret, warning) =
+                authrpc_jwt_secret(&path).unwrap_or_else(|e| panic!("{m:o}: {e}"));
+            assert_eq!(secret, [0x11u8; 32], "{m:o}");
+            let w = warning.unwrap_or_else(|| panic!("{m:o}: no warning"));
+            assert!(
+                w.contains(&format!(
+                    "--authrpc.jwtsecret {} has mode {m:o}:",
+                    path.display()
+                )),
+                "{w}"
+            );
+            assert!(w.contains("use mode 0600"), "{w}");
+            assert!(!w.contains(&hex), "the secret is never printed");
+            assert_eq!(
+                load_authrpc_jwt_secret(&path).unwrap(),
+                [0x11u8; 32],
+                "{m:o}"
+            );
+            assert_eq!(
+                load_or_create_jwt_secret(&path).unwrap(),
+                [0x11u8; 32],
+                "{m:o}"
+            );
+            // --rpc.jwtsecret keeps the refusal
+            let e = load_jwt_secret(&path).expect_err("--rpc.jwtsecret 0644/0666");
+            assert!(
+                e.starts_with("--rpc.jwtsecret ") && e.contains("chmod 600"),
+                "{e}"
+            );
+        }
+        for m in [0o100640, 0o100604, 0o100620, 0o100602, 0o100660] {
+            assert!(authrpc_jwt_mode_warning(&path, m).is_some(), "{m:o}");
+        }
+        for m in [0o600, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+            let (secret, warning) =
+                authrpc_jwt_secret(&path).unwrap_or_else(|e| panic!("{m:o}: {e}"));
+            assert_eq!(secret, [0x11u8; 32], "{m:o}");
+            assert_eq!(warning, None, "{m:o}");
+        }
+        // malformed content is refused at every mode
+        let bad = dir.join("bad");
+        for (content, m) in [("not hex", 0o644), ("11", 0o666), ("zz", 0o600)] {
+            std::fs::write(&bad, content).unwrap();
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(m)).unwrap();
+            let e = load_authrpc_jwt_secret(&bad).expect_err("malformed");
+            assert!(
+                e.contains("not a 32-byte hex secret") && e.starts_with("--authrpc.jwtsecret "),
+                "{m:o}: {e}"
+            );
+        }
+        // one line per path
+        let once = dir.join("once");
+        assert!(warn_once_per_path(&once, "test warning"));
+        assert!(!warn_once_per_path(&once, "test warning"));
+    }
+
     /// A symlink is followed, as before: the mode check is on the opened
     /// target fd, not on the link. A 0600 target still loads; a 0644 target
     /// is refused.
@@ -6289,6 +6948,30 @@ mod jwt_tests {
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_secret_text("x", &path).unwrap(), "s3cret-token");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// every owner-readable mode: the file is read exactly when group and other have no bits, and the
+    /// error never carries the content.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_text_file_is_read_only_at_owner_only_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("xone-secret-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+        std::fs::write(&path, "dummy-token\n").unwrap();
+        for mode in (0o400..=0o777u32).filter(|m| m & 0o400 != 0) {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let got = read_secret_text("--x", &path);
+            if mode & 0o077 == 0 {
+                assert_eq!(got.as_deref(), Ok("dummy-token"), "mode {mode:o}");
+            } else {
+                let e = got.expect_err(&format!("mode {mode:o} must be refused"));
+                assert!(e.contains("--x") && !e.contains("dummy"), "{e}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6364,7 +7047,7 @@ mod service_new_tests {
         cfg.p2p.no_discover = true;
         cfg.ipc.disabled = true;
         edit(&mut cfg);
-        let key = secp256k1::SecretKey::from_slice(&[1; 32]).unwrap();
+        let key = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
         let pc = xone_net::peers::Config::new("rpc-new-test", core.spec.chain_id, core.genesis);
         let (peers, _events) = xone_net::peers::Peers::new(pc.clone(), key);
         let runtime = || {
@@ -6374,7 +7057,8 @@ mod service_new_tests {
                 .build()
                 .unwrap()
         };
-        let net_svc = super::super::net::NetService::new(&cfg, runtime(), peers, key, &pc).unwrap();
+        let net_svc =
+            super::super::net::NetService::new(&cfg, runtime(), peers, key, &pc, false).unwrap();
         let rt = runtime();
         let pool = Arc::new(PoolShared::new(core.clone()).unwrap());
         let before = Arc::strong_count(&core);
@@ -6391,6 +7075,7 @@ mod service_new_tests {
             MiningCtl::new(None, Default::default()),
             BftPool::new(),
             None,
+            crate::Shutdown::default(),
         );
         (
             Harness {
@@ -6593,6 +7278,64 @@ mod engine_ipc_tests {
         assert!(cfg.set("rpc.trace.maxitems", "-1").is_err());
     }
 
+    /// The RPC cap flags reach the RPC limits, their defaults are today's values, and a zero is refused.
+    #[test]
+    fn rpc_cap_flags_reach_the_rpc_limits() {
+        use std::time::Duration;
+        let mut cfg = crate::config::Config::default();
+        let d = Limits::default();
+        let l = |c: &crate::config::Config| limits(&c.limits, c.sync.cache_mb);
+        let (g, w) = (l(&cfg), &d);
+        assert_eq!(
+            (g.log_query_limit, g.filters_max, g.subs_per_conn),
+            (w.log_query_limit, w.filters_max, w.subs_per_conn)
+        );
+        assert_eq!(
+            (
+                g.http_header_timeout,
+                g.http_body_timeout,
+                g.http_write_timeout
+            ),
+            (
+                w.http_header_timeout,
+                w.http_body_timeout,
+                w.http_write_timeout
+            )
+        );
+        assert_eq!(cfg.limits.rpc_call_memory_bytes, 0);
+        for (k, v) in [
+            ("rpc.logquerylimit", "7"),
+            ("rpc.max-filters", "8"),
+            ("rpc.max-subscriptions-per-connection", "9"),
+            ("http.readtimeout", "11s"),
+            ("http.readheadertimeout", "12s"),
+            ("http.writetimeout", "13s"),
+            ("rpc.evm-memory-limit", "65536"),
+        ] {
+            cfg.set(k, v).unwrap();
+        }
+        let g = l(&cfg);
+        assert_eq!(
+            (g.log_query_limit, g.filters_max, g.subs_per_conn),
+            (7, 8, 9)
+        );
+        assert_eq!(g.http_body_timeout, Duration::from_secs(11));
+        assert_eq!(g.http_header_timeout, Duration::from_secs(12));
+        assert_eq!(g.http_write_timeout, Duration::from_secs(13));
+        assert_eq!(cfg.limits.rpc_call_memory_bytes, 65536);
+        cfg.set("rpc.logquerylimit", "0").unwrap();
+        assert_eq!(l(&cfg).log_query_limit, usize::MAX);
+        for k in [
+            "rpc.max-filters",
+            "rpc.max-subscriptions-per-connection",
+            "http.readtimeout",
+            "http.readheadertimeout",
+            "http.writetimeout",
+        ] {
+            assert!(cfg.set(k, "0").is_err(), "{k}");
+        }
+    }
+
     /// A group- or other-writable directory without the sticky bit is warned about; an owner-only
     /// or sticky one is not.
     #[test]
@@ -6612,5 +7355,22 @@ mod engine_ipc_tests {
         assert!(ipc_parent_warning(&sock).is_none());
         set(0o700);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod sole_handle_tests {
+    use super::*;
+
+    /// a shared handle must stop the listener setup, not fall back to the default registry
+    #[test]
+    fn a_shared_handle_is_an_error() {
+        let mut one = Arc::new(0u8);
+        assert!(sole_handle(&mut one).is_ok());
+        let _other = one.clone();
+        assert_eq!(
+            sole_handle(&mut one).unwrap_err(),
+            "rpc: listener handle already shared"
+        );
     }
 }

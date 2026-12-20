@@ -79,6 +79,11 @@ impl Receipt {
         let (tx_type, mut rlp) = match raw.first() {
             Some(0xc0..) => (0, raw),
             Some(t @ 1..=4) => (*t, &raw[1..]),
+            // devnet: a type 0x50 receipt has the typed-receipt payload
+            #[cfg(feature = "pq-devnet")]
+            Some(&xone_primitives::pq_tx::PQ_TX_TYPE) => {
+                (xone_primitives::pq_tx::PQ_TX_TYPE, &raw[1..])
+            }
             Some(6) => return Self::decode_frame(&raw[1..]),
             _ => return Err(BodyError::ReceiptDecode("unsupported receipt type".into())),
         };
@@ -189,6 +194,7 @@ struct TxFacts {
     ty: u8,
     to: Option<Address>,
     blobs: u64,
+    has_blob_hashes: bool,
 }
 
 fn rlp_items(mut payload: &[u8]) -> Result<Vec<&[u8]>, alloy_rlp::Error> {
@@ -208,11 +214,15 @@ pub fn tx_recipient(raw: &[u8]) -> Result<Option<Address>, String> {
     tx_facts(raw).map(|f| f.to)
 }
 
+/// The PQ transaction type, a body transaction only from a pq-devnet `pqTxBlock`
+/// ([`BodyVerifier::verify_body_with`]).
+const PQ_TX: u8 = xone_primitives::pq_tx::PQ_TX_TYPE;
+
 /// Field positions per transaction type: (index of `to`, index of the blob hash list).
 fn tx_facts(raw: &[u8]) -> Result<TxFacts, String> {
     let (ty, mut rlp) = match raw.first() {
         Some(0xc0..) => (0u8, raw),
-        Some(t @ (1..=4 | 6)) => (*t, &raw[1..]),
+        Some(&t @ (1..=4 | 6 | PQ_TX)) => (t, &raw[1..]),
         _ => return Err("unsupported transaction type".into()),
     };
     let e = |e: alloy_rlp::Error| e.to_string();
@@ -224,9 +234,12 @@ fn tx_facts(raw: &[u8]) -> Result<TxFacts, String> {
     let (to_at, blobs_at) = match ty {
         0 => (Some(3), None),
         1 => (Some(4), None),
-        2 | 4 => (Some(5), None),
-        // EIP-8141 frame transaction: no single recipient, blob hashes are field 7.
-        6 => (None, Some(7)),
+        // Devnet type 0x50: `to` where type 2 has it, no blobs
+        2 | 4 | PQ_TX => (Some(5), None),
+        // EIP-8141 frame transaction (hegota-devnet-0): no single recipient; seven fields, the blob
+        // hashes last. A network wrapper (blobs, commitments, proofs) has more and is no body item.
+        6 if items.len() == 7 => (None, Some(6)),
+        6 => return Err("a frame transaction has seven fields".into()),
         _ => (Some(5), Some(10)),
     };
     let to = match to_at {
@@ -241,16 +254,22 @@ fn tx_facts(raw: &[u8]) -> Result<TxFacts, String> {
         }
         None => None,
     };
-    let blobs = match blobs_at {
+    let (blobs, has_blob_hashes) = match blobs_at {
         Some(i) => {
             let mut hashes = *items.get(i).ok_or("too few fields")?;
             let h = RlpHeader::decode(&mut hashes).map_err(e)?;
             (h.list).then_some(()).ok_or("blob hashes are not a list")?;
-            u64::try_from(hashes.len() / 33).map_err(|_| "too many blob hashes")?
+            let count = u64::try_from(hashes.len() / 33).map_err(|_| "too many blob hashes")?;
+            (count, !hashes.is_empty())
         }
-        None => 0,
+        None => (0, false),
     };
-    Ok(TxFacts { ty, to, blobs })
+    Ok(TxFacts {
+        ty,
+        to,
+        blobs,
+        has_blob_hashes,
+    })
 }
 
 fn list_len(payload: usize) -> usize {
@@ -359,8 +378,19 @@ impl<'a> BodyVerifier<'a> {
         if !spec.is_bogota_at(n, header.timestamp) && facts.iter().any(|f| f.ty == 6) {
             return Err(BodyError::TxDecode("unsupported transaction type".into()));
         }
-        // XDC (non-Ethereum rules) cannot decode a blob transaction: canonical rejects the block.
-        if !spec.ethereum_rules && facts.iter().any(|f| f.ty == 3) {
+        // A type 0x50 only from a pq-devnet `pqTxBlock`; before it, and in any other
+        // build, it is an unknown type as it always was.
+        if !(cfg!(feature = "pq-devnet") && xone_evm::spec::pq_tx_at(spec, n))
+            && facts.iter().any(|f| f.ty == PQ_TX)
+        {
+            return Err(BodyError::TxDecode("unsupported transaction type".into()));
+        }
+        // XDC blocks exclude type 3 and require an empty blob-hash list on type 6.
+        if !spec.ethereum_rules
+            && facts
+                .iter()
+                .any(|f| f.ty == 3 || (f.ty == 6 && f.has_blob_hashes))
+        {
             return Err(BodyError::BlobTxUnsupported);
         }
         // CertiK XDC-04 / XDC-09 (`block_validator.go:292`).
@@ -377,7 +407,7 @@ impl<'a> BodyVerifier<'a> {
                 return Err(BodyError::TooManySigningTxs { count, max });
             }
         }
-        if header.ethereum_layout && !spec.merge.is_active(n) {
+        if header.is_ethereum_layout() && !spec.merge.is_active(n) {
             // Pre-merge Ethereum (Hive) carries uncles; the uncle hash is rlp(uncles).
             let computed = keccak256(alloy_rlp::encode(&body.uncles));
             if header.uncle_hash != computed {
@@ -468,8 +498,9 @@ impl<'a> BodyVerifier<'a> {
                 }
             }
         }
+        // an XDC header has no access list hash at any fork (geth-XDC v3.0.0-testnet-2)
         match (
-            spec.is_amsterdam_at(n, header.timestamp),
+            spec.ethereum_rules && spec.is_amsterdam_at(n, header.timestamp),
             header.block_access_list_hash,
         ) {
             (true, None) => return Err(BodyError::AccessListHashMissing),
@@ -860,6 +891,38 @@ mod tests {
         Bytes::from(out)
     }
 
+    /// A type 0x50 receipt round-trips in a `pq-devnet` build (the typed-receipt payload,
+    /// trailing bytes refused) and is an unsupported receipt type without the feature.
+    #[test]
+    fn a_pq_tx_receipt_round_trips_only_in_a_pq_devnet_build() {
+        let t = xone_primitives::pq_tx::PQ_TX_TYPE;
+        let r = Receipt {
+            tx_type: t,
+            post_state_or_status: Bytes::from(vec![1]),
+            cumulative_gas_used: 91_000,
+            logs: vec![alloy_primitives::Log::new(
+                Address::repeat_byte(0x50),
+                vec![B256::repeat_byte(1)],
+                Bytes::from(vec![2, 3]),
+            )
+            .expect("one topic")],
+            frame: None,
+        };
+        let raw = r.encode_consensus();
+        assert_eq!(raw.first(), Some(&t));
+        let back = Receipt::decode(&raw);
+        if cfg!(feature = "pq-devnet") {
+            let back = back.unwrap();
+            assert_eq!(back.encode_consensus(), raw);
+            assert_eq!((back.tx_type, back.cumulative_gas_used), (t, 91_000));
+            let mut long = raw.clone();
+            long.push(0);
+            assert!(Receipt::decode(&long).is_err());
+        } else {
+            assert!(back.is_err());
+        }
+    }
+
     #[test]
     fn receipt_encode_network_and_tx_recipient_cover_types_and_blobs() {
         let r = Receipt {
@@ -894,6 +957,45 @@ mod tests {
         assert!(matches!(f, Ok(TxFacts { to: Some(a), blobs: 3, .. }) if a == target));
     }
 
+    /// A type 0x50 body transaction has its recipient where type 2 has it, and is an
+    /// unsupported type in a block before `pqTxBlock`, on a network without the row, and in a
+    /// build without `pq-devnet`.
+    #[test]
+    fn a_pq_tx_in_a_body_only_from_pq_tx_block() {
+        let target = Address::repeat_byte(0x42);
+        let mut raw = make_typed_tx(2, Some(target), 0, 0).to_vec();
+        raw[0] = PQ_TX;
+        assert_eq!(tx_recipient(&raw), Ok(Some(target)));
+        let body = Body {
+            transactions: vec![raw.into()],
+            uncles: vec![],
+            withdrawals: None,
+        };
+        let at = |number| Header {
+            number,
+            uncle_hash: keccak256([alloy_rlp::EMPTY_LIST_CODE]),
+            tx_root: ordered_trie_root_encoded(&body.transactions),
+            ..Header::default()
+        };
+        let unsupported = || Err(BodyError::TxDecode("unsupported transaction type".into()));
+        let mut spec = xone_chainspec::devnet();
+        assert_eq!(
+            BodyVerifier::new(&spec).verify_body(&at(5), &body),
+            unsupported()
+        );
+        spec.pq_tx_block = xone_chainspec::ForkBlock::At(5);
+        let v = BodyVerifier::new(&spec);
+        assert_eq!(v.verify_body(&at(4), &body), unsupported());
+        for n in [5, 6] {
+            let want = if cfg!(feature = "pq-devnet") {
+                Ok(())
+            } else {
+                unsupported()
+            };
+            assert_eq!(v.verify_body(&at(n), &body), want, "block {n}");
+        }
+    }
+
     /// GETH-AUDIT-2067: a type 3 tx in a block is refused on XDC rules, accepted on Ethereum rules.
     #[test]
     fn blob_tx_in_block_is_refused_on_xdc_only() {
@@ -918,6 +1020,96 @@ mod tests {
         let mut eth = xdc.clone();
         eth.ethereum_rules = true;
         assert_eq!(BodyVerifier::new(&eth).verify_body(&h, &body), Ok(()));
+    }
+
+    /// A type-6 body item of `tx_facts`: `fields` RLP items, the last one the blob hash list.
+    fn make_frame_tx(fields: usize, blobs: usize) -> Bytes {
+        let empty = rlp_bytes(&[]);
+        let hashes: Vec<Vec<u8>> = (0..blobs)
+            .map(|i| rlp_bytes(&[u8::try_from(i).unwrap_or(0); 32]))
+            .collect();
+        let hash_refs: Vec<&[u8]> = hashes.iter().map(Vec::as_slice).collect();
+        let hashes_list = encode_list(&hash_refs);
+        let mut items: Vec<&[u8]> = vec![empty.as_slice(); fields - 1];
+        items.push(&hashes_list);
+        let mut out = vec![6u8];
+        out.extend_from_slice(&encode_list(&items));
+        Bytes::from(out)
+    }
+
+    /// hegota-devnet-0: a type-6 body item has exactly seven fields, no recipient, and its blob
+    /// hashes last. Fewer fields, or more (a network wrapper with blobs, commitments and proofs),
+    /// are no body item.
+    #[test]
+    fn a_frame_transaction_body_item_has_exactly_seven_fields() {
+        let f = tx_facts(&make_frame_tx(7, 2)).unwrap();
+        assert_eq!((f.ty, f.to, f.blobs), (6, None, 2));
+        let msg = Some("a frame transaction has seven fields".to_owned());
+        for fields in [6, 8, 11] {
+            assert_eq!(
+                tx_facts(&make_frame_tx(fields, 0)).err(),
+                msg,
+                "{fields} fields"
+            );
+        }
+        // the same refusal reaches the block check as a typed rejection
+        let body = Body {
+            transactions: vec![make_frame_tx(8, 0)],
+            uncles: vec![],
+            withdrawals: None,
+        };
+        let spec = xone_chainspec::mainnet();
+        let r = BodyVerifier::new(&spec).verify_body(&Header::default(), &body);
+        assert!(
+            matches!(&r, Err(BodyError::TxDecode(m)) if m.contains("seven fields")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn xdc_frame_body_requires_an_empty_blob_list() {
+        use xone_chainspec::Network;
+
+        let mut genesis: serde_json::Value =
+            serde_json::from_str(Network::Net2040.genesis_json()).unwrap();
+        genesis["config"]["bogotaTime"] = 0u64.into();
+        let xdc = xone_chainspec::ChainSpec::from_genesis_json(&genesis.to_string()).unwrap();
+        let mut eth = xdc.clone();
+        eth.ethereum_rules = true;
+
+        for blobs in [0, 1] {
+            let body = Body {
+                transactions: vec![make_frame_tx(7, blobs)],
+                ..Body::default()
+            };
+            let header = Header {
+                number: 30_000,
+                uncle_hash: keccak256([alloy_rlp::EMPTY_LIST_CODE]),
+                tx_root: ordered_trie_root_encoded(&body.transactions),
+                blob_gas_used: (blobs > 0).then_some(BLOB_GAS_PER_BLOB),
+                ..Header::default()
+            };
+            let expected = if blobs == 0 {
+                Ok(())
+            } else {
+                Err(BodyError::BlobTxUnsupported)
+            };
+            assert_eq!(
+                BodyVerifier::new(&xdc).verify_body(&header, &body),
+                expected
+            );
+
+            let eth_header = Header {
+                block_access_list_hash: eth
+                    .is_amsterdam_at(header.number, header.timestamp)
+                    .then_some(B256::ZERO),
+                ..header
+            };
+            assert_eq!(
+                BodyVerifier::new(&eth).verify_body(&eth_header, &body),
+                Ok(())
+            );
+        }
     }
 
     /// EIP-8141: a type-6 receipt from the executor decodes, re-encodes to the same bytes, and
@@ -1006,7 +1198,7 @@ mod tests {
         };
         let mut h = Header {
             number: 100,
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             uncle_hash: keccak256([alloy_rlp::EMPTY_LIST_CODE]),
             tx_root: ordered_trie_root_encoded(&body.transactions),
             withdrawals_hash: Some(ordered_trie_root_encoded::<Bytes>(&[])),
@@ -1090,7 +1282,7 @@ mod tests {
             let h = Header {
                 number: 100,
                 timestamp: ts,
-                ethereum_layout: true,
+                layout: xone_primitives::HeaderLayout::Ethereum,
                 uncle_hash: keccak256([alloy_rlp::EMPTY_LIST_CODE]),
                 tx_root: ordered_trie_root_encoded(&body.transactions),
                 withdrawals_hash: Some(ordered_trie_root_encoded::<Bytes>(&[])),

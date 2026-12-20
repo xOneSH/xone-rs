@@ -5,16 +5,16 @@
 //! ([`eth`], [`net`], [`web3`], [`txpool`], [`admin`], [`debug`], [`xdpos`], [`xdc_ext`]) run over the
 //! traits of [`api`], so the node plugs the chain, state, pool, peers and consensus in later.
 //! [`transport`] serves HTTP, WebSocket and IPC; [`subscriptions`] is the bounded fan-out.
-//! There is no process-global state: everything lives in an [`server::Rpc`] value.
+//! Per-listener state lives in an [`server::Rpc`] value. The process-wide counters and tables are
+//! statics in `server`, `txforward`, `historical`, `subscriptions`, `policy`, `memstats`,
+//! `statesvc`, `focil`, `engine` and `engine_ext`; `json` holds one process-wide random marker.
 #![forbid(unsafe_code)]
 
 pub mod admin;
 pub mod admin_ops;
 pub mod api;
 pub mod arity;
-pub mod bundle_compat;
 pub mod call_args;
-pub mod db_maint;
 pub mod debug;
 pub mod debug_compat;
 pub mod engine;
@@ -34,28 +34,26 @@ pub mod graphql;
 pub mod health;
 pub mod historical;
 pub(crate) mod http_health;
-#[cfg(feature = "js-tracer")]
-pub mod js_tracer;
 pub mod json;
 pub mod memstats;
 pub mod method_stats;
-pub mod mev_sim;
 pub mod net;
 pub mod ops_compat;
 pub mod ots;
 pub mod outbox;
 pub mod overlay;
 pub mod overrides;
-pub mod parity;
 pub mod perm;
 pub mod policy;
+pub mod pq_json;
+pub mod pq_v05;
 pub mod proof;
 pub mod proof_call;
 pub mod proof_ns;
 pub mod receipt_cache;
 pub mod record;
 pub mod reexec;
-pub mod reth;
+pub mod send_policy;
 pub mod server;
 pub mod simulate;
 pub mod stateless_input;
@@ -69,6 +67,7 @@ pub mod transport;
 pub mod txforward;
 pub mod txpool;
 pub mod types;
+pub mod vops;
 pub mod web3;
 pub(crate) mod ws_deflate;
 pub mod xdc;
@@ -76,3 +75,10 @@ pub mod xdc_ext;
 pub mod xdc_v3;
 pub mod xdpos;
 pub mod xdpos_config;
+
+/// Wall-clock milliseconds since the Unix epoch.
+fn unix_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

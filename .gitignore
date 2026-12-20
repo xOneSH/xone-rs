@@ -37,6 +37,8 @@ __pycache__/
 # Official EEST fixture archive and extract. Fetched by conformance/eest/fetch.sh; not vendored.
 /conformance/eest/fixtures.tar.gz
 /conformance/eest/fixtures/
+/conformance/eest/fixtures_hegota-devnet.tar.gz
+/conformance/eest/hegota/
 /conformance/eest-bench/fixtures_benchmark.tar.gz
 /conformance/eest-bench/fixtures
 /conformance/ethtests/*.tar.gz
@@ -45,3 +47,7 @@ __pycache__/
 
 # local copy scripts used to ship a tree to a build host; never commit them
 /up*.sh
+/xone-*.oci.tar*
+
+# runtime datadir made by tests run from bin/xone
+bin/xone/xone-data/

@@ -215,7 +215,7 @@ fn trace_by_index(c: &Ctx, p: &Params, r: BlockRef) -> R {
         .ok()
         .and_then(|i| b.txs.get(i))
         .ok_or_else(|| RpcError::server("transaction not found"))?;
-    let v = with_args(vec![h256(keccak256(raw))], p, 2);
+    let v = with_args(vec![h256(xone_executor::tx::tx_hash(raw))], p, 2);
     crate::debug::trace_tx(c, &reparam(&v, p))
 }
 

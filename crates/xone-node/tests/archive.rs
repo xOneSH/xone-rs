@@ -127,7 +127,9 @@ fn archive_serves_the_state_of_every_block() {
             assert_eq!(core.state_held(n), Ok(()), "state_held at {n}");
             // so does `eth_getProof`; its proof hashes to the block's state root
             let slot = B256::with_last_byte(1);
-            let p = rpc.get_proof(b.header.hash(), VALIDATOR, &[slot]).unwrap();
+            let p = rpc
+                .get_proof(b.header.hash(), VALIDATOR, &[slot], &AtomicBool::new(false))
+                .unwrap();
             assert_eq!(
                 keccak256(&p.account_proof[0]),
                 b.header.state_root,
@@ -135,7 +137,11 @@ fn archive_serves_the_state_of_every_block() {
             );
             assert_eq!(p.storage[0].1, at_head[&n].slot, "the proved slot at {n}");
             let m = rpc
-                .get_multi_proof(b.header.hash(), &[(VALIDATOR, vec![slot])])
+                .get_multi_proof(
+                    b.header.hash(),
+                    &[(VALIDATOR, vec![slot])],
+                    &AtomicBool::new(false),
+                )
                 .unwrap();
             assert_eq!(m[0].1.account_proof, p.account_proof, "multi proof at {n}");
         }
@@ -207,7 +213,12 @@ fn archive_serves_the_state_of_every_block() {
         // and no proof from a state it does not hold
         let rpc = RpcState::new(core.clone());
         assert!(rpc
-            .get_proof(blocks[1].header.hash(), VALIDATOR, &[])
+            .get_proof(
+                blocks[1].header.hash(),
+                VALIDATOR,
+                &[],
+                &AtomicBool::new(false)
+            )
             .is_err());
     }
     let e = open(&full, true).err().unwrap();

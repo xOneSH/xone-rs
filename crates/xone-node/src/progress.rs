@@ -228,14 +228,11 @@ impl<'a> Emitter<'a> {
             "step": step,
             "state": state,
         });
-        let tmp = path.with_extension("tmp");
-        fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?,
+        crate::fsutil::write_durable(
+            &path,
+            &serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?,
         )
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(())
+        .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     fn clear_checkpoint(&self) -> Result<(), String> {

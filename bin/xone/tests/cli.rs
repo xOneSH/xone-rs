@@ -1,5 +1,7 @@
 //! Process-level tests of the xone binary.
 
+mod ports;
+use ports::free_port;
 use std::{
     io::{BufRead, BufReader},
     path::PathBuf,
@@ -138,6 +140,17 @@ fn init_prints_the_chainspec_hash_for_the_four_genesis_files() {
             "init",
             g.to_str().unwrap_or_default(),
         ]);
+        // QNet runs only in a build with the hybrid consensus and handshake (`QNET_BUILD`); any
+        // other build refuses it with the reason, and that refusal is what is checked
+        if n == Network::Qnet && !cfg!(all(feature = "pq-devnet", feature = "rlpx-pq")) {
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(
+                !o.status.success()
+                    && err.contains("needs a binary built with the pq-devnet and rlpx-pq features"),
+                "qnet in a build without its features: {err}"
+            );
+            continue;
+        }
         assert!(
             o.status.success(),
             "{}: {}",
@@ -150,6 +163,8 @@ fn init_prints_the_chainspec_hash_for_the_four_genesis_files() {
             n.spec().genesis_hash
         );
         assert_eq!(out(&o), want, "{}", n.name());
+        // init records no state mode: the chain is the genesis file's, not a public default
+        assert!(!dd.join("state-mode").exists(), "{}", n.name());
         // `--override.genesis` start-up path and the genesis-hash subcommand agree
         let h = xone(&["genesis-hash", "--network", n.name()]);
         assert_eq!(out(&h).trim(), n.spec().genesis_hash.to_string());
@@ -256,8 +271,12 @@ fn sigterm_stops_the_node_and_ten_in_a_row_are_one_stop() {
         .unwrap_or_else(|e| panic!("{e}"));
     let mut lines =
         BufReader::new(child.stdout.take().unwrap_or_else(|| panic!("no stdout"))).lines();
-    let first = lines.next().and_then(Result::ok).unwrap_or_default();
-    assert!(first.starts_with("started chain 51 genesis 0x"), "{first}");
+    // a new Apothem datadir is on disk state: its start-up lines come first
+    let first = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find(|l| l.starts_with("started chain 51 genesis 0x"));
+    assert!(first.is_some(), "no start line");
     let t = Instant::now();
     for _ in 0..10 {
         kill(child.id());
@@ -306,7 +325,7 @@ fn json_log_lines_parse() {
     assert!(child.wait().unwrap_or_else(|e| panic!("{e}")).success());
     let seen = reader.join().unwrap_or_default();
     assert!(
-        seen.first().is_some_and(|l| l.contains("started chain 51")),
+        seen.iter().any(|l| l.contains("started chain 51")),
         "{seen:?}"
     );
     assert!(
@@ -457,6 +476,123 @@ fn import_and_export_run_the_pipeline_and_write_geth_block_files() {
     assert_eq!(o.status.code(), Some(1));
 }
 
+/// The Gate D devnet fixture (`crates/xone-node/tests/fixtures/sibling`): its genesis (V2 from block 30)
+/// and blocks 0..=64 of one chain, as a geth block file.
+fn sibling_chain(dir: &std::path::Path) -> (PathBuf, Vec<Vec<u8>>) {
+    use std::io::Read;
+    let fx = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/xone-node/tests/fixtures/sibling");
+    let gunzip = |name: &str| {
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(
+            std::fs::File::open(fx.join(name)).unwrap_or_else(|e| panic!("{e}")),
+        )
+        .read_to_string(&mut text)
+        .unwrap_or_else(|e| panic!("{e}"));
+        text
+    };
+    let genesis = dir.join("genesis.json");
+    std::fs::write(&genesis, gunzip("genesis.json.gz")).unwrap_or_else(|e| panic!("{e}"));
+    let blocks = gunzip("blocks.jsonl.gz")
+        .lines()
+        .take(65)
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}"));
+            let raw: alloy_primitives::Bytes =
+                serde_json::from_value(v["raw"].clone()).unwrap_or_else(|e| panic!("{e}"));
+            raw.to_vec()
+        })
+        .collect();
+    (genesis, blocks)
+}
+
+/// The verification forms run the node's import path on a temporary datadir: a file past the
+/// V2 switch passes, a bad block fails naming it, and the temporary datadir is gone either way.
+#[test]
+fn verify_only_and_export_input_use_the_node_import_on_a_temporary_datadir() {
+    let dir = scratch("verify-datadir");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap_or_else(|e| panic!("{e}"));
+    let (genesis, blocks) = sibling_chain(&dir);
+    let genesis = genesis.to_str().unwrap_or_default();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xone"))
+            .args(["--override.genesis", genesis])
+            .args(args)
+            .env("TMPDIR", &tmp)
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let left = || {
+        std::fs::read_dir(&tmp)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let good = dir.join("good.rlp");
+    std::fs::write(&good, blocks.concat()).unwrap_or_else(|e| panic!("{e}"));
+    let good = good.to_str().unwrap_or_default();
+
+    // 64 blocks, V2 from block 30: the in-memory V1 executor stopped at the switch
+    let o = run(&["import", good, "--verify-only"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(out(&o).starts_with("imported 64 blocks"), "{}", out(&o));
+    assert!(out(&o).contains("head 64 0x"), "{}", out(&o));
+    assert_eq!(
+        left(),
+        Vec::<String>::new(),
+        "temporary datadir left after a pass"
+    );
+
+    // export --input writes the same bytes back, V2 blocks included
+    let all = dir.join("all.rlp");
+    let all = all.to_str().unwrap_or_default();
+    let o = run(&["export", all, "--input", good]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        std::fs::read(all).unwrap_or_else(|e| panic!("{e}")),
+        blocks.concat()
+    );
+    assert_eq!(
+        left(),
+        Vec::<String>::new(),
+        "temporary datadir left after an export"
+    );
+
+    // block 40 with one byte of its state root changed: refused, and the error names block 40
+    let mut bad = blocks.clone();
+    let len = |b: u8| {
+        if b >= 0xf8 {
+            1 + usize::from(b - 0xf7)
+        } else {
+            1
+        }
+    };
+    let b40 = &mut bad[40];
+    // block list, header list, then parent hash (33), uncle hash (33), coinbase (21), root prefix (1)
+    let at = len(b40[0]) + len(b40[len(b40[0])]) + 33 + 33 + 21 + 1;
+    b40[at] ^= 0x01;
+    let badf = dir.join("bad.rlp");
+    std::fs::write(&badf, bad.concat()).unwrap_or_else(|e| panic!("{e}"));
+    let badf = badf.to_str().unwrap_or_default();
+    for o in [
+        run(&["import", badf, "--verify-only"]),
+        run(&["export", all, "--input", badf]),
+    ] {
+        assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("block 40"), "{err}");
+        assert!(!out(&o).contains("imported"), "{}", out(&o));
+        assert_eq!(
+            left(),
+            Vec::<String>::new(),
+            "temporary datadir left after a failure"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `xone bench sync` imports the blocks below --from untimed and times --from..--to.
 #[test]
 fn bench_sync_times_the_range_and_prints_the_splits() {
@@ -526,12 +662,55 @@ fn import_fills_the_datadir_and_export_reads_it_back() {
     assert_eq!(o.status.code(), Some(1));
 }
 
-/// A free loopback port.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or_else(|e| panic!("{e}"))
+#[test]
+fn import_compacts_the_database_unless_told_not_to() {
+    let dir = scratch("datadir-import-compact");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let input = dir.join("in.rlp");
+    std::fs::write(&input, vector_blocks(60).concat()).unwrap_or_else(|e| panic!("{e}"));
+    let input = input.to_str().unwrap_or_default();
+    let run = |name: &str, extra: &[&str]| {
+        let data = dir.join(name);
+        let mut a = vec!["--apothem", "--datadir", data.to_str().unwrap_or_default()];
+        a.extend_from_slice(&["import", input]);
+        a.extend_from_slice(extra);
+        let o = xone(&a);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(out(&o).starts_with("imported 60 blocks"), "{}", out(&o));
+        (String::from_utf8_lossy(&o.stderr).into_owned(), data)
+    };
+    // default: the compaction step runs; a 60-block datadir has under 64 MiB of free pages, so it
+    // reports a skip, leaves the database as it was, and the exit code is 0
+    let (err, data) = run("on", &[]);
+    assert!(err.contains("db: compaction after import"), "{err}");
+    assert!(!data.join("xone/chain.mdbx.old").exists());
+    assert!(!data.join("xone/chain.mdbx.compact").exists());
+    assert!(!data.join("xone/compact-swap").exists());
+    // --no-compact: the step does not run
+    let (err, _) = run("off", &["--no-compact"]);
+    assert!(!err.contains("compaction after import"), "{err}");
+    // the datadir opens and exports after the step
+    let part = dir.join("part.rlp");
+    let o = xone(&[
+        "--apothem",
+        "--datadir",
+        data.to_str().unwrap_or_default(),
+        "export",
+        part.to_str().unwrap_or_default(),
+        "0",
+        "59",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // nothing imported (0 blocks): no compaction step at all
+    let o = xone(&[
+        "--apothem",
+        "--datadir",
+        data.to_str().unwrap_or_default(),
+        "import",
+        input,
+    ]);
+    assert!(out(&o).starts_with("imported 0 blocks"), "{}", out(&o));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("compaction after import"));
 }
 
 /// One HTTP/1.1 request to 127.0.0.1:`port`, retried until `want` is in the reply (60 s).
@@ -593,8 +772,11 @@ fn identity_surfaces_equal_and_nothing_is_unknown() {
         reply.contains(&format!("\"result\":\"{stamp}\"")),
         "{stamp} vs {reply}"
     );
+    // The binary_sha256 label appears once the background hash finishes, so accept both forms.
+    let bare = format!("xone_build_info{{version=\"{stamp}\"}} 1");
+    let hashed = format!("xone_build_info{{version=\"{stamp}\",binary_sha256=\"");
     assert!(
-        scrape.contains(&format!("xone_build_info{{version=\"{stamp}\"}} 1")),
+        scrape.contains(&bare) || scrape.contains(&hashed),
         "{scrape}"
     );
 }
@@ -767,16 +949,14 @@ fn snap_without_a_peer_serves_sync_status_on_the_http_port() {
     assert!(status.success(), "{status}");
 }
 
-/// JWT secret mode check up front: a snap start with a JWT secret others can read stops at once, before the
-/// sync-status RPC or the download starts, and the error names the flag that gave the file.
+/// JWT secret mode check up front: a snap start with an `--rpc.jwtsecret` others can read stops at
+/// once, before the sync-status RPC or the download starts, and the error names the flag. (A
+/// readable `--authrpc.jwtsecret` loads with a warning: `a_readable_authrpc_secret_starts_with_one_warning`.)
 #[cfg(unix)]
 #[test]
 fn snap_start_refuses_a_wide_jwt_secret_at_once() {
     use std::os::unix::fs::PermissionsExt;
-    for (flag, name) in [
-        ("--rpc.jwtsecret", "rpc"),
-        ("--authrpc.jwtsecret", "authrpc"),
-    ] {
+    for (flag, name) in [("--rpc.jwtsecret", "rpc")] {
         let d = scratch(&format!("snap-jwt-{name}"));
         std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
         let jwt = d.with_extension("jwt.hex");
@@ -817,13 +997,92 @@ fn snap_start_refuses_a_wide_jwt_secret_at_once() {
             err.contains(&format!("{flag} ")) && err.contains("644") && err.contains("chmod 600"),
             "{flag}: {err}"
         );
-        if flag == "--authrpc.jwtsecret" {
-            assert!(!err.contains(" --rpc.jwtsecret"), "{err}");
-            assert!(!err.contains("\n--rpc.jwtsecret"), "{err}");
-        }
         assert!(
             !err.contains("snap: HTTP RPC") && !err.contains("snap: no sync-status RPC"),
             "{flag}: the stub started before the refusal: {err}"
+        );
+    }
+}
+
+/// A shared `--authrpc.jwtsecret` that the group or others can read (0644, 0666, as packagers make
+/// it so the consensus client can read it too) does not stop the start: the Engine API answers a
+/// token signed with that secret, and stderr has exactly one warning that names the path and the
+/// mode and says to use 0600, never the secret.
+#[cfg(unix)]
+#[test]
+fn a_readable_authrpc_secret_starts_with_one_warning() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o644u32, 0o666] {
+        let d = scratch(&format!("authrpc-jwt-{mode:o}"));
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let jwt = d.with_extension("jwt.hex");
+        let secret = [0x5au8; 32];
+        std::fs::write(&jwt, "5a".repeat(32)).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::set_permissions(&jwt, std::fs::Permissions::from_mode(mode))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let log = d.with_extension("stderr");
+        let stderr = std::fs::File::create(&log).unwrap_or_else(|e| panic!("{e}"));
+        let auth = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_xone"))
+            .args(["--datadir", d.to_str().unwrap_or_default()])
+            .args(["--chain", "hoodi", "--syncmode", "full", "--port", "0"])
+            .args(["--nodiscover", "--netrestrict", "127.0.0.1/32"])
+            .args(["--authrpc.addr", "127.0.0.1"])
+            .args(["--authrpc.port", &auth.to_string()])
+            .args(["--authrpc.jwtsecret", jwt.to_str().unwrap_or_default()])
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"engine_exchangeCapabilities","params":[["engine_newPayloadV4"]]}"#;
+        let t = Instant::now();
+        let reply = loop {
+            if let Ok(Some(s)) = child.try_wait() {
+                let err = std::fs::read_to_string(&log).unwrap_or_default();
+                panic!("{mode:o}: the node exited ({s}): {err}");
+            }
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", auth)) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                let token = xone_rpc::policy::sign_jwt(&secret, now);
+                let req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut r = String::new();
+                if s.write_all(req.as_bytes()).is_ok()
+                    && s.read_to_string(&mut r).is_ok()
+                    && r.contains("\"jsonrpc\"")
+                {
+                    break r;
+                }
+            }
+            if t.elapsed() > Duration::from_secs(120) {
+                kill(child.id());
+                let _ = child.wait();
+                panic!("{mode:o}: authrpc did not answer");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        kill(child.id());
+        let _ = child.wait();
+        let err = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&jwt);
+        let _ = std::fs::remove_file(&log);
+        assert!(reply.contains("\"result\""), "{mode:o}: {reply}");
+        let line = format!(
+            "WARNING: --authrpc.jwtsecret {} has mode {mode:o}:",
+            jwt.display()
+        );
+        assert_eq!(err.matches(&line).count(), 1, "{mode:o}: {err}");
+        assert!(err.contains("use mode 0600"), "{mode:o}: {err}");
+        assert!(
+            !err.contains(&"5a".repeat(32)),
+            "the secret is never printed"
         );
     }
 }
@@ -1032,6 +1291,11 @@ fn checkconfig_refuses_values_a_start_refuses() {
     let missing = missing.to_str().unwrap_or_default();
     for (flag, value, needle) in [
         ("--bootnodes", "enode://not-an-enode", "--bootnodes"),
+        (
+            "--bootnodes",
+            "enr:-not-a-record",
+            "not a valid enr: record",
+        ),
         ("--ethstats", "nameonly", "--ethstats"),
         ("--ethstats", "n:s@ws://stats.example:3000", "plaintext"),
         ("--authrpc.jwtsecret", missing, "--authrpc.jwtsecret"),
@@ -1055,6 +1319,59 @@ fn checkconfig_refuses_values_a_start_refuses() {
         "checkconfig",
     ]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // an `enr:` record a start accepts passes too, beside an enode URL
+    let enr = "enr:-KG4QCF1Mj32xpKHjinNb6ocCtMZG6IR_tyF5dkio5Hkek7zVbT6MM5eJwhjJFdiksQl51T33IRgryE0XLXiy1QOqsUBgmlkgnY0gmlwhNRj2kKDaXA2kCoAHKALAA0CAAAAAAAAAF6Jc2VjcDI1NmsxoQLKlnQYuhZRBTA8-7cz37kr_KuA1lAJ1eXxWMjp5fLJB4N1ZHCCTreEdWRwNoJOtw";
+    let boots = format!("{enr},enode://{}@1.2.3.4:30303", "ab".repeat(64));
+    let o = xone(&[
+        "--apothem",
+        "--datadir",
+        d,
+        "--bootnodes",
+        &boots,
+        "checkconfig",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// `checkconfig` shows each `--override.<fork>` time with the bundled one, and no fork line
+/// without an override.
+#[test]
+fn checkconfig_shows_fork_time_overrides() {
+    let dd = scratch("checkconfig-override");
+    let d = dd.to_str().unwrap_or_default();
+    let o = xone(&[
+        "--chain",
+        "hoodi",
+        "--datadir",
+        d,
+        "--override.amsterdam",
+        "1900000000",
+        "checkconfig",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let bundled = "fork amsterdam: 1900000000 (--override.amsterdam; bundled 1797361944;";
+    assert!(out(&o).contains(bundled), "{}", out(&o));
+    let o = xone(&["--chain", "hoodi", "--datadir", d, "checkconfig"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!out(&o).contains("fork "), "{}", out(&o));
+    assert!(!dd.exists(), "checkconfig created the datadir");
+}
+
+/// A geth-XDC flag that xone refuses exits 2 with its reason; another unknown flag keeps the
+/// generic text.
+#[test]
+fn an_unsupported_geth_xdc_flag_names_its_reason() {
+    let o = xone(&["--usb", "checkconfig"]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("--usb is a geth-XDC flag that xone does not support: no local USB wallet"),
+        "{err}"
+    );
+    let o = xone(&["--no-such-flag", "checkconfig"]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!err.contains("geth-XDC"), "{err}");
 }
 
 /// `checkconfig` runs the start-up configuration checks without creating the datadir,
@@ -2022,4 +2339,498 @@ fn db_prune_follows_the_marker_and_reopens_after_header_pruning() {
     assert!(err(&o).contains("block 0 is not held"), "{}", err(&o));
     let _ = std::fs::remove_dir_all(&dir1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap_or_else(|e| panic!("{e}"));
+    for e in std::fs::read_dir(from).unwrap_or_else(|e| panic!("{e}")) {
+        let e = e.unwrap_or_else(|e| panic!("{e}"));
+        let t = to.join(e.file_name());
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &t);
+        } else if e.file_type().is_ok_and(|f| f.is_file()) {
+            std::fs::copy(e.path(), &t).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+}
+
+/// Record then replay: a node started with `--debug.engine-record` answers a fixed
+/// Engine API sequence over the JWT port; after it stops, `xone engine replay` on a COPY of its
+/// datadir feeds the recorded calls to a fresh node and finds every response equal (exit 0,
+/// "0 differ").
+#[cfg(unix)]
+#[test]
+fn engine_record_then_replay_on_a_copied_datadir_gives_equal_responses() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("engine-roundtrip");
+    let live = d.join("live");
+    std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    let jwt = d.join("jwt.hex");
+    let secret = [0x5au8; 32];
+    std::fs::write(&jwt, "5a".repeat(32)).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&jwt, std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (auth, metrics) = (free_port(), free_port());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xone"))
+        .args(["--datadir", live.to_str().unwrap_or_default()])
+        .args(["--chain", "hoodi", "--syncmode", "full"])
+        .args(["--port", "0", "--nodiscover", "--debug.engine-record"])
+        .args(["--netrestrict", "127.0.0.1/32"])
+        .args(["--authrpc.addr", "127.0.0.1"])
+        .args(["--authrpc.port", &auth.to_string()])
+        .args(["--authrpc.jwtsecret", jwt.to_str().unwrap_or_default()])
+        .args(["--metrics", "--metrics.addr", "127.0.0.1"])
+        .args(["--metrics.port", &metrics.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let call = |id: usize, method: &str, params: &str| {
+        let body =
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#);
+        let t = Instant::now();
+        loop {
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", auth)) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                let token = xone_rpc::policy::sign_jwt(&secret, now);
+                let req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut r = String::new();
+                if s.write_all(req.as_bytes()).is_ok()
+                    && s.read_to_string(&mut r).is_ok()
+                    && r.contains("\"jsonrpc\"")
+                {
+                    return;
+                }
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(120),
+                "{method}: authrpc did not answer"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let h = format!("\"0x{}\"", "11".repeat(32));
+    let z = format!("\"0x{}\"", "00".repeat(32));
+    call(
+        1,
+        "engine_exchangeCapabilities",
+        r#"[["engine_newPayloadV3"]]"#,
+    );
+    call(
+        2,
+        "engine_forkchoiceUpdatedV3",
+        &format!(r#"[{{"headBlockHash":{h},"safeBlockHash":{z},"finalizedBlockHash":{z}}},null]"#),
+    );
+    call(3, "engine_newPayloadV3", "[]");
+    kill(child.id());
+    let _ = child.wait();
+    let rec = live.join("engine-record").join("engine-record.jsonl");
+    let text = std::fs::read_to_string(&rec).unwrap_or_else(|e| panic!("{}: {e}", rec.display()));
+    assert_eq!(text.lines().count(), 3, "{text}");
+    let copy = d.join("copy");
+    copy_dir(&live, &copy);
+    let o = Command::new(env!("CARGO_BIN_EXE_xone"))
+        .args(["--datadir", copy.to_str().unwrap_or_default()])
+        .args(["--chain", "hoodi", "--syncmode", "full"])
+        .args(["--port", "0", "--netrestrict", "127.0.0.1/32"])
+        .args(["--authrpc.addr", "127.0.0.1"])
+        .args(["--authrpc.port", &free_port().to_string()])
+        .args(["--authrpc.jwtsecret", jwt.to_str().unwrap_or_default()])
+        .args(["--http.port", "0", "--metrics.port", "0"])
+        .args(["engine", "replay", rec.to_str().unwrap_or_default()])
+        .output()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (so, se) = (out(&o), String::from_utf8_lossy(&o.stderr).into_owned());
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(o.status.success(), "{so}\n{se}");
+    assert!(so.contains("replayed 3 calls, 0 differ"), "{so}\n{se}");
+}
+
+/// Record then replay with a VALID block: a Shanghai devnet genesis, one empty child block
+/// sent as `engine_newPayloadV2` then made head by `engine_forkchoiceUpdatedV2`. Both answers are
+/// VALID and name the new head; `xone engine replay` on a FRESH datadir (same genesis file, nothing
+/// copied) gets the same two answers: same head hash, so the same state root the hash commits to.
+#[cfg(unix)]
+#[test]
+fn engine_replay_on_a_fresh_datadir_reaches_the_recorded_head() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("engine-fresh");
+    std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    let jwt = d.join("jwt.hex");
+    let secret = [0x5au8; 32];
+    std::fs::write(&jwt, "5a".repeat(32)).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&jwt, std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let gen = serde_json::json!({
+        "config": {
+            "chainId": 7357, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0,
+            "eip158Block": 0, "byzantiumBlock": 0, "constantinopleBlock": 0,
+            "petersburgBlock": 0, "istanbulBlock": 0, "berlinBlock": 0, "londonBlock": 0,
+            "terminalTotalDifficulty": 0, "shanghaiTime": 0
+        },
+        "alloc": {"0x00000000000000000000000000000000000000aa": {"balance": "0x1"}},
+        "gasLimit": "0x1c9c380", "baseFeePerGas": "0x3b9aca00", "difficulty": "0x0",
+        "timestamp": "0x0", "nonce": "0x0", "extraData": "0x", "mixHash": format!("{:#x}", alloy_primitives::B256::ZERO), "coinbase": format!("{:#x}", alloy_primitives::Address::ZERO)
+    })
+    .to_string();
+    let gpath = d.join("genesis.json");
+    std::fs::write(&gpath, &gen).unwrap_or_else(|e| panic!("{e}"));
+    let spec = xone_chainspec::ChainSpec::from_ethereum_genesis_json(&gen)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let root = xone_chainspec::Genesis::from_json(&gen)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .state_root();
+    let empty =
+        alloy_primitives::b256!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
+    // block 1: no transactions, so the state root is the genesis one; the base fee falls by 1/8
+    let header = xone_primitives::Header {
+        parent_hash: spec.genesis_hash,
+        uncle_hash: xone_executor::simulate::EMPTY_UNCLE_HASH,
+        state_root: root,
+        tx_root: empty,
+        receipt_root: empty,
+        number: 1,
+        gas_limit: 0x1c9c380,
+        timestamp: 12,
+        layout: xone_primitives::HeaderLayout::Ethereum,
+        base_fee: Some(alloy_primitives::U256::from(875_000_000u64)),
+        withdrawals_hash: Some(empty),
+        ..Default::default()
+    };
+    let head = header.hash();
+    let payload = serde_json::json!({
+        "parentHash": format!("{:#x}", spec.genesis_hash),
+        "feeRecipient": format!("{:#x}", alloy_primitives::Address::ZERO),
+        "stateRoot": format!("{root:#x}"), "receiptsRoot": format!("{empty:#x}"),
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "prevRandao": format!("{:#x}", alloy_primitives::B256::ZERO),
+        "blockNumber": "0x1", "gasLimit": "0x1c9c380", "gasUsed": "0x0", "timestamp": "0xc",
+        "extraData": "0x", "baseFeePerGas": "0x342770c0", "blockHash": format!("{head:#x}"),
+        "transactions": [], "withdrawals": []
+    });
+    let z = format!("{:#x}", alloy_primitives::B256::ZERO);
+    let calls = [
+        ("engine_newPayloadV2", serde_json::json!([payload])),
+        (
+            "engine_forkchoiceUpdatedV2",
+            serde_json::json!([{"headBlockHash": format!("{head:#x}"), "safeBlockHash": z, "finalizedBlockHash": z}, null]),
+        ),
+    ];
+    let auth = free_port();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xone"))
+        .args(["--datadir", d.join("live").to_str().unwrap_or_default()])
+        .args(["--override.genesis", gpath.to_str().unwrap_or_default()])
+        .args(["--syncmode", "full", "--port", "0", "--nodiscover"])
+        .args(["--debug.engine-record", "--netrestrict", "127.0.0.1/32"])
+        .args(["--authrpc.addr", "127.0.0.1"])
+        .args(["--authrpc.port", &auth.to_string()])
+        .args(["--authrpc.jwtsecret", jwt.to_str().unwrap_or_default()])
+        .args(["--http.port", "0", "--metrics.port", "0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut answers = Vec::new();
+    for (i, (m, p)) in calls.iter().enumerate() {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"{m}","params":{p}}}"#);
+        let t = Instant::now();
+        let reply = loop {
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", auth)) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or_default();
+                let token = xone_rpc::policy::sign_jwt(&secret, now);
+                let req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut r = String::new();
+                if s.write_all(req.as_bytes()).is_ok()
+                    && s.read_to_string(&mut r).is_ok()
+                    && r.contains("\"jsonrpc\"")
+                {
+                    break r;
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(120), "{m}: no answer");
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let json = reply.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let v: serde_json::Value =
+            serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}: {reply}"));
+        answers.push(v);
+    }
+    kill(child.id());
+    let _ = child.wait();
+    let want = format!("{head:#x}");
+    assert_eq!(answers[0]["result"]["status"], "VALID", "{}", answers[0]);
+    assert_eq!(answers[0]["result"]["latestValidHash"], want.as_str());
+    assert_eq!(
+        answers[1]["result"]["payloadStatus"]["status"], "VALID",
+        "{}",
+        answers[1]
+    );
+    assert_eq!(
+        answers[1]["result"]["payloadStatus"]["latestValidHash"],
+        want.as_str()
+    );
+    let rec = d
+        .join("live")
+        .join("engine-record")
+        .join("engine-record.jsonl");
+    let text = std::fs::read_to_string(&rec).unwrap_or_else(|e| panic!("{}: {e}", rec.display()));
+    assert_eq!(text.lines().count(), 2, "{text}");
+    let o = Command::new(env!("CARGO_BIN_EXE_xone"))
+        .args(["--datadir", d.join("fresh").to_str().unwrap_or_default()])
+        .args(["--override.genesis", gpath.to_str().unwrap_or_default()])
+        .args([
+            "--syncmode",
+            "full",
+            "--port",
+            "0",
+            "--netrestrict",
+            "127.0.0.1/32",
+        ])
+        .args(["--authrpc.addr", "127.0.0.1"])
+        .args(["--authrpc.port", &free_port().to_string()])
+        .args(["--authrpc.jwtsecret", jwt.to_str().unwrap_or_default()])
+        .args(["--http.port", "0", "--metrics.port", "0"])
+        .args(["engine", "replay", rec.to_str().unwrap_or_default()])
+        .output()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (so, se) = (out(&o), String::from_utf8_lossy(&o.stderr).into_owned());
+    let log =
+        std::fs::read_to_string(d.join("fresh").join("engine-replay.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(o.status.success(), "{so}\n{se}\n{log}");
+    assert!(
+        so.contains("replayed 2 calls, 0 differ"),
+        "{so}\n{se}\n{log}"
+    );
+}
+
+/// A start the configuration check refuses writes nothing in a new datadir: no `state-mode`
+/// A mode recorded there would steer the next start although no node ever ran.
+#[test]
+fn a_refused_start_writes_nothing_in_a_new_datadir() {
+    let d = scratch("refused-start");
+    let dd = d.join("dd");
+    let o = xone(&[
+        "--gcmode",
+        "archive",
+        "--syncmode",
+        "snap",
+        "--datadir",
+        dd.to_str().unwrap_or_default(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let mut left = vec![];
+    let mut todo = vec![d.clone()];
+    while let Some(p) = todo.pop() {
+        for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                todo.push(e.path());
+            } else {
+                left.push(e.path());
+            }
+        }
+    }
+    assert!(left.is_empty(), "a refused start left {left:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A loopback JSON-RPC node that reports a head far above the first epoch and answers every other
+/// method with "method not found" (-32601), as a node without `eth_getProof` does.
+fn rpc_without_proof() -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+    let port = l.local_addr().map(|a| a.port()).unwrap_or(0);
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = s;
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                loop {
+                    let Ok(n) = s.read(&mut b) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let want = head
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    if body.len() < want {
+                        continue;
+                    }
+                    let reply = if body.contains("eth_blockNumber") {
+                        r#"{"jsonrpc":"2.0","id":0,"result":"0x10000000"}"#
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32601,"message":"the method eth_getProof does not exist/is not available"}}"#
+                    };
+                    buf.clear();
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    if s.write_all(r.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// a snap start whose only gap source cannot serve `eth_getProof` and with no snap/1 peer is
+/// refused as "no usable snap source": exit status 7 and one `xone: no usable snap source:` line.
+#[test]
+fn snap_with_no_usable_source_exits_7_with_one_line() {
+    let rpc = rpc_without_proof();
+    let d = scratch("snap-exit7");
+    let o = Command::new(env!("CARGO_BIN_EXE_xone"))
+        .args(["--datadir", d.to_str().unwrap_or_default(), "--apothem"])
+        .args(["--syncmode", "snap", "--port", "0", "--nodiscover"])
+        .args(["--netrestrict", "127.0.0.1/32"])
+        .args(["--snap.gap-rpc", &format!("http://127.0.0.1:{rpc}")])
+        .output()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _ = std::fs::remove_dir_all(&d);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(7), "{err}");
+    assert_eq!(
+        err.matches("xone: no usable snap source:").count(),
+        1,
+        "{err}"
+    );
+}
+
+/// `account sign-message` / `verify-message`: EIP-191 vector from `cast wallet sign` (foundry) for
+/// the dummy key 0x0123..0123, both address prefixes, a wrong address or message exits 1, a high-S
+/// twin is refused, and neither the key nor the password reaches the output.
+#[test]
+fn account_sign_and_verify_message() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const KEY: &str = "0123456789012345678901234567890123456789012345678901234567890123";
+    const ADDR: &str = "14791697260E4c9A71f18484C9f997B308e59325";
+    const SIG: &str = "0x6c0fe454eff874145632da8bdeb4350cd1d68259885c70edd63f1fab21baced34d5381780be9d7fb2b14c557edba10c33fe70d46b0560f17b5cc10fe65c9c2b41c";
+    let d = scratch("account-sign-message");
+    std::fs::create_dir_all(&d).unwrap();
+    let file = |name: &str, text: &str| {
+        let p = d.join(name);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        p.to_str().unwrap().to_owned()
+    };
+    let (pw, key) = (file("pw", "dummy-pass\n"), file("key", KEY));
+    let dd = d.to_str().unwrap();
+    let o = xone(&[
+        "account",
+        "import",
+        "--datadir",
+        dd,
+        "--password",
+        &pw,
+        "--lightkdf",
+        &key,
+    ]);
+    assert!(o.status.success(), "{}", out(&o));
+    let ks = std::fs::read_dir(d.join("keystore"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let ks = ks.to_str().unwrap();
+    let o = xone(&[
+        "account",
+        "sign-message",
+        "--keystore",
+        ks,
+        "--password",
+        &pw,
+        "--msg",
+        "hello xone",
+        "--json",
+    ]);
+    assert!(o.status.success(), "{}", out(&o));
+    let text = out(&o);
+    let j: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(j["signature"], SIG);
+    assert_eq!(
+        j["address"].as_str().unwrap().to_lowercase(),
+        format!("0x{}", ADDR.to_lowercase())
+    );
+    assert!(!text.contains(KEY) && !text.contains("dummy-pass"));
+    let verify = |addr: &str, sig: &str, msg: &str| {
+        xone(&["account", "verify-message", addr, sig, "--msg", msg])
+    };
+    for a in [format!("0x{ADDR}"), format!("xdc{ADDR}")] {
+        let o = verify(&a, SIG, "hello xone");
+        assert!(
+            o.status.success() && out(&o).contains("valid"),
+            "{}",
+            out(&o)
+        );
+    }
+    assert_eq!(
+        verify(&format!("0x{}", "11".repeat(20)), SIG, "hello xone")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        verify(&format!("0x{ADDR}"), SIG, "other").status.code(),
+        Some(1)
+    );
+    // msgfile gives the same digest as msg
+    let mf = file("msg", "hello xone");
+    let o = xone(&[
+        "account",
+        "verify-message",
+        &format!("0x{ADDR}"),
+        SIG,
+        "--msgfile",
+        &mf,
+    ]);
+    assert!(o.status.success(), "{}", out(&o));
+    // high-S twin: s' = N - s, v flipped
+    let n = alloy_primitives::U256::from_be_slice(
+        &alloy_primitives::hex::decode(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+        )
+        .unwrap(),
+    );
+    let mut raw = alloy_primitives::hex::decode(SIG).unwrap();
+    let s = alloy_primitives::U256::from_be_slice(&raw[32..64]);
+    raw[32..64].copy_from_slice(&(n - s).to_be_bytes::<32>());
+    raw[64] = 27 + 28 - raw[64];
+    let high = alloy_primitives::hex::encode_prefixed(raw);
+    let o = verify(&format!("0x{ADDR}"), &high, "hello xone");
+    assert!(
+        !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("high S"),
+        "{}",
+        out(&o)
+    );
 }

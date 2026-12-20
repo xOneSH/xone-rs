@@ -98,7 +98,7 @@ fn eval(endpoint: &Endpoint, line: &str) -> Result<Result<Value, String>, String
     let (method, params) = parse(line)?;
     let req = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
     let v = match endpoint {
-        Endpoint::Http(url) => call_http(url, &req, &method)?,
+        Endpoint::Http(url) => call_http(url, &method, params)?,
         Endpoint::Ipc(path) => call_ipc(path, &req, &method)?,
     };
     if let Some(e) = v.get("error") {
@@ -232,28 +232,23 @@ fn pretty(v: &Value) -> String {
     }
 }
 
-fn call_http(url: &str, req: &str, method: &str) -> Result<Value, String> {
-    if url.starts_with("https://") {
-        return Err("attach: only http:// and IPC endpoints are supported".into());
-    }
+fn call_http(url: &str, method: &str, params: Value) -> Result<Value, String> {
     let (hp, path) = wait::split_url(url)?;
-    let raw = wait::post(&hp, &path, req, Duration::from_secs(30), method)
-        .map(|result| json!({"jsonrpc":"2.0","id":1,"result":result}));
-    // `post` already unwraps result-or-error; rebuild the envelope so eval can print errors
-    // consistently. On error, post returns Err with the method prefix.
-    match raw {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            // Re-parse as a failed RPC so --exec exits 1 with the node error.
-            if let Some(rest) = e.strip_prefix(&format!("{method}: ")) {
-                if rest.starts_with('{') {
-                    if let Ok(err) = serde_json::from_str::<Value>(rest) {
-                        return Ok(json!({"jsonrpc":"2.0","id":1,"error":err}));
-                    }
-                }
+    match wait::raw(&hp, &path, method, params, Duration::from_secs(30)) {
+        Ok(result) => Ok(json!({"jsonrpc":"2.0","id":1,"result":result})),
+        // a node error: rebuild the envelope so --exec exits 1 with the node's error object
+        Err(xone_rpc_client::Error::Rpc {
+            code,
+            message,
+            data,
+        }) => {
+            let mut err = json!({"code": code, "message": message});
+            if let Some(d) = data {
+                err["data"] = d;
             }
-            Err(e)
+            Ok(json!({"jsonrpc":"2.0","id":1,"error":err}))
         }
+        Err(e) => Err(format!("{method}: {e}")),
     }
 }
 
@@ -366,6 +361,20 @@ mod tests {
             }
         });
         format!("http://{a}/")
+    }
+
+    #[test]
+    fn attach_no_longer_refuses_an_https_url() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let e = call_http(
+            &format!("https://localhost:{port}/"),
+            "eth_chainId",
+            json!([]),
+        )
+        .unwrap_err();
+        assert!(!e.contains("only http"), "{e}");
     }
 
     #[test]

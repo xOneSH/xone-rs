@@ -7,7 +7,7 @@
 mod common;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
-use common::{account, MapState};
+use common::account;
 use std::sync::Arc;
 use xone_builder::txpool::{
     locals::{LocalTracker, Tracked},
@@ -16,6 +16,7 @@ use xone_builder::txpool::{
 };
 use xone_chainspec::Network;
 use xone_executor::tx::Tx;
+use xone_state::testkit::MemState;
 
 const HEAD: u64 = 85_000_000; // Apothem: 625 gwei tier
 const TIER: u128 = 625_000_000_000;
@@ -48,15 +49,17 @@ fn tx(from: Address, nonce: u64, price: u128) -> Arc<PoolTx> {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         },
+        pq: None,
     })
 }
 
-fn rich(n: u8) -> MapState {
-    let mut s = MapState::default();
+fn rich(n: u8) -> MemState {
+    let mut s = MemState::default();
     for i in 1..=n {
-        s.0.insert(
+        s.accounts.insert(
             who(i),
             account(0, U256::from(10u64).pow(U256::from(24)), &[]),
         );
@@ -75,7 +78,7 @@ fn pool(cfg: &Config) -> Pool {
     .unwrap()
 }
 
-fn one(p: &mut Pool, s: &MapState, t: &Arc<PoolTx>) -> Result<(), Error> {
+fn one(p: &mut Pool, s: &MemState, t: &Arc<PoolTx>) -> Result<(), Error> {
     p.add_batch(s, NOW, std::slice::from_ref(t)).remove(0)
 }
 
@@ -120,6 +123,29 @@ fn remote_spam_evicts_remote_transactions_and_keeps_the_local_one() {
     }
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    /// Row 35: whatever the local's price and the remote prices, remote spam past the cap
+    /// never evicts the local transaction.
+    #[test]
+    fn locals_are_never_evicted_for_price(
+        local_price in TIER..2 * TIER, // the network minimum still binds a local
+        remote in proptest::collection::vec(TIER..4 * TIER, 5..30),
+    ) {
+        let s = rich(40);
+        let cfg = Config { global_slots: 4, global_queue: 1, ..Config::default() };
+        let mut p = pool(&cfg);
+        p.set_locals([who(1)]);
+        let mine = tx(who(1), 0, local_price);
+        proptest::prop_assert_eq!(one(&mut p, &s, &mine), Ok(()));
+        for (i, price) in remote.iter().enumerate() {
+            let from = who(u8::try_from(i).unwrap() + 2);
+            let _ = one(&mut p, &s, &tx(from, 0, *price));
+        }
+        proptest::prop_assert!(p.has(&mine.hash));
+    }
+}
+
 #[test]
 fn a_missing_local_is_offered_again_and_a_spent_nonce_is_dropped() {
     let mut s = rich(2);
@@ -143,7 +169,7 @@ fn a_missing_local_is_offered_again_and_a_spent_nonce_is_dropped() {
     assert_eq!((again, dropped), (vec![Bytes::from(b.hash.to_vec())], 0));
     // a block spends both nonces: both leave the tracker
     for i in [1u8, 2] {
-        s.0.insert(
+        s.accounts.insert(
             who(i),
             account(1, U256::from(10u64).pow(U256::from(24)), &[]),
         );

@@ -40,11 +40,12 @@ impl LiveHooks for Probe {
             .core
             .get()
             .expect("the core is set before the first import");
+        let head = core.head();
         let hist = core.hist.read();
         let seen = Seen {
             number: ev.number,
             removed: ev.removed,
-            head: core.head(),
+            head,
             tip: hist.tip_number(),
             canonical: hist.hash_at(ev.number),
             tx: ev

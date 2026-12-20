@@ -24,15 +24,17 @@ fn state_path(datadir: &Path) -> PathBuf {
     datadir.join("xone").join(STATE)
 }
 
-fn safety_path(datadir: &Path) -> PathBuf {
-    datadir.join("xone").join("safety").join("safety.rec")
-}
-
-pub fn has_safety_history(datadir: &Path) -> bool {
-    match std::fs::metadata(safety_path(datadir)) {
-        Ok(m) => m.is_file() && m.len() > 0,
-        Err(_) => false,
-    }
+/// `address` has its own signer safety record: the base record is this key's, or its
+/// `identities/<addr>` record is. Another key's base record does not count.
+pub fn has_key_safety(datadir: &Path, address: Address) -> bool {
+    use crate::services::safety_file::{dir, peek_record};
+    let own = |d: &Path| {
+        peek_record(d)
+            .and_then(|r| xone_consensus::v2::safety::SafetyRecord::decode(&r).ok())
+            .is_some_and(|r| r.identity == address)
+    };
+    let base = dir(datadir);
+    own(&base) || own(&crate::services::producer::identity_dir(&base, address))
 }
 
 /// The disabled set. A missing file is an empty set; an unreadable or damaged file is an error,
@@ -109,12 +111,13 @@ pub fn datadir_of(store: &Path) -> &Path {
     }
 }
 
+/// The keys of the keystore. A missing keystore directory has none; one that cannot be read is an
+/// error, never an empty list.
 pub fn list(datadir: &Path) -> Result<Vec<KeyInfo>, String> {
     let ks = datadir.join("keystore");
     let disabled = load_disabled(datadir)?;
-    let safety = has_safety_history(datadir);
     let mut out = Vec::new();
-    for a in keystore::list(&ks).unwrap_or_default() {
+    for a in keystore::list(&ks)? {
         let file = a
             .path
             .file_name()
@@ -125,7 +128,7 @@ pub fn list(datadir: &Path) -> Result<Vec<KeyInfo>, String> {
             address: a.address,
             file,
             enabled: !disabled.contains(&a.address),
-            has_safety: safety,
+            has_safety: has_key_safety(datadir, a.address),
         });
     }
     out.sort_by_key(|k| k.address);
@@ -155,12 +158,18 @@ pub fn disable(datadir: &Path, address: Address) -> Result<KeyInfo, String> {
         .ok_or_else(|| format!("{} is not in the keystore", address.to_checksum(None)))
 }
 
-pub fn enable(datadir: &Path, address: Address) -> Result<KeyInfo, String> {
-    if !has_safety_history(datadir) {
-        return Err(
-            "refuse to enable: no signer safety history; a slashing-protection record is required"
-                .into(),
-        );
+/// Removes `address` from the disabled set. It needs a safety record of its own
+/// ([`has_key_safety`]); `force` enables it without one and is logged (a key that never signed:
+/// its record is made at its first round, and nothing here can know whether it signed elsewhere).
+pub fn enable(datadir: &Path, address: Address, force: bool) -> Result<KeyInfo, String> {
+    if !has_key_safety(datadir, address) {
+        let who = address.to_checksum(None);
+        if !force {
+            return Err(format!(
+                "refuse to enable: no signer safety record of {who}; a slashing-protection record of this key is required (import its history into identities/<address>/safety.rec under the safety directory, since `xone account safety-import` writes the base record, which counts only when its identity is this key; or pass force=true if it never signed anywhere)"
+            ));
+        }
+        tracing::warn!(target: "keyman", "enabling validator key {who} without a safety record of its own (force)");
     }
     let mut set = load_disabled(datadir)?;
     set.remove(&address);
@@ -189,6 +198,14 @@ mod tests {
         p
     }
 
+    /// a record of `who` in `dir`, as the producer writes it.
+    fn record(dir: &Path, who: Address) {
+        use xone_db::safety::SafetyStore as _;
+        let mut f = crate::services::safety_file::FileSafety::open(dir).unwrap();
+        let rec = xone_consensus::v2::safety::SafetyRecord::new(who).encode();
+        f.persist_intent(b"i", &rec).unwrap();
+    }
+
     #[test]
     fn enable_refuses_without_safety_and_hides_nothing_secret() {
         let d = scratch("enable");
@@ -203,14 +220,50 @@ mod tests {
         assert!(listed[0].enabled);
         assert!(!listed[0].file.is_empty());
         assert!(!listed[0].has_safety);
-        let err = enable(&d, a.address).expect_err("safety");
+        let err = enable(&d, a.address, false).expect_err("safety");
         assert!(err.contains("safety"), "{err}");
-        std::fs::create_dir_all(d.join("xone").join("safety")).unwrap();
-        std::fs::write(safety_path(&d), b"rec").unwrap();
+        record(&crate::services::safety_file::dir(&d), a.address);
         disable(&d, a.address).expect("disable");
         assert!(!list(&d).unwrap()[0].enabled);
-        enable(&d, a.address).expect("enable");
+        enable(&d, a.address, false).expect("enable");
         assert!(list(&d).unwrap()[0].enabled);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The base record of key A does not let key B (rotated or imported in) be enabled;
+    /// B's own `identities/<addr>` record or an explicit force does.
+    #[test]
+    fn enable_needs_a_record_of_this_key_not_any_record() {
+        let d = scratch("perkey");
+        let pw = d.join("pw");
+        std::fs::write(&pw, "s3cret-pass\n").unwrap();
+        std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ks = d.join("keystore");
+        let a = keystore::create(&ks, &PasswordSource::File(pw.clone()), true).expect("a");
+        let b = keystore::create(&ks, &PasswordSource::File(pw.clone()), true).expect("b");
+        let base = crate::services::safety_file::dir(&d);
+        record(&base, a.address);
+        disable(&d, b.address).expect("disable b");
+        let has = |who: Address| {
+            list(&d)
+                .unwrap()
+                .iter()
+                .find(|k| k.address == who)
+                .unwrap()
+                .has_safety
+        };
+        assert!(has(a.address) && !has(b.address));
+        let e = enable(&d, b.address, false).expect_err("b has no record");
+        assert!(e.contains("safety record"), "{e}");
+        assert!(is_disabled(&d, b.address).unwrap());
+        assert!(enable(&d, b.address, true).expect("force").enabled);
+        disable(&d, b.address).expect("disable b");
+        record(
+            &crate::services::producer::identity_dir(&base, b.address),
+            b.address,
+        );
+        assert!(has(b.address));
+        assert!(enable(&d, b.address, false).expect("own record").enabled);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -241,14 +294,29 @@ mod tests {
         let store = d.join("xone");
         assert_eq!(datadir_of(&store), d.as_path());
         assert_eq!(datadir_of(&d), d.as_path());
-        std::fs::create_dir_all(crate::services::safety_file::dir(&d)).unwrap();
-        std::fs::write(safety_path(&d), b"rec").unwrap();
-        assert!(has_safety_history(datadir_of(&store)));
         let a = Address::repeat_byte(0xaa);
         assert!(!is_disabled(&d, a).unwrap());
         store_disabled(&d, &BTreeSet::from([a])).unwrap();
         assert!(is_disabled(datadir_of(&store), a).unwrap());
         assert_eq!(state_path(&d), store.join(STATE));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// a keystore directory that cannot be read is an error, not an empty keystore; a missing
+    /// one is still empty.
+    #[test]
+    fn an_unreadable_keystore_is_an_error_not_an_empty_list() {
+        let d = scratch("unreadable");
+        assert!(list(&d).unwrap().is_empty(), "a missing keystore is empty");
+        // read_dir cannot open a file (ENOTDIR), also as root, unlike chmod 000
+        std::fs::write(d.join("keystore"), b"not a directory").unwrap();
+        assert!(
+            list(&d).is_err(),
+            "an unreadable keystore was listed as empty"
+        );
+        // the disable is still stored (disabling fails safe), and the unreadable keystore is
+        // reported, not taken as a key it does not hold
+        assert!(disable(&d, Address::repeat_byte(0xaa)).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

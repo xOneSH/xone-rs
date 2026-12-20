@@ -58,9 +58,9 @@ impl<T> BoundedQueue<T> {
         self.dropped += 1;
         match self.policy {
             Overflow::DropOldest => {
-                let old = self.items.pop_front().expect("cap >= 1 and full");
+                let old = self.items.pop_front();
                 self.items.push_back(item);
-                Push::Evicted(old)
+                old.map_or(Push::Accepted, Push::Evicted)
             }
             Overflow::Reject => Push::Rejected(item),
             Overflow::DisconnectPeer => Push::Disconnect(item),
@@ -70,6 +70,11 @@ impl<T> BoundedQueue<T> {
 
     pub fn pop(&mut self) -> Option<T> {
         self.items.pop_front()
+    }
+
+    /// The item [`Self::pop`] would return.
+    pub fn front(&self) -> Option<&T> {
+        self.items.front()
     }
 
     pub fn len(&self) -> usize {
@@ -145,6 +150,14 @@ mod tests {
         let mut q = BoundedQueue::new(0, Overflow::Reject);
         assert_eq!(q.push(1), Push::Accepted);
         assert_eq!(q.push(2), Push::Rejected(2));
+    }
+
+    #[test]
+    fn zero_cap_drop_oldest_evicts_old_and_keeps_new() {
+        let mut q = BoundedQueue::new(0, Overflow::DropOldest);
+        assert_eq!(q.push(1), Push::Accepted);
+        assert_eq!(q.push(2), Push::Evicted(1));
+        assert_eq!(q.pop(), Some(2));
     }
 }
 

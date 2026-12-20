@@ -135,12 +135,13 @@ pub fn parse_ssdp_location(resp: &str) -> Option<String> {
     None
 }
 
-/// Control URL of the first WANIPConnection / WANPPPConnection service in an IGD description.
+/// Control URL of the first WANIPConnection / WANPPPConnection service in an IGD description,
+/// with the name of the service that matched (the SOAP calls must name the same service).
 /// Relative URLs are resolved against `base` (the device description URL).
-pub fn parse_control_url(xml: &str, base: &str) -> Option<String> {
+pub fn parse_control_url(xml: &str, base: &str) -> Option<(String, &'static str)> {
     let lower = xml.to_ascii_lowercase();
-    for service in ["wanipconnection", "wanpppconnection"] {
-        let Some(some) = lower.find(service) else {
+    for service in ["WANIPConnection", "WANPPPConnection"] {
+        let Some(some) = lower.find(&service.to_ascii_lowercase()) else {
             continue;
         };
         let rest = &xml[some..];
@@ -158,7 +159,7 @@ pub fn parse_control_url(xml: &str, base: &str) -> Option<String> {
         if url.is_empty() {
             continue;
         }
-        return Some(resolve(base, url));
+        return Some((resolve(base, url), service));
     }
     None
 }
@@ -192,11 +193,13 @@ pub fn parse_external_ip_soap(xml: &str) -> Option<Ipv4Addr> {
         .ok()
 }
 
-fn soap_get_external() -> &'static str {
-    "<?xml version=\"1.0\"?>\
+fn soap_get_external(svc: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\"?>\
 <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
-<s:Body><u:GetExternalIPAddress xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"></u:GetExternalIPAddress></s:Body>\
+<s:Body><u:GetExternalIPAddress xmlns:u=\"urn:schemas-upnp-org:service:{svc}:1\"></u:GetExternalIPAddress></s:Body>\
 </s:Envelope>"
+    )
 }
 
 /// Probe the local gateway and map the TCP and UDP ports. Returns quickly (`timeout`) and never
@@ -253,11 +256,11 @@ fn pmp_at(dest: SocketAddr, tcp: u16, udp: u16, timeout: Duration) -> Option<Map
 
 /// SOAP body of an `AddPortMapping` for `port`/`proto` to `client`, with `lease` seconds (0 is
 /// permanent).
-fn soap_add_mapping(port: u16, proto: &str, client: IpAddr, lease: u32) -> String {
+fn soap_add_mapping(svc: &str, port: u16, proto: &str, client: IpAddr, lease: u32) -> String {
     format!(
         "<?xml version=\"1.0\"?>\
 <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
-<s:Body><u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
+<s:Body><u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:{svc}:1\">\
 <NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{proto}</NewProtocol>\
 <NewInternalPort>{port}</NewInternalPort><NewInternalClient>{client}</NewInternalClient>\
 <NewEnabled>1</NewEnabled><NewPortMappingDescription>xone</NewPortMappingDescription>\
@@ -276,6 +279,7 @@ pub fn add_mapping_ok(xml: &str) -> bool {
 /// `Some(None)` is a permanent mapping.
 fn upnp_map(
     control: &str,
+    svc: &str,
     client: IpAddr,
     tcp: u16,
     udp: u16,
@@ -284,9 +288,9 @@ fn upnp_map(
     let add = |port: u16, proto: &str, lease: u32| {
         http_post(
             control,
-            &soap_add_mapping(port, proto, client, lease),
+            &soap_add_mapping(svc, port, proto, client, lease),
             "text/xml; charset=\"utf-8\"",
-            "\"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"",
+            &format!("\"urn:schemas-upnp-org:service:{svc}:1#AddPortMapping\""),
             timeout,
         )
         .is_some_and(|b| add_mapping_ok(&b))
@@ -353,21 +357,21 @@ fn probe_upnp(tcp: u16, udp: u16, timeout: Duration) -> Option<Mapped> {
         }
     };
     let desc = http_get(&location, timeout)?;
-    let control = parse_control_url(&desc, &location)?;
+    let (control, svc) = parse_control_url(&desc, &location)?;
     if !url_is_on(&control, from.ip()) {
         return None;
     }
     let body = http_post(
         &control,
-        soap_get_external(),
+        &soap_get_external(svc),
         "text/xml; charset=\"utf-8\"",
-        "\"urn:schemas-upnp-org:service:WANIPConnection:1#GetExternalIPAddress\"",
+        &format!("\"urn:schemas-upnp-org:service:{svc}:1#GetExternalIPAddress\""),
         timeout,
     )?;
     let ip = parse_external_ip_soap(&body).filter(|ip| advertisable(*ip))?;
     // a learned address without an open port is not advertised
     let client = local_ip_toward(from.ip())?;
-    let lease = upnp_map(&control, client, tcp, udp, timeout)?;
+    let lease = upnp_map(&control, svc, client, tcp, udp, timeout)?;
     Some(Mapped {
         ip: IpAddr::V4(ip),
         source: "upnp",
@@ -532,6 +536,35 @@ mod tests {
             ssdp_answer(ok, gw).as_deref(),
             Some("http://192.168.1.1:5000/desc.xml")
         );
+    }
+
+    use proptest::strategy::Strategy as _;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2_000))]
+
+        /// The answer is taken only from a LAN IPv4 host whose description URL names that
+        /// same host; every other pair of source and URL host is dropped.
+        #[test]
+        fn ssdp_answer_needs_a_lan_source_and_a_url_on_that_source(
+            from in proptest::prop_oneof![
+                proptest::prelude::any::<[u8; 4]>(),
+                (0u8..=255, 0u8..=255, 0u8..=255).prop_map(|(a, b, c)| [10, a, b, c]),
+                (16u8..=31, 0u8..=255, 0u8..=255).prop_map(|(a, b, c)| [172, a, b, c]),
+                (0u8..=255, 0u8..=255).prop_map(|(a, b)| [192, 168, a, b]),
+                (0u8..=255, 0u8..=255).prop_map(|(a, b)| [169, 254, a, b]),
+            ],
+            host in proptest::prelude::any::<[u8; 4]>(),
+            same in proptest::prelude::any::<bool>(),
+            port in proptest::prelude::any::<u16>(),
+        ) {
+            let host = if same { from } else { host };
+            let (from, host) = (std::net::Ipv4Addr::from(from), std::net::Ipv4Addr::from(host));
+            let dg = format!("HTTP/1.1 200 OK\r\nLOCATION: http://{host}:{port}/d.xml\r\n\r\n");
+            let got = ssdp_answer(dg.as_bytes(), IpAddr::V4(from));
+            let expect = (from.is_private() || from.is_link_local()) && from == host;
+            proptest::prop_assert_eq!(got.is_some(), expect, "{} says {}", from, host);
+        }
     }
 
     /// a datagram from another socket is dropped; the gateway's is taken.
@@ -735,7 +768,7 @@ mod tests {
             }
         });
         assert_eq!(
-            upnp_map(&leased, client, 30303, 30304, t),
+            upnp_map(&leased, "WANIPConnection", client, 30303, 30304, t),
             Some(Some(Duration::from_secs(u64::from(LEASE_S))))
         );
         let permanent_only = serve(|req| {
@@ -746,11 +779,14 @@ mod tests {
             }
         });
         assert_eq!(
-            upnp_map(&permanent_only, client, 30303, 30304, t),
+            upnp_map(&permanent_only, "WANIPConnection", client, 30303, 30304, t),
             Some(None)
         );
         let refuses = serve(|_| "<s:Fault><errorCode>718</errorCode></s:Fault>");
-        assert_eq!(upnp_map(&refuses, client, 30303, 30304, t), None);
+        assert_eq!(
+            upnp_map(&refuses, "WANIPConnection", client, 30303, 30304, t),
+            None
+        );
     }
 
     #[test]
@@ -780,8 +816,11 @@ eth0\t0000A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
 </service>
 </serviceList></device></root>"#;
         assert_eq!(
-            parse_control_url(xml, "http://192.168.1.1:1900/rootDesc.xml").as_deref(),
-            Some("http://192.168.1.1:1900/upnp/control/WANIPConn1")
+            parse_control_url(xml, "http://192.168.1.1:1900/rootDesc.xml"),
+            Some((
+                "http://192.168.1.1:1900/upnp/control/WANIPConn1".to_owned(),
+                "WANIPConnection"
+            ))
         );
         let soap = r#"<s:Envelope><s:Body><u:GetExternalIPAddressResponse>
 <NewExternalIPAddress>198.51.100.20</NewExternalIPAddress>
@@ -790,6 +829,23 @@ eth0\t0000A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
             parse_external_ip_soap(soap),
             Some(Ipv4Addr::new(198, 51, 100, 20))
         );
+    }
+
+    #[test]
+    fn a_ppp_only_gateway_gets_ppp_soap() {
+        let xml = r#"<root><device><serviceList>
+<service>
+<serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>
+<controlURL>/ctl/PPPConn</controlURL>
+</service>
+</serviceList></device></root>"#;
+        let (url, svc) = parse_control_url(xml, "http://10.0.0.1:5000/desc.xml").unwrap();
+        assert_eq!(url, "http://10.0.0.1:5000/ctl/PPPConn");
+        assert_eq!(svc, "WANPPPConnection");
+        let urn = "urn:schemas-upnp-org:service:WANPPPConnection:1";
+        assert!(soap_get_external(svc).contains(urn));
+        let add = soap_add_mapping(svc, 30303, "TCP", IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        assert!(add.contains(urn) && !add.contains("WANIPConnection"));
     }
 
     #[test]

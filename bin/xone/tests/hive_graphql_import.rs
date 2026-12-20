@@ -14,6 +14,26 @@ fn fixture(name: &str) -> PathBuf {
 
 #[test]
 fn hive_graphql_chain_imports_through_cancun() {
+    import_chain(None);
+}
+
+/// `xone import` obeys `--exec.backend`: the same chain on evm2 runs transactions or system
+/// calls there, and on revm none. An import that ignores the flag reports no evm2 counters.
+/// A build without `evm2-backend` refuses `--exec.backend evm2`.
+#[cfg(feature = "evm2-backend")]
+#[test]
+fn import_runs_on_the_engine_exec_backend_names() {
+    let evm2 = import_chain(Some("evm2"));
+    assert!(evm2.contains("exec.backend evm2:"), "{evm2}");
+    assert!(
+        !evm2.contains("0 transaction(s) on evm2, 0 on revm, 0 system call(s)"),
+        "{evm2}"
+    );
+    let revm = import_chain(Some("revm"));
+    assert!(!revm.contains("exec.backend evm2:"), "{revm}");
+}
+
+fn import_chain(backend: Option<&str>) -> String {
     let genesis = fixture("genesis.json");
     let chain = fixture("testBlockchain.blocks");
     assert!(genesis.is_file(), "{}", genesis.display());
@@ -55,9 +75,9 @@ fn hive_graphql_chain_imports_through_cancun() {
             datadir.to_str().unwrap(),
             "--override.genesis",
             genesis.to_str().unwrap(),
-            "import",
-            chain.to_str().unwrap(),
         ])
+        .args(backend.into_iter().flat_map(|b| ["--exec.backend", b]))
+        .args(["import", chain.to_str().unwrap()])
         .output()
         .expect("import");
     let stdout = String::from_utf8_lossy(&import.stdout);
@@ -75,4 +95,5 @@ fn hive_graphql_chain_imports_through_cancun() {
         "expected head 34:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+    stdout.into_owned()
 }

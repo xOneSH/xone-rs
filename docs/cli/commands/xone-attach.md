@@ -9,7 +9,7 @@ Usage: xone attach [OPTIONS] [ipc-or-url]
 
 Arguments:
   [ipc-or-url]
-          IPC path or http:// URL (default: <datadir>/xone.ipc)
+          IPC path or http:// or https:// URL; a self-signed certificate is not accepted (default: <datadir>/xone.ipc)
 
 Options:
       --datadir <dir>

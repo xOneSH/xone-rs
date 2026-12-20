@@ -31,7 +31,7 @@ class Channels(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
 
     def test_plan_keeps_exact_version(self):
-        r, d = self.run_tool([rel("0.1.0", "preview")], "resolve", "--channel", "preview", "--platform", "linux-x86_64", "--plan", "PLAN")
+        _, d = self.run_tool([rel("0.1.0", "preview")], "resolve", "--channel", "preview", "--platform", "linux-x86_64")
         plan = Path(tempfile.mkdtemp()) / "plan.json"
         env = dict(os.environ, XONE_CHANNELS_FILE=str(d / "c.json"))
         run = lambda: subprocess.run([sys.executable, str(TOOL), "resolve", "--channel", "preview", "--platform", "linux-x86_64", "--plan", str(plan)], capture_output=True, text=True, env=env)

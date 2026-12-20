@@ -9,11 +9,23 @@ use crate::bal::Bal;
 use alloy_primitives::{keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use alloy_trie::{HashBuilder, Nibbles, EMPTY_ROOT_HASH};
 use std::collections::{BTreeMap, BTreeSet};
+use xone_chainspec::ChainSpec;
 use xone_primitives::{Header, WideBalance};
 use xone_state::{Account, StateDiff};
 
-/// Deployed-code bound (EIP-170). A change above this is refused.
+/// Deployed-code bound (EIP-170), the rule before Amsterdam and on every XDC chain.
 pub const MAX_CODE_LEN: usize = 24_576;
+/// Deployed-code bound from Amsterdam on Ethereum rules (EIP-7954). XDC takes no EIP-7954.
+pub const MAX_CODE_LEN_AMSTERDAM: usize = 65_536;
+
+/// The deployed-code bound that applies to `header` under `spec`.
+pub fn max_code_len(spec: &ChainSpec, header: &Header) -> usize {
+    if spec.ethereum_rules && spec.is_amsterdam_at(header.number, header.timestamp) {
+        MAX_CODE_LEN_AMSTERDAM
+    } else {
+        MAX_CODE_LEN
+    }
+}
 
 /// Why a BAL delta was not applied. The caller falls back to ordinary execution.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -49,6 +61,22 @@ pub struct LiveState {
 }
 
 impl LiveState {
+    /// Rows above which snap catch-up does not load the state (accounts plus non-zero slots).
+    /// The path holds the whole state in memory, copies it and re-roots it for every block, so a
+    /// larger state is left to ordinary execution.
+    pub const MAX_ROWS: u64 = 1_000_000;
+
+    /// Whether a state of `rows` accounts plus slots is small enough to load.
+    pub fn fits(rows: u64) -> bool {
+        rows <= Self::MAX_ROWS
+    }
+
+    /// The codes added since the last call, taken out of the state: the caller stores them once
+    /// and the state does not keep a copy.
+    pub fn take_new_codes(&mut self) -> Vec<(B256, Bytes)> {
+        std::mem::take(&mut self.codes).into_iter().collect()
+    }
+
     fn root(&self) -> B256 {
         let accounts: Vec<_> = self.accounts.iter().map(|(h, a)| (*h, a.clone())).collect();
         let mut storage = Vec::new();
@@ -95,6 +123,7 @@ pub fn try_apply_bal_block(
     header: &Header,
     raw: &[u8],
     state: &mut LiveState,
+    max_code: usize,
 ) -> Result<StateDiff, BalRefuse> {
     let want = header.block_access_list_hash.ok_or(BalRefuse::Prefork)?;
     if header.number != parent.number.saturating_add(1) {
@@ -131,7 +160,6 @@ pub fn try_apply_bal_block(
         indexes.extend(access.balance.keys());
         indexes.extend(access.nonce.keys());
         indexes.extend(access.code.keys());
-        indexes.extend(access.adopted.keys());
         for w in access.writes.values() {
             indexes.extend(w.keys());
         }
@@ -146,11 +174,11 @@ pub fn try_apply_bal_block(
                 acc.nonce = *n;
             }
             if let Some(code) = access.code.get(&i) {
-                if code.len() > MAX_CODE_LEN {
+                if code.len() > max_code {
                     return Err(BalRefuse::Code {
                         address,
                         len: code.len(),
-                        max: MAX_CODE_LEN,
+                        max: max_code,
                     });
                 }
                 if code.is_empty() {
@@ -160,9 +188,6 @@ pub fn try_apply_bal_block(
                     next.codes.insert(h, code.clone());
                     acc.code_hash = h;
                 }
-            }
-            if let Some(h) = access.adopted.get(&i) {
-                acc.code_hash = *h;
             }
             for (slot, writes) in &access.writes {
                 if let Some(v) = writes.get(&i) {
@@ -185,10 +210,9 @@ pub fn try_apply_bal_block(
         if gone {
             next.accounts.remove(&ha);
             next.storage.remove(&ha);
+            // a deleted entry wipes the account's storage by itself; the row codec refuses it in the
+            // wiped set as well
             diff.accounts.insert(address, None);
-            if prior_acc.is_some() {
-                diff.wiped.insert(address);
-            }
         } else {
             if wiped {
                 diff.wiped.insert(address);
@@ -199,7 +223,9 @@ pub fn try_apply_bal_block(
             } else {
                 next.storage.insert(ha, slots.clone());
             }
-            if prior_acc.as_ref() != Some(&acc) {
+            // a recreated account stays listed even when its record equals the parent's: the wiped
+            // marker is only valid on an account the diff lists
+            if wiped || prior_acc.as_ref() != Some(&acc) {
                 diff.accounts.insert(address, Some(acc));
             }
         }
@@ -211,14 +237,19 @@ pub fn try_apply_bal_block(
         for hs in keys {
             let before = prior_slots.get(&hs).copied().unwrap_or(U256::ZERO);
             let after = now.get(&hs).copied().unwrap_or(U256::ZERO);
-            if before != after {
-                // recover the plain slot from the BAL writes
-                let plain = access
-                    .writes
-                    .keys()
-                    .find(|s| keccak256(*s) == hs)
-                    .copied()
-                    .unwrap_or(hs);
+            // the wipe clears every slot of a recreated account, so each non-zero one is listed
+            let listed = if wiped && !gone {
+                !after.is_zero()
+            } else {
+                before != after
+            };
+            if listed {
+                // recover the plain slot from the BAL writes; a slot the BAL does not name has no
+                // plain key here, and a hashed key must never stand in for one
+                let Some(plain) = access.writes.keys().find(|s| keccak256(*s) == hs).copied()
+                else {
+                    continue;
+                };
                 diff.storage.insert((address, plain), after);
             }
         }
@@ -260,7 +291,7 @@ mod tests {
         // set a dummy root so apply can run once we know the real one: first apply on a copy
         // after temporarily using EMPTY, we compute by applying with a throwaway header root.
         header.state_root = EMPTY_ROOT_HASH;
-        match try_apply_bal_block(parent, &header, &raw, &mut probe) {
+        match try_apply_bal_block(parent, &header, &raw, &mut probe, MAX_CODE_LEN_AMSTERDAM) {
             Err(BalRefuse::Root { got, .. }) => header.state_root = got,
             Ok(_) => header.state_root = probe.root(),
             Err(e) => panic!("setup apply: {e}"),
@@ -296,7 +327,7 @@ mod tests {
 
         let (header, raw) = child(&parent, &bal, &parent_state);
         let mut via_bal = parent_state.clone();
-        let diff = match try_apply_bal_block(&parent, &header, &raw, &mut via_bal) {
+        let diff = match try_apply_bal_block(&parent, &header, &raw, &mut via_bal, MAX_CODE_LEN) {
             Ok(d) => d,
             Err(e) => panic!("{e}"),
         };
@@ -328,6 +359,132 @@ mod tests {
     }
 
     #[test]
+    fn a_state_above_the_row_cap_does_not_fit() {
+        assert!(LiveState::fits(0));
+        assert!(LiveState::fits(LiveState::MAX_ROWS));
+        assert!(!LiveState::fits(LiveState::MAX_ROWS + 1));
+        assert!(!LiveState::fits(u64::MAX));
+    }
+
+    #[test]
+    fn each_block_gives_only_its_own_new_codes() {
+        let a = address!("00000000000000000000000000000000000000cc");
+        let b = address!("00000000000000000000000000000000000000dd");
+        let mut state = LiveState::default();
+        let p0 = parent_at(20, state.root());
+
+        let mut bal = Bal::default();
+        bal.nonce(1, a, 1);
+        bal.code(1, a, Bytes::from_static(&[0x60, 0x00]));
+        let (h1, raw) = child(&p0, &bal, &state);
+        if let Err(e) = try_apply_bal_block(&p0, &h1, &raw, &mut state, MAX_CODE_LEN) {
+            panic!("{e}");
+        }
+        let first = state.take_new_codes();
+        assert_eq!(
+            first,
+            vec![(keccak256([0x60, 0x00]), Bytes::from_static(&[0x60, 0x00]))]
+        );
+        assert!(state.codes.is_empty());
+
+        let mut bal = Bal::default();
+        bal.balance(1, b, U256::from(3u64));
+        let (h2, raw) = child(&h1, &bal, &state);
+        if let Err(e) = try_apply_bal_block(&h1, &h2, &raw, &mut state, MAX_CODE_LEN) {
+            panic!("{e}");
+        }
+        assert!(state.take_new_codes().is_empty(), "block 2 added no code");
+
+        let mut bal = Bal::default();
+        bal.nonce(1, b, 1);
+        bal.code(1, b, Bytes::from_static(&[0x60, 0x01]));
+        let (h3, raw) = child(&h2, &bal, &state);
+        if let Err(e) = try_apply_bal_block(&h2, &h3, &raw, &mut state, MAX_CODE_LEN) {
+            panic!("{e}");
+        }
+        assert_eq!(
+            state.take_new_codes(),
+            vec![(keccak256([0x60, 0x01]), Bytes::from_static(&[0x60, 0x01]))]
+        );
+    }
+
+    #[test]
+    fn a_deleted_account_lists_only_plain_slot_keys() {
+        let a = address!("00000000000000000000000000000000000000ee");
+        let slot = b256!("0000000000000000000000000000000000000000000000000000000000000002");
+        let ha = keccak256(a);
+        let hs = keccak256(slot);
+        let mut state = LiveState::default();
+        let slots = BTreeMap::from([(hs, U256::from(5u64))]);
+        state.accounts.insert(
+            ha,
+            Account {
+                nonce: 0,
+                balance: WideBalance::from(U256::from(1u64)),
+                storage_root: slots_root(&slots),
+                code_hash: KECCAK256_EMPTY,
+            },
+        );
+        state.storage.insert(ha, slots);
+        let parent = parent_at(30, state.root());
+
+        let mut bal = Bal::default();
+        bal.balance(1, a, U256::ZERO);
+        bal.storage_write(1, a, slot, B256::ZERO);
+        let (header, raw) = child(&parent, &bal, &state);
+        let diff = match try_apply_bal_block(&parent, &header, &raw, &mut state, MAX_CODE_LEN) {
+            Ok(d) => d,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(diff.accounts.get(&a), Some(&None));
+        assert!(!state.accounts.contains_key(&ha));
+        for (addr, key) in diff.storage.keys() {
+            assert_eq!(*addr, a);
+            assert_ne!(*key, hs, "a hashed slot key stood in for a plain one");
+        }
+    }
+
+    #[test]
+    fn code_bound_follows_the_active_rules() {
+        use xone_chainspec::ForkBlock;
+        let h = Header {
+            number: 5,
+            timestamp: 100,
+            ..Header::default()
+        };
+        let mut xdc = xone_chainspec::mainnet();
+        xdc.amsterdam = ForkBlock::At(0);
+        assert_eq!(max_code_len(&xdc, &h), MAX_CODE_LEN, "no EIP-7954 on XDC");
+        let mut eth = xdc.clone().with_ethereum_rules();
+        assert_eq!(max_code_len(&eth, &h), MAX_CODE_LEN_AMSTERDAM);
+        eth.amsterdam = ForkBlock::At(6);
+        assert_eq!(max_code_len(&eth, &h), MAX_CODE_LEN);
+
+        // 30,000 bytes: applied under the Amsterdam bound, refused under EIP-170
+        let a = address!("00000000000000000000000000000000000000ee");
+        let parent = parent_at(40, LiveState::default().root());
+        let mut bal = Bal::default();
+        bal.nonce(1, a, 1);
+        bal.code(1, a, Bytes::from(vec![1u8; 30_000]));
+        let (header, raw) = child(&parent, &bal, &LiveState::default());
+        let at = |max| try_apply_bal_block(&parent, &header, &raw, &mut LiveState::default(), max);
+        assert!(at(MAX_CODE_LEN_AMSTERDAM).is_ok());
+        assert!(matches!(
+            at(MAX_CODE_LEN),
+            Err(BalRefuse::Code { len: 30_000, .. })
+        ));
+
+        let mut big = Bal::default();
+        big.code(1, a, Bytes::from(vec![1u8; MAX_CODE_LEN_AMSTERDAM + 1]));
+        let mut h = header.clone();
+        h.block_access_list_hash = Some(big.hash());
+        assert!(matches!(
+            try_apply_bal_block(&parent, &h, &big.encode(), &mut LiveState::default(), MAX_CODE_LEN_AMSTERDAM),
+            Err(BalRefuse::Code { len, .. }) if len == MAX_CODE_LEN_AMSTERDAM + 1
+        ));
+    }
+
+    #[test]
     fn refuses_order_parent_commitment_code_prefork_and_root() {
         let a = address!("00000000000000000000000000000000000000bb");
         let parent = parent_at(5, EMPTY_ROOT_HASH);
@@ -345,7 +502,7 @@ mod tests {
         // compute a valid root, then mutate for each refusal
         let mut st = LiveState::default();
         if let Err(BalRefuse::Root { got, .. }) =
-            try_apply_bal_block(&parent, &header, &raw, &mut st)
+            try_apply_bal_block(&parent, &header, &raw, &mut st, MAX_CODE_LEN)
         {
             header.state_root = got;
         }
@@ -354,21 +511,21 @@ mod tests {
         let mut bad = good.clone();
         bad.number = 8;
         assert!(matches!(
-            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default()),
+            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default(), MAX_CODE_LEN),
             Err(BalRefuse::Order { .. })
         ));
 
         let mut bad = good.clone();
         bad.parent_hash = B256::repeat_byte(9);
         assert_eq!(
-            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default()),
+            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default(), MAX_CODE_LEN),
             Err(BalRefuse::Parent)
         );
 
         let mut bad = good.clone();
         bad.block_access_list_hash = Some(B256::repeat_byte(1));
         assert_eq!(
-            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default()),
+            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default(), MAX_CODE_LEN),
             Err(BalRefuse::Commitment)
         );
 
@@ -377,21 +534,21 @@ mod tests {
         let mut h = good.clone();
         h.block_access_list_hash = Some(over.hash());
         assert!(matches!(
-            try_apply_bal_block(&parent, &h, &over.encode(), &mut LiveState::default()),
+            try_apply_bal_block(&parent, &h, &over.encode(), &mut LiveState::default(), MAX_CODE_LEN),
             Err(BalRefuse::Code { len, .. }) if len == MAX_CODE_LEN + 1
         ));
 
         let mut bad = good.clone();
         bad.block_access_list_hash = None;
         assert_eq!(
-            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default()),
+            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default(), MAX_CODE_LEN),
             Err(BalRefuse::Prefork)
         );
 
         let mut bad = good;
         bad.state_root = B256::repeat_byte(2);
         assert!(matches!(
-            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default()),
+            try_apply_bal_block(&parent, &bad, &raw, &mut LiveState::default(), MAX_CODE_LEN),
             Err(BalRefuse::Root { .. })
         ));
     }

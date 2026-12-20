@@ -57,16 +57,6 @@ impl EthereumNetwork {
         }
     }
 
-    /// Official EL state root, when a client README publishes one.
-    pub fn official_state_root(self) -> Option<B256> {
-        match self {
-            Self::Hoodi => Some(b256!(
-                "da87d7f5f91c51508791bbcbd4aa5baf04917830b86985eeb9ad3d5bfb657576"
-            )),
-            Self::Mainnet | Self::Sepolia => None,
-        }
-    }
-
     pub fn genesis_json(self) -> &'static str {
         match self {
             Self::Mainnet => include_str!("../genesis/ethereum/mainnet.json"),
@@ -188,10 +178,266 @@ impl ChainSpec {
             zero_nonce_storage_accounts: zero_nonce_accounts(config)?,
             wide_balance_fix: ForkBlock::Never,
             coinbase_owner_per_tx: ForkBlock::Never,
+            eip7997_factory: None,
+            pq_block: ForkBlock::Never,
+            pq_consensus_block: ForkBlock::Never,
+            pq_tx_block: ForkBlock::Never,
+            pq_fixed_verify_block: ForkBlock::Never,
+            pq_verify_block: ForkBlock::Never,
+            pq_v05_stage1_block: ForkBlock::Never,
+            pq_v05_stage2_block: ForkBlock::Never,
+            pq_v05_stage3_block: ForkBlock::Never,
+            pq_v05_stage4_block: ForkBlock::Never,
+            pq_registry_upgrade_block: ForkBlock::Never,
+            pq_registry_v2_upgrade_block: ForkBlock::Never,
+            pq_verify_extended_block: ForkBlock::Never,
+            pq_v05_deadline1_block: 0,
+            pq_backup_switch_block: ForkBlock::Never,
+            pq_readiness: None,
+            pq_strict_block: ForkBlock::Never,
+            restricted_ecrecover: ForkBlock::Never,
+            set_self_delegate: ForkBlock::Never,
+            receipt_gas_fix: ForkBlock::Never,
+            frame_fee_burn: true,
+            lean_sphincs_160: false,
+            eip8151_base_2800_time: eip8151_base_2800_time(config, chain_id, true)?,
+            eip8131_time: eip8131_time(config, chain_id, true)?,
+            eip3298_time: eip3298_time(config, chain_id, true)?,
+            eip7709_time: eip7709_time(config, chain_id, true)?,
+            eip8116_time: eip8116_time(config, chain_id, true)?,
+            #[cfg(feature = "pq-profiles-lab")]
+            pq_profile: None,
+            pq_policy: None,
+            pq_v05_equivocation_policy: crate::PqEquivocationPolicy::DISABLED,
         };
         spec.genesis_hash = genesis.hash(&spec)?;
         Ok(spec)
     }
+}
+
+/// Chain ids that never take a devnet EIP row such as [`crate::EIP8131_TIME_KEY`]: Ethereum mainnet,
+/// Sepolia, Holesky and Hoodi, and XDC mainnet and Apothem.
+pub const NO_DEVNET_EIP_ROWS: [u64; 6] = [1, 11_155_111, 17_000, 560_048, 50, 51];
+
+/// [`crate::EIP8131_TIME_KEY`] of a genesis `config`: the timestamp from which EIP-8131 applies, or
+/// `None` when the key is absent or null. Only on an Ethereum-rules devnet (`ethereum`) whose
+/// `amsterdamTime` is set and not later; refused on [`NO_DEVNET_EIP_ROWS`]. The EIP is a delta on
+/// the EIP-2780, 7976 and 7981 floor, which xOneRS ships with Amsterdam.
+pub(crate) fn eip8131_time(
+    config: &serde_json::Map<String, Value>,
+    chain_id: u64,
+    ethereum: bool,
+) -> Result<Option<u64>, Error> {
+    let key = crate::EIP8131_TIME_KEY;
+    let Some(v) = config.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = |why: &str| Err(Error::invalid(key, &format!("{v} ({why})")));
+    if !ethereum || NO_DEVNET_EIP_ROWS.contains(&chain_id) {
+        return bad("a devnet row: Ethereum-rules devnets only, never a public network or XDC");
+    }
+    let Some(t) = qty(Some(v)) else {
+        return bad("a timestamp");
+    };
+    match qty(config.get("amsterdamTime")) {
+        Some(a) if a <= t => Ok(Some(t)),
+        Some(_) => bad("before amsterdamTime"),
+        None => bad("needs amsterdamTime: EIP-8131 is a delta on the EIP-7976 and EIP-7981 floor"),
+    }
+}
+
+/// [`crate::EIP3298_TIME_KEY`] of a genesis `config`: the timestamp from which EIP-3298 applies, or
+/// `None` when the key is absent or null. Only on an Ethereum-rules devnet (`ethereum`) whose
+/// `amsterdamTime` is set and not later; refused on [`NO_DEVNET_EIP_ROWS`]. The EIP is a delta on
+/// EIP-2780, 7778, 8037 and 8038, which xOneRS ships with Amsterdam.
+pub(crate) fn eip3298_time(
+    config: &serde_json::Map<String, Value>,
+    chain_id: u64,
+    ethereum: bool,
+) -> Result<Option<u64>, Error> {
+    let key = crate::EIP3298_TIME_KEY;
+    let Some(v) = config.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = |why: &str| Err(Error::invalid(key, &format!("{v} ({why})")));
+    if !ethereum || NO_DEVNET_EIP_ROWS.contains(&chain_id) {
+        return bad("a devnet row: Ethereum-rules devnets only, never a public network or XDC");
+    }
+    let Some(t) = qty(Some(v)) else {
+        return bad("a timestamp");
+    };
+    match qty(config.get("amsterdamTime")) {
+        Some(a) if a <= t => Ok(Some(t)),
+        Some(_) => bad("before amsterdamTime"),
+        None => bad("needs amsterdamTime: EIP-3298 is a delta on EIP-8037 and EIP-8038"),
+    }
+}
+
+/// [`crate::EIP8151_BASE_2800_TIME_KEY`] of a genesis `config`: the timestamp from which the EIP-8151
+/// ECRECOVER base is 2,800, or `None` when the key is absent or null. Only on an Ethereum-rules
+/// devnet (`ethereum`) whose `bogotaTime` is set and not later; refused on [`NO_DEVNET_EIP_ROWS`].
+pub(crate) fn eip8151_base_2800_time(
+    config: &serde_json::Map<String, Value>,
+    chain_id: u64,
+    ethereum: bool,
+) -> Result<Option<u64>, Error> {
+    let key = crate::EIP8151_BASE_2800_TIME_KEY;
+    let Some(v) = config.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = |why: &str| Err(Error::invalid(key, &format!("{v} ({why})")));
+    if !ethereum || NO_DEVNET_EIP_ROWS.contains(&chain_id) {
+        return bad("a devnet row: Ethereum-rules devnets only, never a public network or XDC");
+    }
+    let Some(t) = qty(Some(v)) else {
+        return bad("a timestamp");
+    };
+    match qty(config.get("bogotaTime")) {
+        Some(b) if b <= t => Ok(Some(t)),
+        Some(_) => bad("before bogotaTime"),
+        None => bad("needs bogotaTime: it changes the EIP-8151 ECRECOVER that Bogota adds"),
+    }
+}
+
+/// [`crate::EIP8116_TIME_KEY`] of a genesis `config`: the timestamp from which EIP-8116 applies, or
+/// `None` when the key is absent or null. Only on an Ethereum-rules devnet (`ethereum`) whose
+/// `amsterdamTime` is set and not later; refused on [`NO_DEVNET_EIP_ROWS`].
+pub(crate) fn eip8116_time(
+    config: &serde_json::Map<String, Value>,
+    chain_id: u64,
+    ethereum: bool,
+) -> Result<Option<u64>, Error> {
+    let key = crate::EIP8116_TIME_KEY;
+    let Some(v) = config.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = |why: &str| Err(Error::invalid(key, &format!("{v} ({why})")));
+    if !ethereum || NO_DEVNET_EIP_ROWS.contains(&chain_id) {
+        return bad("a devnet row: Ethereum-rules devnets only, never a public network or XDC");
+    }
+    let Some(t) = qty(Some(v)) else {
+        return bad("a timestamp");
+    };
+    match qty(config.get("amsterdamTime")) {
+        Some(a) if a <= t => Ok(Some(t)),
+        Some(_) => bad("before amsterdamTime"),
+        None => bad("needs amsterdamTime: EIP-8116 changes the receipt of an Amsterdam block"),
+    }
+}
+
+/// [`crate::EIP7709_TIME_KEY`] of a genesis `config`: the timestamp from which EIP-7709 applies, or `None` when
+/// the key is absent or null. Only on an Ethereum-rules devnet (`ethereum`) whose `pragueTime` is set and
+/// not later; refused on [`NO_DEVNET_EIP_ROWS`].
+pub(crate) fn eip7709_time(
+    config: &serde_json::Map<String, Value>,
+    chain_id: u64,
+    ethereum: bool,
+) -> Result<Option<u64>, Error> {
+    let key = crate::EIP7709_TIME_KEY;
+    let Some(v) = config.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = |why: &str| Err(Error::invalid(key, &format!("{v} ({why})")));
+    if !ethereum || NO_DEVNET_EIP_ROWS.contains(&chain_id) {
+        return bad("a devnet row: Ethereum-rules devnets only, never a public network or XDC");
+    }
+    let Some(t) = qty(Some(v)) else {
+        return bad("a timestamp");
+    };
+    match qty(config.get("pragueTime")) {
+        Some(a) if a <= t => Ok(Some(t)),
+        Some(_) => bad("before pragueTime"),
+        None => bad("needs pragueTime: EIP-7709 reads the EIP-2935 history contract"),
+    }
+}
+
+/// Time forks an operator may move with `--override.<fork>`, in schedule order.
+pub const OVERRIDE_FORKS: [&str; 7] =
+    ["osaka", "bpo1", "bpo2", "bpo3", "bpo4", "bpo5", "amsterdam"];
+
+/// One applied override: fork name, old time, new time.
+pub type TimeChange = (String, Option<u64>, u64);
+
+/// A genesis JSON with the time forks of `overrides` (`name -> unix seconds`) set, and each
+/// change as `(name, old, new)`. Only for an Ethereum-rules genesis: an XDPoS config or chain id
+/// 50 or 51 is refused. A time at or before the genesis time, or one that puts a fork before an
+/// earlier one, is refused.
+pub fn apply_time_overrides(
+    json: &str,
+    overrides: &std::collections::BTreeMap<String, u64>,
+) -> Result<(String, Vec<TimeChange>), Error> {
+    let mut v: Value = serde_json::from_str(json)?;
+    let bad = |why: String| Error::InvalidValue {
+        field: "override",
+        value: why,
+    };
+    let config = v
+        .get_mut("config")
+        .and_then(Value::as_object_mut)
+        .ok_or(Error::MissingConfig("config"))?;
+    // the loader matches keys without regard to case, so the refusal does too
+    if config.keys().any(|k| k.eq_ignore_ascii_case("XDPoS"))
+        || matches!(qty(config.get("chainId")), Some(50 | 51))
+    {
+        return Err(bad(
+            "fork time overrides are for Ethereum chains, not XDC".into()
+        ));
+    }
+    let genesis_time = Genesis::from_json(json)?.timestamp;
+    let mut changes = Vec::new();
+    for (name, ts) in overrides {
+        if !OVERRIDE_FORKS.contains(&name.as_str()) {
+            return Err(bad(format!("unknown fork `{name}`")));
+        }
+        if *ts <= genesis_time {
+            return Err(bad(format!(
+                "{name}: {ts} is not after the genesis time {genesis_time}"
+            )));
+        }
+        if name.starts_with("bpo")
+            && !config
+                .get("blobSchedule")
+                .and_then(Value::as_object)
+                .is_some_and(|o| o.contains_key(name))
+        {
+            return Err(bad(format!(
+                "{name}: config.blobSchedule has no `{name}` entry"
+            )));
+        }
+        let key = format!("{name}Time");
+        let old = qty(config.get(&key));
+        config.insert(key, Value::from(*ts));
+        changes.push((name.clone(), old, *ts));
+    }
+    // schedule order, with the list of the EIP-7910 table. A set fork needs every earlier
+    // non-BPO fork and, for a BPO, the BPO before it: geth refuses a gap.
+    let order: Vec<&str> = crate::eip7910::TIME_FORKS.iter().map(|(k, _)| *k).collect();
+    let mut prev: Option<(&str, u64)> = None;
+    let mut unset: Option<&str> = None;
+    for key in order {
+        let Some(t) = qty(config.get(key)) else {
+            if !key.starts_with("bpo") {
+                unset = Some(key);
+            }
+            continue;
+        };
+        if let Some(gap) = unset {
+            return Err(bad(format!("{key} is set but {gap} is not")));
+        }
+        if let Some(n) = key
+            .strip_prefix("bpo")
+            .and_then(|r| r[..1].parse::<u8>().ok())
+        {
+            if n > 1 && qty(config.get(&format!("bpo{}Time", n - 1))).is_none() {
+                return Err(bad(format!("{key} is set but bpo{}Time is not", n - 1)));
+            }
+        }
+        if let Some((pk, pt)) = prev.filter(|(_, pt)| *pt > t) {
+            return Err(bad(format!("{key} {t} is before {pk} {pt}")));
+        }
+        prev = Some((key, t));
+    }
+    Ok((v.to_string(), changes))
 }
 
 /// `zeroNonceStorageAccounts` (EIP-8253): a list of addresses, empty when the key is absent.
@@ -297,7 +543,10 @@ mod tests {
             assert_eq!(spec.xdpos.v2, None, "{}", net.name());
             // XDC TIP rows stay off.
             assert_eq!(spec.tip_xdcx, ForkBlock::Never, "{}", net.name());
-            if let Some(want) = net.official_state_root() {
+            // Hoodi: the state root a client README publishes.
+            if net == EthereumNetwork::Hoodi {
+                let want =
+                    b256!("da87d7f5f91c51508791bbcbd4aa5baf04917830b86985eeb9ad3d5bfb657576");
                 assert_eq!(spec.genesis_state_root, want, "{}", net.name());
             }
         }
@@ -369,6 +618,46 @@ mod tests {
         assert_eq!(e.blob_schedule["prague"].max, 9);
     }
 
+    #[test]
+    fn time_overrides_move_the_fork_id_and_refuse_bad_order_and_xdc() {
+        use std::collections::BTreeMap;
+        let o = |k: &str, t: u64| BTreeMap::from([(k.to_owned(), t)]);
+        let hoodi = EthereumNetwork::Hoodi.genesis_json();
+        let base = EthereumNetwork::Hoodi.spec().unwrap();
+        let ts = 1_900_000_000;
+        let (json, changes) = apply_time_overrides(hoodi, &o("amsterdam", ts)).unwrap();
+        assert_eq!(changes, vec![("amsterdam".into(), Some(1_797_361_944), ts)]);
+        let spec = ChainSpec::from_ethereum_genesis_json(&json).unwrap();
+        assert_eq!(spec.time_fork("amsterdam"), Some(ts));
+        assert_eq!(spec.genesis_hash, base.genesis_hash);
+        // eth_config reads this table
+        let e = spec.eip7910.as_ref().unwrap();
+        assert!(e.time_forks.contains(&(ts, "amsterdam".to_owned())));
+        let id = |s: &ChainSpec, t| s.fork_schedule.id(s.genesis_hash, 0, t);
+        // between the old and the new time the override is still pending, the bundled fork passed
+        assert_eq!(id(&spec, 1_800_000_000).next, ts);
+        assert_ne!(id(&spec, 1_800_000_000), id(&base, 1_800_000_000));
+        // amsterdam before bpo2, a time at genesis, a non-overridable fork: refused
+        assert!(apply_time_overrides(hoodi, &o("amsterdam", 1_762_955_000)).is_err());
+        assert!(apply_time_overrides(hoodi, &o("osaka", 1_742_212_800)).is_err());
+        assert!(apply_time_overrides(hoodi, &o("prague", ts)).is_err());
+        let xdc = crate::Network::Mainnet.genesis_json();
+        assert!(apply_time_overrides(xdc, &o("osaka", ts)).is_err());
+        // the section key in another case is still an XDC chain
+        let lower = r#"{"config":{"chainId":1337,"xdpos":{}},"difficulty":"0x1","gasLimit":"0x1"}"#;
+        assert!(apply_time_overrides(lower, &o("osaka", ts)).is_err());
+        // a BPO with no blob schedule entry, a BPO after a gap, and a fork after bogota
+        assert!(apply_time_overrides(hoodi, &o("bpo3", ts)).is_err());
+        let gap = hoodi.replace("\"bpo1Time\"", "\"x1Time\"");
+        assert!(apply_time_overrides(&gap, &o("bpo2", ts)).is_err());
+        let bogota = hoodi.replacen(
+            "\"amsterdamTime\"",
+            "\"bogotaTime\":500,\"amsterdamTime\"",
+            1,
+        );
+        assert!(apply_time_overrides(&bogota, &o("amsterdam", ts)).is_err());
+    }
+
     fn zero_nonce_genesis(extra: &str) -> String {
         format!(
             r#"{{"config":{{"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
@@ -382,6 +671,205 @@ mod tests {
             z = "0".repeat(64),
             a = "0".repeat(40),
         )
+    }
+
+    /// EIP-8131 is a devnet row: read on an Ethereum-rules devnet at or after `amsterdamTime`, refused
+    /// without Amsterdam, before it, on a public network or XDC, and part of the fork id.
+    #[test]
+    fn the_eip8131_row_is_an_ethereum_devnet_row_only() {
+        let at = |t: &str| {
+            ChainSpec::from_genesis_json(&zero_nonce_genesis(&format!(r#","eip8131Time":{t}"#)))
+        };
+        assert_eq!(at("50").unwrap().eip8131_time, Some(50));
+        assert_eq!(at("null").unwrap().eip8131_time, None);
+        let none = ChainSpec::from_genesis_json(&zero_nonce_genesis("")).unwrap();
+        assert_eq!(none.eip8131_time, None);
+        assert!(at(r#""x""#).is_err());
+        // the fork id of a node with the row differs from one without it once it is scheduled
+        let with = at("50").unwrap();
+        assert_ne!(
+            with.fork_schedule.id(with.genesis_hash, 0, 0),
+            none.fork_schedule.id(none.genesis_hash, 0, 0)
+        );
+        let cfg =
+            |json: &str| -> serde_json::Map<String, Value> { serde_json::from_str(json).unwrap() };
+        let row = cfg(r#"{"amsterdamTime":10,"eip8131Time":20}"#);
+        assert_eq!(eip8131_time(&row, 1337, true).unwrap(), Some(20));
+        // before Amsterdam, without it, on XDC rules, and on every public chain id: refused
+        assert!(
+            eip8131_time(&cfg(r#"{"amsterdamTime":30,"eip8131Time":20}"#), 1337, true).is_err()
+        );
+        assert!(eip8131_time(&cfg(r#"{"eip8131Time":20}"#), 1337, true).is_err());
+        assert!(eip8131_time(&row, 551, false).is_err());
+        for id in NO_DEVNET_EIP_ROWS {
+            assert!(eip8131_time(&row, id, true).is_err(), "chain id {id}");
+        }
+        // every built-in Ethereum network loads without it
+        for n in EthereumNetwork::ALL {
+            assert_eq!(n.spec().unwrap().eip8131_time, None, "{}", n.name());
+        }
+    }
+
+    /// EIP-3298 is a devnet row: read on an Ethereum-rules devnet at or after `amsterdamTime`, refused
+    /// without Amsterdam, before it, on a public network or XDC, and part of the fork id.
+    #[test]
+    fn the_eip3298_row_is_an_ethereum_devnet_row_only() {
+        let at = |t: &str| {
+            ChainSpec::from_genesis_json(&zero_nonce_genesis(&format!(r#","eip3298Time":{t}"#)))
+        };
+        assert_eq!(at("50").unwrap().eip3298_time, Some(50));
+        assert_eq!(at("null").unwrap().eip3298_time, None);
+        let none = ChainSpec::from_genesis_json(&zero_nonce_genesis("")).unwrap();
+        assert_eq!(none.eip3298_time, None);
+        assert!(at(r#""x""#).is_err());
+        // the fork id of a node with the row differs from one without it once it is scheduled
+        let with = at("50").unwrap();
+        assert_ne!(
+            with.fork_schedule.id(with.genesis_hash, 0, 0),
+            none.fork_schedule.id(none.genesis_hash, 0, 0)
+        );
+        let cfg =
+            |json: &str| -> serde_json::Map<String, Value> { serde_json::from_str(json).unwrap() };
+        let row = cfg(r#"{"amsterdamTime":10,"eip3298Time":20}"#);
+        assert_eq!(eip3298_time(&row, 1337, true).unwrap(), Some(20));
+        // before Amsterdam, without it, on XDC rules, and on every public chain id: refused
+        assert!(
+            eip3298_time(&cfg(r#"{"amsterdamTime":30,"eip3298Time":20}"#), 1337, true).is_err()
+        );
+        assert!(eip3298_time(&cfg(r#"{"eip3298Time":20}"#), 1337, true).is_err());
+        assert!(eip3298_time(&row, 551, false).is_err());
+        for id in NO_DEVNET_EIP_ROWS {
+            assert!(eip3298_time(&row, id, true).is_err(), "chain id {id}");
+        }
+        // every built-in Ethereum network loads without it
+        for n in EthereumNetwork::ALL {
+            assert_eq!(n.spec().unwrap().eip3298_time, None, "{}", n.name());
+        }
+    }
+
+    /// EIP-8116 is a devnet row: read on an Ethereum-rules devnet at or after `amsterdamTime`, refused
+    /// without Amsterdam, before it, on a public network or XDC, and part of the fork id.
+    #[test]
+    fn the_eip8116_row_is_an_ethereum_devnet_row_only() {
+        let at = |t: &str| {
+            ChainSpec::from_genesis_json(&zero_nonce_genesis(&format!(r#","eip8116Time":{t}"#)))
+        };
+        assert_eq!(at("50").unwrap().eip8116_time, Some(50));
+        assert_eq!(at("null").unwrap().eip8116_time, None);
+        let none = ChainSpec::from_genesis_json(&zero_nonce_genesis("")).unwrap();
+        assert_eq!(none.eip8116_time, None);
+        assert!(!none.is_eip8116_at(u64::MAX));
+        assert!(at("50").unwrap().is_eip8116_at(50));
+        assert!(!at("50").unwrap().is_eip8116_at(49));
+        let with = at("50").unwrap();
+        assert_ne!(
+            with.fork_schedule.id(with.genesis_hash, 0, 0),
+            none.fork_schedule.id(none.genesis_hash, 0, 0)
+        );
+        let cfg =
+            |json: &str| -> serde_json::Map<String, Value> { serde_json::from_str(json).unwrap() };
+        let row = cfg(r#"{"amsterdamTime":10,"eip8116Time":20}"#);
+        assert_eq!(eip8116_time(&row, 1337, true).unwrap(), Some(20));
+        assert!(
+            eip8116_time(&cfg(r#"{"amsterdamTime":30,"eip8116Time":20}"#), 1337, true).is_err()
+        );
+        assert!(eip8116_time(&cfg(r#"{"eip8116Time":20}"#), 1337, true).is_err());
+        assert!(eip8116_time(&row, 551, false).is_err());
+        for id in NO_DEVNET_EIP_ROWS {
+            assert!(eip8116_time(&row, id, true).is_err(), "chain id {id}");
+        }
+        for n in EthereumNetwork::ALL {
+            assert_eq!(n.spec().unwrap().eip8116_time, None, "{}", n.name());
+        }
+        for n in [Network::Mainnet, Network::Apothem, Network::Qnet] {
+            assert_eq!(n.spec().eip8116_time, None, "{n:?}");
+            assert!(!n.spec().is_eip8116_at(u64::MAX));
+        }
+    }
+
+    /// The EIP-8151 2,800 base is a devnet row: read on an Ethereum-rules devnet at or after
+    /// `bogotaTime`, refused without Bogota, before it, on a public network or XDC, and part of the
+    /// fork id.
+    #[test]
+    fn the_eip8151_base_2800_row_is_an_ethereum_devnet_row_only() {
+        let at = |t: &str| {
+            ChainSpec::from_genesis_json(&zero_nonce_genesis(&format!(
+                r#","eip8151Base2800Time":{t}"#
+            )))
+        };
+        // zero_nonce_genesis sets bogotaTime 100
+        let none = ChainSpec::from_genesis_json(&zero_nonce_genesis("")).unwrap();
+        let with = at("150").unwrap();
+        assert_eq!(with.eip8151_base_2800_time, Some(150));
+        assert!(at("50").is_err(), "before bogotaTime");
+        assert_eq!(at("null").unwrap().eip8151_base_2800_time, None);
+        assert_eq!(none.eip8151_base_2800_time, None);
+        assert!(at(r#""x""#).is_err());
+        // past bogotaTime the row is the next fork of a node that has it
+        assert_ne!(
+            with.fork_schedule.id(with.genesis_hash, 0, 120),
+            none.fork_schedule.id(none.genesis_hash, 0, 120)
+        );
+        let cfg =
+            |json: &str| -> serde_json::Map<String, Value> { serde_json::from_str(json).unwrap() };
+        let row = cfg(r#"{"bogotaTime":10,"eip8151Base2800Time":20}"#);
+        assert_eq!(eip8151_base_2800_time(&row, 1337, true).unwrap(), Some(20));
+        assert!(eip8151_base_2800_time(
+            &cfg(r#"{"bogotaTime":30,"eip8151Base2800Time":20}"#),
+            1337,
+            true
+        )
+        .is_err());
+        assert!(eip8151_base_2800_time(&cfg(r#"{"eip8151Base2800Time":20}"#), 1337, true).is_err());
+        assert!(eip8151_base_2800_time(&row, 551, false).is_err());
+        for id in NO_DEVNET_EIP_ROWS {
+            assert!(
+                eip8151_base_2800_time(&row, id, true).is_err(),
+                "chain id {id}"
+            );
+        }
+        for n in EthereumNetwork::ALL {
+            assert_eq!(
+                n.spec().unwrap().eip8151_base_2800_time,
+                None,
+                "{}",
+                n.name()
+            );
+        }
+    }
+
+    /// EIP-7709 is a devnet row: read on an Ethereum-rules devnet at or after `pragueTime`, refused
+    /// without it, before it, on a public network or XDC, and part of the fork id.
+    #[test]
+    fn the_eip7709_row_is_an_ethereum_devnet_row_only() {
+        let at = |t: &str| {
+            ChainSpec::from_genesis_json(&zero_nonce_genesis(&format!(r#","eip7709Time":{t}"#)))
+        };
+        // zero_nonce_genesis runs every fork from 0 and Bogota from 100
+        assert_eq!(at("150").unwrap().eip7709_time, Some(150));
+        assert_eq!(at("null").unwrap().eip7709_time, None);
+        let none = ChainSpec::from_genesis_json(&zero_nonce_genesis("")).unwrap();
+        assert_eq!(none.eip7709_time, None);
+        assert!(at(r#""x""#).is_err());
+        // past bogotaTime the row is the next fork of a node that has it
+        let with = at("150").unwrap();
+        assert_ne!(
+            with.fork_schedule.id(with.genesis_hash, 0, 120),
+            none.fork_schedule.id(none.genesis_hash, 0, 120)
+        );
+        let cfg =
+            |json: &str| -> serde_json::Map<String, Value> { serde_json::from_str(json).unwrap() };
+        let row = cfg(r#"{"pragueTime":10,"eip7709Time":20}"#);
+        assert_eq!(eip7709_time(&row, 1337, true).unwrap(), Some(20));
+        assert!(eip7709_time(&cfg(r#"{"pragueTime":30,"eip7709Time":20}"#), 1337, true).is_err());
+        assert!(eip7709_time(&cfg(r#"{"eip7709Time":20}"#), 1337, true).is_err());
+        assert!(eip7709_time(&row, 551, false).is_err());
+        for id in NO_DEVNET_EIP_ROWS {
+            assert!(eip7709_time(&row, id, true).is_err(), "chain id {id}");
+        }
+        for n in EthereumNetwork::ALL {
+            assert_eq!(n.spec().unwrap().eip7709_time, None, "{}", n.name());
+        }
     }
 
     #[test]

@@ -363,6 +363,7 @@ def replay_kind(
         "p95_s": percentile(times, 95),
         "min_s": min(times),
         "max_s": max(times),
+        "block_s": times,
     }
 
 

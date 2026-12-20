@@ -245,36 +245,6 @@ impl<S: Store + Send + Sync + 'static, E: BlockExecutor, H: HeaderCheck> Chain<S
         self.insert_locked(block)
     }
 
-    /// Import a run of blocks, executing N+1 while N commits. The head of each
-    /// block is published before the next hand-off (at most one commit in flight). A
-    /// single [`Self::insert`] still waits for its own publication before returning.
-    pub fn insert_run(&self, blocks: Vec<Block>, now: u64) -> Result<Vec<Outcome>, InsertError> {
-        let mut out = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            self.known_invalid(&block)?;
-            self.check_required(&block.header)?;
-            let parent =
-                self.reader()
-                    .header(block.parent())
-                    .ok_or(InsertError::UnknownParent {
-                        number: block.number(),
-                        parent: block.parent(),
-                    })?;
-            if parent.number + 1 != block.number() {
-                return Err(InsertError::UnknownParent {
-                    number: block.number(),
-                    parent: block.parent(),
-                });
-            }
-            self.check
-                .check(&self.reader(), &block.header, &parent, now)?;
-            let _import = self.lock_import();
-            out.push(self.insert_locked(block)?);
-        }
-        self.flush_pipeline()?;
-        Ok(out)
-    }
-
     /// Refuses a block recorded invalid, or the child of one (which is then recorded too).
     fn known_invalid(&self, block: &Block) -> Result<(), InsertError> {
         let (hash, number) = (block.hash(), block.number());

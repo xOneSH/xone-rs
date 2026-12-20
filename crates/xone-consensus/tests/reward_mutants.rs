@@ -103,6 +103,70 @@ const MUTANTS: &[(&str, &str, &str, &str, &str, &str)] = &[
         "reward_penalty",
         "v1_owner_that_is_the_foundation_gets_no_owner_share_but_tiered_does",
     ),
+    (
+        "an empty one-block-epoch window is refused",
+        "reward/mod.rs",
+        "if end.saturating_add(1) < start || have < end {",
+        "if end < start || have < end {",
+        "prop_reward",
+        "the_flat_reward_map_is_the_geth_map",
+    ),
+    (
+        "payout is not divided first (reward.go:228)",
+        "reward/v1.rs",
+        "let per = chain_reward / U256::from(counts.total);",
+        "let per = U256::ONE;",
+        "prop_reward",
+        "the_flat_reward_map_is_the_geth_map",
+    ),
+    (
+        "voter dedup off (reward.go:511)",
+        "reward/mod.rs",
+        "if caps.contains_key(&voter) && VOTER_DEDUP_FROM <= number {",
+        "if false {",
+        "prop_reward",
+        "the_flat_reward_map_is_the_geth_map",
+    ),
+    (
+        "foundation share assigned, not added (reward.go:545)",
+        "reward/mod.rs",
+        "*b.entry(foundation).or_default() += percent(reward, FOUNDATION_PERCENT);",
+        "b.insert(foundation, percent(reward, FOUNDATION_PERCENT));",
+        "prop_reward",
+        "the_tiered_reward_map_is_the_geth_map",
+    ),
+    (
+        "halving ignores the no-halving fork (util.go:19)",
+        "reward/mod.rs",
+        "if spec.effective.tip_no_halving_mn_reward.is_active(number) {",
+        "if false {",
+        "prop_reward",
+        "inflation_is_the_geth_halving",
+    ),
+    (
+        "every block counted after TIP2019 (reward.go:187)",
+        "reward/mod.rs",
+        "if b.number % MERGE_SIGN_RANGE != 0 && spec.effective.tip2019.is_active(b.number) {",
+        "if false {",
+        "prop_reward",
+        "the_flat_reward_map_is_the_geth_map",
+    ),
+    (
+        "proportional share not capped at the slots (reward.go:289)",
+        "reward/proportional.rs",
+        "U256::from(sign.min(slots))",
+        "U256::from(sign)",
+        "prop_reward",
+        "proportional_payout_and_tier_split_follow_geth",
+    ),
+    (
+        "receipt rule dropped before TIPSigning (reward.go:136-144)",
+        "reward/mod.rs",
+        "!receipts || spec.effective.tip_signing.is_active(b.number) || tx.ok",
+        "true",
+        "prop_reward",
+        "the_flat_reward_map_is_the_geth_map",
+    ),
 ];
 
 fn crate_dir() -> PathBuf {
@@ -115,6 +179,23 @@ impl Drop for Restore {
     fn drop(&mut self) {
         fs::write(&self.0, &self.1).unwrap();
     }
+}
+
+/// Every row names text that occurs once in its file, so the slow run below does not stop at a
+/// stale row. Reads the sources only; no build.
+#[test]
+fn every_row_names_text_that_occurs_once() {
+    let mut stale = vec![];
+    for (name, file, from, ..) in MUTANTS {
+        let n = fs::read_to_string(crate_dir().join("src").join(file))
+            .unwrap()
+            .matches(from)
+            .count();
+        if n != 1 {
+            stale.push(format!("{name}: `{from}` occurs {n} times in {file}"));
+        }
+    }
+    assert!(stale.is_empty(), "stale rows:\n{}", stale.join("\n"));
 }
 
 #[test]

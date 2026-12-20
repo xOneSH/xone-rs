@@ -23,8 +23,7 @@ use xone_consensus::v2::{
     safety::{Intent, Kind, Refusal, SafetyRecord},
     Error,
 };
-use xone_db::Durability;
-use xone_primitives::{BlockInfo, SyncInfo, Timeout, TimeoutCert, Vote};
+use xone_primitives::{BlockInfo, Cause, Durability, SyncInfo, Timeout, TimeoutCert, Vote};
 
 const D: Durability = Durability::Durable;
 
@@ -251,7 +250,7 @@ fn a_degraded_store_refuses_every_signature() {
     step(&mut m, &n, Event::Synced);
     let fx = m.step(
         &n.chain,
-        Durability::Degraded(xone_db::Cause::Io),
+        Durability::Degraded(Cause::Io),
         Event::Proposal(b1),
     );
     assert!(

@@ -3,7 +3,12 @@
 
 Every fork and fork-transition directory of the pinned release runs, Frontier to Amsterdam.
 
-Usage: ci.py <xone-binary> [--update] [--jobs N]   (fixtures from conformance/eest/fixtures, see fetch.sh)
+Usage: ci.py <xone-binary> [--update] [--jobs N] [--baseline FILE] [--fixtures DIR]
+  (fixtures from conformance/eest/fixtures, see fetch.sh)
+--baseline defaults to baseline.json (pin tests@v21.0.3). The Hegota devnet gate is
+  ci.py <xone> --baseline conformance/eest/baseline-hegota.json --fixtures conformance/eest/hegota/fixtures
+after EEST_PIN=hegota fetch.sh. A baseline with a "forks" list runs only those fork directories,
+and every listed fork must have a row (an extracted directory outside the list is not run).
 Fails when a suite runs no case, passes fewer cases than baseline.json records, fails a
 case that no allowlist entry covers, keeps an allowlist entry no failure uses, or grows the
 allowlist past allow_max (a ratchet). --update rewrites the counts; the allowlist is edited by hand.
@@ -14,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.path.join(HERE, "baseline.json")
+FIXTURES = os.path.join(HERE, "fixtures")
 TIMEOUT = 300  # seconds per xone process
 SUITES = {"state_tests": "statetest", "blockchain_tests": "blocktest", "transaction_tests": "t9n"}
 
@@ -22,36 +28,48 @@ def run(xone, suite, d):
     try:
         p = subprocess.run([xone, "evm", SUITES[suite], "--state.eth", d], capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:  # a hung file is a failure of its own, not a hung job
-        return (0, 0), [f"TIMEOUT {os.path.relpath(d, HERE)}"], ""
+        return (0, 0), [f"TIMEOUT {os.path.relpath(d, FIXTURES)}"], ""
     m = re.search(r"(\d+) case\(s\) run, (\d+) passed, (\d+) failed", p.stderr)
     if not m:
         return None, [], p.stderr[-300:]
     out = p.stdout.strip()
-    rows = json.loads(out) if out else []
+    try:
+        rows = json.loads(out) if out else []
+    except ValueError as e:  # an unreadable row list fails that shard, it does not stop the gate
+        return None, [], f"stdout is not JSON ({e}) for {os.path.relpath(d, FIXTURES)}"
     return (int(m[1]), int(m[2])), [r["name"] for r in rows if not r["pass"]], ""
 
 
 def forks(suite):
     """The for_* directories of a suite in the extracted fixtures."""
-    d = os.path.join(HERE, "fixtures", suite)
+    d = os.path.join(FIXTURES, suite)
     return sorted(f[4:] for f in os.listdir(d) if f.startswith("for_")) if os.path.isdir(d) else []
 
 
 def shards(suite, fork):
     """State tests: one process per fork. Blockchain tests: one per fixture file (a hang costs one file, and the load balances)."""
-    d = os.path.join(HERE, "fixtures", suite, f"for_{fork}")
+    d = os.path.join(FIXTURES, suite, f"for_{fork}")
     if suite in ("state_tests", "transaction_tests"):
         return [d]
     return sorted(os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f.endswith(".json"))
 
 
+def opt(name, default):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+
+
 def main():
+    global BASE, FIXTURES
     xone, update = sys.argv[1], "--update" in sys.argv
-    jobs = int(sys.argv[sys.argv.index("--jobs") + 1]) if "--jobs" in sys.argv else os.cpu_count() or 1
+    jobs = int(opt("--jobs", os.cpu_count() or 1))
+    BASE = os.path.abspath(opt("--baseline", BASE))
+    FIXTURES = os.path.abspath(opt("--fixtures", FIXTURES))
     base = json.load(open(BASE))
     allow = base["allow"]
     used, bad, table = set(), [], ["| suite | fork | run | passed | failed | baseline |", "|---|---|---:|---:|---:|---:|"]
-    pairs = [(s, f) for s in SUITES for f in forks(s)]
+    only = base.get("forks")  # a gate scoped to some fork directories of its release
+    pairs = [(s, f) for s in SUITES for f in forks(s) if only is None or f in only]
+    print(f"pin {base.get('pin')}, baseline {os.path.relpath(BASE)}, fixtures {FIXTURES}")
     # a baseline row whose directory was not extracted would otherwise pass unseen
     for key in sorted(set(base["counts"]) - {f"{s}/{f}" for s, f in pairs}):
         bad.append(f"{key}: in baseline.json but no fixtures were extracted")

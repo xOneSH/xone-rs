@@ -44,6 +44,7 @@ pub struct DiscMeter {
     v4: [[AtomicU64; V4_TYPES.len()]; 2],
     v5: [[AtomicU64; V5_TYPES.len()]; 2],
     ops: [Hist; OPS.len()],
+    enr_clients: [AtomicU64; crate::enr_client::LABELS.len()],
 }
 
 /// A copy of the counters; `ops` buckets are cumulative.
@@ -53,6 +54,8 @@ pub struct DiscSnapshot {
     pub v5: [[u64; V5_TYPES.len()]; 2],
     /// Per op: cumulative bucket counts, count, sum in microseconds.
     pub ops: [([u64; BUCKETS_US.len()], u64, u64); OPS.len()],
+    /// Node records first seen with a valid client entry, per [`crate::enr_client::LABELS`] index.
+    pub enr_clients: [u64; crate::enr_client::LABELS.len()],
 }
 
 impl DiscMeter {
@@ -64,6 +67,14 @@ impl DiscMeter {
     /// One discv5 message; `ty` indexes [`V5_TYPES`].
     pub fn v5(&self, dir: usize, ty: usize) {
         self.v5[dir][ty].fetch_add(1, Relaxed);
+    }
+
+    /// One node record whose client entry was read for the first time; [`label`] indexes
+    /// [`crate::enr_client::LABELS`].
+    pub fn enr_client(&self, label: usize) {
+        if let Some(a) = self.enr_clients.get(label) {
+            a.fetch_add(1, Relaxed);
+        }
     }
 
     /// One table operation of `took`; `op` indexes [`OPS`].
@@ -86,6 +97,9 @@ impl DiscMeter {
             for (o, a) in s.v5[d].iter_mut().zip(&self.v5[d]) {
                 *o = a.load(Relaxed);
             }
+        }
+        for (o, a) in s.enr_clients.iter_mut().zip(&self.enr_clients) {
+            *o = a.load(Relaxed);
         }
         for (o, h) in s.ops.iter_mut().zip(&self.ops) {
             let mut run = 0;
@@ -119,5 +133,14 @@ mod tests {
         assert_eq!(s.ops[1].0, [0, 1, 1, 1, 2, 2, 2, 2]);
         assert_eq!((s.ops[1].1, s.ops[1].2), (3, 1_000_740));
         assert_eq!(s.ops[0].1, 0);
+        m.enr_client(8);
+        m.enr_client(8);
+        m.enr_client(99);
+        assert_eq!(s.enr_clients, [0; 17]);
+        assert_eq!(
+            m.snapshot().enr_clients[8],
+            2,
+            "an index past the labels is ignored"
+        );
     }
 }

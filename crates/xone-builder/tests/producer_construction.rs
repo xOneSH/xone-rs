@@ -38,7 +38,6 @@ fn roots(h: &Header, txs: &[alloy_primitives::Bytes]) -> Roots {
         receipt_root: h.receipt_root,
         bloom: h.bloom,
         gas_used: h.gas_used,
-        bal_hash: h.block_access_list_hash,
     }
 }
 
@@ -61,8 +60,11 @@ fn two_hundred_v1_blocks_are_rebuilt_to_the_canonical_hash() {
                 .penalties
                 .clone()
                 .to_vec()
-                .chunks_exact(20)
-                .map(alloy_primitives::Address::from_slice)
+                .as_chunks::<20>()
+                .0
+                .iter()
+                .copied()
+                .map(alloy_primitives::Address::from)
                 .collect(),
             validators: b.validators.clone(),
         });

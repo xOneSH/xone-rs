@@ -209,6 +209,20 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"XDPoS_getMissedRoundsInEpochByBlockNum","params":[]}'
 ```
 
+## `XDPoS_getPqSchedule`
+
+- Class: C0 (1 units, 2 s)
+- Parameters: not arity-checked (see the method handler)
+- Result: JSON-RPC result for this method (shape is method-specific)
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"XDPoS_getPqSchedule","params":[]}'
+```
+
 ## `XDPoS_getRewardByAccount`
 
 - Class: C1 (5 units, 10 s)

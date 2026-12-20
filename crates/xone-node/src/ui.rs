@@ -21,10 +21,9 @@ use std::{
         Arc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use crate::explorer::{proxy, read_request, reply, resolve_rpc};
 use crate::lifecycle::{Service, ServiceError};
 
 /// The JSON-RPC methods the page may call. All of them only read.
@@ -356,10 +355,149 @@ fn refusal(msg: &str) -> String {
 
 const PAGE: &str = include_str!("ui.html");
 
+/// The node RPC to call: `hint` when it names a concrete `ip:port`, else the bound `http`
+/// endpoint (resolves `:0`, a host name or a bare IPv6 address). The registry is process-wide,
+/// so an earlier listener must not override an explicit address.
+pub(crate) fn resolve_rpc(hint: &str) -> String {
+    if hint
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.port() != 0)
+    {
+        return hint.to_owned();
+    }
+    for (k, a) in crate::endpoints::all() {
+        if k == "http" {
+            return a;
+        }
+    }
+    hint.to_owned()
+}
+
+pub(crate) fn proxy(s: &mut TcpStream, rpc: &str, body: &[u8]) {
+    if rpc.is_empty() {
+        reply(s, "502 Bad Gateway", "text/plain", "rpc not bound\n");
+        return;
+    }
+    let addr = rpc.strip_prefix("http://").unwrap_or(rpc);
+    let Ok(mut up) = TcpStream::connect(addr) else {
+        reply(s, "502 Bad Gateway", "text/plain", "rpc unreachable\n");
+        return;
+    };
+    let _ = up.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = up.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if up.write_all(req.as_bytes()).is_err() || up.write_all(body).is_err() {
+        reply(s, "502 Bad Gateway", "text/plain", "rpc write failed\n");
+        return;
+    }
+    let mut buf = Vec::new();
+    let _ = up.read_to_end(&mut buf);
+    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        let body = &buf[i + 4..];
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = s.write_all(body);
+    } else {
+        reply(s, "502 Bad Gateway", "text/plain", "rpc empty\n");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn read_http(s: &mut TcpStream, max: usize) -> Option<(String, String, Vec<u8>)> {
+    read_request(s, max).map(|r| (r.method, r.path, r.body))
+}
+
+/// One parsed request: method, path without the query, body, and the header block (request
+/// line included, `\r\n`-separated) for callers that check headers.
+pub(crate) struct Request {
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+    pub head: String,
+}
+
+/// Whole-request budget: the socket read timeout bounds each `read`, this bounds them all, so
+/// a client sending one byte just under the read timeout cannot hold a connection slot.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
+pub(crate) fn read_request(s: &mut TcpStream, max: usize) -> Option<Request> {
+    read_request_until(s, max, Instant::now() + REQUEST_DEADLINE)
+}
+
+fn read_request_until(s: &mut TcpStream, max: usize, deadline: Instant) -> Option<Request> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    loop {
+        if buf.len() > max || Instant::now() > deadline {
+            return None;
+        }
+        match s.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => return None,
+        }
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..i]);
+            let mut lines = head.split("\r\n");
+            let req = lines.next().unwrap_or("");
+            let mut p = req.split(' ');
+            let method = p.next().unwrap_or("").to_owned();
+            let path = p
+                .next()
+                .unwrap_or("/")
+                .split('?')
+                .next()
+                .unwrap_or("/")
+                .to_owned();
+            let mut len = 0usize;
+            for line in lines {
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if len > max {
+                return None;
+            }
+            let mut body = buf[i + 4..].to_vec();
+            while body.len() < len {
+                if Instant::now() > deadline {
+                    return None;
+                }
+                match s.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => body.extend_from_slice(&tmp[..n]),
+                    Err(_) => break,
+                }
+            }
+            body.truncate(len);
+            let head = head.into_owned();
+            return Some(Request {
+                method,
+                path,
+                body,
+                head,
+            });
+        }
+    }
+}
+
+pub(crate) fn reply(s: &mut TcpStream, code: &str, ctype: &str, body: &str) {
+    let _ = write!(
+        s,
+        "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::explorer::read_http;
     use std::io::{Read, Write};
 
     fn call(m: &str) -> Result<(), String> {
@@ -690,5 +828,80 @@ mod tests {
         assert!(get("node.example:8756").starts_with("HTTP/1.1 200"));
         assert!(get("attacker.example").starts_with("HTTP/1.1 403"));
         ui.stop();
+    }
+
+    #[test]
+    fn explicit_rpc_hint_beats_a_stale_registry_entry() {
+        crate::endpoints::record("http", "127.0.0.1:1");
+        assert_eq!(resolve_rpc("127.0.0.1:12345"), "127.0.0.1:12345");
+        assert_ne!(resolve_rpc("127.0.0.1:0"), "127.0.0.1:0");
+    }
+
+    /// a client trickling bytes is cut off at the request deadline, not held
+    /// for as long as each byte beats the per-read timeout.
+    #[test]
+    fn trickled_request_hits_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        let tr = thread::spawn(move || {
+            let mut c = TcpStream::connect(at).unwrap();
+            for b in b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: "
+                .iter()
+                .cycle()
+            {
+                if d.load(Ordering::SeqCst) || c.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut s = l.accept().unwrap().0;
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let t = Instant::now();
+        let r = read_request_until(&mut s, 64 * 1024, t + Duration::from_millis(300));
+        let took = t.elapsed();
+        done.store(true, Ordering::SeqCst);
+        drop(s);
+        tr.join().unwrap();
+        assert!(r.is_none());
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+        /// Property over a loopback server: a generated `Host` and `Content-Type`.
+        /// Every route answers 403 to a host that is not localhost or a loopback address, and
+        /// `/rpc` answers 415 to any Content-Type that is not JSON.
+        #[test]
+        fn prop_ui_checks_host_and_content_type(
+            host in "[a-z0-9.-]{1,12}(:[0-9]{1,5})?",
+            ct in "[a-z]{1,8}/[a-z+-]{1,8}",
+        ) {
+            proptest::prop_assume!(!ct.starts_with("application/json"));
+            let mut ui = Ui::new("127.0.0.1".into(), 0, fake_rpc());
+            ui.start().unwrap();
+            let addr = ui.bound.unwrap().to_string();
+            let send = |r: String| {
+                let mut c = TcpStream::connect(&addr).unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                c.write_all(r.as_bytes()).unwrap();
+                let mut o = String::new();
+                let _ = c.read_to_string(&mut o);
+                o
+            };
+            let name = host.split(':').next().unwrap();
+            let loopback = name == "localhost" || name.parse::<std::net::IpAddr>().is_ok_and(|i| i.is_loopback());
+            let r = send(format!("GET /ui/api/logs HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+            proptest::prop_assert_eq!(r.starts_with("HTTP/1.1 403"), !loopback, "{}: {}", host, r);
+            let b = r#"{"jsonrpc":"2.0","id":1,"method":"admin_peers","params":[]}"#;
+            let r = send(format!(
+                "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            ));
+            proptest::prop_assert!(r.starts_with("HTTP/1.1 415"), "{}: {}", ct, r);
+            ui.stop();
+        }
     }
 }

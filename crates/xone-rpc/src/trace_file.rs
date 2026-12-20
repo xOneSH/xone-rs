@@ -143,7 +143,9 @@ impl TraceFileWriter {
             opts.mode(0o600);
         }
         let file = opts.open(&path).map_err(io_err)?;
-        let inner = TraceJsonArray::new(BufWriter::new(file), cap)?;
+        let inner = TraceJsonArray::new(BufWriter::new(file), cap).inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })?;
         Ok(Self {
             path,
             inner: Some(inner),
@@ -273,13 +275,15 @@ mod tests {
     use std::fs;
 
     fn tmp_dir() -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "xone-trace-file-{}-{}",
+            "xone-trace-file-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("time")
-                .as_nanos()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(&p).expect("tmp");
         p

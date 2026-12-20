@@ -51,7 +51,7 @@ Options:
 
 
       --network <network>
-          [possible values: mainnet, apothem, devnet, devnet551, net2040]
+          [possible values: mainnet, apothem, devnet, devnet551, net2040, qnet]
 
       --genesis <file>
           Genesis JSON of a private chain (as --override.genesis)

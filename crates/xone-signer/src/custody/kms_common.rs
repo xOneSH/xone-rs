@@ -2,12 +2,13 @@
 //! parsing, endpoint parsing, and one HTTP round trip over the repo TLS client.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::Address;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
+
+use crate::remote::{Bounded, PostError};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -82,23 +83,46 @@ pub fn parse_endpoint(url: &str, what: &str) -> Result<(bool, String, u16), Stri
     Ok((tls, host.into(), port))
 }
 
-/// Send `req`, read the whole reply (at most 1 MiB).
+/// Send `req`, read the whole reply (at most 1 MiB), all within `TIMEOUT`.
 pub fn round_trip(tls: bool, host: &str, port: u16, req: &[u8]) -> Result<Vec<u8>, String> {
+    round_trip_within(tls, host, port, req, TIMEOUT)
+}
+
+fn post_err(e: PostError) -> String {
+    match e {
+        PostError::Timeout => "KMS request timed out".into(),
+        PostError::Transient(m) | PostError::Protocol(m) => m,
+        PostError::Ambiguous(m) => m.into(),
+    }
+}
+
+/// One deadline covers name resolution, connect (every address in turn), the TLS handshake, the
+/// write and the read, as in the remote signer client.
+fn round_trip_within(
+    tls: bool,
+    host: &str,
+    port: u16,
+    req: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let io = |e: std::io::Error| e.to_string();
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(io)?
-        .next()
-        .ok_or("KMS host does not resolve")?;
-    let tcp = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(io)?;
-    tcp.set_read_timeout(Some(TIMEOUT)).map_err(io)?;
-    tcp.set_write_timeout(Some(TIMEOUT)).map_err(io)?;
+    let deadline = Instant::now() + timeout;
+    let addrs = crate::remote::resolve(host, port, deadline).map_err(post_err)?;
+    let tcp = Bounded {
+        inner: crate::remote::connect_any(&addrs, deadline).map_err(post_err)?,
+        deadline,
+    };
     let mut buf = Vec::new();
     if tls {
         let cfg = crate::remote::client_config(&crate::remote::TlsOptions::default())?;
         let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
         let conn = ClientConnection::new(cfg, name).map_err(|e| e.to_string())?;
         let mut s = StreamOwned::new(conn, tcp);
+        while s.conn.is_handshaking() {
+            s.conn.complete_io(&mut s.sock).map_err(io)?;
+        }
+        static CLASSICAL: xone_tls::WarnOnce = xone_tls::WarnOnce::new(false);
+        xone_tls::report("kms client", &CLASSICAL, &s.conn);
         s.write_all(req).map_err(io)?;
         // a missing close_notify ends the read with an error; Content-Length checks the body
         let _ = s.take(1 << 20).read_to_end(&mut buf);
@@ -108,4 +132,33 @@ pub fn round_trip(tls: bool, host: &str, port: u16, req: &[u8]) -> Result<Vec<u8
         s.take(1 << 20).read_to_end(&mut buf).map_err(io)?;
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that sends one byte per 50 ms and never ends cannot hold the call past the
+    /// whole-request deadline (the old per-read timeout never fired).
+    #[test]
+    fn a_trickling_server_is_cut_off_at_the_deadline() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            while s.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let t = Instant::now();
+        let r = round_trip_within(
+            false,
+            "127.0.0.1",
+            port,
+            b"GET / HTTP/1.1\r\n\r\n",
+            Duration::from_millis(500),
+        );
+        assert!(r.is_err(), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    }
 }

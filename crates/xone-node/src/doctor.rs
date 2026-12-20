@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use xone_db::mdbx::T;
+
 use crate::Config;
 
 /// Open files the node keeps at once on a full peer set: the MDBX environment, the segment
@@ -412,17 +414,13 @@ fn limit_up(base: &Path, rel: &str, file: &str) -> Option<u64> {
     None
 }
 
-/// The effective memory limit in bytes and where it came from (geth `memlimit`): cgroup v2
-/// `memory.max`, then cgroup v1 `memory.limit_in_bytes`, each walked up to the root, then
-/// `MemTotal`. `/proc/meminfo` is read next to `proc_self`. Other OSes: `None`, as before.
-pub fn effective_memory_limit(host: &Host) -> Option<(u64, Source)> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let cg = read(&host.proc_self.join("cgroup")).unwrap_or_default();
+/// The cgroup memory limit of the process whose `/proc/<pid>/cgroup` text is `cg`: v2
+/// `memory.max`, then v1 `memory.limit_in_bytes`, each walked up through the parent slices.
+/// Shared by `--cache` sizing and the `xone_cgroup_memory_limit_bytes` metric.
+pub(crate) fn cgroup_limit(cg: &str, cgroup_root: &Path) -> Option<(u64, Source)> {
     let path = |pre: fn(&str) -> Option<&str>| cg.lines().find_map(pre).map(str::to_owned);
     if let Some(n) =
-        path(|l| l.strip_prefix("0::")).and_then(|r| limit_up(&host.cgroup_root, &r, "memory.max"))
+        path(|l| l.strip_prefix("0::")).and_then(|r| limit_up(cgroup_root, &r, "memory.max"))
     {
         return Some((n, Source::CgroupV2));
     }
@@ -432,14 +430,24 @@ pub fn effective_memory_limit(host: &Host) -> Option<(u64, Source)> {
         f.next()?.split(',').any(|c| c == "memory").then_some(())?;
         f.next()
     });
-    if let Some(n) = v1.and_then(|r| {
-        limit_up(
-            &host.cgroup_root.join("memory"),
-            &r,
-            "memory.limit_in_bytes",
-        )
-    }) {
+    if let Some(n) =
+        v1.and_then(|r| limit_up(&cgroup_root.join("memory"), &r, "memory.limit_in_bytes"))
+    {
         return Some((n, Source::CgroupV1));
+    }
+    None
+}
+
+/// The effective memory limit in bytes and where it came from (geth `memlimit`): cgroup v2
+/// `memory.max`, then cgroup v1 `memory.limit_in_bytes`, each walked up to the root, then
+/// `MemTotal`. `/proc/meminfo` is read next to `proc_self`. Other OSes: `None`, as before.
+pub fn effective_memory_limit(host: &Host) -> Option<(u64, Source)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let cg = read(&host.proc_self.join("cgroup")).unwrap_or_default();
+    if let Some(r) = cgroup_limit(&cg, &host.cgroup_root) {
+        return Some(r);
     }
     let info = read(&host.proc_self.parent()?.join("meminfo"))?;
     let kb: u64 = info
@@ -525,10 +533,125 @@ fn disk(cfg: &Config, host: &Host) -> Finding {
             ),
         };
     }
+    if let Some(fs) = ram_backed_fs(host, at) {
+        return Finding {
+            check: C,
+            status: Status::Warn,
+            detail: format!(
+                "the datadir is on a {fs} filesystem: its pages are memory (they count against a container memory limit) and are gone at a restart; use a disk path (--datadir)"
+            ),
+        };
+    }
     ok(
         C,
         format!("{free} of {total} bytes free on {}", at.display()),
     )
+}
+
+/// The type of the RAM-backed filesystem (`tmpfs`, `ramfs`) that holds `at`, read from the
+/// mount table of `/proc/self/mountinfo`; `None` for any other filesystem or an unreadable table.
+fn ram_backed_fs(host: &Host, at: &Path) -> Option<String> {
+    let at = std::fs::canonicalize(at).ok()?;
+    let table = read(&host.proc_self.join("mountinfo"))?;
+    // fields: id parent major:minor root mountpoint options [optional...] - fstype source superopts;
+    // the longest mount point that is a prefix of `at` is the one that holds it
+    let mut best: Option<(usize, String)> = None;
+    for line in table.lines() {
+        let Some((head, tail)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(mount), Some(fs)) = (head.split(' ').nth(4), tail.split(' ').next()) else {
+            continue;
+        };
+        let mount = mount.replace("\\040", " ");
+        if at.starts_with(&mount) && best.as_ref().is_none_or(|(n, _)| mount.len() >= *n) {
+            best = Some((mount.len(), fs.to_owned()));
+        }
+    }
+    best.map(|(_, fs)| fs)
+        .filter(|fs| matches!(fs.as_str(), "tmpfs" | "ramfs"))
+}
+
+/// Below this memory limit a snap sync with the memory state is refused. A 512 MiB
+/// cgroup was OOM-killed about 150 s into the storage phase (memory grew ~3 MiB/s past the
+/// limit); the same run with `--state.disk` stayed at 110-190 MiB. The Apothem state is far
+/// larger than 1 GiB, so a memory-state snap sync cannot finish under it either.
+pub const SNAP_MEMORY_STATE_MIN_LIMIT: u64 = 1 << 30;
+
+/// The start-up refusal for a snap sync that holds the state in memory under a small memory
+/// `limit` in bytes (from [`effective_memory_limit`]); `None` when the start may go on.
+pub fn snap_memory_state_refusal(cfg: &Config, limit: Option<u64>) -> Option<String> {
+    let l = limit.filter(|l| *l < SNAP_MEMORY_STATE_MIN_LIMIT)?;
+    (cfg.sync.mode == crate::config::SyncMode::Snap && !cfg.dev.enabled && !cfg.state_disk())
+        .then(|| {
+            format!(
+                "--syncmode snap with the memory state needs at least {} MiB of memory, the limit is {} MiB: the process would be OOM-killed. Start with --state.disk (and a datadir on a disk volume)",
+                SNAP_MEMORY_STATE_MIN_LIMIT >> 20,
+                l >> 20
+            )
+        })
+}
+
+/// The start-up warning for a datadir on tmpfs or ramfs under a cgroup memory limit: its
+/// pages count toward that limit.
+pub fn tmpfs_datadir_warning(cfg: &Config, host: &Host, source: Option<Source>) -> Option<String> {
+    if !matches!(source?, Source::CgroupV2 | Source::CgroupV1) {
+        return None;
+    }
+    let fs = ram_backed_fs(host, existing(&cfg.datadir)?)?;
+    Some(format!(
+        "the datadir {} is on a {fs} filesystem and a cgroup memory limit is set: datadir pages count toward the limit, so the process can be OOM-killed as the datadir grows; use a disk path (--datadir)",
+        cfg.datadir.display()
+    ))
+}
+
+/// The memory-state warning fires when the estimate reaches this share, in percent, of the
+/// cgroup memory limit. The state copy is not the node's only memory: the `--cache` caches, the
+/// changeset window, the trie and the allocator need room as well, so a state at half the limit
+/// already leaves the rest of the node little. This is a heuristic line for a warning. It is not
+/// a measured figure.
+pub const MEMORY_STATE_NEAR_LIMIT_PERCENT: u64 = 50;
+
+/// The memory state's size estimate in bytes, from the per-table `(name, entries, bytes)` of
+/// `Store::table_stats` (B-tree headers, no row is read): the page bytes of the tables the
+/// memory state copies. No factor from those bytes to the resident size has been measured, so
+/// none is applied: the estimate is the tables' size on disk, ratio 1.
+pub fn memory_state_estimate(stats: &[(&str, u64, u64)]) -> u64 {
+    stats
+        .iter()
+        .filter(|(name, _, _)| {
+            // the tables whose every row the memory state copies into memory at start
+            [T::HashedAccounts, T::HashedStorages]
+                .iter()
+                .any(|t| t.name() == *name)
+        })
+        .fold(0, |sum, (_, _, bytes)| sum.saturating_add(*bytes))
+}
+
+/// The start-up warning for the memory state when the `estimate` in bytes reaches
+/// [`MEMORY_STATE_NEAR_LIMIT_PERCENT`] of the cgroup memory `limit` in bytes. `None` with no
+/// limit or below the line. It only warns: the state mode is not changed.
+pub fn memory_state_warning(estimate: u64, limit: Option<u64>) -> Option<String> {
+    let limit = limit?;
+    let near = u128::from(estimate) * 100
+        >= u128::from(limit) * u128::from(MEMORY_STATE_NEAR_LIMIT_PERCENT);
+    (estimate > 0 && near).then(|| {
+        format!(
+            "the memory state is selected and its tables hold about {} MiB, {}% of the cgroup memory limit of {} MiB: loading them into memory can exhaust the limit and leave the node stalled before RPC opens. Start with --state.disk to read the state from the tables instead",
+            estimate >> 20,
+            u128::from(estimate) * 100 / u128::from(limit.max(1)),
+            limit >> 20
+        )
+    })
+}
+
+/// [`memory_state_warning`] for a store about to load the memory state, with the table sizes
+/// `stats` of `Store::table_stats` and the cgroup memory limit of `host` (v2 `memory.max`, else
+/// v1 `memory.limit_in_bytes`). `None` when either cannot be read: nothing to warn about.
+pub fn memory_state_check(host: &Host, stats: Option<&[(&str, u64, u64)]>) -> Option<String> {
+    let cg = read(&host.proc_self.join("cgroup"))?;
+    let (limit, _) = cgroup_limit(&cg, &host.cgroup_root)?;
+    memory_state_warning(memory_state_estimate(stats?), Some(limit))
 }
 
 #[cfg(test)]
@@ -603,6 +726,125 @@ mod tests {
                 root: d,
             },
         )
+    }
+
+    #[test]
+    fn snap_with_memory_state_under_a_small_limit_is_refused() {
+        let snap = |disk| {
+            let mut c = Config::default();
+            c.sync.mode = crate::config::SyncMode::Snap;
+            c.sync.state_disk = Some(disk);
+            c
+        };
+        let small = Some(512 << 20);
+        let e = snap_memory_state_refusal(&snap(false), small).unwrap();
+        assert!(e.contains("--state.disk") && e.contains("512 MiB"), "{e}");
+        assert!(snap_memory_state_refusal(&snap(true), small).is_none());
+        assert!(snap_memory_state_refusal(&snap(false), Some(4 << 30)).is_none());
+        assert!(snap_memory_state_refusal(&snap(false), None).is_none());
+        // other sync modes are not refused
+        let mut full = snap(false);
+        full.sync.mode = crate::config::SyncMode::Full;
+        assert!(snap_memory_state_refusal(&full, small).is_none());
+    }
+
+    #[test]
+    fn the_memory_state_warning_fires_near_and_over_the_limit_only() {
+        let (m, g) = (1u64 << 20, 1u64 << 30);
+        // under the line, just at it (half the limit), over the limit
+        assert!(memory_state_warning(g, Some(4 * g)).is_none());
+        assert!(memory_state_warning(2 * g - 1, Some(4 * g)).is_none());
+        let near = memory_state_warning(2 * g, Some(4 * g)).unwrap();
+        assert!(
+            near.contains("2048 MiB") && near.contains("50%") && near.contains("4096 MiB"),
+            "{near}"
+        );
+        let over = memory_state_warning(5 * g, Some(4 * g)).unwrap();
+        assert!(over.contains("125%"), "{over}");
+        // no limit, or nothing to load: no warning
+        assert!(memory_state_warning(5 * g, None).is_none());
+        assert!(memory_state_warning(0, Some(m)).is_none());
+        assert!(memory_state_warning(0, Some(0)).is_none());
+        // the text names the flag that avoids the copy
+        assert!(near.contains("--state.disk"), "{near}");
+        // the estimate is the page bytes of the two state tables only
+        let stats = [
+            ("HashedAccounts", 10, 3 * m),
+            ("HashedStorages", 20, 5 * m),
+            ("Bodies", 30, 7 * g),
+        ];
+        assert_eq!(memory_state_estimate(&stats), 8 * m);
+    }
+
+    #[test]
+    fn a_tmpfs_datadir_under_a_cgroup_limit_warns() {
+        let (d, host) = fixture("tmpfs-warn", "", "262144\n", None);
+        let d = std::fs::canonicalize(&d).unwrap();
+        let data = d.join("run/data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            host.proc_self.join("mountinfo"),
+            format!(
+                "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 20 0:25 / {} rw - tmpfs tmpfs rw\n",
+                d.join("run").display()
+            ),
+        )
+        .unwrap();
+        let cfg = Config {
+            datadir: data,
+            ..Config::default()
+        };
+        let w = tmpfs_datadir_warning(&cfg, &host, Some(Source::CgroupV2)).unwrap();
+        assert!(
+            w.contains("tmpfs") && w.contains("count toward the limit"),
+            "{w}"
+        );
+        // a datadir not made yet (first start) is judged by its nearest existing ancestor
+        let fresh = Config {
+            datadir: cfg.datadir.join("not-made-yet/data"),
+            ..Config::default()
+        };
+        assert!(tmpfs_datadir_warning(&fresh, &host, Some(Source::CgroupV2)).is_some());
+        // no cgroup limit (host memory or none): nothing to warn about
+        assert!(tmpfs_datadir_warning(&cfg, &host, Some(Source::HostMemory)).is_none());
+        assert!(tmpfs_datadir_warning(&cfg, &host, None).is_none());
+    }
+
+    #[test]
+    fn a_datadir_on_tmpfs_is_a_warning_and_a_disk_path_is_not() {
+        let (d, host) = fixture("tmpfs", "", "262144\n", None);
+        let d = std::fs::canonicalize(&d).unwrap();
+        let data = d.join("run/data");
+        std::fs::create_dir_all(&data).unwrap();
+        let table = format!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 20 0:25 / {} rw,nosuid - tmpfs tmpfs rw,size=524288k\n31 20 0:26 / {} rw - ext4 /dev/sdb rw\n",
+            d.join("run").display(),
+            d.join("disk").display()
+        );
+        std::fs::write(host.proc_self.join("mountinfo"), table).unwrap();
+        let cfg = Config {
+            datadir: data,
+            ..Config::default()
+        };
+        let f = check(&cfg, &host);
+        let disk = f.iter().find(|x| x.check == "disk headroom").unwrap();
+        assert_eq!(disk.status, Status::Warn, "{disk:?}");
+        assert!(disk.detail.contains("tmpfs") && disk.detail.contains("memory limit"));
+        // the same table with the datadir on the ext4 mount: nothing to report
+        std::fs::create_dir_all(d.join("disk/data")).unwrap();
+        let cfg = Config {
+            datadir: d.join("disk/data"),
+            ..Config::default()
+        };
+        let f = check(&cfg, &host);
+        assert_eq!(
+            f.iter()
+                .find(|x| x.check == "disk headroom")
+                .unwrap()
+                .status,
+            Status::Ok
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     const HDR: &str = "Limit                     Soft Limit           Hard Limit           Units\n";
@@ -840,5 +1082,66 @@ mod memory_limit_tests {
         assert_eq!(crate::config::default_cache_mb(Some(4 * g)), 1024);
         assert_eq!(crate::config::capped_cache_mb(8192, 4 * g), Some(1365));
         assert_eq!(crate::config::capped_cache_mb(1000, 4 * g), None);
+    }
+
+    #[test]
+    fn the_cgroup_limit_parses_v2_v1_max_and_missing_files() {
+        let g = 1u64 << 30;
+        let v2 = "0::/a.slice/b.service\n";
+        let limit = |h: &Host| {
+            let cg = std::fs::read_to_string(h.proc_self.join("cgroup")).unwrap();
+            cgroup_limit(&cg, &h.cgroup_root)
+        };
+        // v2 numeric
+        let h = host(
+            "cg-v2",
+            v2,
+            &[("a.slice/b.service/memory.max", "4294967296\n")],
+        );
+        assert_eq!(limit(&h), Some((4 * g, Source::CgroupV2)));
+        // v2 "max" up to the root: no limit
+        let h = host(
+            "cg-max",
+            v2,
+            &[
+                ("a.slice/b.service/memory.max", "max\n"),
+                ("a.slice/memory.max", "max\n"),
+            ],
+        );
+        assert_eq!(limit(&h), None);
+        // v1 memory controller
+        let h = host(
+            "cg-v1",
+            "3:cpu,memory:/m\n",
+            &[("memory/m/memory.limit_in_bytes", "1073741824\n")],
+        );
+        assert_eq!(limit(&h), Some((g, Source::CgroupV1)));
+        // the membership names a cgroup whose files are missing, or no membership at all
+        assert_eq!(limit(&host("cg-missing", v2, &[])), None);
+        assert_eq!(limit(&host("cg-empty", "", &[])), None);
+    }
+
+    #[test]
+    fn the_memory_state_check_reads_the_cgroup_limit() {
+        let g = 1u64 << 30;
+        let v2 = "0::/a.slice/b.service\n";
+        let stats = [("HashedAccounts", 1, g), ("HashedStorages", 1, 2 * g)];
+        let capped = host(
+            "ms-cap",
+            v2,
+            &[("a.slice/b.service/memory.max", "4294967296\n")],
+        );
+        let w = memory_state_check(&capped, Some(&stats)).unwrap();
+        assert!(w.contains("--state.disk") && w.contains("3072 MiB"), "{w}");
+        // no cgroup limit (host memory does not count), or no table sizes: nothing
+        let free = host("ms-free", v2, &[("a.slice/b.service/memory.max", "max\n")]);
+        assert!(memory_state_check(&free, Some(&stats)).is_none());
+        assert!(memory_state_check(&capped, None).is_none());
+        let roomy = host(
+            "ms-roomy",
+            v2,
+            &[("a.slice/b.service/memory.max", "17179869184\n")],
+        );
+        assert!(memory_state_check(&roomy, Some(&stats)).is_none());
     }
 }

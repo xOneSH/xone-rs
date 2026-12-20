@@ -181,17 +181,6 @@ pub fn snapshot(m: &ArgMatches) -> ExitCode {
             Err(e) => fail(e),
         };
     }
-    if matches!(name, "manifest" | "fetch" | "seed") {
-        let r = match name {
-            "manifest" => manifest(s),
-            "seed" => seed(s),
-            _ => fetch_torrent(s),
-        };
-        return match r {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(e),
-        };
-    }
     if name == "publish" {
         return match publish(s) {
             Ok(()) => ExitCode::SUCCESS,
@@ -467,119 +456,6 @@ fn verify(s: &ArgMatches) -> Result<(), String> {
         st.chunks,
         st.bytes,
         t0.elapsed().as_secs_f64(),
-    );
-    Ok(())
-}
-
-fn manifest(s: &ArgMatches) -> Result<(), String> {
-    use xone_node::torrent;
-    let urls: Vec<String> = s.get_many::<String>("url").unwrap().cloned().collect();
-    let piece = num(s, "piece-len", torrent::DEFAULT_PIECE)?;
-    let raw = torrent::make(Path::new(arg(s, "in")), piece, &urls)?;
-    std::fs::write(arg(s, "out"), &raw).map_err(|e| format!("{}: {e}", arg(s, "out")))?;
-    let t = torrent::Torrent::parse(&raw)?;
-    println!(
-        "wrote {}: {} bytes in {} pieces, info-hash {}, {} web seed(s)",
-        arg(s, "out"),
-        t.length,
-        t.pieces.len(),
-        t.info_hash_hex(),
-        t.webseeds.len()
-    );
-    Ok(())
-}
-
-/// `xone snapshot seed`: serve a verified file until the process is stopped.
-fn seed(s: &ArgMatches) -> Result<(), String> {
-    use xone_node::torrent;
-    let raw =
-        std::fs::read(arg(s, "torrent")).map_err(|e| format!("{}: {e}", arg(s, "torrent")))?;
-    let t = torrent::Torrent::parse(&raw)?;
-    let l = std::net::TcpListener::bind(arg(s, "listen"))
-        .map_err(|e| format!("{}: {e}", arg(s, "listen")))?;
-    let d = torrent::SeedCfg::default();
-    let cfg = torrent::SeedCfg {
-        max_conns: num(s, "max-conns", d.max_conns as u64)? as usize,
-        unchoke: num(s, "unchoke", d.unchoke as u64)? as usize,
-        peer_bps: num(s, "peer-rate", d.peer_bps)?,
-        total_bps: num(s, "total-rate", d.total_bps)?,
-        announce: s.get_one::<String>("announce-staging").map(PathBuf::from),
-        ..d
-    };
-    torrent::verify_file(&t, Path::new(arg(s, "file")))?;
-    eprintln!(
-        "xone: seeding {} (info-hash {}) on {}",
-        arg(s, "file"),
-        t.info_hash_hex(),
-        l.local_addr().map_err(|e| e.to_string())?
-    );
-    torrent::seed(
-        &t,
-        Path::new(arg(s, "file")),
-        &l,
-        &cfg,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-}
-
-/// `--torrent` file or URL, the file downloaded from its web seeds and tracker peers, then `verify_snapshot` on it.
-fn fetch_torrent(s: &ArgMatches) -> Result<(), String> {
-    use xone_node::torrent;
-    let net = arg(s, "network")
-        .parse::<Network>()
-        .map_err(|e| e.to_string())?;
-    let out = Path::new(arg(s, "out"));
-    let staging = s
-        .get_one::<String>("staging")
-        .map_or_else(std::env::temp_dir, Into::into);
-    let raw_arg = arg(s, "torrent");
-    let raw = if xone_node::fetch::is_url(raw_arg) {
-        let f = staging.join("snapshot.torrent");
-        let cap = xone_node::fetch::Kind::Listing.default_max();
-        xone_node::fetch::download_max(raw_arg, &f, None, cap)?;
-        std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?
-    } else {
-        std::fs::read(raw_arg).map_err(|e| format!("{raw_arg}: {e}"))?
-    };
-    let t = torrent::Torrent::parse(&raw)?;
-    if let Some(h) = s.get_one::<String>("info-hash") {
-        torrent::check_info_hash(&t, h)?;
-    }
-    let max = super::era::download_max_size(s, xone_node::fetch::Kind::Snapshot)?;
-    let t0 = Instant::now();
-    let id = torrent::peer_id();
-    let peers = torrent::tracker_peers(&t, &staging, &id);
-    let banned = torrent::download_ex(&t, out, max, &xone_node::fetch::fetch_range, &peers, &id)?;
-    if !banned.is_empty() {
-        eprintln!(
-            "xone: banned {} peer(s) that sent a bad piece: {banned:?}",
-            banned.len()
-        );
-    }
-    eprintln!(
-        "xone: fetched {} bytes, info-hash {}; verifying",
-        t.length,
-        t.info_hash_hex()
-    );
-    let d = verify_snapshot(
-        &net.spec(),
-        out,
-        Path::new(arg(s, "pins")),
-        &staging,
-        now(),
-        num(s, "max-age-cap", 7 * DAY)?,
-    )
-    .map_err(|e| {
-        // the file passed its piece hashes but not the snapshot's own checks
-        let _ = std::fs::remove_file(out);
-        format!("{e}; the fetched file was removed")
-    })?;
-    println!(
-        "fetched and verified block {} {} in {:.1}s into {}; nothing installed",
-        d.anchor.number,
-        short(d.anchor.hash),
-        t0.elapsed().as_secs_f64(),
-        out.display()
     );
     Ok(())
 }

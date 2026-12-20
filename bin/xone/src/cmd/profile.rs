@@ -12,7 +12,6 @@
 
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -44,6 +43,8 @@ fn path_slots(c: &mut Config) -> Vec<(&'static str, &mut Option<PathBuf>)> {
         ("p2p.permissions_nodes", &mut c.p2p.permissions_nodes),
         ("permissions_accounts", &mut c.permissions_accounts),
         ("builder_disallow", &mut c.builder_disallow),
+        ("rpc_send_policy", &mut c.rpc_send_policy),
+        ("rpc_send_policy_journal", &mut c.rpc_send_policy_journal),
         ("p2p.peers_file", &mut c.p2p.peers_file),
         ("http.jwt_secret", &mut c.http.jwt_secret),
         ("ws.jwt_secret", &mut c.ws.jwt_secret),
@@ -190,26 +191,8 @@ pub fn import(
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(
-        ".{}.xone-tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default()
-    ));
-    let r = (|| {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    r.map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })
+    xone_node::fsutil::write_durable(path, text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn profile(m: &ArgMatches) -> ExitCode {

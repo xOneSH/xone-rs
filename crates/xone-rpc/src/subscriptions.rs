@@ -5,11 +5,12 @@
 //! a client is disconnected are gone (the documented event gap).
 
 use crate::{
-    json::{decode_receipts, h256, header_json, log_json, Loc},
+    json::{decode_receipts, h256, header_json, log_index, log_json, Loc},
     outbox::Outbox,
     types::{parse_address, parse_hash, RpcError},
+    unix_time_ms,
 };
-use alloy_primitives::{keccak256, Address, Bytes, B256};
+use alloy_primitives::{Address, Bytes, B256};
 use serde_json::{json, Value};
 use std::{
     sync::{
@@ -47,6 +48,12 @@ impl LogFilter {
     /// A null among alternatives makes the position a wildcard, and geth stops reading that
     /// position there.
     pub fn parse(o: &serde_json::Map<String, Value>) -> Result<Self, RpcError> {
+        Self::parse_with(o, LOG_QUERY_LIMIT)
+    }
+
+    /// [`Self::parse`] with `limit` as the most addresses, and alternatives per topic position
+    /// (`--rpc.logquerylimit`).
+    pub fn parse_with(o: &serde_json::Map<String, Value>, limit: usize) -> Result<Self, RpcError> {
         let set = |k: &str| o.get(k).is_some_and(|v| !v.is_null());
         if set("blockHash") && (set("fromBlock") || set("toBlock")) {
             return Err(RpcError::invalid_params(
@@ -100,8 +107,7 @@ impl LogFilter {
                 _ => return Err(RpcError::invalid_params("invalid topic(s)")),
             });
         }
-        if f.addresses.len() > LOG_QUERY_LIMIT || f.topics.iter().any(|t| t.len() > LOG_QUERY_LIMIT)
-        {
+        if f.addresses.len() > limit || f.topics.iter().any(|t| t.len() > limit) {
             return Err(RpcError::invalid_params(
                 "exceed max addresses or topics per search position",
             ));
@@ -245,6 +251,11 @@ struct Sub {
     active: bool,
     /// `executionWitnesses` only: (number, input) not yet sent, oldest first, at most [`WITNESS_QUEUE`].
     queue: std::collections::VecDeque<(u64, String)>,
+    /// Notifications raised while the subscription is inactive, sent in order on activation (geth's
+    /// `Notifier` buffers them the same way); at most the connection outbox's own message and byte
+    /// caps, then the subscription is dropped as a slow consumer.
+    pending: Vec<String>,
+    pending_bytes: usize,
 }
 
 /// Why [`Hub::subscribe_bounded`] refused.
@@ -332,6 +343,8 @@ impl Hub {
             tx,
             active: true,
             queue: Default::default(),
+            pending: vec![],
+            pending_bytes: 0,
         });
         id
     }
@@ -367,13 +380,16 @@ impl Hub {
             tx,
             active: false,
             queue: Default::default(),
+            pending: vec![],
+            pending_bytes: 0,
         });
         Ok(id)
     }
 
     /// Queues `reply` on `tx` and starts the notifications of `ids`, under the lock every
-    /// notification is sent under: no event of `ids` precedes the reply. A full queue queues
-    /// nothing, removes `ids` and returns `false` (the connection is a slow consumer).
+    /// notification is sent under: no event of `ids` precedes the reply, and the events buffered
+    /// meanwhile follow it. A full queue removes the subscription it fails for and returns `false`
+    /// (the connection is a slow consumer).
     pub fn reply_then_activate(
         &self,
         conn: u64,
@@ -388,13 +404,22 @@ impl Hub {
                 return false;
             }
         }
-        for s in
-            g.1.iter_mut()
-                .filter(|s| s.conn == conn && ids.contains(&s.id))
-        {
+        let mut ok = true;
+        g.1.retain_mut(|s| {
+            if s.conn != conn || !ids.contains(&s.id) {
+                return true;
+            }
             s.active = true;
-        }
-        true
+            s.pending_bytes = 0;
+            for m in std::mem::take(&mut s.pending) {
+                if s.tx.try_send(m).is_err() {
+                    ok = false;
+                    return false;
+                }
+            }
+            true
+        });
+        ok
     }
 
     /// Allow `executionWitnesses` subscriptions: the node precomputes each head's witness.
@@ -496,15 +521,23 @@ impl Hub {
     fn fan(&self, pick: impl Fn(&Kind) -> Option<Value>) -> Vec<String> {
         let mut dropped = vec![];
         let mut g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
-        g.1.retain(|s| {
-            if !s.active {
-                return true;
-            }
+        g.1.retain_mut(|s| {
             let Some(mut result) = pick(&s.kind) else { return true };
             if self.xdc_prefix {
                 crate::json::xdc_prefix_result("eth_subscribe", &mut result);
             }
             let msg = json!({"jsonrpc": "2.0", "method": "eth_subscription", "params": {"subscription": s.id, "result": result}});
+            if !s.active {
+                let (cap_msgs, cap_bytes) = s.tx.caps();
+                let m = unmarked(&msg);
+                if s.pending.len() >= cap_msgs || s.pending_bytes + m.len() > cap_bytes {
+                    dropped.push(s.id.clone());
+                    return false;
+                }
+                s.pending_bytes += m.len();
+                s.pending.push(m);
+                return true;
+            }
             match s.tx.try_send(unmarked(&msg)) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
@@ -564,7 +597,7 @@ impl Hub {
         let Ok(f) = header.extra_fields_v2() else {
             return vec![];
         };
-        let now = now_ms();
+        let now = unix_time_ms();
         let qc = &f.quorum_cert;
         let info = &qc.proposed_block_info;
         let mut evs = vec![];
@@ -583,8 +616,10 @@ impl Hub {
         if !header.validators.is_empty() {
             let masternodes: Vec<String> = header
                 .validators
-                .chunks_exact(20)
-                .map(|c| format!("{:#x}", Address::from_slice(c)))
+                .as_chunks::<20>()
+                .0
+                .iter()
+                .map(|c| format!("{:#x}", Address::from(*c)))
                 .collect();
             let epoch = f.round / spec.xdpos.epoch.max(1);
             evs.push((
@@ -606,7 +641,7 @@ impl Hub {
     /// `commit`: the QC-committed (finalized) block moved to `number`/`hash` at `round`.
     pub fn publish_xdpos_commit(&self, number: u64, hash: B256, round: u64) -> Vec<String> {
         let ev = json!({"kind": "commit", "blockNumber": format!("{number:#x}"), "blockHash": h256(hash),
-            "round": format!("{round:#x}"), "observedAtMs": now_ms()});
+            "round": format!("{round:#x}"), "observedAtMs": unix_time_ms()});
         self.fan(|k| matches!(k, Kind::Xdpos(m) if m & XDPOS_COMMIT != 0).then(|| ev.clone()))
     }
 
@@ -665,13 +700,20 @@ impl Hub {
             };
             let tx = txs
                 .get(i)
-                .map(keccak256)
+                .map(|t| xone_executor::tx::tx_hash(t))
                 .ok_or_else(|| RpcError::internal("receipt without transaction"))?;
-            for l in &r.logs {
+            for (j, l) in r.logs.iter().enumerate() {
                 logs.push(LogEvent {
                     address: l.address,
                     topics: l.data.topics().to_vec(),
-                    json: log_json(l, &at, tx, at.index, idx, removed),
+                    json: log_json(
+                        l,
+                        &at,
+                        tx,
+                        at.index,
+                        log_index(spec, at.time, idx, u64::try_from(j).unwrap_or(u64::MAX)),
+                        removed,
+                    ),
                 });
                 idx += 1;
             }
@@ -693,16 +735,13 @@ impl Hub {
         txs: &[Bytes],
         receipts: &[Bytes],
     ) -> Result<Vec<String>, RpcError> {
-        let chain_id = {
+        let listened = {
             let g = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
-            g.1.iter().find_map(|s| match &s.kind {
-                Kind::Receipts { chain_id, .. } => Some(*chain_id),
-                _ => None,
-            })
+            g.1.iter().any(|s| matches!(s.kind, Kind::Receipts { .. }))
         };
-        let Some(chain_id) = chain_id else {
+        if !listened {
             return Ok(vec![]);
-        };
+        }
         let decoded = decode_receipts(receipts)?;
         let loc = Loc {
             block: hash,
@@ -717,15 +756,21 @@ impl Hub {
             ),
         };
         let mut all = Vec::with_capacity(txs.len());
+        let mut sum_before = 0u64;
+        let per_tx = spec.is_eip8116_at(header.timestamp);
         for (i, raw) in txs.iter().enumerate().take(decoded.len()) {
             let at = Loc {
                 index: u64::try_from(i).unwrap_or(u64::MAX),
                 ..loc
             };
+            let first_log: usize = decoded[..i].iter().map(|r| r.logs.len()).sum();
             all.push((
-                keccak256(raw),
-                crate::json::receipt_json(raw, &decoded, i, &at, chain_id)?,
+                xone_executor::tx::tx_hash(raw),
+                crate::json::receipt_json_at(raw, &decoded, i, first_log, sum_before, &at, spec)?,
             ));
+            if per_tx {
+                sum_before = sum_before.saturating_add(decoded[i].cumulative_gas_used);
+            }
         }
         Ok(self.fan(|k| match k {
             Kind::Receipts { hashes, .. } => {
@@ -811,6 +856,11 @@ fn parse_receipts_query(v: Option<&Value>) -> Result<Kind, RpcError> {
 
 /// `eth_subscribe` params to a [`Kind`].
 pub fn parse_kind(params: &[Value]) -> Result<Kind, RpcError> {
+    parse_kind_with(params, LOG_QUERY_LIMIT)
+}
+
+/// [`parse_kind`] with `limit` as the log filter cap (`--rpc.logquerylimit`).
+pub fn parse_kind_with(params: &[Value], limit: usize) -> Result<Kind, RpcError> {
     match params.first().and_then(Value::as_str) {
         Some("newHeads") => Ok(Kind::NewHeads),
         Some("newPersistedHeads") | Some("persisted") => Ok(Kind::Persisted),
@@ -831,7 +881,7 @@ pub fn parse_kind(params: &[Value]) -> Result<Kind, RpcError> {
         Some("transactionReceipts") => parse_receipts_query(params.get(1)),
         Some("logs") => match params.get(1) {
             None | Some(Value::Null) => Ok(Kind::Logs(LogFilter::default())),
-            Some(Value::Object(o)) => Ok(Kind::Logs(LogFilter::parse(o)?)),
+            Some(Value::Object(o)) => Ok(Kind::Logs(LogFilter::parse_with(o, limit)?)),
             Some(_) => Err(RpcError::invalid_params("invalid filter")),
         },
         Some(other) => Err(RpcError::new(
@@ -855,12 +905,6 @@ pub const XDPOS_KINDS: [(&str, u8); 4] = [
     ("timeout", XDPOS_TIMEOUT),
     ("epoch", XDPOS_EPOCH),
 ];
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
 
 /// `{"kinds": [..]}` or nothing (every kind).
 fn parse_xdpos_kinds(arg: Option<&Value>) -> Result<Kind, RpcError> {
@@ -906,12 +950,14 @@ mod tests {
             .subscribe_bounded(1, Kind::NewHeads, tx.clone(), 2, 3)
             .unwrap();
         let head = json!({"number": "0x1"});
-        // inactive: the head is not sent
+        // inactive: the head is buffered, not sent
         hub.publish_head(&head);
         assert!(rx.try_recv().is_err());
         assert!(hub.reply_then_activate(1, std::slice::from_ref(&a), &tx, Some("reply".into())));
         hub.publish_head(&head);
         assert_eq!(rx.try_recv().unwrap(), "reply");
+        // the buffered head follows the reply
+        assert!(rx.try_recv().unwrap().contains("eth_subscription"));
         assert!(rx.try_recv().unwrap().contains("eth_subscription"));
         // two per connection, three in all; unsubscribe frees the place
         let _b = hub
@@ -1157,6 +1203,38 @@ mod grammar_tests {
         LogFilter::parse(v.as_object().expect("object"))
     }
 
+    /// geth checks the raw alternative count against `MAX_SUB_TOPICS` and a null makes the position
+    /// a wildcard, whatever `--rpc.logquerylimit` is.
+    #[test]
+    fn a_null_alternative_is_a_wildcard_under_a_small_limit() {
+        let h = format!("{:#x}", B256::repeat_byte(1));
+        let mut alts: Vec<Value> = vec![json!(h); 6];
+        alts.push(Value::Null);
+        let v = json!({"topics": [alts]});
+        assert!(LogFilter::parse_with(v.as_object().expect("object"), 5).is_ok());
+        let v = json!({"topics": [vec![json!(h); 6]]});
+        assert!(LogFilter::parse_with(v.as_object().expect("object"), 5).is_err());
+    }
+
+    /// `--rpc.logquerylimit`: N addresses or alternatives pass and N+1 are refused, for random N.
+    #[test]
+    fn the_log_query_limit_is_the_given_one() {
+        let h = format!("{:#x}", B256::repeat_byte(1));
+        let a = format!("{:#x}", Address::ZERO);
+        for n in [1usize, 2, 7, 50] {
+            let at = |k: usize| {
+                let t: Vec<String> = vec![h.clone(); k];
+                let ad: Vec<String> = vec![a.clone(); k];
+                (json!({"topics": [t]}), json!({"address": ad}))
+            };
+            let p = |v: Value| LogFilter::parse_with(v.as_object().expect("object"), n);
+            let (t, ad) = at(n);
+            assert!(p(t).is_ok() && p(ad).is_ok());
+            let (t, ad) = at(n + 1);
+            assert!(p(t).is_err() && p(ad).is_err());
+        }
+    }
+
     #[test]
     fn filter_shapes_follow_geth_xdc() {
         let h = format!("{:#x}", B256::repeat_byte(1));
@@ -1330,6 +1408,36 @@ mod grammar_tests {
         };
         hub.publish_xdpos_block(&spec, &at, B256::ZERO);
         assert!(arx.try_recv().is_err());
+    }
+
+    /// A busy block during a batch must not silently cancel a returned id.
+    #[test]
+    fn busy_block_during_batch_does_not_cancel_the_new_subscription() {
+        let hub = Hub::default();
+        let (tx, rx) = queue(1024);
+        let id = hub
+            .subscribe_bounded(1, Kind::Logs(LogFilter::default()), tx.clone(), 2, 3)
+            .unwrap();
+        let logs: Vec<LogEvent> = (0..300u64)
+            .map(|i| LogEvent {
+                address: Address::ZERO,
+                topics: vec![],
+                json: json!({ "logIndex": format!("{i:#x}") }),
+            })
+            .collect();
+        let dropped = hub.publish_logs(&logs, false);
+        assert!(
+            dropped.is_empty(),
+            "{id} dropped with an empty outbox: {dropped:?}"
+        );
+        tx.try_send("reply".into()).unwrap();
+        assert!(hub.reply_then_activate(1, std::slice::from_ref(&id), &tx, None));
+        let _ = rx.try_recv();
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 300);
     }
 }
 

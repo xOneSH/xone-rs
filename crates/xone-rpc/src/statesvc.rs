@@ -346,6 +346,17 @@ pub fn balance_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        /// The warning is absent exactly when the host is `localhost` or a loopback IP.
+        #[test]
+        fn prop_plaintext_warning_matches_loopback(a: std::net::Ipv4Addr, b: std::net::Ipv6Addr, port: u16) {
+            proptest::prop_assert_eq!(plaintext_warning("s", &format!("{a}:{port}")).is_none(), a.is_loopback());
+            proptest::prop_assert_eq!(plaintext_warning("s", &format!("[{b}]:{port}")).is_none(), b.is_loopback());
+            let l = format!("localhost:{}", port);
+            proptest::prop_assert!(plaintext_warning("s", &l).is_none());
+        }
+    }
+
     /// a frame above the cap is refused before its buffer is allocated.
     #[test]
     fn audit_sec1304_a_frame_above_the_cap_is_refused() {

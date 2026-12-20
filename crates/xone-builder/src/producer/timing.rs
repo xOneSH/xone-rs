@@ -35,20 +35,6 @@ pub fn v1_header_time_reached(parent_time: u64, period: u64, now: u64) -> bool {
     v1_parent_second_passed(parent_time, now) && now >= parent_time.saturating_add(period)
 }
 
-/// geth `getResetTimeXDC` (`miner/xdpos_worker.go:274-290`): the wait before the next attempt, from the
-/// head's timestamp, the mine period and now in milliseconds. A wait above one period or at most zero is
-/// one period.
-pub fn reset_time(head_time: u64, mine_period: u64, now_ms: u64) -> Duration {
-    let period_ms = i128::from(mine_period) * 1000;
-    let wait = i128::from(head_time) * 1000 + period_ms - i128::from(now_ms);
-    let ms = if wait > period_ms || wait <= 0 {
-        period_ms
-    } else {
-        wait
-    };
-    Duration::from_millis(u64::try_from(ms).unwrap_or(0))
-}
-
 /// V1 `Seal` (`xdpos.go:1834-1840`): the wait before a sealed block is released. The block's own time
 /// less now; a block of difficulty 1 (the "no turn" difficulty, which a lone masternode also carries)
 /// adds a random part of `(masternodes / 2 + 1) * 500 ms`. `jitter` is that random draw, `0..wiggle`:

@@ -50,7 +50,8 @@ fn parity_error(e: &str) -> String {
 /// precompile are dropped (the top frame stays); geth `OnEnter`: a child frame without a value
 /// (STATICCALL) gets zero.
 pub fn prune(f: &CallFrame, precompiles: Option<&BTreeSet<Address>>) -> CallFrame {
-    let mut out = f.clone();
+    // clone the frame without its children: each child is cloned once, by the recursion below
+    let mut out = shallow(f);
     out.calls = f
         .calls
         .iter()
@@ -68,6 +69,23 @@ pub fn prune(f: &CallFrame, precompiles: Option<&BTreeSet<Address>>) -> CallFram
         })
         .collect();
     out
+}
+
+fn shallow(f: &CallFrame) -> CallFrame {
+    CallFrame {
+        kind: f.kind.clone(),
+        from: f.from,
+        to: f.to,
+        value: f.value,
+        gas: f.gas,
+        gas_used: f.gas_used,
+        input: f.input.clone(),
+        output: f.output.clone(),
+        error: f.error.clone(),
+        revert_reason: f.revert_reason.clone(),
+        calls: Vec::new(),
+        logs: f.logs.clone(),
+    }
 }
 
 /// geth `flatFromNested`: the frame, then its descendants depth first, each with its

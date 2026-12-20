@@ -448,7 +448,8 @@ fn rlp_of<T: Decodable>(s: &str) -> Result<T, WitnessError> {
 fn header_rlp(s: &str) -> Result<Header, WitnessError> {
     let b = hex_bytes(s)?;
     let mut buf = b.as_slice();
-    Header::decode_with_layout(&mut buf, false).map_err(|e| WitnessError::Decode(e.to_string()))
+    Header::decode_as(&mut buf, xone_primitives::HeaderLayout::Xdc)
+        .map_err(|e| WitnessError::Decode(e.to_string()))
 }
 
 fn parse_addr(s: &str) -> Result<Address, WitnessError> {
@@ -1078,7 +1079,7 @@ mod tests {
     fn overridden_code_emits_its_logs_and_a_constructor_returns_runtime_code() {
         let spec = spec();
         let (parent, mut header, _) = headers();
-        header.ethereum_layout = true;
+        header.layout = xone_primitives::HeaderLayout::Ethereum;
         let c = Address::repeat_byte(0xc0);
         let mut world = funded();
         let stop = Bytes::from_static(&[0x00]);

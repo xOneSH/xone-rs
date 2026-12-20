@@ -29,21 +29,21 @@ const MUTANTS: &[(&str, &[Edit], &str, &str)] = &[
     ),
     (
         "double-mining a round: the safety record is ignored by the unit",
-        &[(U, "        let mut next = decide(&self.rec, &intent, self.dur)?;", "        let mut next = self.rec.clone();\n        next.signed[2].round = intent.round;")],
+        &[(U, "        let mut next = decide(&self.rec, intent, self.dur)?;", "        let mut next = self.rec.clone();\n        next.signed[2].round = intent.round;")],
         "xone-builder",
         "producer_sim",
     ),
     (
         "double-mining a round: the safety record is ignored (unit tests)",
-        &[(U, "        let mut next = decide(&self.rec, &intent, self.dur)?;", "        let mut next = self.rec.clone();\n        next.signed[2].round = intent.round;")],
+        &[(U, "        let mut next = decide(&self.rec, intent, self.dur)?;", "        let mut next = self.rec.clone();\n        next.signed[2].round = intent.round;")],
         "xone-builder",
         "producer_unit",
     ),
     (
         "signing before persisting",
         &[
-            (U, "        if next != self.rec {\n            // the write and the sync come first", "        let early = self.backend.sign(&Authorized { digest: &intent.digest, domain });\n        if next != self.rec {\n            // the write and the sync come first"),
-            (U, "        self.backend.sign(&auth)\n    }\n}\n\nimpl<St: SafetyStore, B: Backend> Sealer for", "        let _ = auth;\n        early\n    }\n}\n\nimpl<St: SafetyStore, B: Backend> Sealer for"),
+            (U, "        self.persist(&intent, machine)?;\n        let auth", "        let early = self.backend.sign(&Authorized { digest: &intent.digest, domain });\n        self.persist(&intent, machine)?;\n        let auth"),
+            (U, "        self.backend.sign(&auth)\n    }\n\n    /// The record step", "        let _ = auth;\n        early\n    }\n\n    /// The record step"),
         ],
         "xone-builder",
         "producer_unit",

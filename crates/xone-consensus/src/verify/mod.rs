@@ -13,4 +13,4 @@ pub use eth_header::{
     calc_difficulty, next_excess_blob_gas, validate_header, validate_ommers, Ancestor,
     EMPTY_OMMERS, OMMER_ANCESTORS,
 };
-pub use header::{Context, Derive, HeaderVerifier, V1Context, V2Context};
+pub use header::{Context, Derive, HeaderVerifier, PqKeys, V1Context, V2Context};

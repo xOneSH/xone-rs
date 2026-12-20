@@ -161,6 +161,7 @@ mod tests {
                 r: U256::ZERO,
                 s: U256::ZERO,
             }],
+            authorities: vec![],
             frame: None,
         };
         let named = xone_builder::txpool::validate::named_addresses(&tx);

@@ -1,9 +1,9 @@
 //! Built-in bootnodes of the XDC networks, so a node started directly (no wrapper,
 //! no repository checkout) finds seed peers. Used only when the operator gave no `--bootnodes`,
-//! discovery is on and peers are allowed; a custom chain (any genesis other than the built-in
-//! mainnet, Apothem, devnet or net2040 genesis) never inherits them.
+//! discovery is on (or the network runs without it, QNet) and peers are allowed; a custom chain (any
+//! genesis other than a built-in one) never inherits them.
 //!
-//! Every XDC list starts with the `seed.xdc.dev` nodes of that network, so a fresh node
+//! Every XDC list but QNet's starts with the `seed.xdc.dev` nodes of that network, so a fresh node
 //! finds peers in seconds; the upstream lists follow as the fallback. The name is resolved when
 //! discovery starts, and a name that does not resolve is skipped.
 //!
@@ -17,6 +17,7 @@ const MAINNET: &str = include_str!("../../../../ops/bootnodes/xdcmainnet.txt");
 const APOTHEM: &str = include_str!("../../../../ops/bootnodes/apothem.txt");
 const DEVNET: &str = include_str!("../../../../ops/bootnodes/xdcdevnet.txt");
 const NET2040: &str = include_str!("../../../../ops/bootnodes/net2040.txt");
+const QNET: &str = include_str!("../../../../ops/bootnodes/qnet.txt");
 const ETH_MAINNET: &str = include_str!("ethereum/mainnet.txt");
 const ETH_SEPOLIA: &str = include_str!("ethereum/sepolia.txt");
 const ETH_HOODI: &str = include_str!("ethereum/hoodi.txt");
@@ -60,6 +61,7 @@ pub fn defaults(network_id: u64, genesis: B256) -> Vec<&'static str> {
         51 => (Network::Apothem, APOTHEM),
         5551 => (Network::Devnet, DEVNET),
         2040 => (Network::Net2040, NET2040),
+        xone_chainspec::QNET_CHAIN_ID => (Network::Qnet, QNET),
         _ => return vec![],
     };
     if genesis_of(net) == Some(genesis) {
@@ -138,6 +140,13 @@ mod tests {
             assert!(defaults(id, B256::ZERO).is_empty());
         }
         assert!(of(Network::Devnet551).is_empty());
+        // QNet: its public peers, dialled directly (its nodes run no discovery); the count is not pinned,
+        // the public list may carry fewer peers than the private one
+        let q = of(Network::Qnet);
+        assert!(!q.is_empty());
+        for e in q {
+            e.parse::<Enode>().unwrap_or_else(|x| panic!("{e}: {x}"));
+        }
         // XDC chain 50 must not receive Ethereum mainnet seeds.
         assert!(defaults(50, EthereumNetwork::Mainnet.official_genesis_hash()).is_empty());
     }

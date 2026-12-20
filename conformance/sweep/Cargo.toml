@@ -11,7 +11,6 @@ description = "Replays real Apothem transactions on archive prestate through xon
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-trie.workspace = true
-revm = { version = "=43.0.3", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -19,3 +18,12 @@ xone-chainspec.workspace = true
 xone-evm.workspace = true
 xone-primitives.workspace = true
 xone-state.workspace = true
+
+[features]
+# `xone-sweep diff`: replay every case on revm and on evm2 and list where they differ.
+evm2-backend = ["xone-evm/evm2-backend"]
+
+# Not a rule crate: it keeps the default rustc and clippy lints rather than the workspace set
+# (see the `[workspace.lints]` comment in the root Cargo.toml). Silences cargo's reminder.
+[lints.cargo]
+missing_lints_inheritance = "allow"

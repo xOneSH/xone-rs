@@ -16,6 +16,8 @@ revm = { version = "=43.0.3", default-features = false, features = [
     "std",
     # eth_call and eth_estimateGas (geth `SkipTransactionChecks`, the caller's gas pool)
     "optional_eip3607",
+    # eth_call, eth_estimateGas and trace memory cap (`--rpc.evm-memory-limit`)
+    "memory_limit",
     "optional_block_gas_limit",
     "optional_no_base_fee",
     # EIP-4844 point evaluation (0x0a), Ethereum rules only, on blst (the "blst" feature below):
@@ -29,11 +31,31 @@ revm = { version = "=43.0.3", default-features = false, features = [
     "secp256k1",
     "blst",
 ] }
+# modexp fast path and 0x08 G2 subgroup check; same versions revm-precompile
+# already links.
+ark-bn254 = { version = "0.6", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.6", default-features = false }
+ark-ff = { version = "0.6", default-features = false }
 c-kzg = { version = "2.1.8", default-features = false, features = ["std", "portable", "ethereum_kzg_settings"] }
 sha2.workspace = true
 thiserror.workspace = true
 xone-chainspec.workspace = true
 xone-primitives.workspace = true
+
+# evm2 1.0.0, the optional second execution backend (ADR-002 amendment 2026-12-05). Off unless the
+# `evm2-backend` feature is on; revm stays the default. Lean feature set only: deny.toml refuses
+# evm2's `default`, `gmp`, `bn254-mcl` and `p256-aws-lc-rs`. alloy-consensus and alloy-eips are
+# the transaction types evm2 executes, at the versions evm2 itself links.
+evm2 = { version = "=1.0.0", optional = true, default-features = false, features = [
+    "std",
+    "secp256k1",
+    "blst",
+    "portable",
+] }
+alloy-consensus = { version = "2.0.4", optional = true, default-features = false, features = ["std"] }
+alloy-eips = { version = "2.0.4", optional = true, default-features = false, features = ["std"] }
+# `#[instruction]` for the XDC opcodes on evm2 (evm2_xdc_ops.rs), the macro evm2 itself uses.
+evm2-macros = { version = "=1.0.0", optional = true }
 
 # The XDCx privacy verifiers (0x1e, 0x28) are a separately licensed LGPL-3.0-or-later component
 # (crates/xone-xdcx-precompiles/NOTICE). XDC chains need them to validate blocks below
@@ -43,7 +65,46 @@ xone-primitives.workspace = true
 [target.'cfg(not(xone_no_xdcx_privacy))'.dependencies]
 xone-xdcx-precompiles.workspace = true
 
+# ML-DSA-65 verify for the devnet-only precompile 0x0113 (feature `pq-devnet`). Same pin as the lab.
+# Not linked in any default or shipping build (labs/pq/tests/no_ship.rs).
+ml-dsa = { version = "=0.1.2", optional = true, default-features = false, features = ["alloc"] }
+# SLH-DSA-SHA2-128s verify for the devnet-only precompile 0x0115 (same feature). Same pin as the lab.
+# Every FIPS 205 parameter set the crate has is a verifier of the devnet PQ registry (ids 0x0004 and 0x000b..=0x0015).
+fips205 = { version = "=0.5.0", optional = true, default-features = false, features = [
+    "slh-dsa-sha2-128s", "slh-dsa-sha2-128f", "slh-dsa-sha2-192s", "slh-dsa-sha2-192f", "slh-dsa-sha2-256s", "slh-dsa-sha2-256f",
+    "slh-dsa-shake-128s", "slh-dsa-shake-128f", "slh-dsa-shake-192s", "slh-dsa-shake-192f", "slh-dsa-shake-256s", "slh-dsa-shake-256f",
+] }
+# SHAKE256 of the Falcon-512 and Falcon-1024 verifiers of the devnet PQ registry (same feature). The version fips205 already links.
+sha3 = { version = "=0.10.9", default-features = false }
+
+[features]
+# Devnet-only ML-DSA-65 (0x0113) and SLH-DSA-SHA2-128s (0x0115) verify precompiles, behind `PrecompileRow::pq_devnet`, and the
+# verifiers of every PQ scheme of the registry (ML-DSA-44/65/87, the 12 SLH-DSA sets, Falcon-512 and Falcon-1024) with the aggregate verify.
+# Off by default; no chain spec row sets it (docs/pq/precompile-devnet.md).
+pq-devnet = ["dep:ml-dsa", "dep:fips205", "xone-chainspec/pq-devnet"]
+# lab only: the author of a block sealed under a signature profile row
+pq-profiles-lab = ["xone-chainspec/pq-profiles-lab"]
+# Build the evm2 backend of `api::run_tx` (`api::Engine::Evm2`). Off by default.
+evm2-backend = ["dep:evm2", "dep:evm2-macros", "dep:alloy-consensus", "dep:alloy-eips"]
+
 [dev-dependencies]
+proptest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 alloy-trie.workspace = true
+# tests/proof_frames.rs signs the canonical signature hash of each EIP-8141 proof-frame transaction.
+secp256k1.workspace = true
+# tests/pq_devnet_registry.rs signs ML-DSA-65 proofs with a second implementation; dev-only, same pin as labs/pq.
+fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
+# tests/pq_registry_aggregate.rs signs the SLH-DSA sets the registry verifies with this second implementation (RustCrypto);
+# dev-only, same pin as fuzz.
+slh-dsa = "=0.2.0"
+# tests/acvp_fips204_fips205.rs: the NIST ACVP vectors through the ML-DSA and SLH-DSA code the `pq-devnet`
+# verifier links. `rand_core` feeds the case's rnd to the hedged signer (the feature xone-pq-profile already
+# enables); `acvp-internal` adds the hidden internal-interface hooks of fips205. Test builds only.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core"] }
+fips205 = { version = "=0.5.0", default-features = false, features = [
+    "acvp-internal",
+    "slh-dsa-sha2-128s", "slh-dsa-sha2-128f", "slh-dsa-sha2-192s", "slh-dsa-sha2-192f", "slh-dsa-sha2-256s", "slh-dsa-sha2-256f",
+    "slh-dsa-shake-128s", "slh-dsa-shake-128f", "slh-dsa-shake-192s", "slh-dsa-shake-192f", "slh-dsa-shake-256s", "slh-dsa-shake-256f",
+] }

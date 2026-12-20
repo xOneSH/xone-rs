@@ -33,7 +33,7 @@ Ethereum mainnet: not attempted. It needs at least 1.2 TB for the execution stat
 
 ## Incident: global OOM on host A, 12:30Z
 
-- Killed: `xone-c41d6a06` (27.7 GB anon RSS) and the nethermind processes of two net2040 hot standbys (`oom_score_adj` 800). systemd restarted both at 12:30:41Z (`NRestarts=1`). The active signer was not touched.
+- Killed: an xOne development-build process (27.7 GB anon RSS) and the nethermind processes of two net2040 hot standbys (`oom_score_adj` 800). systemd restarted both at 12:30:41Z (`NRestarts=1`). The active signer was not touched.
 - Root cause: after a pivot move, `xone-snap` `Syncer::reconcile` → `heal_loop` → `walk_state` builds the whole account trie in memory. On Hoodi (more than 44.7M accounts) that does not fit. Every Hoodi snap needs pivot moves: the finalized pivot is ~70 blocks behind the head and snap/1 peers serve the last 128 blocks.
 - Containment: every Hoodi process on a seat host runs with `MemoryMax` (EL 16G, Lighthouse 8G), `MemorySwapMax=0`, `OOMScoreAdjust=1000`. The EL stays stopped until the reconcile/heal is disk-backed and bounded (PR linked from the net2040 all-client tracker).
 

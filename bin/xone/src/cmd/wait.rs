@@ -7,8 +7,6 @@
 //! Exit codes: 0 ready, 1 deadline reached, 2 wrong network, 3 bad arguments.
 
 use std::{
-    io::{Read, Write},
-    net::{TcpStream, ToSocketAddrs},
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -16,13 +14,15 @@ use std::{
 use clap::ArgMatches;
 use serde_json::{json, Value};
 use xone_chainspec::Network;
+use xone_rpc_client::{Client, Error};
 
-/// `http://host:port/path` split into (host:port, path). Only plain HTTP: the node serves
-/// its RPC and metrics without TLS.
+/// `http[s]://host[:port]/path` split into (`scheme://host[:port]`, path). A https endpoint is
+/// checked against the built-in web roots, so a node with a self-signed certificate is refused.
 pub(super) fn split_url(u: &str) -> Result<(String, String), String> {
-    let rest = u
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("{u}: only http:// endpoints are supported"))?;
+    let (scheme, rest) = u
+        .split_once("://")
+        .filter(|(s, _)| matches!(*s, "http" | "https"))
+        .ok_or_else(|| format!("{u}: only http:// and https:// endpoints are supported"))?;
     let (hp, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -30,94 +30,52 @@ pub(super) fn split_url(u: &str) -> Result<(String, String), String> {
     if hp.is_empty() {
         return Err(format!("{u}: missing host"));
     }
-    let hp = if hp.contains(':') {
-        hp.to_string()
-    } else {
-        format!("{hp}:80")
-    };
-    Ok((hp, path.to_string()))
+    Ok((format!("{scheme}://{hp}"), path.to_string()))
 }
 
-/// One HTTP/1.1 request with `Connection: close`; returns (status, body).
-fn http(hp: &str, path: &str, body: Option<&str>, to: Duration) -> Result<(u16, String), String> {
-    let addr = hp
-        .to_socket_addrs()
-        .map_err(|e| format!("{hp}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("{hp}: no address"))?;
-    let mut s = TcpStream::connect_timeout(&addr, to).map_err(|e| format!("{hp}: {e}"))?;
-    s.set_read_timeout(Some(to)).ok();
-    s.set_write_timeout(Some(to)).ok();
-    let req = match body {
-        Some(b) => format!(
-            "POST {path} HTTP/1.1\r\nHost: {hp}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
-            b.len()
-        ),
-        None => format!("GET {path} HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n"),
-    };
-    s.write_all(req.as_bytes())
-        .map_err(|e| format!("{hp}: {e}"))?;
-    let mut buf = Vec::new();
-    // Bounded: a readiness answer is small; never buffer an unbounded response.
-    s.take(1 << 20)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("{hp}: {e}"))?;
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let code = head
-        .split(' ')
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .ok_or_else(|| format!("{hp}: not an HTTP response"))?;
-    // Chunked bodies: the node answers with Content-Length, but tolerate one chunk.
-    let body = if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        body.split_once("\r\n")
-            .map_or("", |(_, r)| r)
-            .rsplit_once("\r\n0")
-            .map_or(body, |(b, _)| b)
-    } else {
-        body
-    };
-    Ok((code, body.to_string()))
+fn client(hp: &str, path: &str, to: Duration) -> Result<Client, String> {
+    Client::new(&format!("{hp}{path}"))
+        .map(|c| c.with_timeout(to))
+        .map_err(|e| e.to_string())
+}
+
+/// One JSON-RPC call; the typed error, for a caller that tells a node error from a transport one.
+pub(super) fn raw(
+    hp: &str,
+    path: &str,
+    method: &str,
+    params: Value,
+    to: Duration,
+) -> Result<Value, Error> {
+    client(hp, path, to)
+        .map_err(Error::Transport)?
+        .raw(method, params)
 }
 
 pub(super) fn rpc(hp: &str, path: &str, method: &str, to: Duration) -> Result<Value, String> {
-    let req = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[]}).to_string();
-    post(hp, path, &req, to, method)
+    post(hp, path, method, json!([]), to)
 }
 
-/// POST one JSON-RPC request body; the `result`, or the error named by `method`.
+/// One JSON-RPC call; the `result`, or the error named by `method` (`HTTP 429` ends the text of a
+/// rate limit).
 pub(super) fn post(
     hp: &str,
     path: &str,
-    req: &str,
-    to: Duration,
     method: &str,
+    params: Value,
+    to: Duration,
 ) -> Result<Value, String> {
-    let (code, body) = http(hp, path, Some(req), to)?;
-    if code != 200 {
-        return Err(format!("{method}: HTTP {code}"));
-    }
-    let v: Value = serde_json::from_str(&body).map_err(|e| format!("{method}: {e}"))?;
-    if let Some(e) = v.get("error") {
-        return Err(format!("{method}: {e}"));
-    }
-    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    raw(hp, path, method, params, to).map_err(|e| format!("{method}: {e}"))
 }
 
 /// Whether the node serves `method`: a call with no parameters answers `-32601` for a method it does not have
 /// and anything else (a result, or invalid params) for one it has. Never sends parameters, so nothing changes state.
 pub(super) fn status_of(hp: &str, path: &str, method: &str, to: Duration) -> Result<bool, String> {
-    let req = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[]}).to_string();
-    let (code, body) = http(hp, path, Some(&req), to)?;
-    if code != 200 {
-        return Err(format!("{method}: HTTP {code}"));
+    match raw(hp, path, method, json!([]), to) {
+        Err(Error::Rpc { code: -32601, .. }) => Ok(false),
+        Ok(_) | Err(Error::Rpc { .. }) => Ok(true),
+        Err(e) => Err(format!("{method}: {e}")),
     }
-    let v: Value = serde_json::from_str(&body).map_err(|e| format!("{method}: {e}"))?;
-    Ok(v.pointer("/error/code").and_then(Value::as_i64) != Some(-32601))
 }
 
 #[derive(Debug, PartialEq)]
@@ -150,9 +108,9 @@ fn probe(
         Err(e) => return Probe::NotReady(e),
     }
     if let Some((hp, path)) = readyz {
-        match http(hp, path, None, to) {
-            Ok((200, _)) => {}
-            Ok((c, _)) => return Probe::NotReady(format!("readyz: HTTP {c}")),
+        match client(hp, path, to).and_then(|c| c.get_status().map_err(|e| e.to_string())) {
+            Ok(200) => {}
+            Ok(c) => return Probe::NotReady(format!("readyz: HTTP {c}")),
             Err(e) => return Probe::NotReady(format!("readyz unreachable: {e}")),
         }
     }
@@ -241,16 +199,25 @@ pub fn wait_ready(m: &ArgMatches) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
 
     #[test]
     fn urls() {
         assert_eq!(
             split_url("http://h:1/x").unwrap(),
-            ("h:1".into(), "/x".into())
+            ("http://h:1".into(), "/x".into())
         );
-        assert_eq!(split_url("http://h").unwrap(), ("h:80".into(), "/".into()));
-        assert!(split_url("https://h").is_err());
+        assert_eq!(
+            split_url("http://h").unwrap(),
+            ("http://h".into(), "/".into())
+        );
+        assert_eq!(
+            split_url("https://h/x").unwrap(),
+            ("https://h".into(), "/x".into())
+        );
+        assert!(split_url("ftp://h").is_err());
+        assert!(split_url("http://").is_err());
     }
 
     fn serve(answers: Vec<&'static str>) -> String {
@@ -274,20 +241,113 @@ mod tests {
     #[test]
     fn probes() {
         let to = Duration::from_secs(2);
-        let a = serve(vec![r#"{"result":"0x33"}"#, r#"{"result":false}"#]);
-        assert_eq!(probe(&(a, "/".into()), None, Some(51), to), Probe::Ready);
-        let a = serve(vec![r#"{"result":"0x32"}"#]);
+        let a = serve(vec![
+            r#"{"id":1,"result":"0x33"}"#,
+            r#"{"id":1,"result":false}"#,
+        ]);
         assert_eq!(
-            probe(&(a, "/".into()), None, Some(51), to),
+            probe(&(format!("http://{a}"), "/".into()), None, Some(51), to),
+            Probe::Ready
+        );
+        let a = serve(vec![r#"{"id":1,"result":"0x32"}"#]);
+        assert_eq!(
+            probe(&(format!("http://{a}"), "/".into()), None, Some(51), to),
             Probe::WrongNetwork(50)
         );
         let a = serve(vec![
-            r#"{"result":"0x33"}"#,
-            r#"{"result":{"currentBlock":"0x1"}}"#,
+            r#"{"id":1,"result":"0x33"}"#,
+            r#"{"id":1,"result":{"currentBlock":"0x1"}}"#,
         ]);
         assert_eq!(
-            probe(&(a, "/".into()), None, None, to),
+            probe(&(format!("http://{a}"), "/".into()), None, None, to),
             Probe::NotReady("syncing".into())
         );
+    }
+
+    /// A stub that answers each connection with the bytes in `raw`, in order.
+    fn serve_raw(raw: Vec<Vec<u8>>) -> (String, String) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for r in raw {
+                let (mut s, _) = l.accept().unwrap();
+                let mut b = [0u8; 4096];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(&r);
+            }
+        });
+        (format!("http://{a}"), "/".into())
+    }
+
+    const T: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_reply_over_one_mib_is_read_whole() {
+        let pad = "a".repeat(2 << 20);
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{pad}"}}"#);
+        let r = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (hp, path) = serve_raw(vec![r.into_bytes()]);
+        let v = rpc(&hp, &path, "m", T).unwrap();
+        assert_eq!(v.as_str().unwrap().len(), 2 << 20);
+    }
+
+    #[test]
+    fn a_chunked_reply_of_several_chunks_is_decoded() {
+        let mut r = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for part in [r#"{"jsonrpc":"2.0","#, r#""id":1,"result":""#, r#"0xabc"}"#] {
+            r.extend(format!("{:x}\r\n{part}\r\n", part.len()).bytes());
+        }
+        r.extend(b"0\r\n\r\n");
+        let (hp, path) = serve_raw(vec![r]);
+        assert_eq!(rpc(&hp, &path, "m", T).unwrap(), json!("0xabc"));
+    }
+
+    #[test]
+    fn a_rate_limit_keeps_the_http_429_ending_the_invariants_retry_matches() {
+        let (hp, path) = serve_raw(vec![
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ]);
+        let e = post(&hp, &path, "eth_call", json!([]), T).unwrap_err();
+        assert_eq!(e, "eth_call: HTTP 429");
+        assert!(e.ends_with("HTTP 429"));
+    }
+
+    #[test]
+    fn status_of_tells_a_missing_method_from_a_bad_call() {
+        let body = |code: i64| {
+            let b =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"x"}}}}"#);
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{b}", b.len()).into_bytes()
+        };
+        let (hp, path) = serve_raw(vec![body(-32601), body(-32602)]);
+        assert_eq!(status_of(&hp, &path, "m", T), Ok(false));
+        assert_eq!(status_of(&hp, &path, "m", T), Ok(true));
+        let (hp, path) = serve_raw(vec![b"HTTP/1.1 503 x\r\nContent-Length: 0\r\n\r\n".to_vec()]);
+        assert_eq!(status_of(&hp, &path, "m", T).unwrap_err(), "m: HTTP 503");
+    }
+
+    #[test]
+    fn readyz_is_a_get_that_wants_200() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let (hp, path) = serve_raw(vec![
+            ok.clone(),
+            b"HTTP/1.1 503 x\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ]);
+        assert_eq!(client(&hp, &path, T).unwrap().get_status().unwrap(), 200);
+        assert_eq!(client(&hp, &path, T).unwrap().get_status().unwrap(), 503);
+    }
+
+    #[test]
+    fn an_https_endpoint_is_not_refused_up_front() {
+        // nothing listens: the error is a transport one, not the old "only http://" refusal
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        drop(l);
+        let (hp, path) = split_url(&format!("https://localhost:{}/", a.port())).unwrap();
+        let e = rpc(&hp, &path, "m", T).unwrap_err();
+        assert!(!e.contains("only http"), "{e}");
     }
 }

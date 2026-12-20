@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A geth-XDC node on 127.0.0.1 only, for crates/xone-net/tests/local_geth.rs. It does not run
 # discovery, has no bootnodes, accepts loopback peers only (the same flags as
-# spikes/net/run-local-geth.sh) and runs a private chain with one signer that we own, so that
+# the removed spikes/net/run-local-geth.sh) and runs a private chain with one signer that we own, so that
 # blocks 1..N exist to be requested.
 #
 #   XONE_GETH_BIN  geth-XDC built from the oracle pin (conformance/vectors/net/oracle/PIN)
@@ -10,6 +10,7 @@
 #   MODE      prepare: mine blocks until BLOCKS exist, then exit.  serve (default): no mining.
 #   BLOCKS    chain length for prepare (default 20)
 #   HOLDER    command that connects a genesis-head peer (needed once: see below)
+#   HOLDER_ENDS  1: prepare also stops when HOLDER exits (a holder that ends on its own result)
 #
 # Why a holder: the XDC miner is gated until it has a peer whose head is the genesis
 # (eth/sync_xdc.go:812-838). `prepare` therefore runs $HOLDER (the ignored test
@@ -72,6 +73,7 @@ if [ "$MODE" = prepare ]; then
   for _ in $(seq 1 360); do
     n=$(head_block || echo 0)
     [ "${n:-0}" -ge "$BLOCKS" ] 2>/dev/null && break
+    [ "${HOLDER_ENDS:-0}" = 1 ] && ! kill -0 "$hpid" 2>/dev/null && break
     sleep 2
   done
   echo "prepared: head $(head_block)"

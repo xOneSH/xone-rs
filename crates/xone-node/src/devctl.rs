@@ -317,7 +317,7 @@ impl DevControl {
         self.sealed.fetch_add(1, Ordering::SeqCst);
         let _ = self
             .pending
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| p.checked_sub(1));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |p| p.checked_sub(1));
     }
 }
 

@@ -61,7 +61,8 @@ pub fn check(raw: &[u8], fork: &str, chain_id: u64) -> Result<Verdict, Fail> {
             .0
     };
     let bad = |s: &str| Ok(Verdict::Invalid(s.to_owned()));
-    let t = match xone_executor::tx::decode(raw, chain_id) {
+    let profile = xone_evm::spec::frame_profile(&cs, 0, 0);
+    let t = match xone_executor::tx::decode_in(raw, chain_id, None, true, profile) {
         Ok(t) => t,
         Err(e) => return Ok(Verdict::Invalid(e.to_string())),
     };
@@ -78,21 +79,19 @@ pub fn check(raw: &[u8], fork: &str, chain_id: u64) -> Result<Verdict, Fail> {
     if !since(fork, need) {
         return bad("transaction type not supported by the fork");
     }
-    // EIP-8141: the frame transaction's own static checks (fees, gas, frames) and intrinsic cost;
-    // the sender is the transaction's own field. The reported intrinsic gas leaves out the EIP-8250
-    // nonce keys (their access cost and their bytes), as the fixtures do; the gas cap counts them.
+    // EIP-8141: the frame transaction's own static checks (fees, gas, frames, and the reserved
+    // `nonce_keys`, which must be empty) and intrinsic cost; the sender is the transaction's own
+    // field.
     if let Some(f) = &t.frame {
         if let Err(e) = xone_evm::frame::validate(f) {
             return Ok(Verdict::Invalid(e.to_string()));
         }
-        let unkeyed = xone_evm::frame::FrameTx {
-            nonce_keys: vec![],
-            ..(**f).clone()
-        };
         return Ok(Verdict::Valid {
-            hash: keccak256(raw),
+            // hegota-devnet-0 names a frame transaction by its identifying hash (EELS
+            // `compute_frame_transaction_hash`)
+            hash: f.identifying_hash(),
             sender: f.sender,
-            intrinsic: xone_evm::frame::intrinsic(&unkeyed).execution,
+            intrinsic: xone_evm::frame::intrinsic(f).execution,
         });
     }
     if t.ty == 0 && t.chain_id.is_some() && !since(fork, "EIP158") {
@@ -125,6 +124,7 @@ pub fn check(raw: &[u8], fork: &str, chain_id: u64) -> Result<Verdict, Fail> {
         n(t.access_list.len()),
         n(storages),
         n(t.authorizations.len()),
+        n(t.blob_hashes.len()),
         info,
     );
     if t.gas < intrinsic {
@@ -257,17 +257,31 @@ fn go(m: &ArgMatches) -> Result<bool, Fail> {
 mod tests {
     use super::*;
 
-    /// a type 0x06 frame transaction (from `tests-bogota-devnet@v2.0.0`
-    /// `eip8141_frame_transactions/frame_transactions/approve_inside_staticcall`) is valid under
-    /// Bogota with its own sender field, and not a known type before it.
+    /// `tests-hegota-devnet@v0.1.0` `transaction_hash_vectors[name_empty-proof]`.
+    const FRAME_RAW: &str = "06f8bd01c007941111111111111111111111111111111111111111f893f85f0380942222222222222222222222222222222222222222c4821f408080b84000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0";
+
+    /// `tests-hegota-devnet@v0.1.0` `transaction_hash_vectors[name_empty-proof]`: a type 0x06 frame
+    /// transaction is valid under Bogota with its own sender field, reports the fixture's identifying
+    /// hash and intrinsic gas, and is not a known type before it.
     #[test]
     fn frame_transactions_need_bogota() {
-        let raw = alloy_primitives::hex::decode("06f84901c001947667a9226d3e3a3e32e569167bffa76692b3bbbde3e28003947667a9226d3e3a3e32e569167bffa76692b3bbbdc883061a8083061a808001c0ca880de0b6b3a764000080c0").unwrap();
-        let sender: Address = "0x7667a9226d3e3a3e32e569167bffa76692b3bbbd"
+        let raw = alloy_primitives::hex::decode(FRAME_RAW).unwrap();
+        let sender: Address = "0x1111111111111111111111111111111111111111"
             .parse()
             .unwrap();
         match check(&raw, "Bogota", 1).unwrap_or_else(|f| panic!("{}", f.1)) {
-            Verdict::Valid { sender: s, .. } => assert_eq!(s, sender),
+            Verdict::Valid {
+                sender: s,
+                intrinsic,
+                hash,
+            } => {
+                assert_eq!(s, sender);
+                assert_eq!(intrinsic, 0x35e1);
+                assert_eq!(
+                    format!("{hash:#x}"),
+                    "0x0a120eec750116dcba2c8c001d20ea388199c761339319ae48f17847923ed974"
+                );
+            }
             v => panic!("{v:?}"),
         }
         assert!(matches!(
@@ -276,13 +290,24 @@ mod tests {
         ));
     }
 
-    /// `test_gas_limit_cap_counts_keyed_nonce_access[at_cap-standard]` (tests-bogota-devnet@v2.0.0):
-    /// 16 nonce keys; the reported intrinsic gas (0x30db) leaves them out.
+    /// The keyed-nonce intrinsic cases of the earlier payload have no subject under hegota-devnet-0:
+    /// `nonce_keys` is reserved there. What remains is the refusal: the `name_empty-proof` fixture
+    /// with one nonce key decodes, and the t9n entry point reports it invalid under Bogota.
     #[test]
-    fn frame_intrinsic_leaves_out_nonce_keys() {
-        let raw = alloy_primitives::hex::decode("06f84501d00102030405060708090a0b0c0d0e0f1080942129976602d58c0b4bd97278eb25aeeec63a7e17cfce010380c883fcd9e58317e8008080c0ca880de0b6b3a764000080c0").unwrap();
-        match check(&raw, "Bogota", 1).unwrap_or_else(|f| panic!("{}", f.1)) {
-            Verdict::Valid { intrinsic, .. } => assert_eq!(intrinsic, 0x30db),
+    fn frame_transactions_refuse_a_nonce_key() {
+        let raw = alloy_primitives::hex::decode(FRAME_RAW).unwrap();
+        let mut f =
+            xone_evm::frame::FrameTx::decode_with(&raw[1..], xone_evm::frame::Profile::Hegota0)
+                .unwrap();
+        assert!(matches!(
+            check(&raw, "Bogota", 1),
+            Ok(Verdict::Valid { .. })
+        ));
+        f.nonce_keys = vec![alloy_primitives::U256::from(1)];
+        let keyed = f.encode();
+        assert_ne!(keyed, raw);
+        match check(&keyed, "Bogota", 1) {
+            Ok(Verdict::Invalid(e)) => assert!(e.contains("nonce keys"), "{e}"),
             v => panic!("{v:?}"),
         }
     }

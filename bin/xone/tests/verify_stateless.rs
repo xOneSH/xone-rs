@@ -36,8 +36,13 @@ fn chain_with(name: &str, fork: &str, extra: &[&str]) -> (DevNode, u64) {
     args.extend(["--dev.hardfork", fork]);
     args.extend(extra);
     let n = DevNode::start(name, &args).unwrap();
-    let key =
-        secp256k1::SecretKey::from_slice(&alloy_primitives::hex::decode(KEY).unwrap()).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes(
+        alloy_primitives::hex::decode(KEY)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    )
+    .unwrap();
     let price = u128::from(hexnum(&n.rpc("eth_gasPrice", "[]"))) * 2;
     let hex = |s: &str| alloy_primitives::Bytes::from(alloy_primitives::hex::decode(s).unwrap());
     let to = |a: u8| Some(alloy_primitives::Address::repeat_byte(a));

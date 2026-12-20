@@ -40,11 +40,11 @@ pub struct Outcome {
     pub read: String,
 }
 
-fn sel(sig: &str) -> Vec<u8> {
+pub(super) fn sel(sig: &str) -> Vec<u8> {
     keccak256(sig.as_bytes())[..4].to_vec()
 }
 
-fn with_addr(sig: &str, a: &[Address]) -> Vec<u8> {
+pub(super) fn with_addr(sig: &str, a: &[Address]) -> Vec<u8> {
     let mut d = sel(sig);
     for x in a {
         d.extend_from_slice(&[0u8; 12]);
@@ -53,7 +53,7 @@ fn with_addr(sig: &str, a: &[Address]) -> Vec<u8> {
     d
 }
 
-fn word(b: &[u8], i: usize) -> Result<U256, String> {
+pub(super) fn word(b: &[u8], i: usize) -> Result<U256, String> {
     b.get(i * 32..i * 32 + 32)
         .map(U256::from_be_slice)
         .ok_or_else(|| format!("short return data ({} bytes)", b.len()))
@@ -68,7 +68,7 @@ fn small(w: U256) -> Result<usize, String> {
 }
 
 /// ABI `address[]` as the only return value.
-fn addresses(b: &[u8]) -> Result<Vec<Address>, String> {
+pub(super) fn addresses(b: &[u8]) -> Result<Vec<Address>, String> {
     let off = small(word(b, 0)?)? / 32;
     let n = small(word(b, off)?)?;
     (0..n).map(|i| word(b, off + 1 + i).map(addr_of)).collect()
@@ -263,11 +263,10 @@ struct Rpc {
 
 impl Rpc {
     fn req(&self, m: &str, params: Value) -> Result<Value, String> {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": m, "params": params}).to_string();
         // a node's per-client RPC rate limit answers 429: wait and ask again
         let mut wait = Duration::from_millis(100);
         loop {
-            match post(&self.hp, &self.path, &body, self.to, m) {
+            match post(&self.hp, &self.path, m, params.clone(), self.to) {
                 Err(e) if e.ends_with("HTTP 429") && wait < Duration::from_secs(10) => {
                     std::thread::sleep(wait);
                     wait *= 2;

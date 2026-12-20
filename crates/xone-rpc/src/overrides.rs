@@ -42,6 +42,9 @@ impl At<'_> {
         if raw.len() > 1 && raw.starts_with('0') {
             return Err(e("hex number with leading zero digits"));
         }
+        if !crate::types::all_hex(raw) {
+            return Err(e("invalid hex string"));
+        }
         if raw.len() > bits / 4 {
             return Err(e(&format!("hex number > {bits} bits")));
         }
@@ -65,6 +68,9 @@ impl At<'_> {
             .ok_or_else(|| self.err(field, "hex string without 0x prefix", ty))?;
         if raw.len() % 2 != 0 {
             return Err(self.err(field, "hex string of odd length", ty));
+        }
+        if !crate::types::all_hex(raw) {
+            return Err(self.err(field, "invalid hex string", ty));
         }
         alloy_primitives::hex::decode(raw)
             .map(Bytes::from)
@@ -296,14 +302,15 @@ pub fn block_strict(v: Option<&Value>, arg: usize) -> Result<BlockOverrides, Rpc
 /// `feeRecipient` and the base fee `baseFeePerGas`; `coinbase` and `baseFee` are unknown fields
 /// and ignored, as Go's decoder does (an archive call with `coinbase` returns the real author).
 pub fn block(v: Option<&Value>, arg: usize) -> Result<BlockOverrides, RpcError> {
-    // geth `BlockOverrides.Apply`: only eth_simulateV1 takes these two
+    // geth `BlockOverrides.Apply`: only eth_simulateV1 takes these two; the others refuse them as
+    // invalid params (`invalidParamsError`, -32602; Hive rpc-compat
+    // `trace-call-block-override-withdrawals-32602`)
     if let Some(Value::Object(o)) = v {
         for k in ["beaconRoot", "withdrawals"] {
             if set(o, k).is_some() {
-                return Err(RpcError::new(
-                    -32000,
-                    format!("block override \"{k}\" is not supported for this RPC method"),
-                ));
+                return Err(RpcError::invalid_params(format!(
+                    "block override \"{k}\" is not supported for this RPC method"
+                )));
             }
         }
     }
@@ -374,6 +381,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn state_overrides_take_hex_digits_only() {
+        for (f, v) in [("code", "0x0x6000"), ("balance", "0x1_0"), ("nonce", "0x_")] {
+            let o = json!({"0x00000000000000000000000000000000000000aa": {f: v}});
+            assert!(state(Some(&o), 2, false).is_err(), "{f}={v}");
+        }
+    }
+
+    #[test]
     fn state_overrides_decode_and_refuse_bad_fields() {
         let v = json!({"0x00000000000000000000000000000000000000aa": {
             "balance": "0x10", "nonce": "0x2", "code": "0x6000",
@@ -399,7 +414,7 @@ mod tests {
         for k in ["beaconRoot", "withdrawals"] {
             let v = json!({ k: "0x00" });
             let e = block(Some(&v), 3).unwrap_err();
-            assert_eq!(e.code, -32000);
+            assert_eq!(e.code, -32602);
             assert_eq!(
                 e.message,
                 format!("block override \"{k}\" is not supported for this RPC method")

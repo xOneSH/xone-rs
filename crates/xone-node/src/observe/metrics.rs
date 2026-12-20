@@ -242,7 +242,7 @@ pub struct EngineTallies {
     /// Unix seconds of the last `newPayload` or `forkchoiceUpdated`; 0 before the first one.
     pub last_call: AtomicU64,
     /// Unix seconds the consensus-client watcher started; 0 when it does not run (XDC
-    /// chains, `--sync.beacon-light`), so `no_consensus_client` never applies there.
+    /// chains, `--beacon.light`), so `no_consensus_client` never applies there.
     pub watched_since: AtomicU64,
 }
 
@@ -255,7 +255,9 @@ pub const IMPORT_BUCKETS_MS: [u64; 12] =
 pub const WITNESS_BUCKETS_MS: [u64; 9] = [50, 100, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
 /// `type` label values of `xone_txs_executed_total`, by transaction type 0 to 4; any other type
-/// (the frame transaction, 6) counts as `other`. Fixed, so the series count stays bounded.
+/// counts as `other`. The frame transaction (6) is counted apart ([`ImportTallies::frame`]) and
+/// exported as `type="frame"` only on a chain that schedules Bogota. Fixed, so the series count
+/// stays bounded.
 pub const TX_TYPES: [&str; 6] = [
     "legacy",
     "access_list",
@@ -267,12 +269,121 @@ pub const TX_TYPES: [&str; 6] = [
 /// `status` label values: a receipt records success or failure only, so a revert and an
 /// exceptional halt both count as `failed`.
 pub const TX_STATUSES: [&str; 2] = ["success", "failed"];
+/// The EIP-8141 frame transaction type.
+pub const FRAME_TX_TYPE: u8 = 6;
+/// `type` label values of `xone_requests_total`: EIP-8483 validator (0x05) and builder (0x06)
+/// PQ registration requests.
+pub const REQUEST_TYPES: [&str; 2] = ["0x05", "0x06"];
+/// Bytes of one dequeued record of each [`REQUEST_TYPES`] at the hegota-devnet-0 EIP-8483 text
+/// (`docs/pq-ethereum/eip-8483-registration-requests.md`): 140 (validator) and 104 (builder).
+/// [`ImportTallies::requests`] uses these. Import of a block whose registration runtime names a
+/// width uses that width instead ([`select_request_record_bytes`]).
+pub const REQUEST_RECORD_BYTES: [u64; 2] = [140, 104];
+/// Dequeued-record widths of the devnet-1 contracts (sys-asm#62 `bc5fa024`, EIPs#12927
+/// `93d91e25`): 150 validator bytes and 108 builder bytes.
+pub const REQUEST_RECORD_BYTES_DEVNET1: [u64; 2] = [150, 108];
+
+/// Record widths for one imported block. `found` is what each registration runtime names
+/// ([`xone_executor::registration_record_width`]), or `None` when it names none. A missing width
+/// stays at [`REQUEST_RECORD_BYTES`], which is what the devnet-0 runtimes name (140 and 104) and
+/// what a chain with no registration runtime counts with. A named width of 0 stays 0: that
+/// runtime counts no records. 2,100 bytes is 15 records at 140 and 14 at 150.
+pub fn select_request_record_bytes(found: [Option<u16>; 2]) -> [u64; 2] {
+    std::array::from_fn(|i| match found[i] {
+        Some(w) => u64::from(w),
+        None => REQUEST_RECORD_BYTES[i],
+    })
+}
+
+/// Payload builds that halved their body because the executor refused it with
+/// `AccessListTooLarge` (`xone_bal_payload_halvings_total`): an EIP-8483 backlog drain left the
+/// block over the EIP-7928 item cap.
+pub static BAL_PAYLOAD_HALVINGS: AtomicU64 = AtomicU64::new(0);
+
+/// The Hegota feature counters of a chain that schedules Bogota; `None` elsewhere, so a mainnet
+/// or Apothem node exports none of their series.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HegotaCounts {
+    /// Proof frames on the protocol verifiers, by `xone_evm::frame_proof::counters::VERIFIERS`
+    /// then its `OUTCOMES`, and the gas they charged.
+    pub frame_verify: [[u64; 4]; 2],
+    pub frame_verify_gas: [u64; 2],
+    /// EIP-7851 indicators written.
+    pub setselfdelegate_writes: u64,
+    /// Pool refusals of frame transactions by `xone_builder::txpool::frame::counters::REASONS`.
+    pub frame_refused: [u64; xone_builder::txpool::frame::counters::REASONS.len()],
+    /// [`BAL_PAYLOAD_HALVINGS`].
+    pub bal_payload_halvings: u64,
+}
+
+impl HegotaCounts {
+    /// The process-wide counters now.
+    pub fn read() -> Self {
+        use xone_evm::frame_proof::counters as v;
+        Self {
+            frame_verify: std::array::from_fn(|i| std::array::from_fn(|o| v::calls(i, o))),
+            frame_verify_gas: std::array::from_fn(v::gas),
+            setselfdelegate_writes: xone_evm::self_delegate::counters::writes(),
+            frame_refused: xone_builder::txpool::frame::counters::counts(),
+            bal_payload_halvings: BAL_PAYLOAD_HALVINGS.load(Relaxed),
+        }
+    }
+}
+
+/// Upper bounds of `xone_block_state_reads{kind}`: reads of one kind in one block.
+pub const READ_BOUNDS: [u64; 7] = [0, 10, 100, 1_000, 10_000, 100_000, 1_000_000];
+/// Upper bounds of `xone_block_cache_hit_ratio{cache}`, per mille (0.5 to 1).
+pub const RATIO_BOUNDS_PM: [u64; 7] = [500, 800, 900, 950, 990, 999, 1000];
+/// `kind` label values of `xone_block_state_reads`, and `cache` values of `xone_block_cache_hit_ratio`.
+pub const READ_KINDS: [&str; 3] = ["account", "storage_slot", "code"];
+pub const CACHES: [&str; 3] = ["account", "storage", "code"];
+
+/// One histogram over [`READ_BOUNDS`] or [`RATIO_BOUNDS_PM`]: cumulative buckets, count, sum.
+#[derive(Debug, Default)]
+pub struct BlockHist {
+    buckets: [AtomicU64; 7],
+    count: AtomicU64,
+    sum: AtomicU64,
+}
+
+/// Plain copy of a [`BlockHist`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistCounts {
+    pub buckets: [u64; 7],
+    pub count: u64,
+    pub sum: u64,
+}
+
+impl BlockHist {
+    fn observe(&self, bounds: &[u64; 7], v: u64) {
+        self.count.fetch_add(1, Relaxed);
+        self.sum.fetch_add(v, Relaxed);
+        for (b, n) in bounds.iter().zip(&self.buckets) {
+            if v <= *b {
+                n.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> HistCounts {
+        HistCounts {
+            buckets: std::array::from_fn(|i| self.buckets[i].load(Relaxed)),
+            count: self.count.load(Relaxed),
+            sum: self.sum.load(Relaxed),
+        }
+    }
+}
 
 /// Gas and wall time of imported blocks: `rate(xone_gas_imported_total)` is gas/s.
 #[derive(Debug, Default)]
 pub struct ImportTallies {
     /// Executed transactions by [`TX_TYPES`] then [`TX_STATUSES`].
     pub txs: [[AtomicU64; 2]; 6],
+    /// Executed EIP-8141 frame transactions (type 6) by [`TX_STATUSES`].
+    pub frame: [AtomicU64; 2],
+    /// EIP-8483 requests of imported blocks, by [`REQUEST_TYPES`]: records and bytes.
+    pub requests: [AtomicU64; 2],
+    pub request_bytes: [AtomicU64; 2],
     pub gas_total: AtomicU64,
     pub buckets: [AtomicU64; 12],
     pub count: AtomicU64,
@@ -288,6 +399,10 @@ pub struct ImportTallies {
     /// Unix milliseconds the current head was first seen, 0 before the first head
     /// (`xone_head_block_received_timestamp_seconds`).
     pub head_received_ms: AtomicU64,
+    /// Reads of one block by [`READ_KINDS`] (`xone_block_state_reads`).
+    pub state_reads: [BlockHist; 3],
+    /// Cache hit ratio of one block by [`CACHES`] (`xone_block_cache_hit_ratio`).
+    pub cache_ratio: [BlockHist; 3],
 }
 
 /// Blocks [`ImportTallies::seen`] remembers: enough for the blocks above the head that peers
@@ -331,6 +446,22 @@ impl ImportTallies {
         self.head_received_ms.store(first.min(at_ms), Relaxed);
     }
 
+    /// The reads of one imported block. A cache with no reads gives no ratio.
+    pub fn reads(&self, r: &crate::observe::slow::Reads) {
+        let pairs = [
+            (r.account_hits, r.account_misses),
+            (r.slot_hits, r.slot_misses),
+            (r.code.hits, r.code.misses),
+        ];
+        for (i, (h, m)) in pairs.into_iter().enumerate() {
+            let total = h.saturating_add(m);
+            self.state_reads[i].observe(&READ_BOUNDS, total);
+            if let Some(r) = h.saturating_mul(1000).checked_div(total) {
+                self.cache_ratio[i].observe(&RATIO_BOUNDS_PM, r);
+            }
+        }
+    }
+
     pub fn block(&self, gas: u64, took: Duration) {
         // compared in microseconds: 5.9 ms is above the 5 ms bound, not truncated into it
         let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
@@ -351,8 +482,32 @@ impl ImportTallies {
     pub fn receipts(&self, raw: &[alloy_primitives::Bytes]) {
         for r in raw {
             if let Ok(r) = xone_consensus::verify::Receipt::decode(r) {
+                let status = usize::from(r.post_state_or_status.is_empty());
+                if r.tx_type == FRAME_TX_TYPE {
+                    self.frame[status].fetch_add(1, Relaxed);
+                    continue;
+                }
                 let t = usize::from(r.tx_type).min(5);
-                self.txs[t][usize::from(r.post_state_or_status.is_empty())].fetch_add(1, Relaxed);
+                self.txs[t][status].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// Count the EIP-8483 requests of one imported block at the devnet-0 record width.
+    pub fn requests(&self, bytes: [u64; 2]) {
+        self.requests_with(bytes, REQUEST_RECORD_BYTES);
+    }
+
+    /// Count records as `bytes / record_bytes` for the profile that produced them. `record_bytes`
+    /// is [`REQUEST_RECORD_BYTES`] or [`REQUEST_RECORD_BYTES_DEVNET1`]. A zero width adds the bytes
+    /// and no records: dividing by zero is not a count. 2,100 bytes is 15 records at 140 and 14
+    /// at 150, so the width has to be the profile's, not whichever divisor happens to divide.
+    pub fn requests_with(&self, bytes: [u64; 2], record_bytes: [u64; 2]) {
+        for (i, b) in bytes.into_iter().enumerate() {
+            self.request_bytes[i].fetch_add(b, Relaxed);
+            // A zero width does not divide: `checked_div` yields no record count.
+            if let Some(n) = b.checked_div(record_bytes[i]) {
+                self.requests[i].fetch_add(n, Relaxed);
             }
         }
     }
@@ -360,6 +515,9 @@ impl ImportTallies {
     pub fn snapshot(&self) -> ImportCounts {
         ImportCounts {
             txs: std::array::from_fn(|t| std::array::from_fn(|s| self.txs[t][s].load(Relaxed))),
+            frame: std::array::from_fn(|s| self.frame[s].load(Relaxed)),
+            requests: std::array::from_fn(|i| self.requests[i].load(Relaxed)),
+            request_bytes: std::array::from_fn(|i| self.request_bytes[i].load(Relaxed)),
             gas_total: self.gas_total.load(Relaxed),
             buckets: std::array::from_fn(|i| self.buckets[i].load(Relaxed)),
             count: self.count.load(Relaxed),
@@ -367,6 +525,8 @@ impl ImportTallies {
             last_gas: self.last_gas.load(Relaxed),
             last_us: self.last_us.load(Relaxed),
             head_received_ms: self.head_received_ms.load(Relaxed),
+            state_reads: std::array::from_fn(|i| self.state_reads[i].snapshot()),
+            cache_ratio: std::array::from_fn(|i| self.cache_ratio[i].snapshot()),
         }
     }
 }
@@ -554,6 +714,9 @@ impl BalCounts {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportCounts {
     pub txs: [[u64; 2]; 6],
+    pub frame: [u64; 2],
+    pub requests: [u64; 2],
+    pub request_bytes: [u64; 2],
     pub gas_total: u64,
     pub buckets: [u64; 12],
     pub count: u64,
@@ -562,6 +725,8 @@ pub struct ImportCounts {
     pub last_us: u64,
     /// 0: no head yet, no series.
     pub head_received_ms: u64,
+    pub state_reads: [HistCounts; 3],
+    pub cache_ratio: [HistCounts; 3],
 }
 
 impl EngineTallies {
@@ -640,6 +805,26 @@ pub struct Snapshot {
     /// Labels are only the five stable stage names.
     pub stages: Vec<(&'static str, u64, u64)>,
     pub peers: u64,
+    /// `(inbound, outbound)` connected peers ([`peer_directions`]).
+    pub peers_by_direction: (u64, u64),
+    /// `(pq, legacy)` connected peers by negotiated RLPx transport
+    /// ([`xone_net::peers::Peers::transport_counts`]); rendered only in an `rlpx-pq` build.
+    pub peers_by_transport: (u64, u64),
+    /// `--rlpx.pq` as configured ([`xone_net::rlpx::pq_mode`]); rendered only in a `pq-devnet`
+    /// build, as the one-hot `xone_p2p_rlpx_mode`.
+    pub rlpx_mode: xone_net::rlpx::PqMode,
+    /// The Hegota feature counters; `None` on a chain without `bogotaTime` (no series).
+    pub hegota: Option<HegotaCounts>,
+    /// Distinct `(IPv4 /24, IPv6 /48)` prefixes of the connected peers ([`peer_subnets`]).
+    pub peer_subnets: (u64, u64),
+    /// Block spans of `eth_getLogs` queries.
+    pub logs_range: xone_rpc::method_stats::RangeCounts,
+    /// Canonical reorgs and their depth ([`REORGS`]).
+    pub reorgs: ReorgCounts,
+    /// Hex SHA-256 of the executable, once hashed ([`BINARY_SHA256`]).
+    pub binary_sha256: Option<String>,
+    /// Hex SHA-256 of the redacted effective config ([`CONFIG_SHA256`]).
+    pub config_sha256: Option<String>,
     /// Peers dropped for another hash (or no answer) at a required block.
     pub peers_required_block_refused_total: u64,
     /// `xone_peers_by_asn`: connected peers per ASN label from [`peers_by_asn`]; `None`
@@ -1013,6 +1198,24 @@ fn engine(o: &mut String, s: &Snapshot) {
         "Gas of the blocks counted in xone_block_import_seconds: rate(gas) / rate(seconds_sum) is gas per second of import.",
     );
     let _ = writeln!(o, "xone_block_import_gas_total {}", s.import.gas_total);
+    block_hist(
+        o,
+        "xone_block_state_reads",
+        "kind",
+        &READ_KINDS,
+        &s.import.state_reads,
+        &READ_BOUNDS.map(|b| b.to_string()),
+        "Accounts, storage slots and code reads of one imported block, served from a cache or the database. The account and storage counters need a disk-state node (--state.disk); code reads count on every node.",
+    );
+    block_hist(
+        o,
+        "xone_block_cache_hit_ratio",
+        "cache",
+        &CACHES,
+        &s.import.cache_ratio,
+        &RATIO_BOUNDS_PM.map(|b| format!("{}.{:03}", b / 1000, b % 1000)),
+        "Share of the reads of one imported block served from a cache, 0 to 1; a block with no read of the cache is not counted.",
+    );
     if s.import.head_received_ms != 0 {
         family(
             o,
@@ -1040,6 +1243,43 @@ fn engine(o: &mut String, s: &Snapshot) {
                 "xone_txs_executed_total{{type=\"{t}\",status=\"{st}\"}} {n}"
             );
         }
+    }
+    if s.hegota.is_some() {
+        for (st, n) in TX_STATUSES.iter().zip(s.import.frame) {
+            let _ = writeln!(
+                o,
+                "xone_txs_executed_total{{type=\"frame\",status=\"{st}\"}} {n}"
+            );
+        }
+    }
+}
+
+/// A labelled histogram family; `sum` is in the unit of the bounds, per mille for a ratio.
+fn block_hist(
+    o: &mut String,
+    name: &str,
+    label: &str,
+    values: &[&str; 3],
+    h: &[HistCounts; 3],
+    les: &[String; 7],
+    help: &str,
+) {
+    family(o, name, "histogram", help);
+    let ratio = name.ends_with("ratio");
+    for (v, h) in values.iter().zip(h) {
+        for (le, n) in les.iter().zip(h.buckets) {
+            let _ = writeln!(o, "{name}_bucket{{{label}=\"{v}\",le=\"{le}\"}} {n}");
+        }
+        let sum = if ratio {
+            format!("{}.{:03}", h.sum / 1000, h.sum % 1000)
+        } else {
+            h.sum.to_string()
+        };
+        let _ = writeln!(
+            o,
+            "{name}_bucket{{{label}=\"{v}\",le=\"+Inf\"}} {}\n{name}_sum{{{label}=\"{v}\"}} {sum}\n{name}_count{{{label}=\"{v}\"}} {}",
+            h.count, h.count
+        );
     }
 }
 
@@ -1074,12 +1314,12 @@ pub fn written_stages(g: Vec<(&'static str, u64, u64)>) -> Vec<(&'static str, u6
     g.into_iter().filter(|(_, c, _)| *c > 0).collect()
 }
 
-/// Snap-sync progress: the phase (0 idle, 1 accounts .. 7 verify), rows stored, the pivot
+/// Snap-sync progress: the phase (0 idle, 1 accounts .. 7 verify, 8 access lists), rows stored, the pivot
 /// and when the last batch was stored, so an alert can tell a stall from slow progress.
 fn snap_series(o: &mut String) {
     let s = xone_snap::gauge::snapshot();
     for (name, kind, help, v) in [
-        ("xone_snap_phase", "gauge", "Snap-sync phase: 0 idle, 1 accounts, 2 reconcile, 3 storage, 4 codes, 5 heal, 6 codes after heal, 7 verify.", s.phase),
+        ("xone_snap_phase", "gauge", "Snap-sync phase: 0 idle, 1 accounts, 2 reconcile, 3 storage, 4 codes, 5 heal, 6 codes after heal, 7 verify, 8 access lists (snap/2 catch-up, before accounts).", s.phase),
         ("xone_snap_accounts_total", "counter", "Accounts the snap download stored.", s.accounts),
         ("xone_snap_slots_total", "counter", "Storage slots the snap download stored.", s.slots),
         ("xone_snap_codes_total", "counter", "Contract codes the snap download stored.", s.codes),
@@ -1097,8 +1337,215 @@ fn snap_series(o: &mut String) {
 /// Prunes started by `--prune.trigger.free-space` (`xone_prune_triggered_total`).
 pub static PRUNE_TRIGGERED: AtomicU64 = AtomicU64::new(0);
 
+/// `--state.warm-start` at this start. `xone_warm_start_keys` is the hashed account and slot
+/// keys read into the disk-state caches (its meaning before code and trie lists were added).
+/// `xone_warm_start_codes` and `xone_warm_start_tries` count those two lists. `xone_warm_start_ms`
+/// is the milliseconds spent, and `xone_warm_start_ignored_total` counts files ignored as stale,
+/// damaged or unreadable.
+pub static WARM_START_KEYS: AtomicU64 = AtomicU64::new(0);
+pub static WARM_START_CODES: AtomicU64 = AtomicU64::new(0);
+pub static WARM_START_TRIES: AtomicU64 = AtomicU64::new(0);
+pub static WARM_START_MS: AtomicU64 = AtomicU64::new(0);
+pub static WARM_START_IGNORED: AtomicU64 = AtomicU64::new(0);
+
+/// The kept-trie cache (`--state.trie-cache`), set from the periodic stats sample from
+/// `xone_state::TrieCacheStats`: bytes held, tries kept, hits and evictions (the last two count
+/// up from the start).
+pub static TRIE_CACHE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Stores `s` for `xone_trie_cache_*`.
+pub fn set_trie_cache(s: &xone_state::TrieCacheStats) {
+    let to = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    for (a, v) in TRIE_CACHE
+        .iter()
+        .zip([to(s.bytes), to(s.tries), s.hits, s.evictions])
+    {
+        a.store(v, Relaxed);
+    }
+}
+
 /// Watched pool transactions reported by `--txpool.censor.detect` (`xone_txpool_censorship_suspected_total`).
 pub static CENSORSHIP_SUSPECTED: AtomicU64 = AtomicU64::new(0);
+
+/// Hex SHA-256 of the running executable (`binary_sha256` on `xone_build_info`), set once by
+/// [`hash_binary_in_background`]; the label is left off until it is known.
+pub static BINARY_SHA256: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Hex SHA-256 of the effective config with secrets redacted (`xone_config_info`), set once at
+/// start by [`set_config_sha256`].
+pub static CONFIG_SHA256: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::with_capacity(64), |mut o, b| {
+        let _ = write!(o, "{b:02x}");
+        o
+    })
+}
+
+/// SHA-256 of everything `r` yields, as lowercase hex.
+pub fn sha256_hex(mut r: impl Read) -> std::io::Result<String> {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex(&h.finalize()))
+}
+
+/// Hashes the running executable on a low-priority thread so start-up does not wait for it.
+pub fn hash_binary_in_background() {
+    let _ = thread::Builder::new()
+        .name("binary-sha256".into())
+        .spawn(|| {
+            let sum = std::env::current_exe()
+                .and_then(std::fs::File::open)
+                .and_then(sha256_hex);
+            if let Ok(sum) = sum {
+                let _ = BINARY_SHA256.set(sum);
+            }
+        });
+}
+
+/// SHA-256 of the redacted config values ([`crate::config_values::values`]): the sorted map as
+/// compact JSON, so the same effective config gives the same hash on every node. Secrets are
+/// `<redacted>` before hashing, so the hash says nothing about them.
+pub fn config_sha256(values: &std::collections::BTreeMap<String, serde_json::Value>) -> String {
+    let bytes = serde_json::to_vec(values).unwrap_or_default();
+    sha256_hex(bytes.as_slice()).unwrap_or_default()
+}
+
+pub fn set_config_sha256(cfg: &crate::config::Config) {
+    let _ = CONFIG_SHA256.set(config_sha256(&crate::config_values::values(cfg)));
+}
+
+/// Upper bounds of the reorg depth buckets, in blocks taken off the canonical chain.
+pub const REORG_DEPTH_BUCKETS: [u64; 8] = [1, 2, 3, 4, 8, 16, 32, 64];
+
+/// Canonical reorgs that took effect (blocks taken off the head and another branch committed).
+#[derive(Debug)]
+pub struct ReorgTallies {
+    total: AtomicU64,
+    buckets: [AtomicU64; 8],
+    sum: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReorgCounts {
+    pub total: u64,
+    pub buckets: [u64; 8],
+    pub sum: u64,
+}
+
+impl ReorgTallies {
+    pub const fn new() -> Self {
+        Self {
+            total: AtomicU64::new(0),
+            buckets: [const { AtomicU64::new(0) }; 8],
+            sum: AtomicU64::new(0),
+        }
+    }
+
+    /// One reorg that dropped `depth` canonical blocks; a depth of 0 is no reorg.
+    pub fn note(&self, depth: usize) {
+        let d = u64::try_from(depth).unwrap_or(u64::MAX);
+        if d == 0 {
+            return;
+        }
+        self.total.fetch_add(1, Relaxed);
+        for (b, n) in REORG_DEPTH_BUCKETS.iter().zip(&self.buckets) {
+            if d <= *b {
+                n.fetch_add(1, Relaxed);
+            }
+        }
+        let _ = self
+            .sum
+            .try_update(Relaxed, Relaxed, |s| Some(s.saturating_add(d)));
+    }
+
+    pub fn snapshot(&self) -> ReorgCounts {
+        ReorgCounts {
+            total: self.total.load(Relaxed),
+            buckets: std::array::from_fn(|i| self.buckets[i].load(Relaxed)),
+            sum: self.sum.load(Relaxed),
+        }
+    }
+}
+
+impl Default for ReorgTallies {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub static REORGS: ReorgTallies = ReorgTallies::new();
+
+/// `(inbound, outbound)` of connected peers from their direction flags.
+pub fn peer_directions(inbound: impl IntoIterator<Item = bool>) -> (u64, u64) {
+    inbound
+        .into_iter()
+        .fold((0, 0), |(i, o), b| if b { (i + 1, o) } else { (i, o + 1) })
+}
+
+/// Distinct network prefixes of the connected peers, `(IPv4 /24, IPv6 /48)`: the groups of the
+/// per-prefix inbound cap. An IPv4-mapped IPv6 address counts as IPv4. Only counts leave here,
+/// never an address.
+pub fn peer_subnets(addrs: impl IntoIterator<Item = std::net::IpAddr>) -> (u64, u64) {
+    use std::{collections::BTreeSet, net::IpAddr};
+    let (mut v4, mut v6) = (BTreeSet::new(), BTreeSet::new());
+    for a in addrs {
+        match a.to_canonical() {
+            IpAddr::V4(a) => {
+                let [x, y, z, _] = a.octets();
+                v4.insert([x, y, z]);
+            }
+            IpAddr::V6(a) => {
+                let s = a.segments();
+                v6.insert([s[0], s[1], s[2]]);
+            }
+        }
+    }
+    (v4.len() as u64, v6.len() as u64) // ponytail: usize is u64 here
+}
+
+/// The cryptographic surfaces this build runs, by quantum-risk family
+/// (`docs/pq/inventory.md`, Part B): `classical_asymmetric` falls to a large quantum computer,
+/// `symmetric_hash` keeps a margin, `hybrid` and `pq` are the post-quantum ones.
+pub const CRYPTO_SURFACES: &[(&str, &str)] = &[
+    ("tx_sender_recovery", "classical_asymmetric"),
+    ("block_seal_recovery", "classical_asymmetric"),
+    ("bft_votes_timeouts", "classical_asymmetric"),
+    ("producer_signing", "classical_asymmetric"),
+    ("node_identity_discovery", "classical_asymmetric"),
+    ("rlpx_key_exchange", "classical_asymmetric"),
+    ("evm_curve_precompiles", "classical_asymmetric"),
+    ("rlpx_frame_cipher_mac", "symmetric_hash"),
+    ("keystore_kdf_cipher", "symmetric_hash"),
+    ("engine_jwt_hmac", "symmetric_hash"),
+    ("state_trie_keccak", "symmetric_hash"),
+];
+
+/// Families always listed for `xone_crypto_surfaces`, so a zero is a series and not a gap.
+pub const CRYPTO_FAMILIES: [&str; 4] = ["classical_asymmetric", "symmetric_hash", "hybrid", "pq"];
+
+/// Surfaces per family of [`CRYPTO_FAMILIES`]; the hybrid RLPx key exchange counts only when
+/// the build enables it.
+pub fn crypto_surfaces(hybrid_enabled: bool) -> [u64; 4] {
+    let mut c = [0u64; 4];
+    for (_, f) in CRYPTO_SURFACES {
+        if let Some(i) = CRYPTO_FAMILIES.iter().position(|x| x == f) {
+            c[i] += 1;
+        }
+    }
+    if hybrid_enabled {
+        c[2] += 1;
+    }
+    c
+}
 
 /// `--metrics.compat`: extra series under the names other clients' dashboards read,
 /// from the same values. Off (0) by default.
@@ -1199,6 +1646,323 @@ pub fn parse_categories(v: &str) -> Result<u8, String> {
     Ok(bits)
 }
 
+/// The Hegota feature families ([`HegotaCounts`]): written only for a chain that schedules Bogota.
+/// Fixed label sets: 8 verify, 2 verify gas, 1 indicator, 15 refusal reasons, 2 + 2 request and 1
+/// halving series, plus the 2 `type="frame"` rows of `xone_txs_executed_total`.
+fn hegota(o: &mut String, h: &HegotaCounts, im: &ImportCounts) {
+    use xone_evm::frame_proof::counters::{OUTCOMES, VERIFIERS};
+    family(
+        o,
+        "xone_evm_frame_verify_total",
+        "counter",
+        "EIP-8141 proof frames evaluated natively on a protocol verifier (0x81a1 secp256k1, 0x81a3 leanSPHINCS) by outcome: valid, invalid, malformed (input not the verifier's fixed length), out_of_gas (budget below the verifier gas, not verified). Every evaluation counts: block execution, payload builds, calls and the pool's direct evaluation.",
+    );
+    for (vn, row) in VERIFIERS.iter().zip(h.frame_verify) {
+        for (on, n) in OUTCOMES.iter().zip(row) {
+            let _ = writeln!(
+                o,
+                "xone_evm_frame_verify_total{{verifier=\"{vn}\",outcome=\"{on}\"}} {n}"
+            );
+        }
+    }
+    family(
+        o,
+        "xone_evm_frame_verify_gas_total",
+        "counter",
+        "Gas charged by the protocol verifiers of EIP-8141 proof frames, for every evaluation that did not run out of gas.",
+    );
+    for (vn, g) in VERIFIERS.iter().zip(h.frame_verify_gas) {
+        let _ = writeln!(
+            o,
+            "xone_evm_frame_verify_gas_total{{verifier=\"{vn}\"}} {g}"
+        );
+    }
+    family(
+        o,
+        "xone_evm_setselfdelegate_writes_total",
+        "counter",
+        "EIP-7851 delegation indicators written at the end of a successful transaction (one per account whose SETSELFDELEGATE took effect), on either engine and whatever the transaction ran for.",
+    );
+    let _ = writeln!(
+        o,
+        "xone_evm_setselfdelegate_writes_total {}",
+        h.setselfdelegate_writes
+    );
+    family(
+        o,
+        "xone_txpool_frame_refused_total",
+        "counter",
+        "EIP-8141 frame transactions a pool rule refused, at admission or at a re-check against a new head, by a fixed reason list (other: a message the list does not name).",
+    );
+    for ((rn, _), n) in xone_builder::txpool::frame::counters::REASONS
+        .iter()
+        .zip(h.frame_refused)
+    {
+        let _ = writeln!(o, "xone_txpool_frame_refused_total{{reason=\"{rn}\"}} {n}");
+    }
+    family(
+        o,
+        "xone_requests_total",
+        "counter",
+        "EIP-8483 PQ registration requests of imported blocks (0x05 validator, 0x06 builder): request-data bytes over the record width the registration runtime names. The devnet-0 runtimes name 140 and 104; the devnet-1 runtimes name 150 and 108. A runtime that names no width is counted at 140 and 104.",
+    );
+    for (t, n) in REQUEST_TYPES.iter().zip(im.requests) {
+        let _ = writeln!(o, "xone_requests_total{{type=\"{t}\"}} {n}");
+    }
+    family(
+        o,
+        "xone_requests_bytes_total",
+        "counter",
+        "EIP-8483 request-data bytes of imported blocks by request type, as the EIP-7685 list carries them.",
+    );
+    for (t, n) in REQUEST_TYPES.iter().zip(im.request_bytes) {
+        let _ = writeln!(o, "xone_requests_bytes_total{{type=\"{t}\"}} {n}");
+    }
+    family(
+        o,
+        "xone_bal_payload_halvings_total",
+        "counter",
+        "Payload builds that shortened the block body because the executor refused it with AccessListTooLarge (an EIP-8483 backlog drain left the block over the EIP-7928 item cap). The build keeps the longest prefix that still leaves room for the system-call item list.",
+    );
+    let _ = writeln!(
+        o,
+        "xone_bal_payload_halvings_total {}",
+        h.bal_payload_halvings
+    );
+}
+
+/// Upper bounds (ms) of the PQ time-to-QC buckets: the 2 s round of the signature networks sits in
+/// the middle.
+#[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
+const PQ_TIME_TO_QC_MS: [u64; 7] = [250, 500, 1_000, 2_000, 4_000, 8_000, 16_000];
+
+#[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
+static PQ_TIME_TO_QC: BlockHist = BlockHist {
+    buckets: [const { AtomicU64::new(0) }; 7],
+    count: AtomicU64::new(0),
+    sum: AtomicU64::new(0),
+};
+
+/// One round's time from the machine entering it to this node holding its quorum certificate
+/// (`xone_pq_time_to_qc_seconds`, PQ builds).
+#[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
+pub fn pq_time_to_qc(d: std::time::Duration) {
+    let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    PQ_TIME_TO_QC.observe(&PQ_TIME_TO_QC_MS, ms);
+}
+
+/// The `xone_pq_*` series of the PQ consensus counters ([`xone_consensus::v2::pq_metrics`]): votes,
+/// certificate sizes, timeouts and the stateful signer's key sets and leaf log refusals. A build without
+/// `pq-devnet` and without `pq-profiles-lab` does not call this, so its scrape has none of them.
+#[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
+fn pq_consensus_series(o: &mut String) {
+    use xone_consensus::v2::pq_metrics as m;
+    let s = m::snapshot();
+    family(
+        o,
+        "xone_pq_votes_total",
+        "counter",
+        "Signature items of the PQ certificates this node checked: counted (the certificate verified), refused (turned away before any signature was checked: size cap, item count, no key row, no masternodes) or invalid (the signatures or the signer set did not pass).",
+    );
+    for (r, n) in m::VOTE_RESULTS.iter().zip(s.votes) {
+        let _ = writeln!(o, "xone_pq_votes_total{{result=\"{r}\"}} {n}");
+    }
+    family(
+        o,
+        "xone_pq_qc_bytes",
+        "gauge",
+        "Signature bytes of the last quorum certificate that verified.",
+    );
+    let _ = writeln!(o, "xone_pq_qc_bytes {}", s.qc_bytes);
+    family(
+        o,
+        "xone_pq_tc_bytes",
+        "gauge",
+        "Signature bytes of the last timeout certificate that verified.",
+    );
+    let _ = writeln!(o, "xone_pq_tc_bytes {}", s.tc_bytes);
+    family(
+        o,
+        "xone_pq_timeouts_total",
+        "counter",
+        "Timeout certificates that verified (a blank bootstrap certificate is not one).",
+    );
+    let _ = writeln!(o, "xone_pq_timeouts_total {}", s.timeouts);
+    family(
+        o,
+        "xone_pq_leaflog_refusals_total",
+        "counter",
+        "Signatures the stateful signer withheld, by the leaf log's reason (or no key loaded for the key set).",
+    );
+    for (r, n) in m::REFUSAL_REASONS.iter().zip(s.leaflog_refusals) {
+        let _ = writeln!(o, "xone_pq_leaflog_refusals_total{{reason=\"{r}\"}} {n}");
+    }
+    family(
+        o,
+        "xone_pq_signer_leaves_unused",
+        "gauge",
+        "Leaves of the key set's range with no record in the leaf log. Absent without a loaded signer key.",
+    );
+    for r in &s.keysets {
+        let _ = writeln!(
+            o,
+            "xone_pq_signer_leaves_unused{{keyset_version=\"{}\"}} {}",
+            r.keyset_version, r.leaves_unused
+        );
+    }
+    family(
+        o,
+        "xone_pq_signer_last_round",
+        "gauge",
+        "The last round the key set's leaf range can sign. Absent for a key set whose pair has no such limit.",
+    );
+    for r in &s.keysets {
+        if let Some(l) = r.last_round {
+            let _ = writeln!(
+                o,
+                "xone_pq_signer_last_round{{keyset_version=\"{}\"}} {l}",
+                r.keyset_version
+            );
+        }
+    }
+    family(
+        o,
+        "xone_pq_signer_keyset_loaded",
+        "gauge",
+        "1 for each key set version the signer holds a key for.",
+    );
+    for r in &s.keysets {
+        let _ = writeln!(
+            o,
+            "xone_pq_signer_keyset_loaded{{keyset_version=\"{}\"}} 1",
+            r.keyset_version
+        );
+    }
+    family(
+        o,
+        "xone_pq_signer_active_keyset",
+        "gauge",
+        "Version of the key set that made the last signature. Absent before the first one.",
+    );
+    if let Some(v) = s.active_keyset {
+        let _ = writeln!(o, "xone_pq_signer_active_keyset {v}");
+    }
+    family(
+        o,
+        "xone_pq_next_keyset_switch_round",
+        "gauge",
+        "First round of the next key set of the signature profile row after the head round the signer last saw. Absent when no later key set is scheduled or no profile signer runs.",
+    );
+    if let Some(r) = s.next_keyset_switch_round {
+        let _ = writeln!(o, "xone_pq_next_keyset_switch_round {r}");
+    }
+    family(
+        o,
+        "xone_pq_time_to_qc_seconds",
+        "histogram",
+        "Time from the BFT machine entering a round to this node holding the quorum certificate of that round (formed here or received). Rounds that end in a timeout are not observed.",
+    );
+    let h = PQ_TIME_TO_QC.snapshot();
+    for (b, n) in PQ_TIME_TO_QC_MS.iter().zip(h.buckets) {
+        let _ = writeln!(
+            o,
+            "xone_pq_time_to_qc_seconds_bucket{{le=\"{}.{:03}\"}} {n}",
+            b / 1000,
+            b % 1000
+        );
+    }
+    let _ = writeln!(
+        o,
+        "xone_pq_time_to_qc_seconds_bucket{{le=\"+Inf\"}} {}
+xone_pq_time_to_qc_seconds_sum {}.{:03}
+xone_pq_time_to_qc_seconds_count {}",
+        h.count,
+        h.sum / 1000,
+        h.sum % 1000,
+        h.count
+    );
+    #[cfg(feature = "pq-devnet")]
+    {
+        let ep = crate::services::pq_epoch_prover::epoch_prover_metrics_snapshot();
+        family(
+            o,
+            "xone_pq_epoch_prover_jobs_total",
+            "counter",
+            "Option B epoch prover daemon jobs by outcome (queued, completed, failed, panicked, cancelled).",
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_jobs_total{{result=\"queued\"}} {}",
+            ep.queued
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_jobs_total{{result=\"completed\"}} {}",
+            ep.completed
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_jobs_total{{result=\"failed\"}} {}",
+            ep.failed
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_jobs_total{{result=\"panicked\"}} {}",
+            ep.panicked
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_jobs_total{{result=\"cancelled\"}} {}",
+            ep.cancelled
+        );
+        family(
+            o,
+            "xone_pq_epoch_prover_circuit_open",
+            "gauge",
+            "1 when the Option B epoch prover circuit breaker is open after repeated backend failures, 0 otherwise.",
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_circuit_open {}",
+            u8::from(ep.circuit_open)
+        );
+        family(
+            o,
+            "xone_pq_epoch_prover_last_prove_ms",
+            "gauge",
+            "Wall-clock duration in milliseconds of the most recently completed Option B epoch proof.",
+        );
+        let _ = writeln!(o, "xone_pq_epoch_prover_last_prove_ms {}", ep.last_prove_ms);
+        family(
+            o,
+            "xone_pq_epoch_prover_last_proof_bytes",
+            "gauge",
+            "Payload size in bytes of the most recently completed Option B epoch proof.",
+        );
+        let _ = writeln!(
+            o,
+            "xone_pq_epoch_prover_last_proof_bytes {}",
+            ep.last_proof_bytes
+        );
+
+        let (verified, rejected) = crate::services::pq_gossip::epoch_proof_relay_counts();
+        family(
+            o,
+            "xone_pq_epoch_proofs_verified_total",
+            "counter",
+            "Inbound 0xe8 epoch proofs that passed cryptographic verification.",
+        );
+        let _ = writeln!(o, "xone_pq_epoch_proofs_verified_total {verified}");
+        family(
+            o,
+            "xone_pq_epoch_proofs_rejected_total",
+            "counter",
+            "Inbound 0xe8 epoch proofs rejected by cryptographic verification.",
+        );
+        let _ = writeln!(o, "xone_pq_epoch_proofs_rejected_total {rejected}");
+    }
+}
+
 /// Index into [`CATEGORIES`] of a family, by name prefix. `None` for a name no list covers; a
 /// scrape keeps such a family whatever is selected, and a test keeps the list complete.
 fn category(name: &str) -> Option<usize> {
@@ -1207,6 +1971,8 @@ fn category(name: &str) -> Option<usize> {
             "xone_head_",
             "xone_block_import",
             "xone_block_gas_used",
+            "xone_block_state_reads",
+            "xone_block_cache_hit_ratio",
             "xone_blocks_imported",
             "xone_built_",
             "xone_consensus_",
@@ -1223,8 +1989,11 @@ fn category(name: &str) -> Option<usize> {
             "xone_mine_",
             "xone_witness_",
             "xone_bal_",
-            "xone_firehose_",
             "xone_supply_",
+            "xone_reorg",
+            "xone_requests_",
+            "xone_evm_",
+            "xone_pq_",
             "chain_head_",
             "ethereum_blockchain_height",
         ],
@@ -1232,13 +2001,22 @@ fn category(name: &str) -> Option<usize> {
         &[
             "xone_p2p_",
             "xone_peers",
+            "xone_peer_subnets",
             "xone_discv",
+            "xone_enr_",
             "ethereum_peer_count",
             "p2p_",
         ],
         &["xone_txpool_", "txpool_"],
-        &["xone_rpc_", "xone_engine_"],
-        &["xone_db_", "xone_storage_", "xone_cache_", "xone_prune_"],
+        &["xone_rpc_", "xone_engine_", "xone_tls_"],
+        &[
+            "xone_db_",
+            "xone_storage_",
+            "xone_cache_",
+            "xone_prune_",
+            "xone_trie_cache_",
+            "xone_warm_start_",
+        ],
         &[
             "process_",
             "xone_process_",
@@ -1250,6 +2028,8 @@ fn category(name: &str) -> Option<usize> {
             "xone_watchdog_",
             "xone_unclean_",
             "xone_build_info",
+            "xone_config_info",
+            "xone_crypto_surfaces",
         ],
     ];
     BY.iter()
@@ -1286,7 +2066,184 @@ fn encode_all(s: &Snapshot) -> String {
         let _ = writeln!(o, "{n} {v}");
     };
     family(&mut o, "xone_build_info", "gauge", "Build stamp; always 1.");
-    let _ = writeln!(o, "xone_build_info{{version=\"{}\"}} 1", esc(&s.version));
+    match &s.binary_sha256 {
+        Some(b) => {
+            let _ = writeln!(
+                o,
+                "xone_build_info{{version=\"{}\",binary_sha256=\"{}\"}} 1",
+                esc(&s.version),
+                esc(b)
+            );
+        }
+        None => {
+            let _ = writeln!(o, "xone_build_info{{version=\"{}\"}} 1", esc(&s.version));
+        }
+    }
+    if let Some(c) = &s.config_sha256 {
+        family(
+            &mut o,
+            "xone_config_info",
+            "gauge",
+            "SHA-256 of the effective config with secrets redacted; always 1.",
+        );
+        let _ = writeln!(o, "xone_config_info{{config_sha256=\"{}\"}} 1", esc(c));
+    }
+    family(
+        &mut o,
+        "xone_p2p_pq_hybrid_enabled",
+        "gauge",
+        "1 when this build may negotiate the hybrid post-quantum RLPx key exchange, else 0.",
+    );
+    let pq = xone_net::rlpx::pq_hybrid_enabled();
+    let _ = writeln!(o, "xone_p2p_pq_hybrid_enabled {}", u8::from(pq));
+    // p2p/rlpx/mode: only in a `pq-devnet` build. It reads the flag and changes nothing.
+    #[cfg(feature = "pq-devnet")]
+    {
+        use xone_net::rlpx::PqMode;
+        family(
+            &mut o,
+            "xone_p2p_rlpx_mode",
+            "gauge",
+            "The configured --rlpx.pq mode, one series per mode: 1 for the configured one, 0 for the others (docs/ops/pq-monitoring.md).",
+        );
+        for m in [PqMode::Off, PqMode::Compat, PqMode::On, PqMode::Strict] {
+            let _ = writeln!(
+                o,
+                "xone_p2p_rlpx_mode{{mode=\"{}\"}} {}",
+                m.as_str(),
+                u8::from(s.rlpx_mode == m)
+            );
+        }
+    }
+    // p2p/rlpx/handshake/{pq,legacy} and p2p/rlpx/downgrade: only in an `rlpx-pq` build.
+    #[cfg(feature = "rlpx-pq")]
+    {
+        use xone_net::ecies_pq::kem::counters;
+        family(
+            &mut o,
+            "xone_p2p_rlpx_handshakes_total",
+            "counter",
+            "RLPx handshakes: completed by key schedule, pq (BEP-708 v5) or legacy (v4); failed: the ECIES auth/ack step returned an error or was abandoned (docs/ops/pq-monitoring.md).",
+        );
+        let _ = writeln!(
+            o,
+            "xone_p2p_rlpx_handshakes_total{{kind=\"pq\"}} {}",
+            counters::pq()
+        );
+        let _ = writeln!(
+            o,
+            "xone_p2p_rlpx_handshakes_total{{kind=\"legacy\"}} {}",
+            counters::legacy()
+        );
+        let _ = writeln!(
+            o,
+            "xone_p2p_rlpx_handshakes_total{{kind=\"failed\"}} {}",
+            counters::failed()
+        );
+        family(
+            &mut o,
+            "xone_p2p_rlpx_refusals_total",
+            "counter",
+            "RLPx sessions refused: pq_required (--rlpx.pq strict and the handshake would end as v4), invalid_pq_extension (a BEP-708 v5 tail that does not pass), hello (the p2p Hello exchange after encryption failed or was abandoned).",
+        );
+        for (r, n) in [
+            ("pq_required", counters::pq_required()),
+            ("invalid_pq_extension", counters::invalid_pq_extension()),
+            ("hello", counters::hello()),
+        ] {
+            let _ = writeln!(o, "xone_p2p_rlpx_refusals_total{{reason=\"{r}\"}} {n}");
+        }
+        family(
+            &mut o,
+            "xone_p2p_peers_by_transport",
+            "gauge",
+            "Connected peers by negotiated RLPx transport: pq (BEP-708 v5 hybrid) or legacy (v4).",
+        );
+        let _ = writeln!(
+            o,
+            "xone_p2p_peers_by_transport{{transport=\"pq\"}} {}",
+            s.peers_by_transport.0
+        );
+        let _ = writeln!(
+            o,
+            "xone_p2p_peers_by_transport{{transport=\"legacy\"}} {}",
+            s.peers_by_transport.1
+        );
+        family(
+            &mut o,
+            "xone_p2p_rlpx_downgrade_total",
+            "counter",
+            "v4 sessions with a peer whose ENR or Hello says it speaks v5. At stage 0 a compat dial is always v4 (no peer ENR), so it counts here.",
+        );
+        let _ = writeln!(o, "xone_p2p_rlpx_downgrade_total {}", counters::downgrade());
+    }
+    if let Some(h) = &s.hegota {
+        hegota(&mut o, h, &s.import);
+    }
+    // evm/precompile/{mldsa65,slhdsa,mldsa87,mldsa44}/{valid,invalid,malformed,out_of_gas,gas}: only when
+    // xone-evm is built with `pq-devnet`.
+    if let Some(rows) = xone_evm::precompiles::pq_verify_counts() {
+        family(
+            &mut o,
+            "xone_evm_pq_verify_total",
+            "counter",
+            "Calls to the devnet PQ verify precompiles (mldsa65 0x0113, slhdsa 0x0115, mldsa87 0x0026, mldsa44 0x0114) by outcome: valid, invalid (decodes, does not verify), malformed (too short or does not decode), out_of_gas.",
+        );
+        for (pn, calls, _) in &rows {
+            for (on, n) in xone_evm::precompiles::PQ_VERIFY_OUTCOMES.iter().zip(calls) {
+                let _ = writeln!(
+                    o,
+                    "xone_evm_pq_verify_total{{precompile=\"{pn}\",outcome=\"{on}\"}} {n}"
+                );
+            }
+        }
+        family(
+            &mut o,
+            "xone_evm_pq_verify_gas_total",
+            "counter",
+            "Gas charged by the devnet PQ verify precompiles, for every call that did not run out of gas.",
+        );
+        for (pn, _, gas) in &rows {
+            let _ = writeln!(
+                o,
+                "xone_evm_pq_verify_gas_total{{precompile=\"{pn}\"}} {gas}"
+            );
+        }
+    }
+    #[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
+    pq_consensus_series(&mut o);
+    family(
+        &mut o,
+        "xone_crypto_surfaces",
+        "gauge",
+        "Cryptographic surfaces this build runs, by quantum-risk family (docs/pq/inventory.md).",
+    );
+    for (f, n) in CRYPTO_FAMILIES.iter().zip(crypto_surfaces(pq)) {
+        let _ = writeln!(o, "xone_crypto_surfaces{{family=\"{f}\"}} {n}");
+    }
+    family(
+        &mut o,
+        "xone_reorgs_total",
+        "counter",
+        "Canonical reorgs that took effect (blocks taken off the head for another branch).",
+    );
+    let _ = writeln!(o, "xone_reorgs_total {}", s.reorgs.total);
+    family(
+        &mut o,
+        "xone_reorg_depth",
+        "histogram",
+        "Canonical blocks each reorg took off the head.",
+    );
+    for (b, n) in REORG_DEPTH_BUCKETS.iter().zip(s.reorgs.buckets) {
+        let _ = writeln!(o, "xone_reorg_depth_bucket{{le=\"{b}\"}} {n}");
+    }
+    let _ = writeln!(
+        o,
+        "xone_reorg_depth_bucket{{le=\"+Inf\"}} {}",
+        s.reorgs.total
+    );
+    let _ = writeln!(o, "xone_reorg_depth_sum {}", s.reorgs.sum);
+    let _ = writeln!(o, "xone_reorg_depth_count {}", s.reorgs.total);
     if let Some(n) = s.head_number {
         g(
             &mut o,
@@ -1335,6 +2292,38 @@ fn encode_all(s: &Snapshot) -> String {
         }
     }
     g(&mut o, "xone_peers", "gauge", "Connected peers.", s.peers);
+    family(
+        &mut o,
+        "xone_peers_by_direction",
+        "gauge",
+        "Connected peers by direction: inbound (they dialled us) or outbound (we dialled them).",
+    );
+    let _ = writeln!(
+        o,
+        "xone_peers_by_direction{{direction=\"inbound\"}} {}",
+        s.peers_by_direction.0
+    );
+    let _ = writeln!(
+        o,
+        "xone_peers_by_direction{{direction=\"outbound\"}} {}",
+        s.peers_by_direction.1
+    );
+    family(
+        &mut o,
+        "xone_peer_subnets",
+        "gauge",
+        "Distinct network prefixes of the connected peers (IPv4 /24, IPv6 /48).",
+    );
+    let _ = writeln!(
+        o,
+        "xone_peer_subnets{{family=\"ipv4\"}} {}",
+        s.peer_subnets.0
+    );
+    let _ = writeln!(
+        o,
+        "xone_peer_subnets{{family=\"ipv6\"}} {}",
+        s.peer_subnets.1
+    );
     g(
         &mut o,
         "xone_peers_required_block_refused_total",
@@ -1429,6 +2418,27 @@ fn encode_all(s: &Snapshot) -> String {
     }
     family(
         &mut o,
+        "xone_tls_sessions_total",
+        "counter",
+        "Completed TLS sessions per endpoint kind, TLS version and key exchange group class (X25519MLKEM768, MLKEM1024, classical, unknown). Non-zero series only. The measure behind the classical-fallback sunset rule in docs/ops/rpc-tls.md.",
+    );
+    for (e, v, g, n) in xone_tls::session_counts() {
+        let _ = writeln!(
+            o,
+            "xone_tls_sessions_total{{endpoint=\"{e}\",version=\"{v}\",group=\"{g}\"}} {n}"
+        );
+    }
+    family(
+        &mut o,
+        "xone_tls_refusals_total",
+        "counter",
+        "Failed server-side TLS handshakes per endpoint kind (a version, group or client certificate outside the listener's policy, or a timeout); a peer that only closed is not counted. Every endpoint kind of the fixed set from start-up, 0 until its first refusal.",
+    );
+    for (e, n) in xone_tls::refusal_counts() {
+        let _ = writeln!(o, "xone_tls_refusals_total{{endpoint=\"{e}\"}} {n}");
+    }
+    family(
+        &mut o,
         "xone_rpc_bucket_refused_total",
         "counter",
         "RPC requests refused by a token bucket per scope (client: the per-client or per-connection bucket, global: the transport-wide one).",
@@ -1507,6 +2517,39 @@ fn encode_all(s: &Snapshot) -> String {
     }
     family(
         &mut o,
+        "xone_rpc_response_bytes_total",
+        "counter",
+        "Bytes of the JSON-RPC responses sent per served method.",
+    );
+    for (m, st) in &s.rpc_methods {
+        let _ = writeln!(
+            o,
+            "xone_rpc_response_bytes_total{{method=\"{}\"}} {}",
+            esc(m),
+            st.response_bytes
+        );
+    }
+    family(
+        &mut o,
+        "xone_rpc_logs_block_range",
+        "histogram",
+        "Blocks spanned by each eth_getLogs query, as asked (before the range limit).",
+    );
+    for (b, n) in xone_rpc::method_stats::LOGS_RANGE_BUCKETS
+        .iter()
+        .zip(s.logs_range.buckets)
+    {
+        let _ = writeln!(o, "xone_rpc_logs_block_range_bucket{{le=\"{b}\"}} {n}");
+    }
+    let _ = writeln!(
+        o,
+        "xone_rpc_logs_block_range_bucket{{le=\"+Inf\"}} {}",
+        s.logs_range.count
+    );
+    let _ = writeln!(o, "xone_rpc_logs_block_range_sum {}", s.logs_range.sum);
+    let _ = writeln!(o, "xone_rpc_logs_block_range_count {}", s.logs_range.count);
+    family(
+        &mut o,
         "xone_queue_depth",
         "gauge",
         "Items in each ADR-007 queue.",
@@ -1580,6 +2623,22 @@ fn encode_all(s: &Snapshot) -> String {
             n.load(Relaxed)
         );
     }
+    family(
+        &mut o,
+        "xone_rpc_send_policy_total",
+        "counter",
+        "Transactions that broke a --rpc.send-policy rule, by rule kind (warn-only counts too).",
+    );
+    for (k, n) in xone_rpc::send_policy::KINDS
+        .iter()
+        .zip(&xone_rpc::send_policy::REFUSED)
+    {
+        let _ = writeln!(
+            o,
+            "xone_rpc_send_policy_total{{rule=\"{k}\"}} {}",
+            n.load(Relaxed)
+        );
+    }
     g(
         &mut o,
         "xone_prune_triggered_total",
@@ -1587,6 +2646,67 @@ fn encode_all(s: &Snapshot) -> String {
         "Prunes started by --prune.trigger.free-space.",
         PRUNE_TRIGGERED.load(Relaxed),
     );
+    for (name, kind, help, v) in [
+        (
+            "xone_warm_start_keys",
+            "gauge",
+            "Hashed account and storage-slot keys read into the disk-state caches from the hot keys file at this start (--state.warm-start). Code hashes and kept tries are xone_warm_start_codes and xone_warm_start_tries.",
+            &WARM_START_KEYS,
+        ),
+        (
+            "xone_warm_start_codes",
+            "gauge",
+            "Code hashes read into the code cache from the hot keys file at this start.",
+            &WARM_START_CODES,
+        ),
+        (
+            "xone_warm_start_tries",
+            "gauge",
+            "Kept storage tries loaded from the hot keys file at this start.",
+            &WARM_START_TRIES,
+        ),
+        (
+            "xone_warm_start_ms",
+            "gauge",
+            "Milliseconds this start spent filling the disk-state caches from the hot keys file.",
+            &WARM_START_MS,
+        ),
+        (
+            "xone_warm_start_ignored_total",
+            "counter",
+            "Hot keys files ignored at start: taken at another head, damaged or unreadable.",
+            &WARM_START_IGNORED,
+        ),
+    ] {
+        g(&mut o, name, kind, help, v.load(Relaxed));
+    }
+    for (i, (name, kind, help)) in [
+        (
+            "xone_trie_cache_bytes",
+            "gauge",
+            "Bytes the kept storage tries hold (--state.trie-cache), an upper bound.",
+        ),
+        (
+            "xone_trie_cache_storage_tries",
+            "gauge",
+            "Storage tries kept in memory across flushes.",
+        ),
+        (
+            "xone_trie_cache_hits_total",
+            "counter",
+            "Kept storage tries a block took back.",
+        ),
+        (
+            "xone_trie_cache_evictions_total",
+            "counter",
+            "Kept storage tries dropped to stay within the bound.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        g(&mut o, name, kind, help, TRIE_CACHE[i].load(Relaxed));
+    }
     g(
         &mut o,
         "xone_txpool_censorship_suspected_total",
@@ -1614,20 +2734,6 @@ fn encode_all(s: &Snapshot) -> String {
         "counter",
         "Era epoch files the backfill could not use (missing checksum, download or check failure); their blocks came from peers.",
         crate::era_source::failures(),
-    );
-    g(
-        &mut o,
-        "xone_firehose_blocks_total",
-        "counter",
-        "Blocks printed by --vmtrace firehose.",
-        crate::firehose::printed(),
-    );
-    g(
-        &mut o,
-        "xone_firehose_blocks_dropped_total",
-        "counter",
-        "Blocks --vmtrace firehose dropped because its queue was full.",
-        crate::firehose::dropped(),
     );
     {
         let (votes, proposals) = crate::evidence::counts();
@@ -1753,6 +2859,20 @@ fn encode_all(s: &Snapshot) -> String {
         "Gas of the blocks the import committed.",
         s.sync_timing.gas,
     );
+    g(
+        &mut o,
+        "xone_db_unwind_check_mismatches_total",
+        "counter",
+        "Unwinds whose reverted rows differed from the state model's changesets (logged, not enforced).",
+        xone_sync::mdbx::unwind_check::mismatches(),
+    );
+    g(
+        &mut o,
+        "xone_db_unwind_check_normalised_total",
+        "counter",
+        "Unwinds whose reverted rows differed from the model's changesets only by a nil value versus a missing key (logged, not enforced).",
+        xone_sync::mdbx::unwind_check::normalised(),
+    );
     snap_series(&mut o);
     if !s.caches.is_empty() {
         let _ = writeln!(
@@ -1853,7 +2973,7 @@ fn encode_all(s: &Snapshot) -> String {
     }
     if let Some((st, block)) = crate::snapshot_verify::status() {
         o.push_str(&format!(
-            "# HELP xone_snapshot_verified Background verification of the snapshot anchor: 0 running, 1 verified, -1 mismatch, -2 no local history.\n# TYPE xone_snapshot_verified gauge\nxone_snapshot_verified {st}\n"
+            "# HELP xone_snapshot_verified Background verification of the snapshot anchor: 0 running, 1 verified, -1 mismatch, -2 no local history, -3 verify store not opened.\n# TYPE xone_snapshot_verified gauge\nxone_snapshot_verified {st}\n"
         ));
         g(
             &mut o,
@@ -1970,7 +3090,7 @@ fn process(o: &mut String, p: &super::process::ProcessStats) {
     g(
         "xone_cgroup_memory_limit_bytes",
         "gauge",
-        "Memory limit of the node's cgroup.",
+        "Memory limit of the node's cgroup, or of an enclosing slice (the limit `--cache` sizing uses).",
         p.cgroup_memory_limit_bytes,
     );
     if let Some(c) = p.cpu_seconds {
@@ -2189,6 +3309,15 @@ fn disc(o: &mut String, d: &xone_net::disc_meter::DiscSnapshot) {
     }
     family(
         o,
+        "xone_enr_client_total",
+        "counter",
+        "Node records first seen with an EIP-7636 client entry, by client name only (never the version): one of 16 known names, else other. Self-declared.",
+    );
+    for (client, n) in xone_net::enr_client::LABELS.iter().zip(d.enr_clients) {
+        let _ = writeln!(o, "xone_enr_client_total{{client=\"{client}\"}} {n}");
+    }
+    family(
+        o,
         "xone_discv4_table_op_seconds",
         "histogram",
         "Wall time of one discv4 routing-table operation (lookup, insert, revalidate).",
@@ -2285,12 +3414,180 @@ fn p2p(o: &mut String, m: &xone_net::peers::meter::MeterSnapshot) {
         "xone_p2p_queue_full_total{{queue=\"inbound\"}} {}",
         m.in_queue_full
     );
+    family(
+        o,
+        "xone_p2p_max_pending_handshakes",
+        "gauge",
+        "Inbound handshakes allowed at once (--maxpendpeers); a further inbound connection is refused busy.",
+    );
+    let _ = writeln!(o, "xone_p2p_max_pending_handshakes {}", m.max_handshakes);
+    family(
+        o,
+        "xone_p2p_pending_handshakes",
+        "gauge",
+        "Inbound handshakes in progress; at xone_p2p_max_pending_handshakes a further inbound connection is refused busy.",
+    );
+    let _ = writeln!(o, "xone_p2p_pending_handshakes {}", m.pending_handshakes);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{collections::HashSet, sync::atomic::AtomicU64};
+
+    #[test]
+    fn hegota_families_only_on_a_chain_that_schedules_bogota() {
+        let rc = |ty: u8, ok: bool| {
+            let r = xone_consensus::verify::Receipt {
+                tx_type: ty,
+                post_state_or_status: if ok {
+                    vec![1].into()
+                } else {
+                    Default::default()
+                },
+                cumulative_gas_used: 21_000,
+                logs: vec![],
+                // a type-6 receipt is the frame form; its status is derived from the frames
+                frame: (ty == FRAME_TX_TYPE).then(|| {
+                    use xone_evm::special::{FrameGasUsed, FrameReceipt, FrameTxReceipt};
+                    Box::new(FrameTxReceipt {
+                        payer: alloy_primitives::Address::repeat_byte(9),
+                        frames: vec![FrameReceipt {
+                            status: u8::from(ok),
+                            gas_used: FrameGasUsed::default(),
+                            logs: vec![],
+                        }],
+                    })
+                }),
+            };
+            alloy_primitives::Bytes::from(r.encode_consensus())
+        };
+        let im = ImportTallies::default();
+        im.receipts(&[rc(6, true), rc(6, false), rc(6, true), rc(2, true)]);
+        // two validator records (2 x 140 bytes) and one builder record (104)
+        im.requests([280, 104]);
+        let off = encode_all(&Snapshot {
+            import: im.snapshot(),
+            ..Snapshot::default()
+        });
+        for n in [
+            "xone_evm_frame_verify",
+            "xone_evm_setselfdelegate",
+            "xone_txpool_frame_refused",
+            "xone_requests_",
+            "xone_bal_payload_halvings",
+            "type=\"frame\"",
+        ] {
+            assert!(!off.contains(n), "{n} on a chain without Bogota");
+        }
+        // a frame transaction is not "other"
+        assert!(off
+            .lines()
+            .any(|l| l == "xone_txs_executed_total{type=\"other\",status=\"success\"} 0"));
+        let mut h = HegotaCounts::default();
+        h.frame_verify[1] = [2, 1, 0, 3];
+        h.frame_verify_gas[1] = 42_400;
+        h.setselfdelegate_writes = 5;
+        h.frame_refused[0] = 7;
+        h.bal_payload_halvings = 1;
+        let on = encode_all(&Snapshot {
+            import: im.snapshot(),
+            hegota: Some(h),
+            ..Snapshot::default()
+        });
+        check(&on).unwrap();
+        for l in [
+            "xone_txs_executed_total{type=\"frame\",status=\"success\"} 2",
+            "xone_txs_executed_total{type=\"frame\",status=\"failed\"} 1",
+            "xone_evm_frame_verify_total{verifier=\"0x81a3\",outcome=\"valid\"} 2",
+            "xone_evm_frame_verify_total{verifier=\"0x81a3\",outcome=\"invalid\"} 1",
+            "xone_evm_frame_verify_total{verifier=\"0x81a3\",outcome=\"out_of_gas\"} 3",
+            "xone_evm_frame_verify_total{verifier=\"0x81a1\",outcome=\"valid\"} 0",
+            "xone_evm_frame_verify_gas_total{verifier=\"0x81a3\"} 42400",
+            "xone_evm_setselfdelegate_writes_total 5",
+            "xone_txpool_frame_refused_total{reason=\"frame_rules\"} 7",
+            "xone_txpool_frame_refused_total{reason=\"other\"} 0",
+            "xone_requests_total{type=\"0x05\"} 2",
+            "xone_requests_total{type=\"0x06\"} 1",
+            "xone_requests_bytes_total{type=\"0x05\"} 280",
+            "xone_requests_bytes_total{type=\"0x06\"} 104",
+            "xone_bal_payload_halvings_total 1",
+        ] {
+            assert!(on.lines().any(|x| x == l), "{l}");
+        }
+        // 14 devnet-1 validator records are 2,100 bytes. The devnet-0 width counts that as 15.
+        let d1 = ImportTallies::default();
+        let devnet1 = select_request_record_bytes([Some(150), Some(108)]);
+        assert_eq!(devnet1, REQUEST_RECORD_BYTES_DEVNET1);
+        d1.requests_with([2_100, 108], devnet1);
+        assert_eq!(d1.snapshot().requests, [14, 1]);
+        assert_eq!(d1.snapshot().request_bytes, [2_100, 108]);
+        let as_devnet0 = ImportTallies::default();
+        // the devnet-0 runtimes name 140 and 104, so the count stays the old one
+        let devnet0 = select_request_record_bytes([Some(140), Some(104)]);
+        assert_eq!(devnet0, REQUEST_RECORD_BYTES);
+        assert_eq!(
+            select_request_record_bytes([None, None]),
+            REQUEST_RECORD_BYTES
+        );
+        as_devnet0.requests_with([2_100, 104], devnet0);
+        assert_eq!(as_devnet0.snapshot().requests, [15, 1]);
+        // a runtime that names width 0 counts no records and does not divide by zero
+        assert_eq!(select_request_record_bytes([Some(0), Some(0)]), [0, 0]);
+        let zero = ImportTallies::default();
+        zero.requests_with([2_100, 108], [0, 0]);
+        assert_eq!(zero.snapshot().requests, [0, 0]);
+        assert_eq!(zero.snapshot().request_bytes, [2_100, 108]);
+        // a fixed number of new series: 2 frame rows, 8 + 2 verify, 1 indicator, 15 reasons,
+        // 2 + 2 requests and 1 halving
+        let series = |t: &str| t.lines().filter(|l| !l.starts_with('#')).count();
+        assert_eq!(series(&on) - series(&off), 33);
+        for f in [
+            "xone_evm_frame_verify_total",
+            "xone_evm_frame_verify_gas_total",
+            "xone_evm_setselfdelegate_writes_total",
+            "xone_txpool_frame_refused_total",
+            "xone_requests_total",
+            "xone_requests_bytes_total",
+            "xone_bal_payload_halvings_total",
+        ] {
+            assert!(on.contains(&format!("# HELP {f} ")), "{f}");
+            assert!(on.contains(&format!("# TYPE {f} counter")), "{f}");
+            assert!(category(f).is_some(), "{f}");
+        }
+    }
+
+    /// The sys-asm `fa4dbd67` runtimes (1,297 and 1,275 bytes) name 140 and 104, so one record
+    /// of each counts as one. 2,100 bytes at 140 is still 15.
+    #[test]
+    fn devnet0_runtimes_count_at_140_and_104() {
+        let decode = |name: &str| {
+            let text = match name {
+                "validator" => {
+                    include_str!("../../../xone-executor/tests/data/eip8483/validator-devnet0.hex")
+                }
+                "builder" => {
+                    include_str!("../../../xone-executor/tests/data/eip8483/builder-devnet0.hex")
+                }
+                _ => unreachable!(),
+            };
+            alloy_primitives::hex::decode(text.trim()).unwrap()
+        };
+        let v = decode("validator");
+        let b = decode("builder");
+        assert_eq!((v.len(), b.len()), (1_297, 1_275));
+        let widths = select_request_record_bytes([
+            xone_executor::registration_record_width(&v),
+            xone_executor::registration_record_width(&b),
+        ]);
+        assert_eq!(widths, [140, 104]);
+        let t = ImportTallies::default();
+        t.requests_with([140, 104], widths);
+        assert_eq!(t.snapshot().requests, [1, 1]);
+        let many = ImportTallies::default();
+        many.requests_with([2_100, 104], widths);
+        assert_eq!(many.snapshot().requests, [15, 1]);
+    }
 
     /// Minimal text-format 0.0.4 checker: valid names, TYPE before samples, parseable values,
     /// quoted and escaped label values, counters named `_total`.
@@ -2431,7 +3728,7 @@ mod tests {
         );
     }
 
-    fn snap() -> Snapshot {
+    pub(super) fn snap() -> Snapshot {
         Snapshot {
             version: "xone/v0.1.0-abc1234 \"x\"".into(),
             head_number: Some(100),
@@ -2556,7 +3853,7 @@ mod tests {
             .filter(|l| !l.starts_with('#'))
             .count();
         assert_eq!(series.len(), one);
-        assert!(!series.iter().any(|k| k.contains("hash")));
+        assert!(!series.iter().any(|k| k.contains("hash="))); // no per-block hash label; family="symmetric_hash" is bounded
     }
 
     #[test]
@@ -2682,6 +3979,8 @@ mod tests {
             ],
             out_queue_full: 7,
             in_queue_full: 8,
+            max_handshakes: 64,
+            pending_handshakes: 3,
         };
         let text = encode(&s);
         check(&text).unwrap();
@@ -2695,6 +3994,8 @@ mod tests {
             "xone_p2p_peer_clients{client=\"xdc\"} 0",
             "xone_p2p_queue_full_total{queue=\"outbound\"} 7",
             "xone_p2p_queue_full_total{queue=\"inbound\"} 8",
+            "xone_p2p_max_pending_handshakes 64",
+            "xone_p2p_pending_handshakes 3",
         ] {
             assert!(text.contains(want), "missing {want}");
         }
@@ -2705,6 +4006,8 @@ mod tests {
         let mut s = snap();
         s.disc.v4[0][2] = 3;
         s.disc.v5[1][0] = 4;
+        s.disc.enr_clients[8] = 2;
+        s.disc.enr_clients[16] = 1;
         s.disc.ops[1] = ([0, 1, 1, 1, 2, 2, 2, 2], 3, 1_000_740);
         let text = encode(&s);
         check(&text).unwrap();
@@ -2712,6 +4015,9 @@ mod tests {
             "xone_discv4_messages_total{dir=\"in\",type=\"findnode\"} 3",
             "xone_discv4_messages_total{dir=\"out\",type=\"enrresponse\"} 0",
             "xone_discv5_messages_total{dir=\"out\",type=\"findnode\"} 4",
+            "xone_enr_client_total{client=\"xone\"} 2",
+            "xone_enr_client_total{client=\"other\"} 1",
+            "xone_enr_client_total{client=\"geth\"} 0",
             "xone_discv4_table_op_seconds_bucket{op=\"insert\",le=\"0.000500\"} 1",
             "xone_discv4_table_op_seconds_bucket{op=\"insert\",le=\"+Inf\"} 3",
             "xone_discv4_table_op_seconds_sum{op=\"insert\"} 1.000740",
@@ -2890,7 +4196,7 @@ mod tests {
 
 #[cfg(test)]
 mod readiness_reasons {
-    use super::Snapshot;
+    use super::{tests::snap, *};
 
     /// the default 180 s limit is above one V2 timeoutPeriod (60 s), so a 61 s head is ready.
     #[test]
@@ -3006,6 +4312,12 @@ mod readiness_reasons {
             alloy_primitives::Bytes::from(r.encode_consensus())
         };
         im.receipts(&[rc(0, true), rc(0, false), rc(2, true)]);
+        // 9 account hits and 1 miss (ratio 0.9); no storage reads, so no storage ratio
+        im.reads(&crate::observe::slow::Reads {
+            account_hits: 9,
+            account_misses: 1,
+            ..Default::default()
+        });
         let s = Snapshot {
             now: 1_012,
             engine: crate::observe::metrics::EngineCounts {
@@ -3042,6 +4354,14 @@ mod readiness_reasons {
             "xone_engine_get_blobs_total{result=\"hit\"} 5",
             "xone_engine_get_blobs_total{result=\"miss\"} 2",
             "xone_gas_imported_total 30000",
+            "xone_block_state_reads_bucket{kind=\"account\",le=\"10\"} 1\n",
+            "xone_block_state_reads_bucket{kind=\"account\",le=\"0\"} 0\n",
+            "xone_block_state_reads_sum{kind=\"account\"} 10\n",
+            "xone_block_state_reads_count{kind=\"code\"} 1\n",
+            "xone_block_cache_hit_ratio_bucket{cache=\"account\",le=\"0.900\"} 1\n",
+            "xone_block_cache_hit_ratio_bucket{cache=\"account\",le=\"0.800\"} 0\n",
+            "xone_block_cache_hit_ratio_sum{cache=\"account\"} 0.900\n",
+            "xone_block_cache_hit_ratio_count{cache=\"storage\"} 0\n",
             "xone_txs_executed_total{type=\"legacy\",status=\"success\"} 1",
             "xone_txs_executed_total{type=\"legacy\",status=\"failed\"} 1",
             "xone_txs_executed_total{type=\"dynamic_fee\",status=\"success\"} 1",
@@ -3167,6 +4487,26 @@ mod readiness_reasons {
         }
     }
 
+    #[test]
+    fn trie_cache_series_render_what_was_set() {
+        set_trie_cache(&xone_state::TrieCacheStats {
+            tries: 3,
+            bytes: 4096,
+            hits: 9,
+            evictions: 2,
+            loads: 0,
+        });
+        let o = encode(&Snapshot::default());
+        for l in [
+            "xone_trie_cache_bytes 4096",
+            "xone_trie_cache_storage_tries 3",
+            "xone_trie_cache_hits_total 9",
+            "xone_trie_cache_evictions_total 2",
+        ] {
+            assert!(o.lines().any(|x| x == l), "{l}");
+        }
+    }
+
     /// The block access lists kept with imported blocks are counted by size, accounts and slots.
     #[test]
     fn bal_families_render_after_a_list_is_recorded() {
@@ -3237,5 +4577,326 @@ mod readiness_reasons {
         // `a` was pushed out: becoming the head again now takes the head time
         im.head(a, 9_000);
         assert_eq!(im.snapshot().head_received_ms, 9_000);
+    }
+
+    #[test]
+    fn peer_direction_and_subnet_counts() {
+        assert_eq!(peer_directions([true, false, false, true, false]), (2, 3));
+        let ips: Vec<std::net::IpAddr> = [
+            "10.1.2.3",
+            "10.1.2.200",
+            "10.1.3.1",
+            "::ffff:10.1.2.9",
+            "2001:db8:1::1",
+            "2001:db8:1:ff::2",
+            "2001:db8:2::1",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect();
+        assert_eq!(peer_subnets(ips), (2, 2));
+        let mut s = snap();
+        s.peers_by_direction = (2, 3);
+        s.peer_subnets = (2, 2);
+        let out = encode(&s);
+        for want in [
+            "xone_peers_by_direction{direction=\"inbound\"} 2",
+            "xone_peers_by_direction{direction=\"outbound\"} 3",
+            "xone_peer_subnets{family=\"ipv4\"} 2",
+            "xone_peer_subnets{family=\"ipv6\"} 2",
+        ] {
+            assert!(out.contains(want), "{want}");
+        }
+        // counts only: no address or peer id reaches the text
+        assert!(!out.contains("10.1.") && !out.contains("2001:db8"));
+    }
+
+    #[test]
+    fn reorg_tallies_count_and_bucket_depth() {
+        let t = ReorgTallies::new();
+        t.note(0);
+        t.note(1);
+        t.note(3);
+        t.note(100);
+        let c = t.snapshot();
+        assert_eq!(c.total, 3);
+        assert_eq!(c.buckets, [1, 1, 2, 2, 2, 2, 2, 2]);
+        assert_eq!(c.sum, 104);
+        let mut s = snap();
+        s.reorgs = c;
+        let out = encode(&s);
+        for want in [
+            "xone_reorgs_total 3",
+            "xone_reorg_depth_bucket{le=\"3\"} 2",
+            "xone_reorg_depth_bucket{le=\"+Inf\"} 3",
+            "xone_reorg_depth_sum 104",
+            "xone_reorg_depth_count 3",
+        ] {
+            assert!(out.contains(want), "{want}");
+        }
+    }
+
+    #[test]
+    fn rpc_logs_range_and_response_bytes_series() {
+        let mut s = snap();
+        let st = xone_rpc::method_stats::MethodStats::default();
+        st.record(
+            "eth_getLogs",
+            std::time::Duration::from_millis(3),
+            xone_rpc::method_stats::Outcome::Ok,
+        );
+        st.response_bytes("eth_getLogs", 1234);
+        s.rpc_methods = st.snapshot();
+        let h = xone_rpc::method_stats::RangeHistogram::new();
+        h.observe(1);
+        h.observe(20_000);
+        s.logs_range = h.snapshot();
+        let out = encode(&s);
+        for want in [
+            "xone_rpc_response_bytes_total{method=\"eth_getLogs\"} 1234",
+            "xone_rpc_logs_block_range_bucket{le=\"1\"} 1",
+            "xone_rpc_logs_block_range_bucket{le=\"10000\"} 1",
+            "xone_rpc_logs_block_range_bucket{le=\"100000\"} 2",
+            "xone_rpc_logs_block_range_bucket{le=\"+Inf\"} 2",
+            "xone_rpc_logs_block_range_sum 20001",
+            "xone_rpc_logs_block_range_count 2",
+        ] {
+            assert!(out.contains(want), "{want}");
+        }
+    }
+
+    #[test]
+    fn build_config_and_crypto_series() {
+        let mut s = snap();
+        let out = encode(&s);
+        assert!(
+            !out.contains("binary_sha256"),
+            "no label before the hash is known"
+        );
+        assert!(!out.contains("xone_config_info{"));
+        assert!(out.contains("xone_p2p_pq_hybrid_enabled 0"));
+        assert!(out.contains("xone_crypto_surfaces{family=\"hybrid\"} 0"));
+        assert!(out.contains("xone_crypto_surfaces{family=\"pq\"} 0"));
+        assert!(out.contains("xone_crypto_surfaces{family=\"classical_asymmetric\"} 7"));
+        assert!(out.contains("xone_crypto_surfaces{family=\"symmetric_hash\"} 4"));
+        assert_eq!(crypto_surfaces(true)[2], 1);
+        s.binary_sha256 = Some("ab".repeat(32));
+        s.config_sha256 = Some("cd".repeat(32));
+        let out = encode(&s);
+        assert!(out.contains(&format!(
+            "xone_build_info{{version=\"xone/v0.1.0-abc1234 \\\"x\\\"\",binary_sha256=\"{}\"}} 1",
+            "ab".repeat(32)
+        )));
+        assert!(out.contains(&format!(
+            "xone_config_info{{config_sha256=\"{}\"}} 1",
+            "cd".repeat(32)
+        )));
+    }
+
+    /// Value of one series line in a scrape.
+    fn series(out: &str, name: &str) -> Option<u64> {
+        out.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+    }
+
+    /// `xone_p2p_rlpx_mode`: one series per `--rlpx.pq` mode, 1 for the configured one. It is in a
+    /// `pq-devnet` build only, so a release build has no such series.
+    #[test]
+    fn rlpx_mode_gauge_is_one_hot_and_only_in_pq_devnet() {
+        use xone_net::rlpx::PqMode;
+        let mut s = snap();
+        let all = [PqMode::Off, PqMode::Compat, PqMode::On, PqMode::Strict];
+        for m in all {
+            s.rlpx_mode = m;
+            let out = encode_all(&s);
+            #[cfg(feature = "pq-devnet")]
+            {
+                super::tests::check(&out).unwrap();
+                assert!(out.contains("# TYPE xone_p2p_rlpx_mode gauge"));
+                for x in all {
+                    let n = format!("xone_p2p_rlpx_mode{{mode=\"{}\"}}", x.as_str());
+                    assert_eq!(series(&out, &n), Some(u64::from(x == m)), "{n} under {m:?}");
+                }
+                assert_eq!(
+                    super::category("xone_p2p_rlpx_mode"),
+                    super::category("xone_p2p_pq_hybrid_enabled")
+                );
+            }
+            #[cfg(not(feature = "pq-devnet"))]
+            assert!(
+                !out.contains("xone_p2p_rlpx_mode"),
+                "no mode series without pq-devnet"
+            );
+        }
+    }
+
+    /// The PQ operations families. `xone_tls_refusals_total` is in every build and follows
+    /// a refusal; the RLPx failed/refused counters and peers by transport only in an `rlpx-pq`
+    /// build, the PQ verify counters only in a `pq-devnet` build, so a build without the features
+    /// shows no PQ series that is always zero.
+    #[test]
+    fn pq_operations_series_follow_the_build_features() {
+        let mut s = snap();
+        s.peers_by_transport = (3, 4);
+        let tls = "xone_tls_refusals_total{endpoint=\"remote signer\"}";
+        let before = series(&encode_all(&s), tls).unwrap_or(0);
+        let alert = std::io::Error::new(std::io::ErrorKind::InvalidData, "alert");
+        xone_tls::Refusals::new().report("remote signer", &alert, 0);
+        let out = encode_all(&s);
+        super::tests::check(&out).unwrap();
+        assert!(out.contains("# TYPE xone_tls_refusals_total counter"));
+        assert!(series(&out, tls).unwrap() > before, "a refusal shows");
+        for (e, _) in xone_tls::refusal_counts() {
+            let n = format!("xone_tls_refusals_total{{endpoint=\"{e}\"}}");
+            assert!(series(&out, &n).is_some(), "{n} has a series, zero or not");
+        }
+
+        let p2p = [
+            "xone_p2p_rlpx_handshakes_total{kind=\"failed\"}",
+            "xone_p2p_rlpx_refusals_total{reason=\"pq_required\"}",
+            "xone_p2p_rlpx_refusals_total{reason=\"invalid_pq_extension\"}",
+            "xone_p2p_rlpx_refusals_total{reason=\"hello\"}",
+        ];
+        #[cfg(feature = "rlpx-pq")]
+        {
+            use xone_net::ecies_pq::kem::counters as c;
+            assert_eq!(series(&out, p2p[0]), Some(c::failed()));
+            assert_eq!(series(&out, p2p[1]), Some(c::pq_required()));
+            assert_eq!(series(&out, p2p[2]), Some(c::invalid_pq_extension()));
+            assert_eq!(series(&out, p2p[3]), Some(c::hello()));
+            let t = "xone_p2p_peers_by_transport";
+            assert_eq!(series(&out, &format!("{t}{{transport=\"pq\"}}")), Some(3));
+            assert_eq!(
+                series(&out, &format!("{t}{{transport=\"legacy\"}}")),
+                Some(4)
+            );
+        }
+        #[cfg(not(feature = "rlpx-pq"))]
+        for f in [
+            "xone_p2p_rlpx_handshakes_total",
+            "xone_p2p_rlpx_refusals_total",
+            "xone_p2p_peers_by_transport",
+        ] {
+            assert!(!out.contains(f), "{f} without rlpx-pq");
+        }
+        let _ = p2p;
+
+        // with `--features xone-evm/pq-devnet`: one series per precompile and outcome
+        match xone_evm::precompiles::pq_verify_counts() {
+            None => assert!(
+                !out.contains("xone_evm_pq_"),
+                "no PQ verify series without pq-devnet"
+            ),
+            Some(rows) => {
+                assert_eq!(rows.len(), 5);
+                for (pn, calls, gas) in rows {
+                    for (on, v) in xone_evm::precompiles::PQ_VERIFY_OUTCOMES.iter().zip(calls) {
+                        let n = format!(
+                            "xone_evm_pq_verify_total{{precompile=\"{pn}\",outcome=\"{on}\"}}"
+                        );
+                        assert_eq!(series(&out, &n), Some(v), "{n}");
+                    }
+                    let n = format!("xone_evm_pq_verify_gas_total{{precompile=\"{pn}\"}}");
+                    assert_eq!(series(&out, &n), Some(gas), "{n}");
+                }
+                assert_eq!(super::category("xone_evm_pq_verify_total"), Some(0));
+            }
+        }
+    }
+
+    /// The PQ consensus series are in the scrape of a PQ build and absent from any other build, and
+    /// each one reads the counter it names.
+    #[test]
+    fn pq_consensus_series_follow_the_build_features() {
+        #[cfg(any(feature = "pq-devnet", feature = "pq-profiles-lab"))]
+        {
+            use xone_consensus::v2::pq_metrics as m;
+            m::record_refusal("fenced");
+            m::set_keyset(
+                m::KeySetRow {
+                    keyset_version: 7,
+                    last_round: Some(123),
+                    leaves_unused: 99,
+                },
+                false,
+            );
+            let out = encode_all(&Snapshot::default());
+            let s = m::snapshot();
+            for (r, n) in m::VOTE_RESULTS.iter().zip(s.votes) {
+                let name = format!("xone_pq_votes_total{{result=\"{r}\"}}");
+                assert_eq!(series(&out, &name), Some(n), "{name}");
+            }
+            for name in [
+                "xone_pq_qc_bytes",
+                "xone_pq_tc_bytes",
+                "xone_pq_timeouts_total",
+            ] {
+                assert!(series(&out, name).is_some(), "{name}");
+            }
+            let i = m::REFUSAL_REASONS
+                .iter()
+                .position(|r| *r == "fenced")
+                .unwrap();
+            let name = "xone_pq_leaflog_refusals_total{reason=\"fenced\"}";
+            assert_eq!(series(&out, name), Some(s.leaflog_refusals[i]));
+            assert!(s.leaflog_refusals[i] >= 1);
+            assert_eq!(
+                series(&out, "xone_pq_signer_leaves_unused{keyset_version=\"7\"}"),
+                Some(99)
+            );
+            assert_eq!(
+                series(&out, "xone_pq_signer_last_round{keyset_version=\"7\"}"),
+                Some(123)
+            );
+            assert_eq!(
+                series(&out, "xone_pq_signer_keyset_loaded{keyset_version=\"7\"}"),
+                Some(1)
+            );
+            assert_eq!(super::category("xone_pq_votes_total"), Some(0));
+            // the time-to-QC histogram counts what is observed, in its buckets
+            let le2 = "xone_pq_time_to_qc_seconds_bucket{le=\"2.000\"}";
+            let (count, two) = (
+                series(&out, "xone_pq_time_to_qc_seconds_count").unwrap(),
+                series(&out, le2).unwrap(),
+            );
+            super::pq_time_to_qc(std::time::Duration::from_millis(1_500));
+            let out = encode_all(&Snapshot::default());
+            assert!(series(&out, "xone_pq_time_to_qc_seconds_count").unwrap() > count);
+            assert!(series(&out, le2).unwrap() > two);
+            assert!(out.contains("# TYPE xone_pq_next_keyset_switch_round gauge"));
+            assert_eq!(super::category("xone_pq_time_to_qc_seconds"), Some(0));
+        }
+        #[cfg(not(any(feature = "pq-devnet", feature = "pq-profiles-lab")))]
+        assert!(
+            !encode_all(&Snapshot::default()).contains("xone_pq_"),
+            "no PQ consensus series without a PQ feature"
+        );
+    }
+
+    #[test]
+    fn sha256_hex_and_config_hash_redact_secrets() {
+        assert_eq!(
+            sha256_hex(&b"abc"[..]).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut a = crate::Config::default();
+        let mut b = crate::Config::default();
+        assert_eq!(
+            config_sha256(&crate::config_values::values(&a)),
+            config_sha256(&crate::config_values::values(&b))
+        );
+        // a secret differs, the hash does not: secrets are redacted before hashing
+        a.set("ethstats", "node1:secret-one@stats.example:3000")
+            .unwrap();
+        b.set("ethstats", "node1:secret-two@stats.example:3000")
+            .unwrap();
+        let (ha, hb) = (
+            config_sha256(&crate::config_values::values(&a)),
+            config_sha256(&crate::config_values::values(&b)),
+        );
+        assert_eq!(ha, hb);
+        assert_eq!(ha.len(), 64);
+        let text = serde_json::to_string(&crate::config_values::values(&a)).unwrap();
+        assert!(!text.contains("secret-one"));
     }
 }

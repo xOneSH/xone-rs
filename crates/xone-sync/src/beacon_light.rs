@@ -1,10 +1,10 @@
-//! Beacon light client, behind the `beacon-light` feature and not wired into sync yet.
+//! Beacon light client. Always built; `--beacon.light` runs it (xone-node `services/beacon_follow.rs`).
 //! Slice 1: the header and sync-aggregate types and the sync-committee signature check.
 //! Slice 2: `LightClientBootstrap` and `LightClientFinalityUpdate` from the beacon API, checked
 //! against a trusted root and their Merkle branches (Electra/Fulu generalized indices), and the
 //! execution block each finalized header carries.
 //! Slice 3: `LightClientUpdate` (the next sync committee) and [`Store`], which follows the
-//! finalized header across sync-committee periods. The head feed into sync comes later.
+//! finalized header across sync-committee periods. `beacon_follow` drives it.
 
 use blst::min_pk::{AggregatePublicKey, PublicKey, Signature};
 use blst::BLST_ERROR;

@@ -45,6 +45,10 @@
 - [V2 3-chain commit](spec/consensus/v2-commit.md)
 - [V2 epoch switch, gap snapshot and the lists of a switch header](spec/consensus/v2-epoch-switch-and-gap-snapshot.md)
 - [V2 forensics: two conflicting QCs](spec/consensus/v2-forensics.md)
+- [PQ votes, QC and TC (DRAFT)](spec/consensus/pq-votes-qc-tc.md)
+- [PQ role-key registry (DRAFT)](spec/consensus/pq-registry.md)
+- [Post-quantum signing profile (DRAFT)](spec/pq/signing-profile.md)
+- [Post-quantum shared vector file format (DRAFT)](spec/pq/vectors/README.md)
 - [V2 masternodes of an epoch and the leader of a round](spec/consensus/v2-masternodes-and-leader.md)
 - [V2 timeouts, the round timer, TC formation and SyncInfo](spec/consensus/v2-timeouts-and-syncinfo.md)
 
@@ -67,6 +71,8 @@
 # execution
 
 - [Block processing order](spec/execution/block-processing-order.md)
+- [XDC Amsterdam reference port](spec/execution/xdc-amsterdam.md)
+- [PQ transaction type 0x50 (DRAFT)](spec/execution/pq-tx.md)
 
 # keys
 
@@ -78,13 +84,13 @@
 
 - [Gossip of Vote, Timeout and SyncInfo](spec/net/bft-gossip.md)
 - [Discovery v4 with the XDC ping (packet type 5)](spec/net/discv4-xdc-ping.md)
+- [eth/73: indexed cell requests (EIP-8408), off by default](spec/net/eip-8408.md)
 - [eth/100 and eth/101: versions, framing and message set](spec/net/eth-versions.md)
 - [Status of eth/100 and eth/101: five fields, no ForkID](spec/net/status62.md)
 
 # ops
 
 - [ethstats: the stats-board client and its frames](spec/ops/ethstats.md)
-- [SkyNet heartbeat](spec/ops/heartbeat.md)
 - [Logs: levels, budgets and rotation](spec/ops/logs.md)
 - [Prometheus metrics and health endpoints](spec/ops/metrics.md)
 
@@ -109,11 +115,9 @@
 
 - [snap completeness: the state is not the whole pivot](spec/snap/completeness.md)
 - [snap/1 messages, framing, limits and the Q15 bounds](spec/snap/messages.md)
-- [les/2: on-demand account and storage proofs](spec/snap/les.md)
 - [History backfill after snap](spec/snap/backfill.md)
 - [Snap sync in the node: the pivot rule](spec/snap/pivot.md)
 - [xpre/1: preimages for an address-keyed state](spec/snap/preimages.md)
-- [xpre/2: block witness node hashes](spec/snap/witness.md)
 - [snap/1 range proofs: what a range must prove, and when it is refused](spec/snap/range-proofs.md)
 
 # state

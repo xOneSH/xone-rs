@@ -25,7 +25,7 @@ Bounds are in items and bytes; the queue holds at most both. "Count" means each 
 |---|---|---|---|---|---|
 | Q1 | Inbound Vote / Timeout / SyncInfo | per peer | 256 msgs, 256 KiB | DropOldest | A round has at most about 108 votes and 108 timeouts. A vote for an old round is worth nothing, the newest is the useful one. |
 | Q2 | Same, after dedupe, into the consensus thread | global | 4,096 msgs | DropOldest | One consumer (P0). Quorum arrives from many peers, so losing the oldest costs no liveness. Stale-round messages are discarded at dequeue. |
-| Q3 | Inbound block announce, new-block | per peer | 16 msgs | Reject, score `RateExceeded` | An honest peer sends a few per slot. |
+| Q3 | Inbound block announce, new-block | per peer | 16 msgs | Reject | An honest peer sends a few per slot. A full queue is our own import stall, not misbehaviour, so no score. A dropped announcement is fetched again by hash. |
 | Q4 | Live head blocks awaiting verification | global | 16 blocks, 32 MiB | DropOldest | Newest head matters. A dropped block is refetched by sync as a gap. |
 | Q5 | Inbound tx gossip (Transactions, PooledTransactions) | per peer | 128 txs, 1 MiB | Reject | Txs are fungible. Volume alone is not misbehaviour, so no score. Sustained excess is caught by the peer token bucket (Q10). |
 | Q6 | Tx pool admission (decode, sender recovery) | global | 4,096 txs, 8 MiB | Reject | Pool size and eviction are a separate work item. This is only the intake. |
@@ -37,7 +37,7 @@ Bounds are in items and bytes; the queue holds at most both. "Count" means each 
 | Q12 | RPC HTTP: accepted connections / admission wait / in flight | per transport | 256 conn / 128 waiting / 64 running | Reject (429, `-32005`) | See section 4. |
 | Q13 | RPC WebSocket: connections / in flight per conn / subscription out-buffer | per transport | 128 / 8 / 1,024 msgs | Reject; slow consumer: DisconnectPeer (drop the subscription) | A slow subscriber must not hold memory. |
 | Q14 | RPC IPC: connections / in flight per conn | per transport | 16 / 8 | Reject | Local, trusted, still bounded. |
-| Q15 | Snapshot serving (snap/1 ranges, snapshot export) | global | 4 sessions, 1 per peer, 16 MiB/s | Reject (reply empty and score `RateExceeded`; repeated: disconnect) | P3. It must never compete with import for disk bandwidth. |
+| Q15 | Snapshot serving (snap/1 ranges, snapshot export) | global | 4 sessions, 1 per peer, 16 MiB/s | Reject (reply empty and score `RateExceeded`; repeated: disconnect; a rate refusal counts only against the peer whose answer spent the shared bucket) | P3. It must never compete with import for disk bandwidth. |
 | Q16 | Pruning jobs | global | 1 job, new floor replaces the pending one | Coalesce (drop the older job) | ADR-005 section 10 prunes whole chunk files; one floor is all that matters. |
 | Q17 | Log sink (lines to the writer thread) | global | 8,192 lines | Reject (drop newest), counted, summarised | Hot threads never block on logging. Alarms use a reserved lane (section 6). |
 | Q18 | Peer-manager events (connect, disconnect, ban) | global | 1,024 | DropOldest | Control plane. A lost event is repaired by the next periodic sweep. |

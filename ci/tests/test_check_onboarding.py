@@ -45,7 +45,20 @@ class Onboarding(unittest.TestCase):
         f.write_text(f.read_text() + "\n```sh\nxone setup\n```\n")
         r = run(d)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("guided-setup is planned", r.stdout)
+        # the registry marks guided-setup not-qualified (it was `planned` before)
+        self.assertIn("guided-setup is not-qualified", r.stdout)
+
+    def test_a_planned_status_is_refused_the_same_way(self):
+        d = copy()
+        reg = d / "docs/ops/capabilities.json"
+        j = json.loads(reg.read_text())
+        for c in j["capabilities"]:
+            if c["id"] == "guided-setup":
+                c["status"] = "planned"
+        reg.write_text(json.dumps(j))
+        f = d / "README.md"
+        f.write_text(f.read_text() + "\n```sh\nxone setup\n```\n")
+        self.assertIn("guided-setup is planned", run(d).stdout)
 
     def test_working_without_evidence_fails(self):
         d = copy()
@@ -59,6 +72,38 @@ class Onboarding(unittest.TestCase):
         d = copy()
         f = d / "docs/ops/support-matrix.md"
         f.write_text(f.read_text().replace("not-qualified", "working", 1))
+        self.assertIn("out of date", run(d).stdout)
+
+    def test_ethereum_working_without_evidence_fails(self):
+        d = copy()
+        f = d / "docs/ops/capabilities.json"
+        j = json.loads(f.read_text())
+        j["ethereum"]["matrix"]["hoodi"]["validate-propose"] = ["working", ""]
+        f.write_text(json.dumps(j))
+        self.assertIn("ethereum matrix hoodi/validate-propose: working without evidence", run(d).stdout)
+
+    def test_ethereum_working_on_the_status_page_fails(self):
+        d = copy()
+        f = d / "docs/ops/capabilities.json"
+        j = json.loads(f.read_text())
+        j["ethereum"]["matrix"]["hoodi"]["validate-attest"][0] = "working"
+        f.write_text(json.dumps(j))
+        self.assertIn("needs a run record", run(d).stdout)
+
+    def test_ethereum_missing_evidence_file_fails(self):
+        d = copy()
+        f = d / "docs/ops/capabilities.json"
+        j = json.loads(f.read_text())
+        j["ethereum"]["matrix"]["sepolia"]["follow"] = ["working", "docs/ops/nope.md"]
+        f.write_text(json.dumps(j))
+        self.assertIn("missing evidence", run(d).stdout)
+
+    def test_ethereum_stale_table_fails(self):
+        d = copy()
+        f = d / "docs/ops/support-matrix.md"
+        t = f.read_text()
+        i = t.index("## Ethereum")
+        f.write_text(t[:i] + t[i:].replace("not-qualified", "working", 1))
         self.assertIn("out of date", run(d).stdout)
 
 

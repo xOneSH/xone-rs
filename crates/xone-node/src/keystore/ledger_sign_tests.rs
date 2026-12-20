@@ -10,7 +10,7 @@ fn addr_of(k: &SecretKey) -> Address {
 }
 
 fn key() -> SecretKey {
-    SecretKey::from_slice(&[0x46; 32]).unwrap()
+    SecretKey::from_secret_bytes([0x46; 32]).unwrap()
 }
 
 /// A device that answers in the doc's response layouts. GET ADDRESS: `plen, pubkey, alen, hex
@@ -37,9 +37,8 @@ impl Transport for Fake {
                 .borrow_mut()
                 .extend(if apdu[2] == 0 { &d[21..] } else { d });
             let m = Message::from_digest(keccak256(&*self.payload.borrow()).0);
-            let (id, rs) = SECP256K1
-                .sign_ecdsa_recoverable(&m, &self.sign_key)
-                .serialize_compact();
+            let (id, rs) =
+                RecoverableSignature::sign_ecdsa_recoverable(m, &self.sign_key).serialize_compact();
             r.push(self.v_base + i32::from(id) as u8);
             r.extend(rs);
         }
@@ -115,7 +114,7 @@ fn eip1559_payload_and_signed_transaction() {
 
 #[test]
 fn a_signer_that_is_not_the_device_is_refused() {
-    let other = SecretKey::from_slice(&[0x47; 32]).unwrap();
+    let other = SecretKey::from_secret_bytes([0x47; 32]).unwrap();
     let e = sign(LEGACY, 37, other).0.unwrap_err();
     assert!(e.contains("not the device address"), "{e}");
 }

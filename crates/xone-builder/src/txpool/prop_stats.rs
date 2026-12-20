@@ -153,7 +153,6 @@ impl PropStats {
                         self.announced(*h, *peer, now);
                     }
                 }
-                Effect::Fetch { .. } => {}
             }
         }
     }
@@ -280,6 +279,8 @@ mod tests {
                     hashes: vec![h(2)],
                     kinds: vec![2],
                     sizes: vec![100],
+                    sources: vec![alloy_primitives::Address::ZERO],
+                    nonces: vec![0],
                 },
             ],
             5,

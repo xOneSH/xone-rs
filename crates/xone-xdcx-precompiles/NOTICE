@@ -25,7 +25,9 @@ The test vectors in src/testdata/ were produced by running that commit's Go code
 (src/testdata/gen/main.go).
 
 Changes from the original: translated from Go to Rust; panics in the original are
-returned as verification failures. The behaviour (accepted/rejected inputs and gas)
+returned as verification failures; the wrappers return plain values (gas used, or
+an out-of-gas / failed halt) that xone-evm adapts to its EVM engine, so this crate
+names no EVM types. The behaviour (accepted/rejected inputs and gas)
 is otherwise unchanged.
 
 Why it is linked into xone

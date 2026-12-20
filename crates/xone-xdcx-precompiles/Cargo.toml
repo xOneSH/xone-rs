@@ -14,8 +14,6 @@ workspace = true
 alloy-primitives.workspace = true
 k256.workspace = true
 num-bigint.workspace = true
-# Same pin as xone-evm; only the precompile types are used.
-revm = { version = "=43.0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 serde.workspace = true

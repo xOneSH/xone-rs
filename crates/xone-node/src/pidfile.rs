@@ -13,9 +13,9 @@ pub struct PidFile {
 }
 
 impl PidFile {
-    /// Validates `path` and writes the current process id. Refuses a symbolic link, a
-    /// non-regular file, a missing parent directory, and a file that still names a running process.
-    pub fn create(path: &Path) -> Result<Self, String> {
+    /// The checks of [`Self::create`] with no write: a symbolic link, a non-regular file, a
+    /// missing parent directory and a file that still names a running process are refused.
+    pub fn check(path: &Path) -> Result<(), String> {
         if path.as_os_str().is_empty() {
             return Err("path is empty".into());
         }
@@ -48,6 +48,12 @@ impl PidFile {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Validates `path` (see [`Self::check`]) and writes the current process id.
+    pub fn create(path: &Path) -> Result<Self, String> {
+        Self::check(path)?;
         let pid = current_pid();
         let tmp = tmp_path(path);
         // remove whatever is at the temp name (a link itself, not its target), then
@@ -177,6 +183,47 @@ mod tests {
         assert!(!p.symlink_metadata().unwrap().file_type().is_symlink());
         drop(f);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// whatever stands at the temp name (a link to a file, a dangling link, a link to a directory,
+    /// an old regular file, at any mode) for generated pid file names: the pid file is made, the
+    /// link target is never written and no link is left at the final name.
+    #[test]
+    fn whatever_stands_at_the_temp_name_is_replaced_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["xone.pid", "a", "x y.pid", "n.1", "..dots", "ünï.pid"] {
+            for kind in 0..4u8 {
+                for mode in [0o000, 0o400, 0o600, 0o644, 0o777] {
+                    let d = dir();
+                    let victim = d.join("victim");
+                    fs::write(&victim, b"keep").unwrap();
+                    fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+                    let sub = d.join("subdir");
+                    fs::create_dir(&sub).unwrap();
+                    let p = d.join(name);
+                    let t = tmp_path(&p);
+                    match kind {
+                        0 => symlink(&victim, &t).unwrap(),
+                        1 => symlink(d.join("missing"), &t).unwrap(),
+                        2 => symlink(&sub, &t).unwrap(),
+                        _ => {
+                            fs::write(&t, b"old").unwrap();
+                            fs::set_permissions(&t, fs::Permissions::from_mode(mode)).unwrap();
+                        }
+                    }
+                    let f = PidFile::create(&p).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
+                    assert_eq!(fs::read(&victim).unwrap(), b"keep", "{name} {kind}");
+                    assert!(!d.join("missing").exists(), "{name} {kind}");
+                    assert!(!p.symlink_metadata().unwrap().file_type().is_symlink());
+                    assert_eq!(
+                        fs::read_to_string(&p).unwrap().trim(),
+                        std::process::id().to_string()
+                    );
+                    drop(f);
+                    let _ = fs::remove_dir_all(&d);
+                }
+            }
+        }
     }
 
     #[test]

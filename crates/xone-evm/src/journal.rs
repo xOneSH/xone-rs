@@ -113,15 +113,14 @@ pub struct WideJournal<DB: Database + StorageProbe> {
     pub eip7610: bool,
     /// Canonical XDPoSChain v3 SELFDESTRUCT: the whole wide balance moves (see `selfdestruct`).
     pub wide_balance_fix: bool,
-    /// EIP-8298 (Bogota): accounts that adopted code through `SETCODEFROM` in this transaction.
-    /// The block access list records their code change as the adopted hash; the executor takes it
-    /// after each transaction.
-    pub adopted: Vec<Address>,
-    /// Accounts that adopted code during their own initcode: the code stays and the create
-    /// deposits nothing (EELS `process_create`), so the deposit's `set_code` is dropped.
-    pub initcode_adopted: Vec<Address>,
-    /// `adopted.len()` at each open checkpoint: a reverted frame forgets its adoptions.
-    adopted_marks: Vec<usize>,
+    /// EIP-7851 (XDC devnet row): the delegation indicators `SETSELFDELEGATE` recorded in this
+    /// transaction, `(account, delegate)` in order; the last entry of an account is its pending
+    /// indicator `0xef0101 || delegate`. [`crate::self_delegate::write_pending`] writes them
+    /// when the transaction's frame ends without failing.
+    pub pending_delegations: Vec<(Address, Address)>,
+    /// `pending_delegations.len()` at each open checkpoint: a reverted frame forgets the
+    /// indicators it recorded.
+    delegation_marks: Vec<usize>,
     /// EIP-8141 (Bogota): the frame transaction being executed, `None` for any other.
     pub frame: Option<Box<crate::frame_exec::FrameCx>>,
     /// The frame context at each open checkpoint: a reverted call forgets its `APPROVE` and its
@@ -331,9 +330,8 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
             fault: None,
             eip7610: false,
             wide_balance_fix: false,
-            adopted: Vec::new(),
-            initcode_adopted: Vec::new(),
-            adopted_marks: Vec::new(),
+            pending_delegations: Vec::new(),
+            delegation_marks: Vec::new(),
             frame: None,
             approval_marks: Vec::new(),
         }
@@ -567,36 +565,25 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
         })
     }
     fn set_code_with_hash(&mut self, a: Address, c: Bytecode, h: B256) {
-        if let Some(i) = self.initcode_adopted.iter().position(|x| *x == a) {
-            self.initcode_adopted.swap_remove(i);
-            let kept = self
-                .inner
-                .state
-                .get(&a)
-                .is_some_and(|x| x.info.code_hash != revm::primitives::KECCAK_EMPTY);
-            if kept {
-                return;
-            }
-        }
         self.inner.set_code_with_hash(a, c, h)
     }
 
     fn checkpoint(&mut self) -> JournalCheckpoint {
         self.side.mark();
-        self.adopted_marks.push(self.adopted.len());
+        self.delegation_marks.push(self.pending_delegations.len());
         self.mark_approvals();
         self.inner.checkpoint()
     }
     fn checkpoint_commit(&mut self) {
         self.side.commit();
-        self.adopted_marks.pop();
+        self.delegation_marks.pop();
         self.approval_marks.pop();
         self.inner.checkpoint_commit()
     }
     fn checkpoint_revert(&mut self, cp: JournalCheckpoint) {
         self.side.revert();
-        if let Some(n) = self.adopted_marks.pop() {
-            self.adopted.truncate(n);
+        if let Some(p) = self.delegation_marks.pop() {
+            self.pending_delegations.truncate(p);
         }
         if let (Some(Some(m)), Some(f)) = (self.approval_marks.pop(), self.frame.as_mut()) {
             f.restore(m);
@@ -623,7 +610,7 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
             .inner
             .create_account_checkpoint(caller, address, balance, spec)?;
         self.side.mark();
-        self.adopted_marks.push(self.adopted.len());
+        self.delegation_marks.push(self.pending_delegations.len());
         self.mark_approvals();
         if let (Some(pre), false) = (pre, balance.is_zero()) {
             let new = pre
@@ -638,14 +625,14 @@ impl<DB: Database + StorageProbe> JournalTr for WideJournal<DB> {
     }
     fn commit_tx(&mut self) {
         self.side.clear_log();
+        self.pending_delegations.clear();
         self.inner.commit_tx()
     }
     fn discard_tx(&mut self) {
         self.fault = None;
         self.side.clear_log();
-        self.adopted.clear();
-        self.initcode_adopted.clear();
-        self.adopted_marks.clear();
+        self.pending_delegations.clear();
+        self.delegation_marks.clear();
         self.frame = None;
         self.approval_marks.clear();
         self.inner.discard_tx()

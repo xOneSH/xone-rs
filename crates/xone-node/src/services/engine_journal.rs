@@ -234,7 +234,7 @@ impl Journal {
             Err(e) => return Err(e),
         };
         let n = raw.len() / IDX_REC;
-        let mut recs: Vec<&[u8]> = raw.chunks_exact(IDX_REC).collect();
+        let mut recs: Vec<&[u8; IDX_REC]> = raw.as_chunks::<IDX_REC>().0.iter().collect();
         recs.sort_by(|a, b| a[..32].cmp(&b[..32]));
         let mut out = Vec::with_capacity(n * IDX_REC);
         for r in recs {
@@ -362,7 +362,7 @@ fn scan_tail(path: PathBuf, want: B256) -> Option<(B256, u64)> {
     let mut raw = vec![0u8; whole - start];
     f.read_exact_at(&mut raw, u64::try_from(start).ok()?).ok()?;
     let key = want.as_slice();
-    for rec in raw.chunks_exact(IDX_REC).rev() {
+    for rec in raw.as_chunks::<IDX_REC>().0.iter().rev() {
         if rec[..32] == *key {
             let (_, parent, offset) = parse_idx_rec(rec)?;
             return Some((parent, offset));

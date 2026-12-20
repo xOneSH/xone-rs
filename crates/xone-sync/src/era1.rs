@@ -422,7 +422,7 @@ mod tests {
                 difficulty: U256::from(17 + i),
                 gas_limit: 5000,
                 timestamp: 1_438_269_973 + i,
-                ethereum_layout: true,
+                layout: xone_primitives::HeaderLayout::Ethereum,
                 ..Header::default()
             };
             if let Some(p) = out.last() {

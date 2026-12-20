@@ -29,6 +29,7 @@ pub fn orphans_report(store: &Path, code: bool, sample: usize) -> Result<String,
     if !path.exists() {
         return Err(format!("{}: no chain database", path.display()));
     }
+    xone_db::mdbx::refuse_newer_schema_read_only(&path)?;
     let env = Env::open_read_only(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let rd = env.read().map_err(|e| e.to_string())?;
     let e = |x: xone_db::mdbx::MdbxError| x.to_string();

@@ -97,5 +97,6 @@ After xone has run well for some days, stop the old EL. Keep its datadir until y
 | `--metrics --metrics.addr --metrics.port` | `--metrics <addr:port>` | `--metrics --metrics.addr --metrics.port` |
 | `--verbosity`, `--log.vmodule` | `--log.stdout.filter`, `--log.file.filter` | `--verbosity`, `--log.vmodule`, `--log.file`, `--log.stdout.verbosity` |
 | `--bootnodes`, `--maxpeers`, `--nat` | `--bootnodes`, `--max-outbound-peers`, `--nat` | `--bootnodes`, `--maxpeers`, `--nat` |
+| `--miner.maxblobs` | `--builder.max-blobs` | `--builder.max-blobs` (`--miner.maxblobs` is accepted too) |
 
 Every xone flag: [flags](../cli/flags.md).

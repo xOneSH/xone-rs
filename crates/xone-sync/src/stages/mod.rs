@@ -23,7 +23,6 @@ pub mod bodies;
 pub mod execute;
 pub mod finish;
 pub mod headers;
-pub mod isolate;
 pub mod senders;
 
 /// ADR-007 Q8: staged headers waiting for execution.

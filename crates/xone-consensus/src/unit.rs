@@ -21,11 +21,7 @@
 //! ```
 
 use alloy_primitives::{Address, B256};
-use xone_db::{
-    safety::{SafetyStore, StoreError},
-    Durability,
-};
-use xone_primitives::{CryptoError, Domain, Signature};
+use xone_primitives::{CryptoError, Domain, Durability, SafetyStore, Signature, StoreError};
 use xone_signer::{
     remote::{FencingToken, Refusal as RemoteRefusal, RemoteSigner, SignRequest},
     LocalSigner,
@@ -54,6 +50,10 @@ pub enum UnitError {
     Stopped,
     #[error("signer: {0}")]
     Sign(String),
+    /// Lab only: a signature under the post-quantum signature profile was withheld.
+    #[cfg(feature = "pq-profiles-lab")]
+    #[error("signature profile: {0}")]
+    Profile(#[from] crate::v2::profile_sign::ProfileSignError),
 }
 
 /// What the signature is for, and proof that the record is durable. Built only by [`SafetyUnit`].
@@ -76,6 +76,20 @@ impl Authorized<'_> {
 pub trait Backend {
     fn address(&self) -> Address;
     fn sign(&self, auth: &Authorized<'_>) -> Result<Signature, UnitError>;
+    /// Lab only: a backend that signs somewhere else. A signature profile refuses it.
+    #[cfg(feature = "pq-profiles-lab")]
+    fn is_remote(&self) -> bool {
+        false
+    }
+    /// Devnet only: the ML-DSA-65 half of a hybrid signature over `message` (the `M'` whose
+    /// keccak256 is `auth.digest()`), by the role key of `auth.domain()` that the same remote signer
+    /// holds. A local key has none.
+    #[cfg(feature = "pq-devnet")]
+    fn sign_pq(&self, _auth: &Authorized<'_>, _message: &[u8]) -> Result<Vec<u8>, UnitError> {
+        Err(UnitError::Sign(
+            "this key backend holds no ML-DSA-65 role key".into(),
+        ))
+    }
 }
 
 impl Backend for LocalSigner {
@@ -109,6 +123,27 @@ impl<R: RemoteSigner> Backend for Fenced<R> {
             })
             .map_err(|e: RemoteRefusal| UnitError::Sign(e.to_string()))
     }
+    #[cfg(feature = "pq-profiles-lab")]
+    fn is_remote(&self) -> bool {
+        true
+    }
+    /// The same holder and fence as the ECDSA half: a signer that refuses this fence gives neither.
+    #[cfg(feature = "pq-devnet")]
+    fn sign_pq(&self, a: &Authorized<'_>, message: &[u8]) -> Result<Vec<u8>, UnitError> {
+        if alloy_primitives::keccak256(message) != *a.digest {
+            return Err(UnitError::Sign(
+                "the message is not the bytes of the authorized digest".into(),
+            ));
+        }
+        self.signer
+            .sign_pq(&xone_signer::remote::PqSignRequest {
+                domain: a.domain,
+                message: message.to_vec().into(),
+                fence: self.fence,
+            })
+            .map(|s| s.to_vec())
+            .map_err(|e: RemoteRefusal| UnitError::Sign(e.to_string()))
+    }
 }
 
 /// What the producer may ask of the unit. `xone-builder` sees only this trait.
@@ -128,6 +163,33 @@ pub trait Sealer {
     ) -> Result<Signature, UnitError> {
         self.sign(intent)
     }
+    /// A V2 vote, timeout or proposal with the bytes its digest is of: `keccak256(payload)` is
+    /// `intent.digest` for a vote or timeout, `payload` is the digest for a proposal. `machine` as
+    /// in [`Self::sign_joined`]. Only a unit with PQ keys (`pq-devnet`) uses `payload`, to
+    /// sign hybrid; every other unit signs exactly what `sign` / `sign_joined` sign.
+    fn sign_payload(
+        &mut self,
+        intent: Intent,
+        _payload: &[u8],
+        machine: Option<&SafetyRecord>,
+    ) -> Result<Signature, UnitError> {
+        match machine {
+            Some(m) => self.sign_joined(intent, m),
+            None => self.sign(intent),
+        }
+    }
+    /// Lab only: as [`Self::sign_payload`], with the typed action of the signature. A unit with a signature
+    /// profile signs a hybrid item for `typed`; every other unit signs exactly what `sign_payload` signs.
+    #[cfg(feature = "pq-profiles-lab")]
+    fn sign_typed(
+        &mut self,
+        intent: Intent,
+        _typed: &crate::v2::profile_sign::Typed,
+        payload: &[u8],
+        machine: Option<&SafetyRecord>,
+    ) -> Result<Signature, UnitError> {
+        self.sign_payload(intent, payload, machine)
+    }
     /// The M2 co-signature of a V1 block (the same digest as M1, `Domain::ValidatorV1`).
     fn cosign_v1(&mut self, number: u64, digest: B256) -> Result<Signature, UnitError>;
     /// A sign transaction (to 0x89): the key signs it, the record does not change (a transaction is
@@ -142,6 +204,14 @@ pub struct SafetyUnit<St, B> {
     dur: Durability,
     fence: Fence,
     stopped: bool,
+    #[cfg(feature = "pq-devnet")]
+    pq: Option<crate::v2::hybrid::PqKeys>,
+    /// Devnet only: the SLH-DSA backup key, and whether the next votes and timeouts are in the
+    /// backup family ([`Self::set_pq_backup_active`]).
+    #[cfg(feature = "pq-devnet")]
+    backup: (Option<crate::v2::hybrid::BackupKey>, bool),
+    #[cfg(feature = "pq-profiles-lab")]
+    profile: Option<crate::v2::profile_sign::ProfileSigner>,
 }
 
 impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
@@ -163,6 +233,12 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
             dur: Durability::Durable,
             fence: Fence::start(quiet_ticks),
             stopped: false,
+            #[cfg(feature = "pq-devnet")]
+            pq: None,
+            #[cfg(feature = "pq-devnet")]
+            backup: (None, false),
+            #[cfg(feature = "pq-profiles-lab")]
+            profile: None,
         })
     }
 
@@ -241,6 +317,78 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         Ok(true)
     }
 
+    /// Devnet only: from now on V2 votes, timeouts and proposals asked through
+    /// [`Sealer::sign_payload`] are hybrid: the key behind the unit signs `keccak256(M')`, then
+    /// the PQ key of the role signs `M'` (`v2::hybrid::message`). V1 seals stay classical.
+    #[cfg(feature = "pq-devnet")]
+    pub fn set_pq_keys(&mut self, keys: crate::v2::hybrid::PqKeys) {
+        self.pq = Some(keys);
+    }
+
+    /// Devnet tests only: whether [`Self::set_pq_keys`] has given the unit its role keys.
+    #[cfg(all(feature = "pq-devnet", any(test, feature = "testkit")))]
+    pub fn has_pq_keys(&self) -> bool {
+        self.pq.is_some()
+    }
+
+    /// Devnet only: whether the next signatures are hybrid. A masternode signs hybrid only in an
+    /// epoch whose registry keys hold its own key (the verifiers check that epoch with the hybrid scheme);
+    /// in any other epoch it signs as today. No effect on a unit without PQ keys.
+    #[cfg(feature = "pq-devnet")]
+    pub fn set_pq_active(&mut self, on: bool) {
+        if let Some(k) = self.pq.as_mut() {
+            k.active = on;
+        }
+    }
+
+    /// Devnet only: the SLH-DSA-SHA2-128s backup key that signs votes and timeouts in a backup-family
+    /// epoch ([`Self::set_pq_backup_active`]). Needs the role keys ([`Self::set_pq_keys`]) too: their
+    /// chain spec frames `M'`.
+    #[cfg(feature = "pq-devnet")]
+    pub fn set_pq_backup_key(&mut self, key: crate::v2::hybrid::BackupKey) {
+        self.backup.0 = Some(key);
+    }
+
+    /// Devnet only: whether the next votes and timeouts are in the backup family: the registry
+    /// map of their epoch holds our backup commitment, so the switch row is active
+    /// (`v2::hybrid::Family::Backup`). Never set before the switch epoch, so no backup item is
+    /// signed before it. Proposals stay ML-DSA-65. No effect without a backup key.
+    #[cfg(feature = "pq-devnet")]
+    pub fn set_pq_backup_active(&mut self, on: bool) {
+        self.backup.1 = on;
+    }
+
+    /// Lab only: from now on every V2 vote, timeout and proposal is a hybrid item of the chain spec's
+    /// signature profile, signed through the leaf log; a V2 message is never signed without it. A remote
+    /// backend is refused, and so is a leaf log that is empty while the safety record has signed before.
+    #[cfg(feature = "pq-profiles-lab")]
+    pub fn set_profile(
+        &mut self,
+        p: crate::v2::profile_sign::ProfileSigner,
+    ) -> Result<(), UnitError> {
+        use crate::v2::profile_sign::ProfileSignError;
+        if self.backend.is_remote() {
+            return Err(ProfileSignError::RemoteBackend.into());
+        }
+        p.check_record(&self.rec)?;
+        self.profile = Some(p);
+        Ok(())
+    }
+
+    /// Lab only: whether the unit signs under a signature profile.
+    #[cfg(feature = "pq-profiles-lab")]
+    pub fn has_profile(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    /// Lab only: the round of the chain head, read by a timeout under the profile's `HeadView` rule.
+    #[cfg(feature = "pq-profiles-lab")]
+    pub fn set_profile_head_round(&mut self, round: u64) {
+        if let Some(p) = self.profile.as_mut() {
+            p.set_head_round(round);
+        }
+    }
+
     pub fn set_durability(&mut self, d: Durability) {
         self.dur = d;
     }
@@ -252,6 +400,11 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         intent: Intent,
         machine: Option<&SafetyRecord>,
     ) -> Result<Signature, UnitError> {
+        // under a signature profile a V2 message is signed only as a hybrid item, never classical-only
+        #[cfg(feature = "pq-profiles-lab")]
+        if self.profile.is_some() && intent.kind != Kind::SealV1 {
+            return Err(crate::v2::profile_sign::ProfileSignError::NoTypedAction.into());
+        }
         let domain = match intent.kind {
             Kind::Vote => Domain::VoteV2,
             Kind::Timeout => Domain::TimeoutV2,
@@ -267,13 +420,27 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
         domain: Domain,
         machine: Option<&SafetyRecord>,
     ) -> Result<Signature, UnitError> {
+        self.persist(&intent, machine)?;
+        let auth = Authorized {
+            digest: &intent.digest,
+            domain,
+        };
+        self.backend.sign(&auth)
+    }
+
+    /// The record step of every signature: fence, decide, write and sync.
+    fn persist(
+        &mut self,
+        intent: &Intent,
+        machine: Option<&SafetyRecord>,
+    ) -> Result<(), UnitError> {
         if self.stopped {
             return Err(UnitError::Stopped);
         }
         if !self.fence.open() {
             return Err(UnitError::FenceClosed);
         }
-        let mut next = decide(&self.rec, &intent, self.dur)?;
+        let mut next = decide(&self.rec, intent, self.dur)?;
         if let Some(m) = machine {
             next = next.join(m);
         }
@@ -288,11 +455,158 @@ impl<St: SafetyStore, B: Backend> SafetyUnit<St, B> {
             }
             self.rec = next;
         }
+        Ok(())
+    }
+
+    /// Lab only: a hybrid item of the signature profile. The order is: the typed action is built and
+    /// checked against the safety intent, the leaf log is checked against the safety record (nothing
+    /// is written yet), the classical safety record is written and synced, the leaf is reserved, the
+    /// post-quantum signature is made and stored, and only then does the key behind the unit sign the
+    /// ECDSA half. Any refusal withholds the message and falls back to nothing.
+    #[cfg(feature = "pq-profiles-lab")]
+    fn sign_profiled(
+        &mut self,
+        intent: Intent,
+        typed: &crate::v2::profile_sign::Typed,
+        payload: &[u8],
+        machine: Option<&SafetyRecord>,
+    ) -> Result<Signature, UnitError> {
+        use crate::v2::profile_sign::{ProfileSignError, ProfileSigner};
+        if !ProfileSigner::same_action(typed, intent.kind, &intent.digest, payload) {
+            return Err(ProfileSignError::ActionMismatch.into());
+        }
+        let domain = match intent.kind {
+            Kind::Vote => Domain::VoteV2,
+            Kind::Timeout => Domain::TimeoutV2,
+            Kind::Propose => Domain::SealV2,
+            Kind::SealV1 => return Err(ProfileSignError::ActionMismatch.into()),
+        };
+        let p = self.profile.as_ref().ok_or(ProfileSignError::NoProfile)?;
+        let (typed_intent, keyset_version) = p.intent(typed)?;
+        p.check_record(&self.rec)?;
+        // the classical record, exactly as for a classical signature
+        self.persist(&intent, machine)?;
+        let p = self.profile.as_mut().ok_or(ProfileSignError::NoProfile)?;
+        let (digest, pq) = p.pq_half(&typed_intent, keyset_version)?;
+        let ec = self.backend.sign(&Authorized {
+            digest: &digest,
+            domain,
+        })?;
+        Ok(Signature {
+            algorithm: ec.algorithm,
+            bytes: ProfileSigner::join(&ec.bytes, &pq)?.into(),
+        })
+    }
+
+    /// A backup-family signature `ecdsa(keccak256(M')) || pk || slh_dsa(M')` over `M'` with PQ id 4
+    /// (`v2::hybrid::BACKUP_SIG`), or `None` unless the unit is set to the backup family, holds the
+    /// role keys and a backup key, and `intent` is a vote or timeout. The record is written first,
+    /// as for every signature.
+    #[cfg(feature = "pq-devnet")]
+    fn sign_backup(
+        &mut self,
+        intent: Intent,
+        payload: &[u8],
+        machine: Option<&SafetyRecord>,
+    ) -> Option<Result<Signature, UnitError>> {
+        let domain = match intent.kind {
+            Kind::Vote => Domain::VoteV2,
+            Kind::Timeout => Domain::TimeoutV2,
+            Kind::Propose | Kind::SealV1 => return None,
+        };
+        if !self.backup.1 || self.backup.0.is_none() {
+            return None;
+        }
+        let spec = &self.pq.as_ref()?.spec;
+        if alloy_primitives::keccak256(payload) != intent.digest {
+            return Some(Err(UnitError::Sign(
+                "the payload is not the bytes of the intent's digest".into(),
+            )));
+        }
+        let m = xone_evm::fees::hybrid_message_for(
+            spec,
+            domain,
+            xone_primitives::pq_registry::BACKUP_ALG,
+            payload,
+        );
+        if let Err(e) = self.persist(&intent, machine) {
+            return Some(Err(e));
+        }
+        let digest = alloy_primitives::keccak256(&m);
+        let ec = match self.backend.sign(&Authorized {
+            digest: &digest,
+            domain,
+        }) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let key = self.backup.0.as_ref()?;
+        Some(match key.sign(&m) {
+            Ok(pq) => Ok(Signature {
+                algorithm: ec.algorithm,
+                bytes: [ec.bytes.as_ref(), key.public_key().as_ref(), &pq]
+                    .concat()
+                    .into(),
+            }),
+            Err(e) => Err(UnitError::Sign(e)),
+        })
+    }
+
+    /// A hybrid signature `ecdsa(keccak256(M')) || ml_dsa_65(M')`, or `None` for a unit without
+    /// PQ keys or a V1 seal.
+    #[cfg(feature = "pq-devnet")]
+    fn sign_hybrid(
+        &mut self,
+        intent: Intent,
+        payload: &[u8],
+        machine: Option<&SafetyRecord>,
+    ) -> Option<Result<Signature, UnitError>> {
+        let (domain, m) = match self.pq.as_ref().filter(|k| k.active)?.prepare(
+            intent.kind,
+            &intent.digest,
+            payload,
+        )? {
+            Ok(p) => p,
+            Err(()) => {
+                return Some(Err(UnitError::Sign(
+                    "the payload is not the bytes of the intent's digest".into(),
+                )))
+            }
+        };
+        if let Err(e) = self.persist(&intent, machine) {
+            return Some(Err(e));
+        }
+        let digest = alloy_primitives::keccak256(&m);
         let auth = Authorized {
-            digest: &intent.digest,
+            digest: &digest,
             domain,
         };
-        self.backend.sign(&auth)
+        let ec = match self.backend.sign(&auth) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        // A role key the remote signer holds signs there, under the same token and fence as the
+        // ECDSA half; its answer counts only if it verifies under the key the unit was given.
+        let key = self.pq.as_ref()?.key(intent.kind);
+        let pq = match key.is_remote() {
+            true => match self.backend.sign_pq(&auth, &m) {
+                Ok(pq) if key.verifies(&m, &pq) => pq,
+                Ok(_) => {
+                    return Some(Err(UnitError::Sign(
+                        "the remote ML-DSA-65 signature does not verify under the role key".into(),
+                    )))
+                }
+                Err(e) => return Some(Err(e)),
+            },
+            false => match key.sign(&m) {
+                Ok(pq) => pq,
+                Err(e) => return Some(Err(UnitError::Sign(e))),
+            },
+        };
+        Some(Ok(Signature {
+            algorithm: ec.algorithm,
+            bytes: [ec.bytes.as_ref(), &pq].concat().into(),
+        }))
     }
 }
 
@@ -318,6 +632,35 @@ impl<St: SafetyStore, B: Backend> Sealer for SafetyUnit<St, B> {
         machine: &SafetyRecord,
     ) -> Result<Signature, UnitError> {
         self.sign_with(intent, Some(machine))
+    }
+    fn sign_payload(
+        &mut self,
+        intent: Intent,
+        _payload: &[u8],
+        machine: Option<&SafetyRecord>,
+    ) -> Result<Signature, UnitError> {
+        #[cfg(feature = "pq-devnet")]
+        if let Some(r) = self.sign_backup(intent, _payload, machine) {
+            return r;
+        }
+        #[cfg(feature = "pq-devnet")]
+        if let Some(r) = self.sign_hybrid(intent, _payload, machine) {
+            return r;
+        }
+        self.sign_with(intent, machine)
+    }
+    #[cfg(feature = "pq-profiles-lab")]
+    fn sign_typed(
+        &mut self,
+        intent: Intent,
+        typed: &crate::v2::profile_sign::Typed,
+        payload: &[u8],
+        machine: Option<&SafetyRecord>,
+    ) -> Result<Signature, UnitError> {
+        if self.profile.is_some() {
+            return self.sign_profiled(intent, typed, payload, machine);
+        }
+        self.sign_payload(intent, payload, machine)
     }
     fn cosign_v1(&mut self, number: u64, digest: B256) -> Result<Signature, UnitError> {
         self.persist_then_sign(

@@ -11,7 +11,7 @@ use alloy_primitives::{keccak256, Address, B256};
 use std::sync::Arc;
 use xone_builder::txpool::{
     prop_stats::PropStats,
-    propagate::{broadcast_with, Effect, Fanout, PeerId as NumId, PeerState, Wire},
+    propagate::{self, broadcast_with, Effect, Fanout, PeerId as NumId, PeerState, Wire},
     PoolTx,
 };
 use xone_net::{eth::Message, peers::Peers, rlpx::PeerId};
@@ -23,6 +23,12 @@ use crate::config::TxIngress;
 /// when full, so a burst of new hashes neither wipes every peer's credit nor makes every private hash public.
 const MAX_TRACKED: usize = 1 << 16;
 
+/// The eth/72 cell mask of a node that does not answer `GetCells`: no column offered.
+pub const NO_CELLS: xone_net::eth::CustodyBitmap = [0; 16];
+
+/// Most pending transactions sent to a new peer.
+const MAX_SYNC_TXS: usize = xone_builder::txpool::propagate::Q6_TXS;
+
 /// the operator's outbound policy (`--txpool.gossip`, `.mode`, `--txpool.nolocalgossip`).
 #[derive(Debug, Clone, Default)]
 pub struct GossipCfg {
@@ -31,6 +37,10 @@ pub struct GossipCfg {
     pub no_local: bool,
     /// The senders of `--txpool.locals`.
     pub locals: HashSet<Address>,
+    /// `--net.serve-cells` (or `--net.eth73`): inbound `GetCells` are answered, so an eth/72
+    /// announcement may name the held columns. Off (the default), the announcement carries an
+    /// all-zero cell mask, since a request for those cells would get no answer.
+    pub serve_cells: bool,
 }
 
 /// Maps a 512-bit node id to the numeric [`NumId`] the packer uses.
@@ -205,6 +215,66 @@ impl TxGossip {
         }
     }
 
+    /// geth `syncTransactions` (`eth/sync.go`, XDPoSChain v2.7.1): a peer that just connected is sent the
+    /// pool's pending transactions, in packs of about 100 KiB, so that one pooled while the peer was away
+    /// still reaches it. The same outbound policy as [`Self::broadcast`] applies (`--txpool.gossip`,
+    /// `--txpool.nolocalgossip`). At most [`MAX_SYNC_TXS`] are sent (geth sends them all, one pack at a
+    /// time; here every pack is queued at once and the peer's outbound queue holds 64 messages, so the bound
+    /// counts transactions, not packs: 4,096 large ones can fill the queue and the later packs are dropped as Busy).
+    /// Returns the effects it sent.
+    pub fn sync_new_peer(
+        &self,
+        peer: &PeerId,
+        version: u64,
+        pending: &[Arc<PoolTx>],
+        raws: &HashMap<B256, alloy_primitives::Bytes>,
+        stats: &PropStats,
+    ) -> Vec<Effect> {
+        if self.cfg.to == TxIngress::None {
+            return Vec::new();
+        }
+        let trusted = self
+            .peers
+            .snapshot()
+            .iter()
+            .any(|p| p.id == *peer && (p.trusted || p.r#static));
+        if !self.cfg.to.takes(trusted) {
+            return Vec::new();
+        }
+        let txs: Vec<Arc<PoolTx>> = pending
+            .iter()
+            .filter(|t| {
+                !(self.cfg.no_local
+                    && (self.cfg.locals.contains(&t.from()) || self.is_private(&t.hash)))
+            })
+            .take(MAX_SYNC_TXS)
+            .cloned()
+            .collect();
+        if txs.is_empty() {
+            return Vec::new();
+        }
+        let nid = num_id(peer);
+        // `ids` before `states`, as in `broadcast`
+        self.ids().insert(nid, *peer);
+        let fx = {
+            let mut states = self.states();
+            // a new session: what an earlier one knew does not count
+            let st = states
+                .entry(nid)
+                .insert_entry(PeerState::new(nid, wire_of(version)))
+                .into_mut();
+            propagate::sync_new_peer(st, &txs)
+        };
+        stats.apply_effects(&fx, now_unix());
+        self.send_effects(
+            &fx,
+            &HashMap::from([(nid, *peer)]),
+            &HashMap::from([(nid, version)]),
+            raws,
+        );
+        fx
+    }
+
     /// Pack and send newly executable transactions, then record the effects on `stats`.
     pub fn broadcast(
         &self,
@@ -275,7 +345,18 @@ impl TxGossip {
         drop(ids);
         drop(states);
 
-        for e in &fx {
+        self.send_effects(&fx, &lookup, &versions, raws);
+    }
+
+    /// Put the effects on the wire. A transaction without an encoding in `raws` is skipped.
+    fn send_effects(
+        &self,
+        fx: &[Effect],
+        lookup: &HashMap<NumId, PeerId>,
+        versions: &HashMap<NumId, u64>,
+        raws: &HashMap<B256, alloy_primitives::Bytes>,
+    ) {
+        for e in fx {
             match e {
                 Effect::Transactions { peer, hashes } => {
                     let Some(pid) = lookup.get(peer) else {
@@ -294,6 +375,8 @@ impl TxGossip {
                     hashes,
                     kinds,
                     sizes,
+                    sources,
+                    nonces,
                 } => {
                     // an eth/68..71 peer gets the hashes of what is not pushed to it (blob
                     // and large transactions always) and fetches them. XDC eth/100 and eth/101 have
@@ -303,45 +386,75 @@ impl TxGossip {
                         continue;
                     };
                     // the announced size is that of what `GetPooledTransactions` serves (a blob
-                    // transaction with its sidecar); geth drops a peer whose delivery differs
+                    // transaction with its sidecar, its blobs elided on eth/72); geth drops a peer
+                    // whose delivery differs
+                    let version = versions.get(peer).copied();
                     let sizes: Vec<u32> = hashes
                         .iter()
                         .zip(sizes)
                         .map(|(h, s)| {
                             raws.get(h)
-                                .map_or(*s, |r| u32::try_from(r.len()).unwrap_or(u32::MAX))
+                                .map_or(*s, |r| super::chain::announced_size(version, r))
                         })
                         .collect();
-                    if let Some(msg) =
-                        announcement(versions.get(peer).copied(), hashes, kinds, &sizes)
-                    {
+                    if let Some(msg) = announcement(
+                        version,
+                        hashes,
+                        kinds,
+                        &sizes,
+                        sources,
+                        nonces,
+                        self.cfg.serve_cells,
+                    ) {
                         let _ = self.peers.send(pid, msg);
                     }
                 }
-                Effect::Fetch { .. } => {}
             }
         }
     }
 }
 
 /// The `NewPooledTransactionHashes` for an announce effect to a peer at `version`, or `None` when
-/// the peer's protocol has no such message.
+/// the peer's protocol has no such message. Only a peer on the EIP-8077 devnet version
+/// (`--net.eth-tx-sender-announce`) gets `sources` and `nonces`, which must then have the length
+/// of `hashes`; every other version gets the announcement it always got.
+///
+/// The eth/72 cell mask (EIP-8070) names the columns this node will hand out on `GetCells`:
+/// the held columns when `serve_cells` is on, and none (all zero) when it is off, as inbound
+/// `GetCells` then get no answer.
 pub fn announcement(
     version: Option<u64>,
     hashes: &[B256],
     kinds: &[u8],
     sizes: &[u32],
+    sources: &[Address],
+    nonces: &[u64],
+    serve_cells: bool,
 ) -> Option<Message> {
-    let v = version.filter(|v| (68..=72).contains(v))?;
+    use xone_net::eth::sender_announce;
+    let v = version.filter(|v| (68..=72).contains(v) || sender_announce::carries_sources(*v))?;
     if hashes.is_empty() {
+        return None;
+    }
+    let with_sources = sender_announce::carries_sources(v);
+    if with_sources && (sources.len() != hashes.len() || nonces.len() != hashes.len()) {
         return None;
     }
     Some(Message::NewPooledHashes(xone_net::eth::NewPooledHashes {
         types: alloy_primitives::Bytes::copy_from_slice(kinds),
         sizes: sizes.iter().map(|s| u64::from(*s)).collect(),
         hashes: hashes.to_vec(),
-        // the columns held, not only the custody set
-        mask: (v == 72).then(|| super::custody::announce_mask(hashes)),
+        // the columns held, not only the custody set; the EIP-8077 version is eth/72 underneath
+        // and only the columns a `GetCells` would be answered for (none without serving)
+        mask: (v == 72 || with_sources).then(|| {
+            if serve_cells {
+                super::custody::announce_mask(hashes)
+            } else {
+                NO_CELLS
+            }
+        }),
+        sources: with_sources.then(|| sources.to_vec()),
+        nonces: with_sources.then(|| nonces.to_vec()),
     }))
 }
 
@@ -392,8 +505,10 @@ mod tests {
                 blob_fee_cap: None,
                 blob_hashes: vec![],
                 authorizations: vec![],
+                authorities: vec![],
                 frame: None,
             },
+            pq: None,
         })
     }
 
@@ -429,7 +544,7 @@ mod tests {
     #[test]
     fn announcements_go_to_eth68_to_71_only() {
         let hs = [h(1), h(2)];
-        let msg = announcement(Some(68), &hs, &[3, 2], &[131_200, 120]);
+        let msg = announcement(Some(68), &hs, &[3, 2], &[131_200, 120], &[], &[], true);
         let Some(Message::NewPooledHashes(a)) = msg else {
             panic!("eth/68 gets an announcement");
         };
@@ -437,16 +552,91 @@ mod tests {
         assert_eq!(a.types.as_ref(), &[3u8, 2]);
         assert_eq!(a.sizes, vec![131_200, 120]);
         assert!(a.mask.is_none());
-        assert!(announcement(Some(71), &hs, &[3, 2], &[1, 1]).is_some());
-        let Some(Message::NewPooledHashes(a72)) = announcement(Some(72), &hs, &[3, 2], &[1, 1])
+        assert!(announcement(Some(71), &hs, &[3, 2], &[1, 1], &[], &[], true).is_some());
+        let Some(Message::NewPooledHashes(a72)) =
+            announcement(Some(72), &hs, &[3, 2], &[1, 1], &[], &[], true)
         else {
             panic!("eth/72 should announce");
         };
         assert_eq!(a72.mask, Some(xone_net::eth::CUSTODY_BITMAP_ALL));
         for v in [Some(63), Some(100), Some(101), None] {
-            assert!(announcement(v, &hs, &[3, 2], &[1, 1]).is_none(), "{v:?}");
+            assert!(
+                announcement(v, &hs, &[3, 2], &[1, 1], &[], &[], true).is_none(),
+                "{v:?}"
+            );
         }
-        assert!(announcement(Some(68), &[], &[], &[]).is_none());
+        assert!(announcement(Some(68), &[], &[], &[], &[], &[], true).is_none());
+    }
+
+    /// Without `--net.serve-cells` an inbound `GetCells` gets no answer, so the eth/72 (and
+    /// EIP-8077 devnet) announcement offers no column; with it, the held columns as before. Peers
+    /// below eth/72 get no mask either way.
+    #[test]
+    fn the_cell_mask_offers_no_column_unless_cells_are_served() {
+        use xone_net::eth::sender_announce::VERSION;
+        let hs = [h(1), h(2)];
+        let mask = |v: u64, serve: bool| {
+            let srcs = [Address::repeat_byte(0xaa), Address::repeat_byte(0xbb)];
+            let (src, nonces): (&[Address], &[u64]) = if v == VERSION {
+                (&srcs, &[1, 2])
+            } else {
+                (&[], &[])
+            };
+            match announcement(Some(v), &hs, &[3, 2], &[1, 1], src, nonces, serve) {
+                Some(Message::NewPooledHashes(a)) => a.mask,
+                other => panic!("eth/{v} announces, got {other:?}"),
+            }
+        };
+        assert_eq!(mask(72, false), Some(NO_CELLS));
+        assert_eq!(mask(VERSION, false), Some(NO_CELLS));
+        assert_eq!(mask(72, true), Some(xone_net::eth::CUSTODY_BITMAP_ALL));
+        assert_eq!(mask(VERSION, true), Some(xone_net::eth::CUSTODY_BITMAP_ALL));
+        for v in 68..=71 {
+            assert_eq!(mask(v, false), None, "eth/{v}");
+            assert_eq!(mask(v, true), None, "eth/{v}");
+        }
+        assert!(
+            !GossipCfg::default().serve_cells,
+            "off unless --net.serve-cells"
+        );
+    }
+
+    /// Only a peer on the EIP-8077 devnet version gets the sources and nonces; an eth/68-72
+    /// peer gets the same announcement with or without them in the effect.
+    #[test]
+    fn sender_and_nonce_are_announced_only_on_the_devnet_version() {
+        use xone_net::eth::sender_announce::VERSION;
+        let hs = [h(1), h(2)];
+        let src = [Address::repeat_byte(0xaa), Address::repeat_byte(0xbb)];
+        let nonces = [3u64, 9];
+        let Some(Message::NewPooledHashes(a)) =
+            announcement(Some(VERSION), &hs, &[2, 6], &[1, 1], &src, &nonces, true)
+        else {
+            panic!("the devnet version announces");
+        };
+        assert_eq!(a.sources, Some(src.to_vec()));
+        assert_eq!(a.nonces, Some(nonces.to_vec()));
+        assert!(a.mask.is_some());
+        for v in 68..=72u64 {
+            let with = announcement(Some(v), &hs, &[2, 6], &[1, 1], &src, &nonces, true);
+            let without = announcement(Some(v), &hs, &[2, 6], &[1, 1], &[], &[], true);
+            assert_eq!(with, without, "eth/{v}");
+            let Some(Message::NewPooledHashes(a)) = with else {
+                panic!("eth/{v} announces");
+            };
+            assert!(a.sources.is_none() && a.nonces.is_none(), "eth/{v}");
+        }
+        // lists of another length are not sent on the devnet version
+        assert!(announcement(
+            Some(VERSION),
+            &hs,
+            &[2, 6],
+            &[1, 1],
+            &src[..1],
+            &nonces,
+            true
+        )
+        .is_none());
     }
 
     /// a blob transaction is only announced, never pushed, on every Ethereum peer.
@@ -511,9 +701,79 @@ mod tests {
     }
 
     fn gossip(cfg: GossipCfg) -> TxGossip {
-        let key = secp256k1::SecretKey::from_slice(&[3; 32]).unwrap();
+        let key = secp256k1::SecretKey::from_secret_bytes([3; 32]).unwrap();
         let (peers, _ev) = Peers::new(xone_net::peers::Config::new("t", 1, B256::ZERO), key);
         TxGossip::with_cfg(peers, PeerId::repeat_byte(9), cfg)
+    }
+
+    /// a new peer is sent the pending pool in packs of at most about 100 KiB; a private transaction of
+    /// `--txpool.nolocalgossip`, and every transaction under `--txpool.gossip none`, are not sent.
+    #[test]
+    fn a_new_peer_is_synced_with_the_pending_pool() {
+        let pending: Vec<Arc<PoolTx>> = (0..1000)
+            .map(|n| {
+                let mut t = (*tx(n)).clone();
+                t.size = 2000;
+                Arc::new(t)
+            })
+            .collect();
+        let peer = PeerId::repeat_byte(5);
+        let sent = |fx: &[Effect]| -> Vec<usize> {
+            fx.iter()
+                .map(|e| match e {
+                    Effect::Transactions { hashes, .. } => hashes.len(),
+                    _ => 0,
+                })
+                .collect()
+        };
+        let g = gossip(GossipCfg::default());
+        let fx = g.sync_new_peer(&peer, 100, &pending, &HashMap::new(), &PropStats::default());
+        let n = sent(&fx);
+        assert_eq!(n.iter().sum::<usize>(), 1000);
+        // 2,000-byte transactions: a pack closes at the first one past 100 KiB, so 52 fit
+        assert!(n.len() > 1 && n.iter().all(|c| *c <= 52), "{n:?}");
+        // a reconnect is a new session: the pool is sent again
+        let fx = g.sync_new_peer(&peer, 100, &pending, &HashMap::new(), &PropStats::default());
+        assert_eq!(sent(&fx).iter().sum::<usize>(), 1000);
+
+        let cfg = GossipCfg {
+            no_local: true,
+            locals: [Address::repeat_byte(1)].into(),
+            ..GossipCfg::default()
+        };
+        let g = gossip(cfg);
+        let fx = g.sync_new_peer(&peer, 100, &pending, &HashMap::new(), &PropStats::default());
+        assert!(fx.is_empty(), "every pending tx is from a local sender");
+
+        let off = gossip(GossipCfg {
+            to: TxIngress::None,
+            ..GossipCfg::default()
+        });
+        assert!(off
+            .sync_new_peer(&peer, 100, &pending, &HashMap::new(), &PropStats::default())
+            .is_empty());
+    }
+
+    /// no more than `MAX_SYNC_TXS` go to one new peer.
+    #[test]
+    fn a_new_peer_sync_is_bounded() {
+        let pending: Vec<Arc<PoolTx>> = (0..MAX_SYNC_TXS as u64 + 500).map(tx).collect();
+        let g = gossip(GossipCfg::default());
+        let fx = g.sync_new_peer(
+            &PeerId::repeat_byte(5),
+            101,
+            &pending,
+            &HashMap::new(),
+            &PropStats::default(),
+        );
+        let total: usize = fx
+            .iter()
+            .map(|e| match e {
+                Effect::Transactions { hashes, .. } => hashes.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(total, MAX_SYNC_TXS);
     }
 
     /// with `nolocalgossip` a local sender's transaction is marked private (so never
@@ -640,5 +900,129 @@ mod tests {
         g.forget_private([n(1)]);
         g.keep_private([n(1)]);
         assert_eq!(g.private.lock().unwrap().1.len(), 2);
+    }
+
+    /// Over any peer set (Full and Announce wires), fanout and run of broadcasts of
+    /// first-seen transactions, the propagation stats carry exactly what the effects sent: per hash the
+    /// `full` and `announced` counts and the per-peer counts equal the effects, and `lastPropagated` is the
+    /// clock of the last send of that hash.
+    #[test]
+    fn broadcasts_are_recorded_on_the_stats_as_sent() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        use std::collections::BTreeMap;
+        let mut runner = TestRunner::new(Config::with_cases(200));
+        runner
+            .run(
+                &(
+                    proptest::collection::vec(any::<bool>(), 1..9),
+                    proptest::collection::vec(proptest::collection::vec(1u64..6, 1..4), 1..5),
+                    0u8..3,
+                ),
+                |(wires, rounds, fan)| {
+                    let mut ps: Vec<PeerState> = wires
+                        .iter()
+                        .zip(1u64..)
+                        .map(|(full, id)| {
+                            PeerState::new(id, if *full { Wire::Full } else { Wire::Announce })
+                        })
+                        .collect();
+                    let fanout = match fan {
+                        0 => Fanout::Sqrt,
+                        1 => Fanout::All,
+                        _ => Fanout::Max(2),
+                    };
+                    let stats = PropStats::new();
+                    // hash -> (full, announced, clock of the last send (0: none), sends per peer)
+                    type Sends = (u64, u64, u64, BTreeMap<u64, (u64, u64)>);
+                    let mut want: BTreeMap<B256, Sends> = BTreeMap::new();
+                    for (i, round) in rounds.iter().enumerate() {
+                        let now = 100 + i as u64;
+                        let txs: Vec<_> = round.iter().map(|n| tx(*n)).collect();
+                        for t in &txs {
+                            stats.seen(t.hash, 1);
+                            want.entry(t.hash).or_default();
+                        }
+                        let fx = dispatch(&mut ps, &txs, &[7; 16], 99, &stats, now, fanout);
+                        for e in &fx {
+                            let (peer, hashes, full) = match e {
+                                Effect::Transactions { peer, hashes } => (peer, hashes, true),
+                                Effect::Announce { peer, hashes, .. } => (peer, hashes, false),
+                            };
+                            for h in hashes {
+                                let w = want.entry(*h).or_default();
+                                let o = w.3.entry(*peer).or_default();
+                                if full {
+                                    w.0 += 1;
+                                    o.0 += 1;
+                                } else {
+                                    w.1 += 1;
+                                    o.1 += 1;
+                                }
+                                w.2 = now;
+                            }
+                        }
+                    }
+                    let cur = stats.current_json();
+                    prop_assert_eq!(cur.as_object().map(|m| m.len()), Some(want.len()));
+                    for (h, (full, announced, last, per_peer)) in &want {
+                        let rec = &cur[format!("{h:#x}")];
+                        prop_assert_eq!(rec["full"].as_u64(), Some(*full));
+                        prop_assert_eq!(rec["announced"].as_u64(), Some(*announced));
+                        prop_assert_eq!(
+                            rec["lastPropagated"].as_u64(),
+                            (*last != 0).then_some(*last)
+                        );
+                        prop_assert_eq!(
+                            rec["peers"].as_object().map(|m| m.len()),
+                            Some(per_peer.len())
+                        );
+                        for (peer, (f, a)) in per_peer {
+                            let o = &rec["peers"][format!("{peer:#x}")];
+                            prop_assert_eq!(o["full"].as_u64(), Some(*f));
+                            prop_assert_eq!(o["announced"].as_u64(), Some(*a));
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        /// Through any run of keep and forget, the FIFO and the set hold the same hashes,
+        /// so a forgotten hash leaves no slot behind, and `is_private` follows the run.
+        #[test]
+        fn prop_private_set_and_fifo_agree(run in crate::services::bounded_ops::ops(64, 400)) {
+            use crate::services::bounded_ops::Op;
+            let g = gossip(GossipCfg {
+                no_local: true,
+                ..GossipCfg::default()
+            });
+            let n = |k: u32| B256::left_padding_from(&k.to_be_bytes());
+            let mut model = std::collections::HashSet::new();
+            for op in run {
+                match op {
+                    Op::Push(k) => {
+                        g.keep_private([n(k)]);
+                        model.insert(k);
+                    }
+                    Op::Remove(k) => {
+                        g.forget_private([n(k)]);
+                        model.remove(&k);
+                    }
+                }
+                let (len_set, len_order) = {
+                    let p = g.private.lock().unwrap();
+                    (p.0.len(), p.1.len())
+                };
+                proptest::prop_assert_eq!(len_set, len_order);
+                proptest::prop_assert!(len_order <= MAX_TRACKED);
+                for k in 0..64 {
+                    proptest::prop_assert_eq!(g.is_private(&n(k)), model.contains(&k));
+                }
+            }
+        }
     }
 }

@@ -78,6 +78,8 @@ impl Backing {
             progress: 0,
             gap_offset: 0,
             dump_state: None,
+            exec_diff: false,
+            exec_trace: false,
         };
         let rep = replay::run(Network::Apothem, &spec, &blocks, &opts)?;
         if let Some(d) = &rep.divergence {

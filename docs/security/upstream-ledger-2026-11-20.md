@@ -6,7 +6,7 @@ xOneRS is a new code base, not a fork. It reads reth and revm as libraries and p
 
 | Upstream | Pin | Use |
 |---|---|---|
-| geth-XDC (`XDCIndia/go-ethereum`, private) | `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/PIN`, `crates/xone-chainspec/genesis/PIN`, `generated/forks.json`) | Source of every XDC rule. Rule pages with their geth references: `docs/spec/rule-register.md` (generated, `--check` in CI). |
+| geth-XDC (`XDCIndia/go-ethereum`, private) | `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/PIN`, `generated/forks.json`) | Source of every XDC rule. Rule pages with their geth references: `docs/spec/rule-register.md` (generated, `--check` in CI). |
 | reth | `9384bc53d8c0c77e59cac83fdaaf3b372c6d2216` (tag v2.3.0) | `reth-ecies` and `reth-network-peers` as a git dependency, unmodified (ADR-002). Everything above RLPx is xOneRS code. |
 | revm | 43.0.3 (`revm-primitives` 43.0.0) | EVM, as a library. No source copied. |
 | alloy | `alloy-primitives` 1.7.3, `alloy-rlp` 0.3, `alloy-trie` 0.9 | Types, RLP and trie, as libraries. |
@@ -20,14 +20,14 @@ xOneRS is a new code base, not a fork. It reads reth and revm as libraries and p
 | xone-chainspec | 8 | 5 | alloy |
 | xone-consensus | 55 | 26 | alloy |
 | xone-evm | 55 | 17 | revm, alloy |
-| xone-executor | 31 | 11 | revm, alloy |
+| xone-executor | 31 | 11 | revm (through `xone_evm::backend`, no direct dependency since the EVM seam change), alloy |
 | xone-net | 29 | 17 | reth-ecies, reth-network-peers, alloy, secp256k1 |
 | xone-node | 42 | 24 | alloy, secp256k1 |
 | xone-rpc | 25 | 13 | alloy |
 | xone-snap | 10 | 8 | alloy |
 | xone-state | 21 | 9 | alloy |
 | xone-sync | 29 | 9 | alloy |
-| xone-xdcx-precompiles | 2 | 1 | revm |
+| xone-xdcx-precompiles | 2 | 1 | alloy-primitives, k256, num-bigint (no revm since the EVM seam change) |
 | xone-db, xone-primitives, xone-rpc-client, xone-signer | 0 to 1 | 0 to 1 | alloy, libmdbx, secp256k1 (own design: storage, types, client, keystore) |
 
 A low count is not a gap: `xone-db` and `xone-primitives` have no geth counterpart to cite. A crate with rules and few citations (`xone-snap`, `xone-chainspec`) is the first to read in the next pass.
@@ -146,7 +146,7 @@ geth paths: `v2/` is `consensus/XDPoS/engines/engine_v2/`, `xdpos.go` and the ot
 | `v1/double_validation.rs` `m2_tokens`, `m1_m2`, `assigned_validator`, `check_double_validation` | `ExtractValidatorsFromBytes` `xdpos.go:2732-2745`, `getM1M2` `double_validation.go:65-98`, `GetValidator` `xdpos_api.go:85-193`, `xdpos.go:1347-1363` | same (`Atoi` and Rust `parse` accept the same tokens; negative remainder wraps) |
 | `v1/m2.rs` (9) | `DecryptRandomizeFromSecretsAndOpening`, `Decrypt`, `GenM2FromRandomize`, `BuildValidatorFromM2` `contracts/utils.go:312-430`, Go `math/rand` `rngSource` and `Int31n` | same (`Intn(max(i,1))` consumes one value at `i = 0`, as Go) |
 | `v1/gosort.rs` (9) | `common/sort/slice.go:29-190` | same, line for line |
-| `v1/snapshot.rs` `new`, `get_signers`, `reseed`, `inturn`, `cast`, `uncast`, `apply`, `forget_old` | `snapshot.go:59-272`, `UpdateMasternodes` `xdpos.go:2185-2189` | same |
+| `v1/snapshot.rs` `new`, `get_signers`, `reseed`, `cast`, `uncast`, `apply`, `forget_old` | `snapshot.go:59-272`, `UpdateMasternodes` `xdpos.go:2185-2189` | same; geth `inturn` is intentionally not ported (turn order is `v1::turn::in_turn`) |
 | `v1/turn.rs` `index`, `hop`, `positions`, `in_turn`, `difficulty`, `check_difficulty`, `out_of_turn_wait`, `authorize` | `YourTurn` `xdpos.go:1983-2035`, `calcDifficulty` `:1875-1881`, `Hop` `utils/utils.go:29-38`, `verifySeal` `xdpos.go:1267-1322` | same; recents read as the parent's creator, the only entry within two blocks; a snapshot rebuilt by a geth bootstrap path has no recents, which xOne does not model (recovery path only) |
 | `v1/switch.rs` `check_switch_block`, `is_v2_block`, `switch_masternodes` | `xdpos.go:502-505`, `:530-533`, `:2122-2127` | same (a panic in geth is a typed error) |
 | `v1/mod.rs` `checkpoint_number`, `check_timestamp` | `xdpos_api.go:128-129`, `xdpos.go:981` | same |

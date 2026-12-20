@@ -27,6 +27,8 @@ fn exported() -> BTreeSet<String> {
         db_tables: vec![("HashedAccounts", 1, 4096)],
         caches: vec![("signer_recovery", 1, 1)],
         stages: vec![("headers", 1, 0)],
+        // a chain that schedules Bogota
+        hegota: Some(xone_node::observe::metrics::HegotaCounts::default()),
         process: xone_node::observe::process::ProcessStats {
             disk_read_bytes: Some(1),
             disk_write_bytes: Some(1),
@@ -107,6 +109,7 @@ fn dashboard_and_alerts_name_only_exported_metrics() {
             .iter()
             .filter(|n| {
                 !have.contains(*n)
+                    && !pq_metric_disabled(n)
                     && !["_bucket", "_sum", "_count"]
                         .iter()
                         .any(|s| n.strip_suffix(s).is_some_and(|b| have.contains(b)))
@@ -116,6 +119,17 @@ fn dashboard_and_alerts_name_only_exported_metrics() {
             missing.is_empty(),
             "{rel} names unknown metrics {missing:?}"
         );
+    }
+}
+
+fn pq_metric_disabled(name: &str) -> bool {
+    match name {
+        "xone_p2p_peers_by_transport"
+        | "xone_p2p_rlpx_handshakes_total"
+        | "xone_p2p_rlpx_refusals_total"
+        | "xone_p2p_rlpx_downgrade_total" => !cfg!(feature = "rlpx-pq"),
+        "xone_p2p_rlpx_mode" | "xone_evm_pq_verify_total" => !cfg!(feature = "pq-devnet"),
+        _ => false,
     }
 }
 

@@ -9,7 +9,7 @@
 //! (the checkpoint hash, or the switch header hash) must come from outside the manifest
 //! (`spec/bootstrap-anchor.md`, "What is still trusted").
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256};
 use alloy_rlp::{Decodable, RlpDecodable, RlpEncodable};
@@ -20,6 +20,7 @@ use xone_consensus::v2::{
     commit::{commit_blocks, Headers, Link},
     epoch_switch::of_header,
     gap_snapshot::gap_number,
+    masternodes::{calc, max_masternodes},
     Error as V2Error,
 };
 use xone_primitives::{BlockInfo, Header};
@@ -99,6 +100,8 @@ pub enum AnchorError {
     CheckpointHash { want: B256, got: B256 },
     #[error("state root {got} of the checkpoint header is not the manifest root {want}")]
     RootMismatch { want: B256, got: B256 },
+    #[error("epoch switch {number}: {why}")]
+    PinChainList { number: u64, why: String },
     #[error("block {0} is not an epoch switch")]
     NotEpochSwitch(u64),
     #[error("block {0} is an epoch switch inside the proof, whose certificates are of one epoch")]
@@ -112,6 +115,12 @@ pub enum AnchorError {
     },
     #[error("the QC of block {0} does not certify its parent")]
     QcBlockMismatch(u64),
+    #[error("block {number} has round {round}, not above its parent's round {parent}")]
+    RoundNotRising {
+        number: u64,
+        round: u64,
+        parent: u64,
+    },
     #[error("gap number {got} in a QC, the epoch's is {want}")]
     GapNumber { want: u64, got: u64 },
     #[error("no V2 config for round {0}")]
@@ -374,6 +383,417 @@ fn v2_proof(spec: &ChainSpec, v2: &V2, a: &Anchor, at: usize) -> Result<(), Anch
         Ok(_) => Err(AnchorError::NotCommitted),
         Err(e) => Err(AnchorError::Consensus(e)),
     }
+}
+
+/// The fewest blocks a masternode must mine in an epoch to escape the penalty (geth `HookPenalty`).
+pub(crate) fn penalty_minimum(
+    tip_upgrade_penalty: bool,
+    minimum_miner_block_per_epoch: u64,
+) -> u64 {
+    if tip_upgrade_penalty {
+        minimum_miner_block_per_epoch.max(1)
+    } else {
+        1
+    }
+}
+
+/// The `Penalties` of an epoch switch, checked as far as headers show (geth `HookPenalty`): every
+/// address of the old list `set`, and every address in `counts` (blocks mined since that switch), with fewer than `minimum` blocks
+/// in the epoch that ends is penalised; no address with `minimum` or more is; and no address is
+/// outside `set` and the `penalised` of the switch before (the comeback source).
+pub(crate) fn check_penalties(
+    penalties: &[Address],
+    set: &[Address],
+    penalised: &[Address],
+    counts: &BTreeMap<Address, u64>,
+    minimum: u64,
+) -> Result<(), String> {
+    let mined = |a: &Address| counts.get(a).copied().unwrap_or(0);
+    if let Some(p) = penalties.iter().find(|p| mined(p) >= minimum) {
+        return Err(format!(
+            "penalises {p}, who mined {} blocks of the epoch that ends (minimum {minimum})",
+            mined(p)
+        ));
+    }
+    if let Some(p) = set
+        .iter()
+        .chain(counts.keys())
+        .find(|a| mined(a) < minimum && !penalties.contains(a))
+    {
+        return Err(format!(
+            "leaves out the penalty of {p}, who mined {} blocks of the epoch that ends (minimum {minimum})",
+            mined(p)
+        ));
+    }
+    if let Some(p) = penalties
+        .iter()
+        .find(|p| !set.contains(p) && !penalised.contains(p))
+    {
+        return Err(format!(
+            "penalises {p}, in neither the old list nor the penalties of the switch before"
+        ));
+    }
+    Ok(())
+}
+
+/// `--snap.pin-chain`: an operator pin of an older V2 epoch-switch header authenticates a newer
+/// one through the linked header run between them. Started with the run from the pin's gap block
+/// up to the pin, then fed every header above the pin, in order.
+///
+/// A switch header is certified only by its own new list, so the QC of its parent (signed by the
+/// list before it) does not cover the list it names. Each switch on the way is therefore bound to
+/// the chain the old list certified: its `Validators` must be geth `calcMasternodes` of the 0x88
+/// pool of its gap block, proven by the caller against that gap header's state root (the gap header
+/// is linked under the certified parent), less its `Penalties`, in pool order, cut at
+/// `MaxMasternodes`. Its `Penalties` follow geth `HookPenalty` (`penalty::v2::penalties`) as far as
+/// the headers show: they must name every address of the old list, and every address that mined,
+/// with fewer blocks than the epoch minimum in the epoch that ends; and no address outside the old
+/// list and the `Penalties` of the switch before (the comeback source). So a forged list cannot
+/// drop an active masternode, keep an idle one, or drop a candidate the old list did not hold. Not
+/// checked: which of the previous penalties stay penalised (the sign-tx comeback needs the bodies).
+pub struct PinChain<'a> {
+    spec: &'a ChainSpec,
+    v2: &'a V2,
+    last: Link,
+    switch: (u64, B256),
+    set: Vec<Address>,
+    /// Blocks each address mined since the last switch (the switch not counted).
+    mined: BTreeMap<Address, u64>,
+    /// The `Penalties` of the last switch: the only addresses outside its list a switch may penalise.
+    penalised: Vec<Address>,
+    /// State roots of the walked headers that can be a gap block.
+    roots: BTreeMap<u64, B256>,
+    /// Epoch switches authenticated since the pin (the pin not counted).
+    switches: u64,
+}
+
+impl<'a> PinChain<'a> {
+    /// Starts at the pinned header, the last of `run`, which must be the pin and a V2 epoch switch
+    /// with a list. `run` is the linked run up to it, from the pin's gap block (`N - N%epoch - gap`
+    /// of switch `N`) or lower: V2 switch numbers are not epoch multiples, so the gap block of the
+    /// next switch can lie below the pin, and its state root is only known from this run (the pin's
+    /// hash commits to it).
+    pub fn new(spec: &'a ChainSpec, pin: (u64, B256), run: &[Header]) -> Result<Self, AnchorError> {
+        let v2 = spec.xdpos.v2.as_ref().ok_or(AnchorError::NoConfig(0))?;
+        let h = run.last().ok_or(AnchorError::BrokenChain(pin.0))?;
+        if let Some(w) = run
+            .windows(2)
+            .find(|w| w[1].number != w[0].number + 1 || w[1].parent_hash != w[0].hash())
+        {
+            return Err(AnchorError::BrokenChain(w[1].number));
+        }
+        if (h.number, h.hash()) != pin {
+            return Err(AnchorError::ProvenanceHeader {
+                number: pin.0,
+                hash: pin.1,
+            });
+        }
+        if h.number <= v2.switch_block
+            || !of_header(v2, spec.xdpos.epoch, h)
+                .map_err(AnchorError::Consensus)?
+                .0
+        {
+            return Err(AnchorError::NotEpochSwitch(h.number));
+        }
+        let set = addresses(&h.validators);
+        if set.is_empty() {
+            return Err(AnchorError::ProvenanceValidators(h.number));
+        }
+        let mut c = Self {
+            spec,
+            v2,
+            last: Link {
+                number: h.number,
+                round: round_of(v2, h)?,
+                hash: pin.1,
+                parent: h.parent_hash,
+            },
+            switch: pin,
+            set,
+            mined: BTreeMap::new(),
+            penalised: addresses(&h.penalties),
+            roots: BTreeMap::new(),
+            switches: 0,
+        };
+        for h in run {
+            c.keep_root(h);
+        }
+        Ok(c)
+    }
+
+    fn keep_root(&mut self, h: &Header) {
+        let x = &self.spec.xdpos;
+        if x.epoch != 0 && (h.number + x.gap).is_multiple_of(x.epoch) {
+            self.roots.insert(h.number, h.state_root);
+        }
+    }
+
+    /// The next header: it must link to the last one. An epoch switch must be certified by the
+    /// list of the switch before it, and its list must be the one `pool` (the 0x88 candidates of
+    /// gap block `g`, proven against the state root it is given) and its penalties seat.
+    pub fn push(
+        &mut self,
+        h: &Header,
+        pool: impl FnOnce(u64, B256) -> Result<Vec<Address>, String>,
+    ) -> Result<(), AnchorError> {
+        if h.number != self.last.number.wrapping_add(1) || h.parent_hash != self.last.hash {
+            return Err(AnchorError::BrokenChain(h.number));
+        }
+        let link = Link {
+            number: h.number,
+            round: round_of(self.v2, h)?,
+            hash: h.hash(),
+            parent: h.parent_hash,
+        };
+        // geth `verifyHeader` refuses `round <= qc.round` (ErrRoundInvalid), so V2 rounds rise
+        // along the chain. Without this a header could claim round 0 and the next switch's QC on
+        // it would skip the signature threshold (`verifyQC` exempts round 0, the V2 switch block).
+        if link.round <= self.last.round {
+            return Err(AnchorError::RoundNotRising {
+                number: h.number,
+                round: link.round,
+                parent: self.last.round,
+            });
+        }
+        let (epoch, gap) = (self.spec.xdpos.epoch, self.spec.xdpos.gap);
+        if !of_header(self.v2, epoch, h)
+            .map_err(AnchorError::Consensus)?
+            .0
+        {
+            *self.mined.entry(h.coinbase).or_default() += 1;
+            self.keep_root(h);
+            self.last = link;
+            return Ok(());
+        }
+        let qc = h
+            .extra_fields_v2()
+            .map_err(|source| AnchorError::Extra {
+                number: h.number,
+                source,
+            })?
+            .quorum_cert;
+        let want = BlockInfo {
+            hash: self.last.hash,
+            round: self.last.round,
+            number: self.last.number,
+        };
+        if qc.proposed_block_info != want {
+            return Err(AnchorError::QcBlockMismatch(h.number));
+        }
+        let qc_gap = gap_number(self.switch.0, epoch, gap).map_err(AnchorError::Consensus)?;
+        if qc.gap_number != qc_gap {
+            return Err(AnchorError::GapNumber {
+                want: qc_gap,
+                got: qc.gap_number,
+            });
+        }
+        let cfg = self
+            .v2
+            .config_at_round(want.round)
+            .ok_or(AnchorError::NoConfig(want.round))?;
+        verify_qc(&qc, &self.set, cfg.cert_threshold).map_err(AnchorError::ForgedCertificate)?;
+
+        // the parent is certified, so is every linked header below it: bind the new list to them
+        let list = |why: String| AnchorError::PinChainList {
+            number: h.number,
+            why,
+        };
+        // geth HookPenalty reads the config of the parent's round (`engine_v2_hooks.go`), as
+        // `epoch_switch` does (`parent_round`), not the switch's own
+        let minimum = penalty_minimum(
+            self.spec.tip_upgrade_penalty.is_active(h.number),
+            cfg.minimum_miner_block_per_epoch,
+        );
+        let penalties = addresses(&h.penalties);
+        check_penalties(&penalties, &self.set, &self.penalised, &self.mined, minimum)
+            .map_err(list)?;
+        let g = gap_number(h.number, epoch, gap).map_err(AnchorError::Consensus)?;
+        let root = *self
+            .roots
+            .get(&g)
+            .ok_or_else(|| list(format!("its gap block {g} is not in the walked headers")))?;
+        let pool = pool(g, root).map_err(|e| list(format!("0x88 pool of gap block {g}: {e}")))?;
+        let max = max_masternodes(self.v2, link.round).map_err(AnchorError::Consensus)?;
+        let want_list = calc(&pool, &penalties, max);
+        let set = addresses(&h.validators);
+        if set.is_empty() || set != want_list {
+            return Err(list(format!(
+                "lists {} masternodes; the pool of gap block {g} less its {} penalties seats {}",
+                set.len(),
+                penalties.len(),
+                want_list.len()
+            )));
+        }
+        self.set = set;
+        self.penalised = penalties;
+        self.switch = (link.number, link.hash);
+        self.switches += 1;
+        self.mined.clear();
+        // the next switch can share this gap block (two switches in one epoch-number window)
+        self.roots.retain(|n, _| *n >= g);
+        // a switch can itself be the gap block of the next one (`N % epoch == epoch - gap`)
+        self.keep_root(h);
+        self.last = link;
+        Ok(())
+    }
+
+    /// The newest epoch-switch header the run has authenticated so far.
+    pub fn switch(&self) -> (u64, B256) {
+        self.switch
+    }
+
+    /// The epoch switches authenticated since the pin, the pin not counted.
+    pub fn switches(&self) -> u64 {
+        self.switches
+    }
+}
+
+/// A [`walk_pins`] that reached the switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Walked {
+    /// The pin the walk started from.
+    pub pin: (u64, B256),
+    /// The epoch switches walked from the pin to the switch, the switch counted, the pin not.
+    pub epochs: u64,
+}
+
+/// What [`walk_pins`] reads from the peer that serves the headers.
+pub trait PinSource {
+    type Err;
+    /// The header with this hash (at most one).
+    fn by_hash(&mut self, hash: B256) -> Result<Vec<Header>, Self::Err>;
+    /// Up to `amount` linked headers from block `from`.
+    fn by_number(&mut self, from: u64, amount: u64) -> Result<Vec<Header>, Self::Err>;
+    /// The 0x88 pool of gap block `gap`, proven against `root`.
+    fn pool(&mut self, gap: u64, root: B256) -> Result<Vec<Address>, Self::Err>;
+}
+
+/// Why [`walk_pins`] stopped.
+#[derive(Debug)]
+pub enum PinWalk<E> {
+    /// The source or the pool failed (not the serving peer's fault).
+    Source(E),
+    /// The serving peer served a pin run or a chain that fails.
+    Peer(String),
+}
+
+/// `--snap.pin-chain`: walks from the newest of `pins` below `switch` up to the epoch switch
+/// `switch` through [`PinChain`], and names the pin and the switches walked. `Ok(None)`: no pin below the switch is a V2 switch with a list
+/// (the operator's matter). A pin the peer does not serve, or whose run from its gap block is
+/// short or broken, is skipped for an older one, and is the peer's fault
+/// ([`PinWalk::Peer`]) only when no pin walks; a walk that fails past the pin is the peer's
+/// fault at once. `batch` is the headers asked per request.
+pub fn walk_pins<S: PinSource>(
+    spec: &ChainSpec,
+    src: &mut S,
+    pins: &[(u64, B256)],
+    switch: (u64, B256),
+    batch: u64,
+) -> Result<Option<Walked>, PinWalk<S::Err>> {
+    let mut from: Vec<(u64, B256)> = pins.iter().filter(|p| p.0 < switch.0).copied().collect();
+    from.sort_unstable_by(|a, b| b.cmp(a));
+    from.dedup();
+    let mut fault = None;
+    'pins: for pin in from {
+        // from the pin's gap block: the gap block of the next switch can lie below the pin
+        let mut n = gap_number(pin.0, spec.xdpos.epoch, spec.xdpos.gap)
+            .map_err(|e| PinWalk::Peer(format!("gap block of pin {}: {e}", pin.0)))?;
+        let mut short_run = |why: String| {
+            let e = format!(
+                "--snap.pin-chain: the run from the gap block of pin {} {}: {why}",
+                pin.0, pin.1
+            );
+            eprintln!("snap: {e}; trying an older pin");
+            fault = Some(e);
+        };
+        // the pin by its hash first: a peer that serves another header at its number is at fault
+        let Some(top_pin) = src
+            .by_hash(pin.1)
+            .map_err(PinWalk::Source)?
+            .into_iter()
+            .next()
+            .filter(|h| (h.number, h.hash()) == pin)
+        else {
+            short_run(
+                "does not serve the pinned header by its hash (check the pin, or another peer has it)"
+                    .into(),
+            );
+            continue;
+        };
+        let mut run: Vec<Header> = Vec::new();
+        while n < pin.0 {
+            let got = src
+                .by_number(n, batch.min(pin.0 - n))
+                .map_err(PinWalk::Source)?;
+            if got.is_empty() {
+                short_run(format!("no headers from {n}"));
+                continue 'pins;
+            }
+            n += u64::try_from(got.len()).unwrap_or(u64::MAX);
+            run.extend(got);
+        }
+        run.push(top_pin);
+        // only a pinned header that is not a V2 switch with a list is the operator's matter
+        let mut chain = match PinChain::new(spec, pin, &run) {
+            Ok(c) => c,
+            Err(e @ (AnchorError::BrokenChain(_) | AnchorError::ProvenanceHeader { .. })) => {
+                short_run(e.to_string());
+                continue;
+            }
+            Err(e) => {
+                eprintln!(
+                    "snap: --snap.pin-chain: pin {} {} not used: {e}",
+                    pin.0, pin.1
+                );
+                continue;
+            }
+        };
+        let fail = |e: String| {
+            PinWalk::Peer(format!(
+                "--snap.pin-chain from pin {} {}: {e}",
+                pin.0, pin.1
+            ))
+        };
+        n = pin.0 + 1;
+        while n <= switch.0 {
+            let got = src
+                .by_number(n, batch.min(switch.0 - n + 1))
+                .map_err(PinWalk::Source)?;
+            if got.is_empty() {
+                return Err(fail(format!("no headers from {n}")));
+            }
+            for h in &got {
+                if h.number != n || n > switch.0 {
+                    return Err(fail(format!("header {} where {n} was asked", h.number)));
+                }
+                // no state source, a pruned or unreachable RPC: the operator's, not the peer's
+                let mut source = None;
+                let r = chain.push(h, |g, root| {
+                    src.pool(g, root).map_err(|e| {
+                        source = Some(e);
+                        "pool source failed".to_string()
+                    })
+                });
+                if let Some(e) = source {
+                    return Err(PinWalk::Source(e));
+                }
+                r.map_err(|e| fail(e.to_string()))?;
+                n += 1;
+            }
+        }
+        let got = chain.switch();
+        if got != switch {
+            return Err(fail(format!(
+                "reaches switch {} {}, the pivot names {} {}",
+                got.0, got.1, switch.0, switch.1
+            )));
+        }
+        return Ok(Some(Walked {
+            pin,
+            epochs: chain.switches(),
+        }));
+    }
+    fault.map_or(Ok(None), |e| Err(PinWalk::Peer(e)))
 }
 
 fn v1_proof(spec: &ChainSpec, a: &Anchor, at: usize) -> Result<(), AnchorError> {

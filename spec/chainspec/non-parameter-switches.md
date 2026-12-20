@@ -24,7 +24,7 @@ How this list was made: grep of the pinned tree (not tests, not `cmd/`) for `IsX
 | # | Rule | geth at the pin | Networks | Rust |
 | --- | --- | --- | --- | --- |
 | B1 | `IsEIP1559` is the `Eip1559Block` row alone; `nil` is false (the comment says London fallback, the code has none) | `params/config.go:3046-3051` | all | `is_eip1559` |
-| B2 | EIP-2929 at `Eip1559Block`, not Berlin | `params/config.go:4075-4078` | all | `is_eip2929` |
+| B2 | EIP-2929 at `Eip1559Block`, not Berlin | `params/config.go:4075-4078` | all | `xone-evm spec.rs eip1559_bundle` (`is_eip1559`) |
 | B3 | EIP-3860 at `Eip1559Block`, not Shanghai | `params/config.go:4105` | all | `is_eip3860` |
 | B4 | Merge and Shanghai rules at London; Cancun at `CancunBlock` | `params/config.go:4102-4104` | all | `london`, `cancun` rows |
 | B5 | Prague, Osaka, Amsterdam by block number on XDC | `params/config.go:4108`, `:4112`, `:4116`; `:3141-3145`, `:3152-3156`, `:3188-3192` | all | `prague`, `amsterdam` rows; Osaka is `null` everywhere and the loader rejects a non-null value (`UnmodelledFork`) |

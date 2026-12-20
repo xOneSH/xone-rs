@@ -191,6 +191,7 @@ fn workload(
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         });
     }
@@ -206,7 +207,7 @@ fn headers(spec: &ChainSpec) -> (Header, Header) {
         gas_limit: BLOCK_GAS,
         gas_used: BLOCK_GAS / 2,
         base_fee: Some(U256::from(1_000_000_000u64)),
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         withdrawals_hash: Some(alloy_trie::EMPTY_ROOT_HASH),
         ..Header::default()
     };
@@ -217,7 +218,7 @@ fn headers(spec: &ChainSpec) -> (Header, Header) {
         gas_limit: BLOCK_GAS,
         base_fee: parent.base_fee,
         coinbase: Address::repeat_byte(0xc0),
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         withdrawals_hash: Some(alloy_trie::EMPTY_ROOT_HASH),
         ..Header::default()
     };

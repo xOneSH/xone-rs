@@ -21,7 +21,7 @@ fn an_ethereum_layout_header_is_refused_on_an_xdc_chain() {
         number: 100,
         parent_hash: parent.hash(),
         extra_data: vec![0u8; 40].into(),
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         ..Header::default()
     };
     let ctx = Context::V2(Default::default());
@@ -48,7 +48,7 @@ fn ethereum_layout_pre_merge_runs_the_pre_merge_rules_and_paris_runs_validate_he
         gas_limit: 30_000_000,
         timestamp: 13,
         base_fee: parent.base_fee,
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         ..Header::default()
     };
     pre_merge.difficulty = xone_consensus::verify::calc_difficulty(&spec, &pre_merge, &parent);
@@ -68,7 +68,7 @@ fn ethereum_layout_pre_merge_runs_the_pre_merge_rules_and_paris_runs_validate_he
         difficulty: alloy_primitives::U256::ZERO,
         gas_limit: 30_000_000,
         timestamp: 0,
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         ..Header::default()
     };
     assert!(HeaderVerifier::new(&spec)

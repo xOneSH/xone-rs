@@ -229,7 +229,6 @@ pub fn fetch(
         pc.ethereum_rules = spec.ethereum_rules;
         if spec.ethereum_rules {
             pc.versions = xone_net::eth::PUBLIC_VERSIONS.to_vec();
-            pc.standard_ping = true;
         }
         pc.subnet = spec.xdpos.subnet;
         pc.handshake_timeout = deadline;
@@ -329,6 +328,14 @@ pub fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        /// Whatever the remote sends, the escaped text holds no control character.
+        #[test]
+        fn prop_printable_has_no_control_character(s in ".*") {
+            proptest::prop_assert!(!printable(&s).chars().any(char::is_control));
+        }
+    }
 
     /// control characters in remote text are escaped, other text is kept.
     #[test]

@@ -255,7 +255,7 @@ fn step(
     core: &Core,
     candidate: &ChainSpec,
     base: &Dyn<'_>,
-    hist: &crate::services::hist::HistInner,
+    hist: &crate::services::hist::HistEnv<'_>,
     all: &mut StateDiff,
     parent: &mut xone_primitives::Header,
     n: u64,
@@ -310,7 +310,9 @@ fn step(
                 let to = body
                     .transactions
                     .get(i)
-                    .and_then(|t| xone_executor::tx::decode(t, core.spec.chain_id).ok())
+                    .and_then(|t| {
+                        xone_executor::tx::decode_stored(t, core.spec.chain_id, None).ok()
+                    })
                     .and_then(|t| t.to);
                 let mut push = |kind, detail: String| {
                     sum.findings.push(Finding {
@@ -349,7 +351,7 @@ fn step(
             // gas differences move the senders' and the fee recipient's balances
             let mut skip: BTreeSet<Address> = [author, h.coinbase].into();
             for t in &body.transactions {
-                if let Ok(tx) = xone_executor::tx::decode(t, core.spec.chain_id) {
+                if let Ok(tx) = xone_executor::tx::decode_stored(t, core.spec.chain_id, None) {
                     skip.insert(tx.from);
                 }
             }

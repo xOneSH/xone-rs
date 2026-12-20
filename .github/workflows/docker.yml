@@ -1,13 +1,14 @@
-# Publish the multi-arch (amd64, arm64) image of a release to GHCR.
+# Publish the image of a release to GHCR: multi-arch (amd64, arm64) when the release has both linux
+# tarballs, amd64 only when it has no aarch64 tarball (v0.2.11 to v0.2.13), with a warning in the run.
 #
 # The image wraps the signed release artifacts; it compiles nothing. ci/release.sh needs the
 # owner's minisign key, which never enters CI, so this runs after the owner has published a GitHub
 # release of a vX.Y.Z tag with the whole signed dist/ attached (docs/ops/release.md).
 # The image step downloads the linux tarballs and SHA256SUMS, the Dockerfile refuses any tarball that does not match SHA256SUMS,
-# and buildx pushes one OCI index for linux/amd64 and linux/arm64 to GHCR with GITHUB_TOKEN.
+# and buildx pushes one OCI index for those platforms to GHCR with GITHUB_TOKEN.
 # When DOCKERHUB_USERNAME / DOCKERHUB_TOKEN are set, the same index is tagged on
 # docker.io/xonesh/xone. When the R2_* secrets are set, the R2 step downloads the full signed
-# release (every file in SHA256SUMS plus SHA256SUMS.minisig) and ci/publish.sh --skip-docker
+# release (every file in SHA256SUMS plus its signatures) and ci/publish.sh --skip-docker
 # verifies it with the pinned key, then uploads it unchanged with latest.json to dl.xone.sh.
 # Nothing runs on pull requests or branch pushes.
 name: docker
@@ -51,9 +52,11 @@ jobs:
           # a pre-release (vX.Y.Z-rc.1) is never `latest`
           if [[ "$TAG" == *-* ]]; then echo "latest=false" >> "$GITHUB_OUTPUT"; else echo "latest=true" >> "$GITHUB_OUTPUT"; fi
       - name: Download the release artifacts
+        id: dl
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.meta.outputs.version }}
+          META_LATEST: ${{ steps.meta.outputs.latest }}
         run: |
           mkdir -p dist
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
@@ -61,10 +64,28 @@ jobs:
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
             --pattern "xone-${VERSION}-darwin-arm64.tar.gz" || true
           ls -l dist
+          # linux/amd64 is required. linux/arm64 is published only when the release has its tarball:
+          # v0.2.11 to v0.2.13 are amd64-only releases, and requiring both here failed this step, so
+          # no image was pushed and the Docker Hub copy and the R2 upload were skipped.
+          test -f "dist/xone-${VERSION}-linux-x86_64-musl.tar.gz" || { echo "release $TAG has no x86_64 tarball" >&2; exit 1; }
+          platforms=linux/amd64
+          if test -f "dist/xone-${VERSION}-linux-aarch64-musl.tar.gz"; then
+            platforms="$platforms,linux/arm64"
+          else
+            echo "::warning::release $TAG has no aarch64 tarball: the image is linux/amd64 only"
+            echo "- release \`$TAG\` has no aarch64 tarball, so the image is **linux/amd64 only**" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
+          # an image without linux/arm64 never moves `latest` (it would replace a multi-arch latest)
+          latest=$META_LATEST
+          [[ "$platforms" == *linux/arm64* ]] || latest=false
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          # every tarball that will go into the image must be listed in SHA256SUMS and match it
           for arch in x86_64 aarch64; do
-            test -f "dist/xone-${VERSION}-linux-${arch}-musl.tar.gz" || { echo "release $TAG has no $arch tarball" >&2; exit 1; }
+            t="xone-${VERSION}-linux-${arch}-musl.tar.gz"
+            test -f "dist/$t" || continue
+            (cd dist && grep " ${t}\$" SHA256SUMS | sha256sum -c -)
           done
-          (cd dist && grep -E " xone-${VERSION}-linux-(x86_64|aarch64)-musl\.tar\.gz$" SHA256SUMS | sha256sum -c -)
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
@@ -72,15 +93,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Build and push linux/amd64 + linux/arm64
+      - name: Build and push the index (linux/amd64, and linux/arm64 when the release has it)
         env:
+          PLATFORMS: ${{ steps.dl.outputs.platforms }}
           IMAGE: ${{ steps.meta.outputs.image }}
           VERSION: ${{ steps.meta.outputs.version }}
-          LATEST: ${{ steps.meta.outputs.latest }}
+          LATEST: ${{ steps.dl.outputs.latest }}
         run: |
           tags=(-t "$IMAGE:$VERSION")
           if [ "$LATEST" = true ]; then tags+=(-t "$IMAGE:latest"); fi
-          docker buildx build --platform linux/amd64,linux/arm64 -f Dockerfile \
+          docker buildx build --platform "$PLATFORMS" -f Dockerfile \
             --build-arg VERSION="$VERSION" "${tags[@]}" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.version=$VERSION" \
@@ -92,21 +114,23 @@ jobs:
             echo "- \`$IMAGE:$VERSION\`$( [ "$LATEST" = true ] && echo " and \`$IMAGE:latest\`")"
             echo "- index digest \`$digest\` (put it in the release notes; pull by digest to pin)"
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Check the pushed index has both platforms
+      - name: Check the pushed index has every platform that was built
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           VERSION: ${{ steps.meta.outputs.version }}
+          PLATFORMS: ${{ steps.dl.outputs.platforms }}
         run: |
           out=$(docker buildx imagetools inspect "$IMAGE:$VERSION")
           echo "$out"
-          grep -q "linux/amd64" <<<"$out" && grep -q "linux/arm64" <<<"$out"
+          for p in ${PLATFORMS//,/ }; do grep -q "$p" <<<"$out" || { echo "index lacks $p" >&2; exit 1; }; done
 
       - name: Copy the index to docker.io/xonesh/xone
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-          LATEST: ${{ steps.meta.outputs.latest }}
+          LATEST: ${{ steps.dl.outputs.latest }}
           SRC: ${{ steps.meta.outputs.image }}
           DEST: docker.io/xonesh/xone
+          PLATFORMS: ${{ steps.dl.outputs.platforms }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
@@ -121,7 +145,7 @@ jobs:
           docker buildx imagetools create "${args[@]}" "$SRC:$VERSION"
           out=$(docker buildx imagetools inspect "$DEST:$VERSION")
           echo "$out"
-          grep -q "linux/amd64" <<<"$out" && grep -q "linux/arm64" <<<"$out"
+          for p in ${PLATFORMS//,/ }; do grep -q "$p" <<<"$out" || { echo "index lacks $p" >&2; exit 1; }; done
       - name: Upload the signed release to R2
         env:
           TAG: ${{ env.TAG }}
@@ -130,18 +154,16 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          # the pinned primary public key (a public value), until keys/xone-release.minisign.pub is in the tree
+          # the pinned release key is chosen by key id (XONE_PUBLISH_KEY_ID, default 0284F88EE0FDBA19) from keys/;
+          # this variable may only repeat that key
           XONE_MINISIGN_PUBKEY: ${{ vars.XONE_MINISIGN_PUBKEY }}
         run: |
           if [ -z "$R2_SECRET_ACCESS_KEY" ]; then
             echo "R2_SECRET_ACCESS_KEY is not set; skipping R2 upload"
             exit 0
           fi
-          # ci/publish.sh uploads only a full signed dist: every file SHA256SUMS lists, plus
-          # SHA256SUMS.minisig, and it verifies both (sha256sum --strict -c, minisign -V with the
-          # pinned key) before it uploads anything. dist/ above holds only the image tarballs, so
-          # fetch exactly that set from the release into its own directory, unchanged, and let
-          # ci/publish.sh do the verifying.
+          # Fetch every file SHA256SUMS lists and its signatures into a separate directory.
+          # ci/publish.sh verifies the complete set before uploading it unchanged.
           r2dist="$RUNNER_TEMP/r2-dist"
           mkdir "$r2dist"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$r2dist" \
@@ -159,4 +181,8 @@ jobs:
           for f in "${names[@]}"; do
             test -f "$r2dist/$f" || { echo "release $TAG has no $f (listed in SHA256SUMS)" >&2; exit 1; }
           done
+          if ! command -v minisign >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
           XONE_DIST="$r2dist" ci/publish.sh "$TAG" --skip-docker

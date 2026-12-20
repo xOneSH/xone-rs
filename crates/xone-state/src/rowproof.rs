@@ -355,4 +355,41 @@ mod tests {
             assert_eq!(got.into_iter().collect::<Vec<_>>(), want);
         }
     }
+
+    proptest::proptest! {
+        /// For a generated trie and a generated set of written keys (deleted leaves and
+        /// keys the trie does not hold), the walk over rows finds the nearest kept leaf below and
+        /// above each written key, as [`crate::trie::neighbours`] does over the sorted leaves.
+        #[test]
+        fn generated_neighbours_from_rows_match_the_sorted_leaves(
+            seed in proptest::prelude::any::<u64>(),
+            long in proptest::collection::vec(proptest::prelude::any::<bool>(), 1..120),
+            gone_ix in proptest::collection::vec(proptest::prelude::any::<proptest::sample::Index>(), 1..12),
+            absent in proptest::collection::vec(proptest::prelude::any::<u64>(), 0..4),
+        ) {
+            let key = |i: u64| keccak256([seed.to_be_bytes(), i.to_be_bytes()].concat());
+            let leaves: BTreeMap<B256, Vec<u8>> = long
+                .iter()
+                .zip(0u64..)
+                .map(|(l, i)| {
+                    let v = if *l { vec![7u8; 40] } else { vec![1u8] };
+                    (key(i), alloy_rlp::encode(v.as_slice()))
+                })
+                .collect();
+            let (root, rows) = rows_of(&leaves);
+            let row = |p: &[u8]| rows.get(p).cloned();
+            let keys: Vec<B256> = leaves.keys().copied().collect();
+            let gone: std::collections::BTreeSet<B256> = gone_ix
+                .iter()
+                .map(|ix| keys[ix.index(keys.len())])
+                .chain(absent.iter().map(|a| keccak256(a.to_be_bytes())))
+                .collect();
+            let want = crate::trie::neighbours(&leaves, &gone);
+            let mut got = std::collections::BTreeSet::new();
+            for k in &gone {
+                got.extend(neighbours_from_rows(root, *k, &|x| gone.contains(x), &row).unwrap());
+            }
+            proptest::prop_assert_eq!(got.into_iter().collect::<Vec<_>>(), want);
+        }
+    }
 }

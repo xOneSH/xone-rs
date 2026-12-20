@@ -58,3 +58,5 @@ each transaction costs about what running it does.
 EEST `blockchain_tests/for_amsterdam` on the box (869 files, 4,750 cases;
 `blocktest --exec.parallel` offers each block's `blockAccessList`): `xone evm blocktest --state.eth` passes 4,750 / 4,750 serially
 and with `--exec.parallel`; with the flag 813 blocks ran on the list path.
+
+Measured on box-local fixtures (loaded host), `--exec.parallel` was at or below serial on 4 of 5; the parallel-execution issue is closed. See [docs/perf/parallel-exec-2026-12-07.md](../perf/parallel-exec-2026-12-07.md).

@@ -59,6 +59,14 @@ fn extra(masters: &[Address]) -> String {
 }
 
 fn subnet_genesis(keys: &[Key]) -> (ChainSpec, Genesis, Header, Vec<Address>, String) {
+    subnet_genesis_at(keys, None)
+}
+
+/// `amsterdam`: the `amsterdamBlock` of the devnet, none when it is unscheduled.
+fn subnet_genesis_at(
+    keys: &[Key],
+    amsterdam: Option<u64>,
+) -> (ChainSpec, Genesis, Header, Vec<Address>, String) {
     let masters: Vec<Address> = keys.iter().map(Key::address).collect();
     let mut g: Value = serde_json::from_str(Network::Net2040.genesis_json()).unwrap();
     g["config"]["chainId"] = 63473.into();
@@ -85,13 +93,16 @@ fn subnet_genesis(keys: &[Key]) -> (ChainSpec, Genesis, Header, Vec<Address>, St
     ] {
         cfg.remove(key);
     }
+    if let Some(n) = amsterdam {
+        cfg.insert("amsterdamBlock".into(), n.into());
+    }
     g["extraData"] = extra(&masters).into();
     let raw = g.to_string();
     let spec = ChainSpec::from_genesis_json(&raw).unwrap();
     let genesis = Genesis::from_json(&raw).unwrap();
     let header = genesis.to_header(&spec).unwrap();
     assert!(spec.xdpos.subnet);
-    assert!(header.subnet_layout);
+    assert!(header.is_subnet_layout());
     assert_eq!(spec.chain_id, 63473);
     (spec, genesis, header, masters, raw)
 }
@@ -143,7 +154,7 @@ fn seal_block1(spec: &ChainSpec, genesis: &Header, keys: &[Key], masters: &[Addr
         }
         .encode_extra()
         .into(),
-        subnet_layout: true,
+        layout: xone_primitives::HeaderLayout::XdcSubnet,
         next_validators: subnet_snapshot::pack(&lists.next_validators),
         penalties: subnet_snapshot::pack(&lists.penalties),
         ..Header::default()
@@ -157,7 +168,6 @@ fn seal_block1(spec: &ChainSpec, genesis: &Header, keys: &[Key], masters: &[Addr
             receipt_root: genesis.receipt_root,
             bloom: Default::default(),
             gas_used: 0,
-            bal_hash: None,
         },
     )
 }
@@ -167,7 +177,7 @@ fn a_sealed_subnet_header_round_trips_and_mainnet_decode_refuses_it() {
     let keys: Vec<Key> = (1..=3).map(Key::new).collect();
     let (spec, _, genesis, masters, _) = subnet_genesis(&keys);
     let h = seal_block1(&spec, &genesis, &keys, &masters);
-    assert!(h.subnet_layout);
+    assert!(h.is_subnet_layout());
     let raw = alloy_rlp::encode(&h);
     assert!(Header::decode(&mut raw.as_slice()).is_err());
     let back = Header::decode_spec(&mut raw.as_slice(), true).unwrap();
@@ -181,7 +191,7 @@ fn built_in_mainnet_and_apothem_hashes_are_unchanged() {
         let spec = net.spec();
         let g = net.genesis().unwrap();
         let h = g.to_header(&spec).unwrap();
-        assert!(!h.subnet_layout, "{}", net.name());
+        assert!(!h.is_subnet_layout(), "{}", net.name());
         assert_eq!(h.hash(), spec.genesis_hash, "{}", net.name());
         let raw = alloy_rlp::encode(&h);
         let back = Header::decode(&mut raw.as_slice()).unwrap();
@@ -229,6 +239,32 @@ fn a_locally_sealed_subnet_block_imports_on_a_single_node() {
         .expect("import of a locally sealed subnet block");
     assert_eq!(out, Outcome::Extended);
     assert_eq!(core.head(), (1, h.hash()));
+}
+
+/// On XDC rules an Amsterdam block has geth-XDC's header field set (v3.0.0-testnet-2: only
+/// `BaseFee` is optional). The producer's header for a block above a low `amsterdamBlock` carries
+/// no BAL hash, withdrawals root, blob, beacon-root or requests field, and the node imports it.
+#[test]
+fn a_block_above_a_low_amsterdam_block_is_built_without_amsterdam_fields_and_imports() {
+    let keys: Vec<Key> = (1..=3).map(Key::new).collect();
+    let (spec, genesis_file, genesis, masters, _) = subnet_genesis_at(&keys, Some(1));
+    assert!(spec.is_amsterdam_at(1, 0));
+    let h = seal_block1(&spec, &genesis, &keys, &masters);
+    assert!(h.block_access_list_hash.is_none() && h.withdrawals_hash.is_none());
+    assert!(h.blob_gas_used.is_none() && h.excess_blob_gas.is_none());
+    assert!(h.parent_beacon_root.is_none() && h.requests_hash.is_none() && h.slot_number.is_none());
+    let dir = scratch("subnet-amsterdam-3907");
+    let core = Core::open(spec, &genesis_file, &dir.join("xone"), 0).unwrap();
+    let out = core.import(h.clone(), Body::empty_for(&h), now()).unwrap();
+    assert_eq!(out, Outcome::Extended);
+    assert_eq!(core.head(), (1, h.hash()));
+    // the pending block above it follows the same rules: no withdrawals list (xone#3907)
+    let core = std::sync::Arc::new(core);
+    let pool = services::pool::PoolShared::new(core.clone()).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (pending, _) = services::pending::snapshot(&core, &pool, &cancel).unwrap();
+    assert_eq!(pending.header.number, 2);
+    assert!(pending.withdrawals.is_none() && pending.header.withdrawals_hash.is_none());
 }
 
 const STAMP: &str = "xone/v0.0.0-test/linux-x86_64/rustc1";
@@ -284,7 +320,7 @@ fn two_local_nodes_follow_a_produced_subnet_block() {
     let keys: Vec<Key> = (1..=3).map(Key::new).collect();
     let (spec, _genesis_file, genesis, masters, raw) = subnet_genesis(&keys);
     let h = seal_block1(&spec, &genesis, &keys, &masters);
-    assert!(h.subnet_layout);
+    assert!(h.is_subnet_layout());
     assert_eq!(spec.chain_id, 63473);
 
     let root = scratch("subnet-two-node-2388");
@@ -333,7 +369,13 @@ fn two_local_nodes_follow_a_produced_subnet_block() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(built_b.core.hist.read().header_at(1).unwrap().subnet_layout);
+    assert!(built_b
+        .core
+        .hist
+        .read()
+        .header_at(1)
+        .unwrap()
+        .is_subnet_layout());
     assert_eq!(rpc_head(port_a), (1, h.hash()));
     assert_eq!(rpc_head(port_b), (1, h.hash()));
 

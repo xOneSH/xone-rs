@@ -22,10 +22,10 @@ local replay; do not ship a PGO binary trained on a different machine's CPU
 as the default artifact.
 
   cargo install cargo-pgo --locked
-  cargo pgo instrument -- cargo build --profile maxperf --no-default-features -p xone
+  cargo pgo instrument -- cargo build --profile maxperf -p xone
   # run the five-fixture engine-API replay (fresh datadir, newPayloadV4 + FCU) against the
   # instrumented binary, or `ci/build-maxperf.sh` does not do this itself
-  cargo pgo optimize -- cargo build --profile maxperf --no-default-features -p xone
+  cargo pgo optimize -- cargo build --profile maxperf -p xone
 
 Measure all five fixtures before and after. Keep a step only when the compute
 fixture moves by more than host noise (about 10 %). See docs/ops/release-builds.md.
@@ -45,7 +45,7 @@ if [ "$cpu_v3" -eq 1 ]; then
   flags+=(--config 'build.rustflags=["-C","target-cpu=x86-64-v3"]')
 fi
 set -x
-cargo build --profile maxperf --no-default-features --locked -p xone "${flags[@]}"
+cargo build --profile maxperf --locked -p xone "${flags[@]}"
 set +x
 bin=target/maxperf/xone
 ls -l "$bin"

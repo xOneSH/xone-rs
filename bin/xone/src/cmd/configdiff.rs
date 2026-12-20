@@ -10,7 +10,6 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -103,28 +102,8 @@ pub fn diff(old: &Config, new: &Config) -> Result<Vec<Change>, String> {
 /// Writes `text` to `path` atomically: a temporary file in the same directory, synced, renamed
 /// over `path`.
 pub fn save_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("{}: not a file path", path.display()))?;
-    let tmp = dir.join(format!(".{}.xone-tmp", name.to_string_lossy()));
-    let r = (|| {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-        Ok::<_, std::io::Error>(())
-    })();
-    r.map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })
+    xone_node::fsutil::write_durable(path, text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn config_diff(m: &ArgMatches) -> ExitCode {

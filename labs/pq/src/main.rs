@@ -1,13 +1,18 @@
 //! PQ cost lab. Research only: nothing here ships and `bin/xone`
 //! does not depend on it (`tests/no_ship.rs`). One timing loop for every scheme:
 //! keygen, sign, verify of a valid signature, verify of two kinds of invalid signature.
-//! Signed message is a 32-byte digest, the same shape the chain signs today.
+//! Signed message is the raw preimage (decision A: the PQ part signs it, not a digest).
 //! Contract: docs/perf.md. Output: one JSON object per line on stdout, raw samples to `--csv`.
 
 mod kem;
+mod lean_sphincs;
+// Negotiation and downgrade rules are exercised by tests/rlpx_v5.rs only.
 mod pcbench;
 mod precompile;
 mod qc;
+#[allow(dead_code)]
+mod rlpx_v5;
+mod role_registry;
 
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -306,6 +311,7 @@ fn main() {
             "--version" => return println!("pq-lab {}", env!("CARGO_PKG_VERSION")),
             "--only" => only = val(),
             "--kem" => return kem::bench(val().parse().unwrap()),
+            "--lean-sphincs" => return lean_sphincs::bench(val().parse().unwrap()),
             "--qc" => return qc::bench(val().parse().unwrap()),
             "--precompiles" => return pcbench::bench(val().parse().unwrap()),
             "--csv" => {

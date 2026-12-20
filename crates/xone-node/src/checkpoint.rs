@@ -150,9 +150,6 @@ pub fn select(
                     health += 1;
                     continue;
                 }
-                if policy.discover {
-                    // manifests do not carry peers; nothing to add
-                }
                 offers.push((url, m));
             }
             Err(_) => failed += 1,
@@ -277,15 +274,11 @@ fn read_reply(r: &mut impl Read) -> Result<Vec<u8>, Error> {
 }
 
 fn parse_http_reply(buf: &[u8]) -> Result<Reply, Error> {
-    let text = String::from_utf8_lossy(buf);
-    let (_, body) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
-        .ok_or(Error::Unavailable)?;
-    let status = text.lines().next().unwrap_or("");
-    if !status.contains("200") {
+    let (status, body) = crate::fetch::reply_body(buf).map_err(Error::Msg)?;
+    if status != 200 {
         return Err(Error::Unavailable);
     }
+    let body = String::from_utf8_lossy(&body);
     let body = body.trim();
     if let Ok(m) = serde_json::from_str::<ServeManifest>(body) {
         return Ok(Reply::Manifest(m));
@@ -522,5 +515,54 @@ mod tests {
             Err(Error::HealthOnly) => {}
             other => panic!("{other:?}"),
         }
+    }
+
+    fn http(head: &str, body: &str) -> Vec<u8> {
+        format!("HTTP/1.1 {head}\r\n\r\n{body}").into_bytes()
+    }
+
+    #[test]
+    fn a_status_that_only_contains_200_is_not_a_reply() {
+        let m = serde_json::to_string(&signed(h(1), "tok")).unwrap();
+        assert!(matches!(
+            parse_http_reply(&http("500 x200\r\nContent-Length: 1", &m)),
+            Err(Error::Unavailable)
+        ));
+        assert!(matches!(
+            parse_http_reply(&http("200 OK\r\nContent-Length: 1", &m)),
+            Ok(Reply::Manifest(_))
+        ));
+    }
+
+    #[test]
+    fn a_chunked_manifest_of_several_chunks_parses() {
+        let m = serde_json::to_string(&signed(h(1), "tok")).unwrap();
+        let (a, b) = m.split_at(m.len() / 2);
+        let body = format!("{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n", a.len(), b.len());
+        match parse_http_reply(&http("200 OK\r\nTransfer-Encoding: chunked", &body)) {
+            Ok(Reply::Manifest(got)) => assert_eq!(got.anchor_hash, h(1)),
+            other => panic!("{other:?}"),
+        }
+        // a cut chunked body is a transport error, not a health reply
+        let cut = format!("{:x}\r\n{a}", a.len() + 5);
+        assert!(matches!(
+            parse_http_reply(&http("200 OK\r\nTransfer-Encoding: chunked", &cut)),
+            Err(Error::Msg(_))
+        ));
+    }
+
+    #[test]
+    fn health_and_a_failure_beside_a_skipped_peer_is_unavailable_not_health_only() {
+        let mut p = allow(&["https://a.example/snap", "https://c.example/snap"]);
+        p.discover = true;
+        // a answers with a plaintext peer (skipped, not counted), c fails: health 1 + failed 1 < 3 seen
+        let r = select(&p, |u| {
+            if u == "https://a.example/snap" {
+                Ok(Reply::Peers(vec!["http://b.example/snap".into()]))
+            } else {
+                Err(Error::Unavailable)
+            }
+        });
+        assert!(matches!(r, Err(Error::Unavailable)), "{r:?}");
     }
 }

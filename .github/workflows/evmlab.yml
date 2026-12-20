@@ -2,7 +2,9 @@ name: evmlab
 
 # Nightly differential EVM fuzzing: xone against geth's evm with goevmlab for 60 minutes
 # (conformance/goevmlab/run.sh, the same script as a local run). A mismatch fails the job and
-# uploads the failing test with its traces.
+# uploads the failing test with its traces. A second step then runs MODE=evm2 (xone's revm
+# against its evm2 backend, same binary) on a bounded corpus of generated tests and uploads
+# evm2-divergence.log and evm2-on-revm.log on failure.
 on:
   schedule:
     - cron: "41 2 * * *"
@@ -14,7 +16,7 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -30,3 +32,11 @@ jobs:
         with:
           name: evmlab-mismatch
           path: ${{ runner.temp }}/evmlab
+      - id: evm2
+        run: MODE=evm2 COUNT=1000 OUT="$RUNNER_TEMP/evmlab-evm2" conformance/goevmlab/run.sh target/release/xone
+        if: "!cancelled() && hashFiles('target/release/xone') != ''"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: "!cancelled() && steps.evm2.outcome == 'failure'"
+        with:
+          name: evmlab-evm2-mismatch
+          path: ${{ runner.temp }}/evmlab-evm2

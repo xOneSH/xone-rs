@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
+#![expect(clippy::unwrap_used)] // integration test: a panic is the failure report
 //! the client against a fixture HTTP server answering like an xOneRS node.
 
 use std::{
@@ -8,9 +8,8 @@ use std::{
     time::Duration,
 };
 
-use alloy_primitives::{address, U256};
 use serde_json::{json, Value};
-use xone_rpc_client::{wide, BlockId, Cancel, Client, Error};
+use xone_rpc_client::{Client, Error};
 
 /// Serves one connection per entry: `f(request) -> (status, body, delay)`.
 fn serve(n: usize, f: fn(&Value) -> (u16, String, u64)) -> String {
@@ -52,45 +51,6 @@ fn serve(n: usize, f: fn(&Value) -> (u16, String, u64)) -> String {
 }
 
 #[test]
-fn typed_answers_match_node_fixtures() {
-    let url = serve(5, |r| {
-        let res = match r["method"].as_str().unwrap() {
-            "eth_chainId" => json!("0x33"),
-            // a wide balance: above 2^256 - 1
-            "eth_getBalance" => json!(format!("0x1{}", "0".repeat(64))),
-            "XDPoS_networkInformation" => {
-                json!({"networkId": 51, "xdcValidators": "0x0000000000000000000000000000000000000088", "epoch": 900, "v2SwitchBlock": 56828700})
-            }
-            "XDPoS_getSigners" => json!(["0x00000000000000000000000000000000000000aa"]),
-            _ => json!("0x10"),
-        };
-        (
-            200,
-            format!(r#"{{"jsonrpc":"2.0","id":$ID,"result":{res}}}"#),
-            0,
-        )
-    });
-    let c = Client::new(&url).unwrap();
-    assert_eq!(c.chain_id().unwrap(), 51);
-    let b = c
-        .balance(
-            address!("00000000000000000000000000000000000000aa"),
-            BlockId::Latest,
-        )
-        .unwrap();
-    assert!(b.is_wide());
-    assert_eq!(b, wide(&format!("0x1{}", "0".repeat(64))).unwrap());
-    let n = c.xdpos_network_information().unwrap();
-    assert_eq!(
-        (n.network_id, n.epoch, n.v2_switch_block),
-        (51, 900, Some(56_828_700))
-    );
-    assert_eq!(c.xdpos_signers(BlockId::Number(5)).unwrap().len(), 1);
-    assert_eq!(c.block_number().unwrap(), 16);
-    assert_eq!(wide("0x5").unwrap().low(), U256::from(5));
-}
-
-#[test]
 fn errors_stay_typed() {
     let url = serve(3, |r| {
         match r["method"].as_str().unwrap() {
@@ -104,9 +64,9 @@ fn errors_stay_typed() {
     }
     });
     let c = Client::new(&url).unwrap();
-    match c.call(
-        json!({"to": "0x00000000000000000000000000000000000000aa"}),
-        BlockId::Latest,
+    match c.raw(
+        "eth_call",
+        json!([{"to": "0x00000000000000000000000000000000000000aa"}, "latest"]),
     ) {
         Err(Error::Rpc {
             code: 3,
@@ -115,8 +75,11 @@ fn errors_stay_typed() {
         }) => assert_eq!(d, json!("0x08c379a0")),
         other => panic!("{other:?}"),
     }
-    assert!(matches!(c.chain_id(), Err(Error::Http { status: 503 })));
-    assert!(matches!(c.block_number(), Err(Error::Decode { .. })));
+    assert!(matches!(
+        c.raw("eth_chainId", json!([])),
+        Err(Error::Http { status: 503 })
+    ));
+    assert_eq!(c.raw("eth_blockNumber", json!([])).unwrap(), json!(7));
     assert!(matches!(Client::new("ftp://x"), Err(Error::Transport(_))));
 }
 
@@ -139,7 +102,7 @@ fn a_trickling_server_still_times_out() {
         .with_timeout(Duration::from_millis(500));
     let t = std::time::Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || tx.send(c.block_number()).unwrap());
+    thread::spawn(move || tx.send(c.raw("eth_blockNumber", json!([]))).unwrap());
     let got = rx.recv_timeout(Duration::from_secs(5));
     assert!(matches!(got, Ok(Err(Error::Timeout))), "{got:?}");
     assert!(t.elapsed() < Duration::from_secs(2));
@@ -164,30 +127,9 @@ fn a_trickling_tls_handshake_still_times_out() {
         .with_timeout(Duration::from_millis(500));
     let t = std::time::Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || tx.send(c.block_number()).unwrap());
+    thread::spawn(move || tx.send(c.raw("eth_blockNumber", json!([]))).unwrap());
     let got = rx.recv_timeout(Duration::from_secs(5));
     assert!(matches!(got, Ok(Err(Error::Timeout))), "{got:?}");
-    assert!(t.elapsed() < Duration::from_secs(2));
-}
-
-#[test]
-fn cancellation_stops_a_waiting_call() {
-    let url = serve(1, |_| {
-        (
-            200,
-            r#"{"jsonrpc":"2.0","id":$ID,"result":"0x1"}"#.into(),
-            3000,
-        )
-    });
-    let cancel = Cancel::default();
-    let c = Client::new(&url).unwrap().with_cancel(cancel.clone());
-    let k = cancel.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(200));
-        k.cancel();
-    });
-    let t = std::time::Instant::now();
-    assert!(matches!(c.chain_id(), Err(Error::Cancelled)));
     assert!(t.elapsed() < Duration::from_secs(2));
 }
 
@@ -204,6 +146,7 @@ mod tls {
     };
 
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use serde_json::json;
     use xone_rpc_client::{Client, Error};
 
     fn openssl(args: &[&str]) {
@@ -272,19 +215,32 @@ mod tls {
     /// One TLS server answering `n` JSON-RPC calls with `eth_chainId = 0x33`; the body is sent in
     /// two writes and the socket is closed without `close_notify` when `abrupt` is set.
     fn serve(dir: &Path, n: usize, abrupt: bool) -> String {
+        serve_with(
+            dir,
+            n,
+            abrupt,
+            rustls::crypto::aws_lc_rs::default_provider(),
+        )
+    }
+
+    /// As [`serve`], with the server's own provider (its key exchange groups).
+    fn serve_with(
+        dir: &Path,
+        n: usize,
+        abrupt: bool,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> String {
         let certs = CertificateDer::pem_file_iter(dir.join("server.pem"))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let key = PrivateKeyDer::from_pem_file(dir.join("server.key")).unwrap();
-        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
         let cfg = Arc::new(cfg);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://{}/", l.local_addr().unwrap());
@@ -346,7 +302,7 @@ mod tls {
             .unwrap();
         let key = PrivateKeyDer::from_pem_file(dir.path().join("server.key")).unwrap();
         let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -386,7 +342,7 @@ mod tls {
             .with_timeout(std::time::Duration::from_millis(1500));
         let t = std::time::Instant::now();
         let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || tx.send(c.block_number()).unwrap());
+        thread::spawn(move || tx.send(c.raw("eth_blockNumber", json!([]))).unwrap());
         let got = rx.recv_timeout(std::time::Duration::from_secs(8));
         assert!(matches!(got, Ok(Err(Error::Timeout))), "{got:?}");
         assert!(t.elapsed() < std::time::Duration::from_secs(4));
@@ -399,8 +355,48 @@ mod tls {
         let url = serve(dir.path(), 2, false);
         let ca = std::fs::read(dir.path().join("ca.pem")).unwrap();
         let c = Client::new(&url).unwrap().with_ca_pem(&ca).unwrap();
-        assert_eq!(c.chain_id().unwrap(), 0x33);
-        assert_eq!(c.chain_id().unwrap(), 0x33);
+        assert_eq!(c.raw("eth_chainId", json!([])).unwrap(), json!("0x33"));
+        assert_eq!(c.raw("eth_chainId", json!([])).unwrap(), json!("0x33"));
+    }
+
+    /// `with_tls_policy`: the default client falls back to X25519 against a signer without the
+    /// hybrid group; `PqOnly` fails the call instead, and still reaches a hybrid-capable server.
+    #[test]
+    fn the_tls_policy_decides_whether_a_classical_only_server_is_reached() {
+        use xone_rpc_client::Policy;
+        let dir = tempfile::tempdir().unwrap();
+        mint(dir.path());
+        let ca = std::fs::read(dir.path().join("ca.pem")).unwrap();
+        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+        classical
+            .kx_groups
+            .retain(|g| g.name() == rustls::NamedGroup::X25519);
+        let url = serve_with(dir.path(), 2, false, classical);
+        let compat = Client::new(&url).unwrap().with_ca_pem(&ca).unwrap();
+        assert_eq!(compat.raw("eth_chainId", json!([])).unwrap(), json!("0x33"));
+        let strict = Client::new(&url)
+            .unwrap()
+            .with_ca_pem(&ca)
+            .unwrap()
+            .with_tls_policy(Policy::PqOnly)
+            .unwrap();
+        match strict.raw("eth_chainId", json!([])).unwrap_err() {
+            Error::Transport(m) => assert!(m.contains("TLS handshake"), "{m}"),
+            e => panic!("unexpected {e:?}"),
+        }
+        // the private CA survives a policy change made after it, and a hybrid server is reached
+        let url = serve(dir.path(), 1, false);
+        let strict = Client::new(&url)
+            .unwrap()
+            .with_tls_policy(Policy::PqOnly)
+            .unwrap()
+            .with_ca_pem(&ca)
+            .unwrap();
+        assert_eq!(strict.raw("eth_chainId", json!([])).unwrap(), json!("0x33"));
+        assert!(Client::new("http://127.0.0.1:1/")
+            .unwrap()
+            .with_tls_policy(Policy::PqOnly)
+            .is_err());
     }
 
     #[test]
@@ -408,7 +404,10 @@ mod tls {
         let dir = tempfile::tempdir().unwrap();
         mint(dir.path());
         let url = serve(dir.path(), 1, false);
-        let err = Client::new(&url).unwrap().chain_id().unwrap_err();
+        let err = Client::new(&url)
+            .unwrap()
+            .raw("eth_chainId", json!([]))
+            .unwrap_err();
         match err {
             Error::Transport(m) => assert!(m.contains("TLS handshake"), "{m}"),
             e => panic!("unexpected {e:?}"),
@@ -422,7 +421,7 @@ mod tls {
         let url = serve(dir.path(), 1, true);
         let ca = std::fs::read(dir.path().join("ca.pem")).unwrap();
         let c = Client::new(&url).unwrap().with_ca_pem(&ca).unwrap();
-        assert_eq!(c.chain_id().unwrap(), 0x33);
+        assert_eq!(c.raw("eth_chainId", json!([])).unwrap(), json!("0x33"));
     }
 
     #[test]

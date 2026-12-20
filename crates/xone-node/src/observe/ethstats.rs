@@ -16,10 +16,8 @@ use std::{
 use tungstenite::{Message, WebSocket};
 
 use super::{hex0x, wire, BlockInfo, ChainStats, PeerStats};
-use crate::{
-    lifecycle::{Service, ServiceError},
-    TokenBucket,
-};
+use crate::lifecycle::{Service, ServiceError};
+use xone_primitives::limits::TokenBucket;
 
 const HISTORY_MAX: usize = 50; // geth historyUpdateRange
 const FULL_REPORT: Duration = Duration::from_secs(15); // geth fullReport ticker
@@ -164,7 +162,8 @@ fn block_json(b: &BlockInfo) -> String {
     format!(
         "{{\"number\":{},\"hash\":\"{}\",\"parentHash\":\"{}\",\"timestamp\":{},\"miner\":\"{}\",\
 \"gasUsed\":{},\"gasLimit\":{},\"difficulty\":\"{}\",\"totalDifficulty\":\"0\",\
-\"transactions\":[{}],\"transactionsRoot\":\"{}\",\"stateRoot\":\"{}\",\"uncles\":[]}}",
+\"transactions\":[{}],\"transactionsRoot\":\"{}\",\"stateRoot\":\"{}\",\"uncles\":[],\
+\"size\":{}}}",
         b.number,
         hex0x(&b.hash),
         hex0x(&b.parent_hash),
@@ -176,6 +175,7 @@ fn block_json(b: &BlockInfo) -> String {
         txs.join(","),
         hex0x(&b.tx_root),
         hex0x(&b.state_root),
+        b.size,
     )
 }
 
@@ -202,6 +202,79 @@ pub fn stats(id: &str, syncing: bool, peers: usize, gas_price: u64) -> String {
             js(id)
         ),
     )
+}
+
+/// What the `pq-transport` frame reports: the configured `--rlpx.pq` mode, the connected peers by
+/// negotiated transport and the cumulative handshake counters, all read from state that already
+/// exists (`docs/ops/pq-monitoring.md`). Nothing here is written back to the handshake.
+#[cfg(feature = "pq-devnet")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PqTransport {
+    pub mode: xone_net::rlpx::PqMode,
+    pub peers_pq: u64,
+    pub peers_legacy: u64,
+    /// `xone_p2p_rlpx_handshakes_total{kind="pq"|"legacy"|"failed"}`.
+    pub handshakes: [u64; 3],
+    /// `xone_p2p_rlpx_refusals_total{reason="pq_required"|"invalid_pq_extension"|"hello"}`.
+    pub refusals: [u64; 3],
+    /// `xone_p2p_rlpx_downgrade_total`.
+    pub downgrades: u64,
+}
+
+#[cfg(feature = "pq-devnet")]
+impl PqTransport {
+    /// The mode, the peer table and the counters now. Without `rlpx-pq` there are no counters and
+    /// the mode is always `off`, so no frame is built.
+    pub fn read(peers: &dyn PeerStats) -> Self {
+        let (peers_pq, peers_legacy) = peers.transport_counts();
+        #[cfg(feature = "rlpx-pq")]
+        let (handshakes, refusals, downgrades) = {
+            use xone_net::ecies_pq::kem::counters as c;
+            (
+                [c::pq(), c::legacy(), c::failed()],
+                [c::pq_required(), c::invalid_pq_extension(), c::hello()],
+                c::downgrade(),
+            )
+        };
+        #[cfg(not(feature = "rlpx-pq"))]
+        let (handshakes, refusals, downgrades) = ([0; 3], [0; 3], 0);
+        Self {
+            mode: xone_net::rlpx::pq_mode(),
+            peers_pq,
+            peers_legacy,
+            handshakes,
+            refusals,
+            downgrades,
+        }
+    }
+}
+
+/// The `pq-transport` frame (devnet PQ builds only; `spec/ops/ethstats.md`). `None` for
+/// `--rlpx.pq off`: such a node sends nothing, so the board reads its row as Unknown. `at` is Unix
+/// seconds. Keys are in this order, as the board reads them by name.
+#[cfg(feature = "pq-devnet")]
+pub fn pq_transport(id: &str, at: u64, t: &PqTransport) -> Option<String> {
+    use xone_net::rlpx::PqMode;
+    if t.mode == PqMode::Off {
+        return None;
+    }
+    let [hs_pq, hs_legacy, hs_failed] = t.handshakes;
+    let [r_required, r_invalid, r_hello] = t.refusals;
+    Some(emit(
+        "pq-transport",
+        &format!(
+            "{{\"id\":{id},\"at\":{at},\"rlpx\":{{\"mode\":\"{mode}\",\"group\":\"X25519MLKEM768\",\
+\"peersPq\":{pp},\"peersLegacy\":{pl},\"handshakes\":{{\"pq\":{hs_pq},\"legacy\":{hs_legacy},\"failed\":{hs_failed}}},\
+\"refusals\":{{\"pq_required\":{r_required},\"invalid_pq_extension\":{r_invalid},\"hello\":{r_hello}}},\
+\"downgrades\":{dg}}},\"build\":{{\"rlpxPq\":{rp}}}}}",
+            id = js(id),
+            mode = t.mode.as_str(),
+            pp = t.peers_pq,
+            pl = t.peers_legacy,
+            dg = t.downgrades,
+            rp = cfg!(feature = "rlpx-pq"),
+        ),
+    ))
 }
 
 /// geth `reportHistory`: the reply lists the found blocks newest first and stops at the first
@@ -284,13 +357,27 @@ impl Session<'_> {
             ),
         )
     }
+    /// The `pq-transport` frame after `stats`, with every full report; nothing for `--rlpx.pq off`.
+    #[cfg(feature = "pq-devnet")]
+    fn report_pq_transport(&self, ws: &mut Ws) -> Result<(), String> {
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        match pq_transport(self.id, at, &PqTransport::read(self.peers)) {
+            Some(f) => send(ws, &f),
+            None => Ok(()),
+        }
+    }
     /// geth `report`: latency ping, block, pending, stats.
     fn report(&mut self, ws: &mut Ws) -> Result<(), String> {
         send(ws, &node_ping(self.id, &go_time(SystemTime::now())))?;
         self.ping_at = Some(Instant::now());
         self.report_block(ws)?;
         self.report_pending(ws)?;
-        self.report_stats(ws)
+        self.report_stats(ws)?;
+        #[cfg(feature = "pq-devnet")]
+        self.report_pq_transport(ws)?;
+        Ok(())
     }
 
     fn history(&self, ws: &mut Ws, list: Vec<u64>) -> Result<(), String> {
@@ -352,6 +439,7 @@ fn history_numbers(list: Vec<u64>, head: impl FnOnce() -> u64) -> Vec<u64> {
     }
 }
 
+/// Returns true when the server closes the session and false on local shutdown.
 fn session(
     p: &Parsed,
     cfg: &EthstatsCfg,
@@ -360,8 +448,14 @@ fn session(
     stop: &AtomicBool,
     idle_limit: Duration,
 ) -> Result<bool, String> {
-    let (stream, ctl) = wire::connect(&p.target, cfg.allow_plaintext, Duration::from_secs(3))
-        .map_err(|e| e.to_string())?;
+    let (stream, _) = wire::connect_with(
+        &p.target,
+        cfg.allow_plaintext,
+        Duration::from_secs(1),
+        TICK,
+        &|| stop.load(SeqCst),
+    )
+    .map_err(|e| format!("connect or TLS: {}", e.kind()))?;
     let req = format!(
         "{}://{}:{}{}",
         if p.target.tls { "wss" } else { "ws" },
@@ -369,8 +463,28 @@ fn session(
         p.target.port,
         p.target.path
     );
-    let (mut ws, _) =
-        tungstenite::client(req.as_str(), stream).map_err(|e| format!("handshake: {e}"))?;
+    let mut hs = tungstenite::client(req.as_str(), stream);
+    let hs_deadline = Instant::now() + Duration::from_secs(10);
+    let (mut ws, _) = loop {
+        match hs {
+            Ok(r) => break r,
+            Err(tungstenite::HandshakeError::Interrupted(m))
+                if !stop.load(SeqCst) && Instant::now() < hs_deadline =>
+            {
+                hs = m.handshake()
+            }
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))) => {
+                return Err(format!(
+                    "WebSocket handshake returned HTTP {}",
+                    response.status()
+                ));
+            }
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Io(e))) => {
+                return Err(format!("WebSocket handshake: {}", e.kind()));
+            }
+            Err(_) => return Err("WebSocket handshake failed or timed out".into()),
+        }
+    };
     send(
         &mut ws,
         &hello(&p.name, &p.secret, &cfg.identity, chain.signer()),
@@ -390,6 +504,7 @@ fn session(
                 }
                 let v: serde_json::Value = serde_json::from_str(&t).map_err(|_| "bad ack")?;
                 if v == serde_json::json!({"emit": ["ready"]}) {
+                    tracing::info!(target: "xone_node::ethstats", "ethstats: logged in as {}", p.name);
                     break;
                 }
                 return Err("unauthorized".into());
@@ -399,8 +514,6 @@ fn session(
             Err(e) => return Err(e.to_string()),
         }
     }
-    ctl.set_read_timeout(Some(TICK))
-        .map_err(|e| e.to_string())?;
     let mut s = Session {
         id: &p.name,
         chain,
@@ -442,7 +555,35 @@ fn session(
         }
     }
     let _ = ws.close(None);
-    Ok(true)
+    Ok(false)
+}
+
+/// The start line: the node name the board shows and whether the link is TLS. Never the URL or the
+/// secret (the URL carries the secret before the `@`).
+fn log_start(p: &Parsed) {
+    if p.target.tls {
+        tracing::info!(target: "xone_node::ethstats", "ethstats: reporting as {} (TLS)", p.name);
+    } else {
+        tracing::warn!(
+            target: "xone_node::ethstats",
+            "ethstats: reporting as {} without TLS (--ethstats.allow-plaintext): the stats secret and node data go in clear",
+            p.name
+        );
+    }
+}
+
+/// One line per ended session, unless the node is stopping: a clean close by the server at INFO, a
+/// failure with its reason at WARN. The reasons carry no URL, secret or handshake body.
+fn log_outcome(outcome: &Result<bool, String>, stopping: bool) {
+    match outcome {
+        Ok(true) if !stopping => {
+            tracing::info!(target: "xone_node::ethstats", "ethstats: server closed session; reconnecting");
+        }
+        Err(reason) if !stopping => {
+            tracing::warn!(target: "xone_node::ethstats", "ethstats: session failed: {reason}; reconnecting");
+        }
+        _ => {}
+    }
 }
 
 pub struct Ethstats {
@@ -482,11 +623,7 @@ impl Service for Ethstats {
     fn start(&mut self) -> Result<(), ServiceError> {
         check_url(&self.cfg.url, self.cfg.allow_plaintext).map_err(ServiceError)?;
         let p = parse(&self.cfg.url).map_err(ServiceError)?;
-        if !p.target.tls {
-            eprintln!(
-                "WARN ethstats: --ethstats.allow-plaintext: the stats secret and node data go in clear"
-            );
-        }
+        log_start(&p);
         let (cfg, chain, peers, stop, idle_limit) = (
             self.cfg.clone(),
             self.chain.clone(),
@@ -500,12 +637,8 @@ impl Service for Ethstats {
                 let mut backoff = Duration::from_secs(1);
                 while !stop.load(SeqCst) {
                     let began = Instant::now();
-                    match session(&p, &cfg, &*chain, &*peers, &stop, idle_limit) {
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::warn!(target: "xone_node::ethstats", "session ended: {e}")
-                        }
-                    }
+                    let outcome = session(&p, &cfg, &*chain, &*peers, &stop, idle_limit);
+                    log_outcome(&outcome, stop.load(SeqCst));
                     // A session that lasted resets the wait; quick failures back off to 60 s.
                     backoff = if began.elapsed() > Duration::from_secs(30) {
                         Duration::from_secs(1)
@@ -522,6 +655,8 @@ impl Service for Ethstats {
 
     fn stop(&mut self) {
         self.stop.store(true, SeqCst);
+        // Joined, so the thread drops its `Arc<Core>` (checkpoint flush) before the node exits.
+        // Every wait in a session is bounded by TICK or the connect timeout and checks the flag.
         if let Some(t) = self.th.take() {
             let _ = t.join();
         }
@@ -583,6 +718,24 @@ mod tests {
         assert_eq!(history(id, &[tblock(1, 1), tblock(2, 0)]), g("history"));
     }
 
+    /// `block` and `history` frames carry `size`, the RLP block size in bytes, as a JSON number
+    /// after `uncles`; the rest of each block object is the recorded geth frame.
+    #[test]
+    fn block_and_history_frames_carry_the_block_size() {
+        let id = "xone-test";
+        let mut b = tblock(12345, 2);
+        b.size = 12845;
+        let frame = block(id, &b);
+        assert_eq!(frame, g("block"));
+        assert!(frame.contains(r#""uncles":[],"size":12845},"#), "{frame}");
+        b.size = 0;
+        assert!(block(id, &b).contains(r#""uncles":[],"size":0},"#));
+        let (mut h1, mut h2) = (tblock(1, 1), tblock(2, 0));
+        h1.size = 501;
+        h2.size = 502;
+        assert_eq!(history(id, &[h1, h2]), g("history"));
+    }
+
     #[test]
     fn follower_hello_has_zero_coinbase() {
         let h = hello("n", "", &ident(), None);
@@ -625,10 +778,13 @@ mod tests {
         assert!(e.0.contains("--ethstats.allow-plaintext"), "{}", e.0);
     }
 
+    use crate::observe::testutil::pq_mode_lock;
+
     /// Fake server: accepts one client, records frames, answers hello with ready and node-ping
     /// with node-pong, and sends a primus ping first.
     #[test]
     fn session_against_fake_server() {
+        let _g = pq_mode_lock();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -699,6 +855,182 @@ mod tests {
             "{f:?}"
         );
         assert!(f.iter().any(|x| x.contains("\"number\":12346")));
+        // `--rlpx.pq off` (the default), and every build without `pq-devnet`: the frames are the
+        // geth set, no `pq-transport`.
+        assert!(!f.iter().any(|x| x.contains("pq-transport")), "{f:?}");
+    }
+
+    /// The `pq-transport` frame, byte for byte. There is no geth frame to record: the board reads it
+    /// by key name (`spec/ops/ethstats.md`).
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn pq_transport_frame_bytes_and_modes() {
+        use xone_net::rlpx::PqMode;
+        let t = PqTransport {
+            mode: PqMode::Strict,
+            peers_pq: 4,
+            peers_legacy: 0,
+            handshakes: [31, 0, 2],
+            refusals: [3, 1, 0],
+            downgrades: 0,
+        };
+        let rp = cfg!(feature = "rlpx-pq");
+        assert_eq!(
+            pq_transport("xone-test", 1_796_789_000, &t).unwrap(),
+            format!(
+                "{{\"emit\":[\"pq-transport\",{{\"id\":\"xone-test\",\"at\":1796789000,\"rlpx\":{{\"mode\":\"strict\",\
+\"group\":\"X25519MLKEM768\",\"peersPq\":4,\"peersLegacy\":0,\"handshakes\":{{\"pq\":31,\"legacy\":0,\"failed\":2}},\
+\"refusals\":{{\"pq_required\":3,\"invalid_pq_extension\":1,\"hello\":0}},\"downgrades\":0}},\
+\"build\":{{\"rlpxPq\":{rp}}}}}]}}"
+            )
+        );
+        // the mode string follows the configured mode; `off` sends nothing
+        for (m, name) in [
+            (PqMode::Compat, "compat"),
+            (PqMode::On, "on"),
+            (PqMode::Strict, "strict"),
+        ] {
+            let f = pq_transport("n", 1, &PqTransport { mode: m, ..t }).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&f).unwrap();
+            assert_eq!(v["emit"][0], "pq-transport");
+            assert_eq!(v["emit"][1]["rlpx"]["mode"], name);
+        }
+        assert_eq!(pq_transport("n", 1, &PqTransport::default()), None);
+        assert_eq!(
+            pq_transport(
+                "n",
+                1,
+                &PqTransport {
+                    mode: PqMode::Off,
+                    ..t
+                }
+            ),
+            None
+        );
+    }
+
+    /// The report reads the configured mode, the peer table and the handshake counters, nothing
+    /// else. A source without a transport table counts every peer as legacy.
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn pq_transport_reads_the_mode_the_peers_and_the_counters() {
+        use xone_net::rlpx::{set_pq_mode, PqMode};
+        let _g = pq_mode_lock();
+        for m in [PqMode::Compat, PqMode::On, PqMode::Strict, PqMode::Off] {
+            set_pq_mode(m);
+            #[cfg(feature = "rlpx-pq")]
+            let before = xone_net::ecies_pq::kem::counters::pq();
+            let t = PqTransport::read(&Fake::new(1));
+            assert_eq!(t.mode, m);
+            assert_eq!((t.peers_pq, t.peers_legacy), (0, 9));
+            // the counters are process-wide and other tests move them: bound, do not equal
+            #[cfg(feature = "rlpx-pq")]
+            assert!((before..=xone_net::ecies_pq::kem::counters::pq()).contains(&t.handshakes[0]));
+            #[cfg(not(feature = "rlpx-pq"))]
+            assert_eq!(
+                (t.handshakes, t.refusals, t.downgrades),
+                ([0; 3], [0; 3], 0)
+            );
+        }
+        set_pq_mode(PqMode::Off);
+    }
+
+    /// A reporting node under `--rlpx.pq strict` sends the frame right after `stats`, with the
+    /// peer table's split, and sends it again with the next full report; under `off` it sends none.
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn pq_transport_follows_the_configured_mode_in_a_session() {
+        use xone_net::rlpx::{set_pq_mode, PqMode};
+        struct Split(Fake);
+        impl ChainStats for Split {
+            fn head(&self) -> Option<BlockInfo> {
+                self.0.head()
+            }
+            fn block(&self, n: u64) -> Option<BlockInfo> {
+                self.0.block(n)
+            }
+            fn syncing(&self) -> bool {
+                self.0.syncing()
+            }
+            fn gas_price(&self) -> u64 {
+                self.0.gas_price()
+            }
+            fn pending_txs(&self) -> usize {
+                self.0.pending_txs()
+            }
+            fn signer(&self) -> Option<[u8; 20]> {
+                self.0.signer()
+            }
+        }
+        impl PeerStats for Split {
+            fn peer_count(&self) -> usize {
+                4
+            }
+            fn transport_counts(&self) -> (u64, u64) {
+                (3, 1)
+            }
+        }
+        let _g = pq_mode_lock();
+        let run = |mode: PqMode| -> Vec<String> {
+            set_pq_mode(mode);
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen2 = seen.clone();
+            let srv = thread::spawn(move || {
+                let (s, _) = l.accept().unwrap();
+                let mut ws = tungstenite::accept(s).unwrap();
+                while let Ok(m) = ws.read() {
+                    let Message::Text(t) = m else { continue };
+                    let t = t.to_string();
+                    if t.contains("\"hello\"") {
+                        ws.send(Message::text("{\"emit\":[\"ready\"]}")).unwrap();
+                    }
+                    seen2.lock().unwrap().push(t);
+                }
+            });
+            let chain = Arc::new(Split(Fake::new(12345)));
+            let cfg = EthstatsCfg {
+                url: format!("xone-test:s3cret@ws://127.0.0.1:{port}"),
+                allow_plaintext: true,
+                identity: ident(),
+            };
+            let mut svc = Ethstats::new(cfg, chain.clone(), chain);
+            svc.start().unwrap();
+            let t0 = Instant::now();
+            // hello, node-ping, block, pending, stats, and the pq-transport frame when sent
+            let want = if mode == PqMode::Off { 5 } else { 6 };
+            while seen.lock().unwrap().len() < want && t0.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            thread::sleep(Duration::from_millis(300));
+            svc.stop();
+            drop(srv);
+            let guard = seen.lock().unwrap();
+            guard.clone()
+        };
+        let strict = run(PqMode::Strict);
+        let off = run(PqMode::Off);
+        set_pq_mode(PqMode::Off);
+        let k = strict
+            .iter()
+            .position(|x| x.contains("\"pq-transport\""))
+            .expect("a strict node reports its transport");
+        assert!(
+            strict[k - 1].contains("\"stats\""),
+            "right after stats: {strict:?}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&strict[k]).unwrap();
+        let r = &v["emit"][1]["rlpx"];
+        assert_eq!(v["emit"][1]["id"], "xone-test");
+        assert_eq!(r["mode"], "strict");
+        assert_eq!(
+            (r["peersPq"].as_u64(), r["peersLegacy"].as_u64()),
+            (Some(3), Some(1))
+        );
+        // the node's own peer count equals pq + legacy, the board's cross-check
+        assert!(strict[k - 1].contains("\"peers\":4"));
+        assert!(!off.iter().any(|x| x.contains("pq-transport")), "{off:?}");
     }
 
     /// a history request names at most HISTORY_MAX blocks.
@@ -753,6 +1085,37 @@ mod tests {
         let _ = srv.join();
     }
 
+    /// A server that accepts and then never answers hello must not hold up the node's stop (the stop
+    /// joins the thread, so Core is released inside it).
+    #[test]
+    fn stop_is_prompt_while_the_server_is_silent() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut ws = tungstenite::accept(s).unwrap();
+            let _ = ws.read();
+            thread::sleep(Duration::from_secs(3)); // never sends ready
+        });
+        let f = Arc::new(Fake::new(1));
+        let cfg = EthstatsCfg {
+            url: format!("n:s@ws://127.0.0.1:{port}"),
+            allow_plaintext: true,
+            identity: ident(),
+        };
+        let mut svc = Ethstats::new(cfg, f.clone(), f);
+        svc.start().unwrap();
+        thread::sleep(Duration::from_millis(500)); // inside the wait for ready
+        let t0 = Instant::now();
+        svc.stop();
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t0.elapsed()
+        );
+        drop(srv);
+    }
+
     /// A dropped connection is re-dialled after a backoff and logs in again.
     #[test]
     fn reconnects_after_a_drop() {
@@ -789,5 +1152,165 @@ mod tests {
         svc.stop();
         assert_eq!(*hellos.lock().unwrap(), 2);
         drop(srv);
+    }
+
+    /// Every event of the current thread as "LEVEL message", for the log-line tests.
+    #[derive(Clone, Default)]
+    struct Cap(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Cap {
+        fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            struct V(String);
+            impl tracing::field::Visit for V {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    use std::fmt::Write;
+                    let _ = write!(self.0, " {}={v:?}", f.name());
+                }
+            }
+            let mut v = V(e.metadata().level().to_string());
+            e.record(&mut v);
+            self.0.lock().unwrap().push(v.0);
+        }
+    }
+
+    fn captured(f: impl FnOnce()) -> Vec<String> {
+        use tracing_subscriber::layer::SubscriberExt;
+        let cap = Cap::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::Registry::default().with(cap.clone()),
+            f,
+        );
+        let lines = cap.0.lock().unwrap().clone();
+        lines
+    }
+
+    /// A one-session fake board: reads the hello, answers with "answer", then closes.
+    fn one_shot_board(answer: &'static str) -> (u16, JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let Ok((s, _)) = l.accept() else { return };
+            let mut ws = tungstenite::accept(s).unwrap();
+            if ws.read().is_err() {
+                return;
+            }
+            let _ = ws.send(Message::text(answer));
+            let _ = ws.close(None);
+            while ws.read().is_ok() {}
+        });
+        (port, srv)
+    }
+
+    /// The start line names the node and the link kind, never the URL or the secret.
+    #[test]
+    fn start_logs_the_node_name_and_never_the_secret() {
+        let lines =
+            captured(|| log_start(&parse("xone-a:s3cret@wss://stats.example:443").unwrap()));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("INFO"), "{lines:?}");
+        assert!(
+            lines[0].contains("ethstats: reporting as xone-a (TLS)"),
+            "{lines:?}"
+        );
+        let lines = captured(|| log_start(&parse("xone-b:s3cret@ws://127.0.0.1:1").unwrap()));
+        assert!(lines[0].starts_with("WARN"), "{lines:?}");
+        assert!(
+            lines[0].contains("ethstats: reporting as xone-b without TLS"),
+            "{lines:?}"
+        );
+        let both = captured(|| {
+            log_start(&parse("n:s3cret@wss://stats.example:443").unwrap());
+            log_start(&parse("n:s3cret@ws://127.0.0.1:1").unwrap());
+        });
+        assert!(
+            both.iter()
+                .all(|l| !l.contains("s3cret") && !l.contains("stats.example")),
+            "{both:?}"
+        );
+    }
+
+    /// The board's ready is logged at INFO with the node name and without the secret.
+    #[test]
+    fn login_is_logged_with_the_node_name() {
+        let (port, srv) = one_shot_board("{\"emit\":[\"ready\"]}");
+        let p = parse(&format!("xone-login:s3cret@ws://127.0.0.1:{port}")).unwrap();
+        let cfg = EthstatsCfg {
+            url: format!("xone-login:s3cret@ws://127.0.0.1:{port}"),
+            allow_plaintext: true,
+            identity: ident(),
+        };
+        let f = Fake::new(7);
+        let stop = AtomicBool::new(false);
+        let mut out = None;
+        let lines =
+            captured(|| out = Some(session(&p, &cfg, &f, &f, &stop, Duration::from_secs(5))));
+        srv.join().unwrap();
+        assert_eq!(out, Some(Ok(true)), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("INFO") && l.contains("ethstats: logged in as xone-login")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.contains("s3cret")), "{lines:?}");
+    }
+
+    /// A refused login fails the session with "unauthorized", logged at WARN with the reason;
+    /// a clean close logs at INFO; nothing is logged while the node stops.
+    #[test]
+    fn a_refused_login_and_a_close_are_logged_with_their_reason() {
+        let (port, srv) = one_shot_board("{\"emit\":[\"error\",\"wrong secret\"]}");
+        let url = format!("xone-x:bad@ws://127.0.0.1:{port}");
+        let p = parse(&url).unwrap();
+        let cfg = EthstatsCfg {
+            url,
+            allow_plaintext: true,
+            identity: ident(),
+        };
+        let f = Fake::new(7);
+        let stop = AtomicBool::new(false);
+        let out = session(&p, &cfg, &f, &f, &stop, Duration::from_secs(5));
+        srv.join().unwrap();
+        assert_eq!(out, Err("unauthorized".to_owned()));
+        let lines = captured(|| log_outcome(&out, false));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("WARN"), "{lines:?}");
+        assert!(
+            lines[0].contains("ethstats: session failed: unauthorized; reconnecting"),
+            "{lines:?}"
+        );
+        let lines = captured(|| log_outcome(&Ok(true), false));
+        assert!(
+            lines.len() == 1
+                && lines[0].starts_with("INFO")
+                && lines[0].contains("server closed session"),
+            "{lines:?}"
+        );
+        let quiet = captured(|| {
+            log_outcome(&Err("x".into()), true);
+            log_outcome(&Ok(true), true);
+            log_outcome(&Ok(false), false);
+        });
+        assert!(quiet.is_empty(), "{quiet:?}");
+    }
+
+    proptest::proptest! {
+        /// Property: whatever list or head a stats server sends, the answer is at most
+        /// `HISTORY_MAX` blocks, the list's own prefix, or the run that ends at the head.
+        #[test]
+        fn prop_history_numbers_stay_within_the_cap(
+            list in proptest::collection::vec(proptest::prelude::any::<u64>(), 0..200),
+            head in 0u64..u64::MAX,
+        ) {
+            let got = history_numbers(list.clone(), || head);
+            proptest::prop_assert!(got.len() <= HISTORY_MAX);
+            if list.is_empty() {
+                proptest::prop_assert_eq!(got.last().copied(), Some(head));
+                proptest::prop_assert!(got.windows(2).all(|w| w[1] == w[0] + 1));
+                proptest::prop_assert_eq!(got.len() as u64, (head + 1).min(HISTORY_MAX as u64));
+            } else {
+                proptest::prop_assert_eq!(&got[..], &list[..list.len().min(HISTORY_MAX)]);
+            }
+        }
     }
 }

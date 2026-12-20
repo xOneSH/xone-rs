@@ -1,0 +1,59 @@
+{
+ "crafted_sstore_cannot_spill_frame_state_gas": {
+  "env": {
+   "currentCoinbase": "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba",
+   "currentGasLimit": "0x07270e00",
+   "currentNumber": "0x01",
+   "currentTimestamp": "0x03e8",
+   "currentRandom": "0x0000000000000000000000000000000000000000000000000000000000000000",
+   "currentDifficulty": "0x00",
+   "currentBaseFee": "0x07",
+   "currentExcessBlobGas": "0x00",
+   "slotNumber": "0x00"
+  },
+  "pre": {
+   "0xf88d940728d516b1d026d1de9f74a6b937835c50": {
+    "nonce": "0x0",
+    "balance": "0xd3c21bcecceda1000000",
+    "code": "0x",
+    "storage": {}
+   },
+   "0xc3b05d474cbb797beb6a9133ecf237ef1437ff94": {
+    "nonce": "0x1",
+    "balance": "0x0",
+    "code": "0x5f5f5f5f5f7300000000000000000000000000000000000c0de05af100",
+    "storage": {}
+   },
+   "0x00000000000000000000000000000000000c0de0": {
+    "nonce": "0x0",
+    "balance": "0x0",
+    "code": "0x600160005500",
+    "storage": {}
+   }
+  },
+  "transaction": {},
+  "post": {
+   "Bogota": [
+    {
+     "hash": "0x34b8ee9bcd6bf94cbc19fa44ae689b052ff4c183c50aebb1316423a5df316570",
+     "logs": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+     "txbytes": "0x06f8f301c08094f88d940728d516b1d026d1de9f74a6b937835c50f8cdf8a003809400000000000000000000000000000000000081a1c4820c1c8080b881000000000000000000000000f88d940728d516b1d026d1de9f74a6b937835c50000000000000000000000000000000000000000000000000000000000000000000bcf6e36258ba49fbc23a84c35c57183db73a2f0e994aeb240e17f480af2e51c62f60fadff5b5deebb0af142d4ec55a7c3e084f61276ec5c3970f764853a5ac00ca010380c4821388808080df808094c3b05d474cbb797beb6a9133ecf237ef1437ff94c58301e140808080ca880de0b6b3a764000080c0",
+     "indexes": {
+      "data": 0,
+      "gas": 0,
+      "value": 0
+     },
+     "state": {}
+    }
+   ]
+  },
+  "config": {
+   "chainid": "0x01",
+   "blobSchedule": {}
+  },
+  "_info": {
+   "fixture-format": "state_test",
+   "comment": "re-encoded for the Hegota frame payload (EIP-8141 at 2a8d5a46) by conformance/vectors/statetest/bogota-frames/gen.py: a frame with state gas limit 0 calls a contract that SSTOREs a new slot; the spill halts that call, the frame continues. The expected root is from a run of xone evm statetest"
+  }
+ }
+}

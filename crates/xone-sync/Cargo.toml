@@ -11,8 +11,9 @@ workspace = true
 
 # Sync: the chain manager (import, side branches, fork choice, reorg, set-head and restart
 # recovery over the traits of xone-db, xone-state and xone-consensus), bootstrap (anchor,
-# retention, pivot plan) and the staged import pipeline, follow driver and block files. No clock and no
-# global state; the only I/O is the reader and writer a caller passes in.
+# retention, pivot plan) and the staged import pipeline and block files. The chain rules do no
+# I/O and read no clock (`now` is an argument); the mdbx store, timing and snapserve hold process
+# statics, read the clock and do file I/O, and the crate spawns threads (see the crate doc).
 [dependencies]
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
@@ -38,8 +39,19 @@ sha2.workspace = true
 blst = "0.3.17"
 
 [dev-dependencies]
+# the shared test fake testkit::MemState
+xone-state = { workspace = true, features = ["testkit"] }
 proptest.workspace = true
 k256.workspace = true
 # snapstate.rs uses the snap testkit (the same feature xone-snap enables for its own tests)
 xone-snap = { workspace = true, features = ["testkit"] }
 xone-evm.workspace = true
+# a per-test directory (ci/check-added-tests.py)
+tempfile = "3"
+# the integration tests use testkit and xdc, which a release build leaves out
+xone-sync = { path = ".", features = ["testkit"] }
+
+[features]
+# In-memory store, test executor and the XDC executor over xone-executor. Not for a release artifact
+# (build the release with `-p xone`: feature unification would turn it on for a whole-workspace build).
+testkit = []

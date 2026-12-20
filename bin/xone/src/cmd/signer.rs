@@ -1,55 +1,12 @@
 //! `xone signer set-identity` and `xone signer clear-identity`:
 //! switch or clear a running node's validator signing identity over local IPC without a restart.
 
-use std::{
-    io::{BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    time::Duration,
-};
+use std::{path::Path, process::ExitCode, time::Duration};
 
 use clap::ArgMatches;
 use serde_json::{json, Value};
 
-fn resolve_ipc_path(m: &ArgMatches) -> PathBuf {
-    if let Some(p) = m.get_one::<String>("ipcpath") {
-        return PathBuf::from(p);
-    }
-    let datadir = m
-        .get_one::<String>("datadir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("xone-data"));
-    datadir.join("xone.ipc")
-}
-
-fn ipc_call(path: &Path, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-    let mut s = UnixStream::connect(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let _ = s.set_read_timeout(Some(timeout));
-    let _ = s.set_write_timeout(Some(timeout));
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    });
-    let body = format!("{req}\n");
-    s.write_all(body.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(s);
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let v: Value =
-        serde_json::from_str(line.trim()).map_err(|e| format!("invalid json-rpc reply: {e}"))?;
-    if let Some(err) = v.get("error") {
-        return Err(format!("rpc error: {err}"));
-    }
-    v.get("result")
-        .cloned()
-        .ok_or_else(|| "missing result in json-rpc reply".to_owned())
-}
+use super::{ipc_call, resolve_ipc_path};
 
 fn abs_existing_file(raw: &str, label: &str) -> Result<String, String> {
     let p = Path::new(raw);
@@ -143,6 +100,10 @@ fn run(m: &ArgMatches) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        path::PathBuf,
+    };
     use std::{os::unix::net::UnixListener, thread};
 
     fn scratch(tag: &str) -> PathBuf {

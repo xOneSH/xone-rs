@@ -1,6 +1,7 @@
-//! Verification of signed DNS discovery trees (EIP-1459 `enrtree`). Pure functions: no DNS
-//! query, no socket, no connection to discv4. A caller fetches TXT strings; this module decides
-//! whether each is acceptable. Nothing here produces a dial: a verified ENR record is only a
+//! Verification of signed DNS discovery trees (EIP-1459 `enrtree`). The tree checks are pure
+//! functions: they take TXT strings and decide whether each is acceptable. The file also holds a
+//! small UDP/TCP TXT resolver (`lookup_txt*`, nameservers from `/etc/resolv.conf`). No connection
+//! to discv4. Nothing here produces a dial: a verified ENR record is only a
 //! candidate that the existing netrestrict, trust, capacity and XDC status-handshake rules still judge.
 //!
 //! Rules: the root is signed (keccak256 of the root text before ` sig=`, secp256k1, recoverable)
@@ -21,7 +22,7 @@
 use alloy_primitives::keccak256;
 use secp256k1::{
     ecdsa::{RecoverableSignature, RecoveryId},
-    Message, Secp256k1, SecretKey,
+    Message, SecretKey,
 };
 use std::collections::HashSet;
 
@@ -155,9 +156,7 @@ pub fn verify_root(txt: &str, pinned: &[u8; 33], last_seq: Option<u64>) -> Resul
     let rs =
         RecoverableSignature::from_compact(&raw[..64], id).map_err(|_| TreeError::Signature)?;
     let msg = Message::from_digest(keccak256(content.as_bytes()).0);
-    let key = Secp256k1::verification_only()
-        .recover_ecdsa(&msg, &rs)
-        .map_err(|_| TreeError::Signature)?;
+    let key = rs.recover_ecdsa(msg).map_err(|_| TreeError::Signature)?;
     if key.serialize() != *pinned {
         return Err(TreeError::Signature);
     }
@@ -638,15 +637,11 @@ fn skip_name(msg: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-/// Resolve one enrtree URL to candidate endpoints. Does not dial.
 /// One resolved endpoint: ENR text, address, TCP port, UDP port.
 pub type Endpoint = (String, std::net::IpAddr, u16, Option<u16>);
 
-pub fn resolve_url(url: &str, last_seq: Option<u64>) -> Result<(u64, Vec<Endpoint>), TreeError> {
-    resolve_url_with(url, last_seq, |_| true)
-}
-
-/// [`resolve_url`], keeping only the records whose `eth` entry (`None` when absent) `accept` takes.
+/// Resolve one enrtree URL to candidate endpoints. Does not dial. Keeps only the records whose
+/// `eth` entry (`None` when absent) `accept` takes.
 pub fn resolve_url_with(
     url: &str,
     last_seq: Option<u64>,
@@ -692,8 +687,8 @@ fn b64url_encode(bytes: &[u8]) -> String {
 
 /// Compressed secp256k1 public key of a 32-byte tree signing secret.
 pub fn public_key(secret: &[u8; 32]) -> Result<[u8; 33], TreeError> {
-    let sk = SecretKey::from_slice(secret).map_err(|_| TreeError::Key)?;
-    Ok(sk.public_key(&Secp256k1::new()).serialize())
+    let sk = SecretKey::from_secret_bytes(*secret).map_err(|_| TreeError::Key)?;
+    Ok(sk.public_key().serialize())
 }
 
 /// `enrtree://<base32-compressed-pubkey>@<domain>` (EIP-1459).
@@ -712,13 +707,11 @@ pub fn sign_root(
     link_root: &str,
     seq: u64,
 ) -> Result<String, TreeError> {
-    let sk = SecretKey::from_slice(secret).map_err(|_| TreeError::Key)?;
+    let sk = SecretKey::from_secret_bytes(*secret).map_err(|_| TreeError::Key)?;
     let content = format!("enrtree-root:v1 e={enr_root} l={link_root} seq={seq}");
     let msg = Message::from_digest(keccak256(content.as_bytes()).0);
-    let (id, sig) = Secp256k1::new()
-        .sign_ecdsa_recoverable(&msg, &sk)
-        .serialize_compact();
-    let rec = u8::try_from(i32::from(id)).map_err(|_| TreeError::Signature)?;
+    let (id, sig) = RecoverableSignature::sign_ecdsa_recoverable(msg, &sk).serialize_compact();
+    let rec = u8::from(id);
     let mut raw = sig.to_vec();
     raw.push(rec);
     Ok(format!("{content} sig={}", b64url_encode(&raw)))
@@ -908,11 +901,53 @@ mod tests {
         );
     }
 
+    /// Generated drip rate and deadline: a server that sends a byte every `timeout / k` ms never
+    /// holds the exchange past the one deadline.
+    #[test]
+    fn tcp_exchange_deadline_holds_for_any_drip_rate() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let mut runner = proptest::test_runner::TestRunner::new(
+            proptest::prelude::ProptestConfig::with_cases(6),
+        );
+        runner
+            .run(&(150u64..300, 2u64..5), |(t, k)| {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let ns = l.local_addr().unwrap();
+                let gap = Duration::from_millis(t / k);
+                std::thread::spawn(move || {
+                    let (mut c, _) = l.accept().unwrap();
+                    let mut q = [0u8; 64];
+                    let _ = c.read(&mut q);
+                    let _ = c.write_all(&[0, 200]);
+                    for _ in 0..200 {
+                        std::thread::sleep(gap);
+                        if c.write_all(&[0]).is_err() {
+                            return;
+                        }
+                    }
+                });
+                let start = Instant::now();
+                let r = tcp_exchange(ns, &[1, 2, 3], Duration::from_millis(t));
+                proptest::prop_assert!(r.is_err());
+                proptest::prop_assert!(
+                    start.elapsed() < Duration::from_millis(t + 400),
+                    "{:?}",
+                    start.elapsed()
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn enr_eth_entry_round_trips_through_the_tree_reader() {
         let addr = "203.0.113.9:30303".parse().unwrap();
-        let mut d =
-            crate::discv4::Discv4::new(SecretKey::from_slice(&[3u8; 32]).unwrap(), addr, 30303);
+        let mut d = crate::discv4::Discv4::new(
+            SecretKey::from_secret_bytes([3u8; 32]).unwrap(),
+            addr,
+            30303,
+        );
         let enr = |d: &crate::discv4::Discv4| format!("enr:{}", b64(&d.local_enr()));
         // the text `admin_nodeInfo.enr` shows is the same record
         assert_eq!(enr_text(&d.local_enr()), enr(&d));
@@ -933,23 +968,16 @@ mod tests {
     fn signed(sk: &SecretKey, e: &str, l: &str, seq: u64) -> String {
         let content = format!("enrtree-root:v1 e={e} l={l} seq={seq}");
         let msg = Message::from_digest(keccak256(content.as_bytes()).0);
-        let (id, sig) = Secp256k1::new()
-            .sign_ecdsa_recoverable(&msg, sk)
-            .serialize_compact();
+        let (id, sig) = RecoverableSignature::sign_ecdsa_recoverable(msg, sk).serialize_compact();
         let mut raw = sig.to_vec();
-        raw.push(u8::try_from(i32::from(id)).unwrap());
+        raw.push(u8::from(id));
         format!("{content} sig={}", b64(&raw))
     }
 
     fn keys() -> (SecretKey, [u8; 33], [u8; 33]) {
-        let a = SecretKey::from_slice(&[7u8; 32]).unwrap();
-        let b = SecretKey::from_slice(&[9u8; 32]).unwrap();
-        let s = Secp256k1::new();
-        (
-            a,
-            a.public_key(&s).serialize(),
-            b.public_key(&s).serialize(),
-        )
+        let a = SecretKey::from_secret_bytes([7u8; 32]).unwrap();
+        let b = SecretKey::from_secret_bytes([9u8; 32]).unwrap();
+        (a, a.public_key().serialize(), b.public_key().serialize())
     }
 
     #[test]

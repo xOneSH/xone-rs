@@ -271,8 +271,10 @@ mod tests {
                     vec![]
                 },
                 authorizations: vec![],
+                authorities: vec![],
                 frame: None,
             },
+            pq: None,
         })
     }
 

@@ -1,0 +1,3 @@
+# pq-devnet-3 spec
+
+scope: one

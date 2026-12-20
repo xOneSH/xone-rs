@@ -1,6 +1,6 @@
 # Pinned rule register and generated fork table
 
-Two files here are generated. Do not edit them.
+Two files here are generated. Do not edit them. [eip-status.md](eip-status.md) is written by hand.
 
 | File | Source | Content |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ The script reads `conformance/PIN` and stops if it differs from the pin inside `
 
 ## What the register shows today
 
-- 8 of 83 rule pages cite no geth `file:line`: `spec/bootstrap/{import,minimal-mode,snap-install,snapshot-format}.md` and `spec/ops/{ethstats,heartbeat,logs,metrics}.md`. They describe xOne-only behaviour. `spec/README.md` says a rule with no source line is not a rule, so each needs either a geth reference or an explicit "xOne only, no geth rule" statement. This PR does not edit those pages.
+- Pages with no geth `file:line` are the list at the bottom of [rule-register.md](rule-register.md). That list is generated. A page on it is an xOne rule with no geth source, or it still needs a source line.
 - Gaps G2 to G4 of `non-parameter-switches.md` (the `NetworkConstants` fields including `TIPIncreaseMasternodes`, the chain-id branches C3 and C4, and the `IgnoreSignerCheckBlocks` maps) still have no Rust representation, so the table cannot show them.
 - The table is only as current as `forks.json`. Re-running the exporter needs read access to the private geth-XDC fork (`conformance/fetch-geth.sh`); it was not re-run for this PR.
 

@@ -247,7 +247,7 @@ impl HealProf {
             self.split.1.as_millis()
         );
         let mut ks: Vec<_> = self.kinds.iter().collect();
-        ks.sort_by(|a, b| b.1 .2.cmp(&a.1 .2));
+        ks.sort_by_key(|k| std::cmp::Reverse(k.1 .2));
         for ((st, d, c), (n, rows, t)) in ks.into_iter().take(24) {
             s.push_str(&format!(
                 "; {} d{}{} rows {}: {n} checks, {rows} rows, {} ms",
@@ -270,6 +270,9 @@ impl HealProf {
 const SPLIT_ROWS: usize = 4_096;
 /// Paths shorter than this split ([`SPLIT_ROWS`]): 256 parts of a trie at most.
 const SPLIT_DEPTH: usize = 2;
+// Invariant 42: `join_children` only sees jobs shorter than SPLIT_DEPTH, and its child-hash
+// argument needs a depth below 8.
+const _: () = assert!(SPLIT_DEPTH < 8);
 /// A thread's read transaction for its run of small checks is renewed after this long (a heal check
 /// does not hold old pages from the writer for long).
 const CHECK_TXN: Duration = Duration::from_millis(100);
@@ -730,15 +733,10 @@ fn write_slots(tx: &Wr, answers: &[(B256, u32)], sets: &[SlotSet]) -> Result<(),
     Ok(())
 }
 
-/// The codes and their jump analysis.
+/// The code rows.
 fn write_codes(tx: &Wr, codes: &[(B256, Bytes)]) -> Result<(), MdbxError> {
     for (h, c) in codes {
         tx.put(T::Bytecodes, h.as_slice(), &coderec::encode(c))?;
-        tx.put(
-            T::CodeAnalysis,
-            h.as_slice(),
-            &xone_executor::analysis::encode(h, c),
-        )?;
     }
     Ok(())
 }
@@ -1064,13 +1062,6 @@ impl SnapState {
             ));
         }
         Ok(s)
-    }
-
-    /// The rows of the download are the state: it is over (called once the install committed).
-    pub fn clear_progress(env: &Env) -> Result<(), MdbxError> {
-        let tx = env.write()?;
-        tx.clear(T::SnapProgress)?;
-        tx.commit()
     }
 
     /// A write transaction with the pending roots written.

@@ -7,6 +7,13 @@
 //!                                     (`run special` replays vectors/special/cases/: sign, randomize and XDCx txs)
 //! xone-sweep special <sign|cases|...>  export the special-transaction vectors to conformance/vectors/special/
 //! xone-sweep export                   copy the named cases to conformance/vectors/evm/regression/
+//! xone-sweep rpc-fetch <url> <network> <from> <to> <max> <outdir> [gap-ms]
+//!                                     cases of blocks from..=to from any archive JSON-RPC with
+//!                                     eth_createAccessList and state at a past block (no debug_*)
+//! xone-sweep diff-dir <dir>           the cases in <dir> on revm and on evm2 (as `diff`)
+//! xone-sweep diff                     every committed case (vectors/special/cases, vectors/evm/
+//!                                     regression and gaps) and cache/ on revm and on evm2; exit 1 on
+//!                                     a divergence (build with --features evm2-backend)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -464,6 +471,178 @@ fn run(filter: &str, mutant: Option<xone_sweep::mutants::Mutant>) -> ExitCode {
     }
 }
 
+/// Every committed case plus what `cache/` holds, each once.
+#[cfg_attr(not(feature = "evm2-backend"), allow(dead_code))]
+fn diff_cases() -> Vec<Case> {
+    let mut out = load_all("");
+    let v = root().join("../vectors");
+    for dir in [
+        v.join("special/cases"),
+        v.join("evm/regression"),
+        v.join("evm/gaps"),
+        v.join("evm/rpc-prestate/mainnet"),
+        v.join("evm/rpc-prestate/apothem"),
+    ] {
+        let mut files: Vec<_> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        files.sort();
+        for p in files {
+            out.push(serde_json::from_slice(&fs::read(&p).unwrap()).unwrap());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|c| seen.insert((c.name.clone(), c.tx.hash.clone())));
+    out
+}
+
+#[cfg(feature = "evm2-backend")]
+fn diff() -> ExitCode {
+    diff_report(&diff_cases())
+}
+
+#[cfg(feature = "evm2-backend")]
+fn load_dir(dir: &Path) -> Vec<Case> {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    let mut out: Vec<Case> = files
+        .iter()
+        .filter_map(|p| serde_json::from_slice(&fs::read(p).ok()?).ok())
+        .collect();
+    out.sort_by_key(|c| (c.block.number, c.tx.index));
+    out
+}
+
+fn rpc_fetch(a: &[String]) -> ExitCode {
+    use std::str::FromStr;
+    let (Some(url), Some(net), Some(from), Some(to), Some(max), Some(out)) = (
+        a.get(1),
+        a.get(2)
+            .and_then(|n| xone_chainspec::Network::from_str(n).ok()),
+        a.get(3).and_then(|x| x.parse::<u64>().ok()),
+        a.get(4).and_then(|x| x.parse::<u64>().ok()),
+        a.get(5).and_then(|x| x.parse::<usize>().ok()),
+        a.get(6).map(PathBuf::from),
+    ) else {
+        eprintln!(
+            "usage: xone-sweep rpc-fetch <url> <network> <from> <to> <max> <outdir> [gap-ms]"
+        );
+        return ExitCode::from(2);
+    };
+    let gap = a.get(7).and_then(|x| x.parse().ok()).unwrap_or(250);
+    let mut rpc = Rpc::https_with_gap(url.clone(), std::time::Duration::from_millis(gap));
+    fs::create_dir_all(&out).unwrap();
+    let (mut got, mut excluded, mut blocks) = (0usize, BTreeMap::<String, usize>::new(), 0u64);
+    for n in from..=to {
+        if got >= max {
+            break;
+        }
+        let b = match rpc.batch(vec![(
+            "eth_getBlockByNumber",
+            json!([format!("{n:#x}"), true]),
+        )]) {
+            Ok(mut v) => v.remove(0)["result"].clone(),
+            Err(e) => {
+                eprintln!("block {n}: {e}");
+                continue;
+            }
+        };
+        blocks += 1;
+        for t in b["transactions"].as_array().into_iter().flatten() {
+            if got >= max || !xone_sweep::rpcfetch::wanted(t) {
+                continue;
+            }
+            match xone_sweep::rpcfetch::fetch_rpc_case(&mut rpc, net, &b, t) {
+                Ok(Ok(c)) => {
+                    write_json(&out.join(format!("{}.json", c.name)), &c);
+                    got += 1;
+                }
+                Ok(Err(why)) => {
+                    let key: String = why.chars().take(60).collect();
+                    *excluded.entry(key).or_default() += 1;
+                }
+                Err(e) => eprintln!("{n} {}: {e}", t["hash"]),
+            }
+        }
+    }
+    for (why, k) in &excluded {
+        println!("EXCLUDED {k:>5}  {why}");
+    }
+    println!(
+        "rpc-fetch: {} {from}..={to}: {blocks} blocks read, {got} case(s) written to {}, {} excluded, {} requests",
+        net.name(),
+        out.display(),
+        excluded.values().sum::<usize>(),
+        rpc.requests
+    );
+    ExitCode::SUCCESS
+}
+
+#[cfg(feature = "evm2-backend")]
+fn diff_report(cases: &[Case]) -> ExitCode {
+    let r = xone_sweep::engines::report(cases);
+    for d in &r.diverge {
+        println!("DIVERGES {d}");
+    }
+    for (m, n) in &r.unsupported {
+        println!("EVM2 UNSUPPORTED {n:>5}  {m}");
+    }
+    for m in &r.not_covered {
+        println!("NOT COVERED {m}");
+    }
+    for m in &r.agree_off_archive {
+        println!("AGREE, OFF ARCHIVE {m}");
+    }
+    for (why, n) in &r.wide_fallbacks {
+        println!("WIDE FALLBACK TO REVM {n:>5}  {why}");
+    }
+    let unsupported: usize = r.unsupported.values().sum();
+    println!(
+        "diff: {} case(s), {} never reach an engine (sign, XDCx empty); of the rest {} agree ({} of them off the archive), {} rejected by both, {} evm2 unsupported, {} not covered by revm, {} divergence(s); {} handed to revm by the wide-balance guard",
+        r.cases,
+        r.no_engine,
+        r.agree,
+        r.agree_off_archive.len(),
+        r.both_rejected,
+        unsupported,
+        r.not_covered.len(),
+        r.diverge.len(),
+        r.wide_fallbacks.values().sum::<usize>()
+    );
+    if r.diverge.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(feature = "evm2-backend")]
+fn diff_dir(d: &Path) -> ExitCode {
+    diff_report(&load_dir(d))
+}
+
+#[cfg(not(feature = "evm2-backend"))]
+fn diff_dir(_: &Path) -> ExitCode {
+    eprintln!("xone-sweep diff-dir needs evm2: build with --features evm2-backend");
+    ExitCode::from(2)
+}
+
+#[cfg(not(feature = "evm2-backend"))]
+fn diff() -> ExitCode {
+    eprintln!("xone-sweep diff needs evm2: build with --features evm2-backend");
+    ExitCode::from(2)
+}
+
 fn export() {
     let dst = root().join("../vectors/evm/regression");
     fs::create_dir_all(&dst).unwrap();
@@ -536,6 +715,12 @@ fn main() -> ExitCode {
             export();
             ExitCode::SUCCESS
         }
+        Some("diff") => diff(),
+        Some("rpc-fetch") => rpc_fetch(&a),
+        Some("diff-dir") => match a.get(1) {
+            Some(d) => diff_dir(Path::new(d)),
+            None => ExitCode::from(2),
+        },
         _ => {
             eprintln!("usage: xone-sweep fetch <per-era> [seed] | named | run [filter] | export");
             ExitCode::from(2)

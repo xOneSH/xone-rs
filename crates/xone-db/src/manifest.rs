@@ -128,6 +128,13 @@ impl Manifest {
     }
 }
 
+/// Segment floors after one prune call (Headers, Bodies, Receipts): each floor moves up to its
+/// `want`, never down, and at most `step` blocks. With `old` and `want` both headers-first ordered
+/// (`[0] <= [1].min([2])`) the result is ordered too (invariant 17).
+pub fn prune_floors(old: [u64; 3], want: [u64; 3], step: u64) -> [u64; 3] {
+    std::array::from_fn(|i| want[i].max(old[i]).min(old[i].saturating_add(step)))
+}
+
 #[cfg(test)]
 pub(crate) fn sample(generation: u64) -> Manifest {
     let e = |segment, len| SegmentEntry {
@@ -181,6 +188,15 @@ mod tests {
             Err(DecodeError::BadLength)
         );
     }
+
+    #[test]
+    fn prune_floors_move_up_by_at_most_step() {
+        assert_eq!(prune_floors([10, 20, 20], [50, 15, 60], 25), [35, 20, 45]);
+        assert_eq!(
+            prune_floors([10, 20, 20], [50, 50, 60], u64::MAX),
+            [50, 50, 60]
+        );
+    }
 }
 
 /// Kani harnesses, invariant 12 (`ci/kani.sh`). Bound: one symbolic manifest, one symbolic
@@ -222,5 +238,21 @@ mod proofs {
     fn manifest_decode_is_total() {
         let b: [u8; MANIFEST_LEN] = kani::any();
         let _ = Manifest::decode(&b);
+    }
+
+    /// Invariant 17: prune floors: never down, at most `step` up, never past `want`, headers-first order
+    /// kept. Bound: none (three symbolic `u64` triples and a symbolic step, no loop to unwind).
+    #[kani::proof]
+    fn prune_floors_order() {
+        let old: [u64; 3] = kani::any();
+        let want: [u64; 3] = kani::any();
+        let step: u64 = kani::any();
+        kani::assume(old[0] <= old[1].min(old[2]) && want[0] <= want[1].min(want[2]));
+        let new = prune_floors(old, want, step);
+        for i in 0..3 {
+            assert!(old[i] <= new[i] && new[i] - old[i] <= step);
+            assert!(new[i] <= want[i].max(old[i]));
+        }
+        assert!(new[0] <= new[1].min(new[2]));
     }
 }

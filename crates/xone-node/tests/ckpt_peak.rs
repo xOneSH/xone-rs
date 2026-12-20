@@ -12,6 +12,7 @@ use xone_state::{Account, FlatRead, FlatWrite, MemFlat};
 
 struct Counting;
 static LIVE: AtomicIsize = AtomicIsize::new(0);
+static ALLOCS: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 
 fn grow(n: isize) {
@@ -22,6 +23,7 @@ fn grow(n: isize) {
 // SAFETY: every call is forwarded to `System`; the counters only observe sizes.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
         grow(l.size() as isize);
         unsafe { System.alloc(l) }
     }
@@ -30,6 +32,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
         grow(n as isize - l.size() as isize);
         unsafe { System.realloc(p, l, n) }
     }
@@ -77,11 +80,13 @@ fn checkpoint_load_frees_the_rows_while_it_builds_the_state() {
     });
     drop(flat);
 
+    let allocations_before_load = ALLOCS.load(Ordering::Relaxed);
     let (load, back) = peak_of(|| ckpt_bin::read_file(file.as_slice()).unwrap().flat());
+    let load_allocations = ALLOCS.load(Ordering::Relaxed) - allocations_before_load;
     assert_eq!(back.hashed_accounts().count() as u64, ACCOUNTS);
 
     eprintln!(
-        "live state {state} B; save peak {save} B ({:.2}x); load peak {load} B ({:.2}x)",
+        "{ACCOUNTS} accounts, {load_allocations} load allocations or reallocations; live state {state} B; save peak {save} B ({:.2}x); load peak {load} B ({:.2}x)",
         save as f64 / state as f64,
         load as f64 / state as f64
     );

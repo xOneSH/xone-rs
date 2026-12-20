@@ -114,6 +114,7 @@ fn open(cfg: &xone_node::Config) -> Result<xone_node::services::core::Core, Stri
         Opts {
             disk_state: cfg.state_disk(),
             cache_mb: cfg.sync.cache_mb,
+            trie_cache_mb: cfg.sync.trie_cache_mb,
             ..Opts::default()
         },
     )
@@ -142,6 +143,11 @@ fn sync(m: &ArgMatches, cfg: &xone_node::Config) -> Result<String, String> {
             .transpose()
     };
     let (from, to) = (num("from")?.unwrap_or(1), num("to")?.unwrap_or(u64::MAX));
+    let engine = xone_evm::api::Engine::select(
+        m.get_one::<String>("exec.backend")
+            .map_or("revm", String::as_str),
+    )?;
+    xone_executor::set_exec_backend(engine)?;
     let (_, spec, genesis) = xone_node::datadir::prepare_chain(cfg).map_err(|e| e.to_string())?;
     let core = Core::open_opts(
         spec,
@@ -150,8 +156,10 @@ fn sync(m: &ArgMatches, cfg: &xone_node::Config) -> Result<String, String> {
         xone_node::services::CHECKPOINT_EVERY,
         Opts {
             group_commit: true,
+            batch_blocks: cfg.sync.batch_blocks,
             disk_state: cfg.state_disk(),
             cache_mb: cfg.sync.cache_mb,
+            trie_cache_mb: cfg.sync.trie_cache_mb,
             archive: cfg.sync.gcmode == "archive",
             defer_index: true,
             retention: cfg.sync.state_history.unwrap_or(RETENTION),
@@ -160,7 +168,14 @@ fn sync(m: &ArgMatches, cfg: &xone_node::Config) -> Result<String, String> {
         },
     )
     .map_err(|e| e.to_string())?;
-    core.chain.set_overlap(cfg.sync.overlap);
+    // bench only: XONE_BENCH_OVERLAP_DISK=1 lifts the disk-state fallback to A/B the overlap path;
+    // the node's `overlap_enabled` is unchanged.
+    let force = std::env::var_os("XONE_BENCH_OVERLAP_DISK").is_some_and(|v| v == "1");
+    core.chain.set_overlap(if force {
+        cfg.sync.overlap
+    } else {
+        cfg.overlap_enabled()
+    });
     let path = m.get_one::<String>("file").map_or("", String::as_str);
     let mut src = Blocks::open(path)?;
     let mut start: Option<(std::time::Instant, timing::Splits, Option<u64>, u64)> = None;
@@ -212,6 +227,10 @@ fn sync(m: &ArgMatches, cfg: &xone_node::Config) -> Result<String, String> {
         d.gas as f64 / secs / 1e6,
         peak_rss_kib().map_or_else(|| "?".into(), |k| (k / 1024).to_string()),
     );
+    if engine == xone_evm::api::Engine::Evm2 {
+        out.push('\n');
+        out.push_str(&xone_executor::evm2_counts().to_string());
+    }
     if cfg.sync.witness_precompute > 0 || cfg.sync.witness_keep > 0 {
         out.push('\n');
         out.push_str(&witness_pass(core, cfg, head)?);

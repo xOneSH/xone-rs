@@ -1,174 +1,38 @@
-//! The snap/1 server: answers the four requests from a [`Snapshot`] of one state, with geth's
-//! response limits (`eth/protocols/snap/handler.go:32-54`, `handlers.go:56-537`) and the ADR-007
-//! Q15 bounds on top (4 sessions, 1 per peer, 16 MiB/s; a rejected request is answered empty and
-//! scored `RateExceeded`, a peer that keeps going is disconnected).
+//! snap/1 serving pieces the node and the tests share: the response limits and admission bounds
+//! of ADR-007 Q15 (4 sessions, 1 per peer, 16 MiB/s; a rejected request is answered empty and
+//! scored `RateExceeded`, a peer that keeps going is disconnected), the bytecode answer over any
+//! code source, the empty answer, and the streamed state root.
 //!
-//! No I/O and no clock: `now_ms` is an argument. A node that has no snapshot has no [`Snapshot`],
-//! so it has no [`Server`] and must not advertise snap/1 (there is no stub that answers empty).
+//! The node serves from its retained state window (`xone-node` `services/snap.rs` over
+//! `xone_sync::mdbx::snapserve`). The in-memory [`Server`] over a [`Snapshot`] is test-only
+//! (feature `testkit`).
 
 use alloy_primitives::{keccak256, Bytes, B256, B512, KECCAK256_EMPTY, U256};
-use alloy_trie::{HashBuilder, Nibbles, EMPTY_ROOT_HASH};
-use std::collections::{BTreeMap, HashMap};
-use xone_state::{flat::FlatRead, Account};
-
-use crate::{
-    codec::{
-        AccessLists, AccountData, AccountRange, ByteCodes, GetAccountRange, GetByteCodes,
-        GetStorageRanges, GetTrieNodes, Message, StorageData, StorageRanges, TrieNodes,
-        MAX_LOOKUPS, SOFT_RESPONSE_LIMIT,
-    },
-    mpt::{from_compact, Trie},
-    preimage::{GetPreimages, Preimages, MAX_PREIMAGES},
+use alloy_trie::{HashBuilder, Nibbles};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
 };
+use xone_state::Account;
+
+use crate::codec::{
+    AccessLists, AccountRange, ByteCodes, GetByteCodes, Message, StorageRanges, TrieNodes,
+    MAX_LOOKUPS, SOFT_RESPONSE_LIMIT,
+};
+
+#[cfg(feature = "testkit")]
+mod memory;
+#[cfg(feature = "testkit")]
+pub use memory::{BadRequest, Server, Snapshot};
 
 /// geth `stateLookupSlack` (`handler.go:41`): a storage response may exceed `bytes` by 10 % so
 /// that a contract is not split for a few bytes. Integer form of `uint64(float64(b) * 1.1)`.
-fn hard_limit(bytes: u64) -> u64 {
+pub fn hard_limit(bytes: u64) -> u64 {
     bytes.saturating_add(bytes / 10)
 }
 
-/// One state, ready to serve: the accounts and storage by hashed key, the tries with every node,
-/// and the contract code by hash.
-///
-/// ponytail: built from the whole table, held in memory, one state (the head); the server
-/// answers a root only if it is this one (geth serves the last 128 layers of its snapshot tree).
-/// A snapshot over the MDBX flat tables with an incremental trie replaces it.
-#[derive(Debug, Default)]
-pub struct Snapshot {
-    root: B256,
-    accounts: BTreeMap<B256, Account>,
-    account_trie: Trie,
-    storage: HashMap<B256, Slots>,
-    /// Contract code by code hash; the code table of the node.
-    pub codes: BTreeMap<B256, Bytes>,
-    /// The address or slot behind each hashed key, for xpre/1 ([`crate::preimage`]). Empty for a
-    /// snapshot built from hashed data.
-    preimages: HashMap<B256, Bytes>,
-}
-
-#[derive(Debug)]
-struct Slots {
-    values: BTreeMap<B256, Bytes>,
-    trie: Trie,
-}
-
-impl Snapshot {
-    /// From hashed state. The `storage_root` of each account is recomputed from its slots, as
-    /// `xone_state::trie::flat_root` does; zero slots are dropped.
-    pub fn from_hashed(
-        accounts: BTreeMap<B256, Account>,
-        storage: &BTreeMap<B256, BTreeMap<B256, U256>>,
-        codes: BTreeMap<B256, Bytes>,
-    ) -> Self {
-        let mut tries = HashMap::new();
-        let mut accts = accounts;
-        for (h, acc) in &mut accts {
-            let values: BTreeMap<B256, Bytes> = storage
-                .get(h)
-                .into_iter()
-                .flatten()
-                .filter(|(_, v)| !v.is_zero())
-                .map(|(k, v)| (*k, Bytes::from(alloy_rlp::encode(v))))
-                .collect();
-            if values.is_empty() {
-                acc.storage_root = EMPTY_ROOT_HASH;
-            } else {
-                let trie = Trie::build(&values.iter().map(|(k, v)| (*k, v.to_vec())).collect());
-                acc.storage_root = trie.root;
-                tries.insert(*h, Slots { values, trie });
-            }
-        }
-        let leaves = accts.iter().map(|(h, a)| (*h, a.rlp())).collect();
-        let account_trie = Trie::build(&leaves);
-        Self {
-            root: account_trie.root,
-            accounts: accts,
-            account_trie,
-            storage: tries,
-            codes,
-            preimages: HashMap::new(),
-        }
-    }
-
-    /// From hashed rows (`xone_sync::store::StateRows`), the way the store keeps them.
-    pub fn from_rows(
-        accounts: &[(B256, Account)],
-        storage: &[(B256, B256, U256)],
-        codes: BTreeMap<B256, Bytes>,
-    ) -> Self {
-        let accts = accounts.iter().cloned().collect();
-        let mut slots: BTreeMap<B256, BTreeMap<B256, U256>> = BTreeMap::new();
-        for (a, k, v) in storage {
-            slots.entry(*a).or_default().insert(*k, *v);
-        }
-        Self::from_hashed(accts, &slots, codes)
-    }
-
-    /// With the preimages the server answers xpre/1 from (a test; the node answers from its store).
-    pub fn with_preimages(mut self, pre: HashMap<B256, Bytes>) -> Self {
-        self.preimages = pre;
-        self
-    }
-
-    /// From flat tables.
-    pub fn from_flat(flat: &impl FlatRead, codes: BTreeMap<B256, Bytes>) -> Self {
-        let mut accounts = BTreeMap::new();
-        let mut storage: BTreeMap<B256, BTreeMap<B256, U256>> = BTreeMap::new();
-        for (h, acc) in flat.hashed_accounts() {
-            storage.insert(h, flat.hashed_slots(h).collect());
-            accounts.insert(h, acc);
-        }
-        Self::from_hashed(accounts, &storage, codes)
-    }
-
-    pub fn root(&self) -> B256 {
-        self.root
-    }
-
-    pub fn account_count(&self) -> usize {
-        self.accounts.len()
-    }
-
-    /// Nodes of the account trie that are hashed (not embedded in their parent).
-    pub fn account_node_count(&self) -> usize {
-        self.account_trie.nodes_by_hash().count()
-    }
-}
-
-/// `ServiceGetAccountRangeQuery` (`handlers.go:56-119`).
-fn account_range(s: &Snapshot, req: &GetAccountRange) -> AccountRange {
-    let empty = AccountRange {
-        id: req.id,
-        accounts: vec![],
-        proof: vec![],
-    };
-    if req.root != s.root {
-        return empty;
-    }
-    let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
-    let (mut accounts, mut size, mut last) = (Vec::new(), 0u64, None);
-    for (hash, acc) in s.accounts.range(req.origin..) {
-        let body = Bytes::from(acc.slim_rlp());
-        size = size.saturating_add(32 + u64::try_from(body.len()).unwrap_or(u64::MAX));
-        last = Some(*hash);
-        accounts.push(AccountData { hash: *hash, body });
-        if *hash >= req.limit || size > budget {
-            break;
-        }
-    }
-    let mut proof = s.account_trie.prove(req.origin);
-    if let Some(l) = last {
-        proof.extend(s.account_trie.prove(l));
-    }
-    AccountRange {
-        id: req.id,
-        accounts,
-        proof: dedup(proof),
-    }
-}
-
 /// `ProofSet`: a node appears once, in the order it was first added.
-fn dedup(nodes: Vec<Bytes>) -> Vec<Bytes> {
+pub fn dedup(nodes: Vec<Bytes>) -> Vec<Bytes> {
     let mut seen = std::collections::HashSet::new();
     nodes
         .into_iter()
@@ -176,90 +40,13 @@ fn dedup(nodes: Vec<Bytes>) -> Vec<Bytes> {
         .collect()
 }
 
-fn bound(b: &Bytes, default: B256) -> Option<B256> {
+/// A request bound: empty is `default`, 32 bytes is the key, any other length is malformed.
+pub fn bound(b: &Bytes, default: B256) -> Option<B256> {
     match b.len() {
         0 => Some(default),
         32 => Some(B256::from_slice(b)),
         _ => None,
     }
-}
-
-/// `ServiceGetStorageRangesQuery` (`handlers.go:172-292`).
-fn storage_ranges(s: &Snapshot, req: &GetStorageRanges) -> StorageRanges {
-    let empty = StorageRanges {
-        id: req.id,
-        slots: vec![],
-        proof: vec![],
-    };
-    let (Some(mut origin), Some(mut limit)) = (
-        bound(&req.origin, B256::ZERO),
-        bound(&req.limit, B256::repeat_byte(0xff)),
-    ) else {
-        return empty;
-    };
-    if req.root != s.root {
-        return empty;
-    }
-    let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
-    let hard = hard_limit(budget);
-    let (mut sets, mut proof, mut size) = (Vec::new(), Vec::new(), 0u64);
-    for account in req.accounts.iter().take(MAX_LOOKUPS) {
-        // past the budget: no new range, which would need a proof
-        if size >= budget {
-            break;
-        }
-        // only the first account starts elsewhere
-        let (o, l) = (
-            std::mem::take(&mut origin),
-            std::mem::replace(&mut limit, B256::repeat_byte(0xff)),
-        );
-        if !s.accounts.contains_key(account) {
-            return empty; // geth: the iterator fails, the whole answer is empty
-        }
-        let slots = s.storage.get(account);
-        let (mut set, mut last, mut abort) = (Vec::new(), None, false);
-        for (hash, body) in slots.iter().flat_map(|x| x.values.range(o..)) {
-            if size >= hard {
-                abort = true;
-                break;
-            }
-            last = Some(*hash);
-            size = size.saturating_add(32 + u64::try_from(body.len()).unwrap_or(u64::MAX));
-            set.push(StorageData {
-                hash: *hash,
-                body: body.clone(),
-            });
-            if *hash >= l {
-                abort = true;
-                break;
-            }
-        }
-        let served = !set.is_empty();
-        if served {
-            sets.push(set);
-        }
-        // proofs only when the range is partial: it started late or was cut short
-        if o != B256::ZERO || (abort && served) {
-            if let Some(x) = slots {
-                let mut p = x.trie.prove(o);
-                if let Some(l) = last {
-                    p.extend(x.trie.prove(l));
-                }
-                proof.extend(dedup(p));
-            }
-            break;
-        }
-    }
-    StorageRanges {
-        id: req.id,
-        slots: sets,
-        proof,
-    }
-}
-
-/// `ServiceGetByteCodesQuery` (`handlers.go:348-374`).
-fn byte_codes(s: &Snapshot, req: &GetByteCodes) -> ByteCodes {
-    byte_codes_from(req, |h| s.codes.get(h).cloned())
 }
 
 /// `ServiceGetByteCodesQuery` over any content-addressed code source: a bytecode request names no
@@ -282,65 +69,6 @@ pub fn byte_codes_from(req: &GetByteCodes, code: impl Fn(&B256) -> Option<Bytes>
     }
     ByteCodes { id: req.id, codes }
 }
-
-/// A request that no honest peer sends: the connection is dropped (geth returns the error,
-/// `handlers.go:402-404`).
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("bad snap request: {0}")]
-pub struct BadRequest(pub &'static str);
-
-/// `ServiceGetTrieNodesQuery` (`handlers.go:426-537`). The wall-clock bound of geth (5 s) is not
-/// here, there is no clock; the lookup count bounds the work. A path with no node in a trie that
-/// exists is answered with an empty string, as geth does (`GetNode` returns no blob and no error,
-/// `trie.go:301-305`); a path set of an account that has no storage adds nothing.
-fn trie_nodes(s: &Snapshot, req: &GetTrieNodes) -> Result<TrieNodes, BadRequest> {
-    let mut out = TrieNodes {
-        id: req.id,
-        nodes: vec![],
-    };
-    if req.root != s.root {
-        return Ok(out);
-    }
-    let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
-    let (mut size, mut loads) = (0u64, 0usize);
-    let push = |out: &mut TrieNodes, n: Option<&Bytes>, size: &mut u64| {
-        let n = n.map_or_else(Bytes::new, Clone::clone);
-        *size = size.saturating_add(u64::try_from(n.len()).unwrap_or(u64::MAX));
-        out.nodes.push(n);
-    };
-    for set in &req.paths {
-        let Some((first, rest)) = set.split_first() else {
-            return Err(BadRequest("zero-item path set"));
-        };
-        if rest.is_empty() {
-            loads += 1;
-            let n = from_compact(first).and_then(|p| s.account_trie.node(&p));
-            push(&mut out, n, &mut size);
-        } else {
-            loads += 2;
-            let acct = (first.len() == 32)
-                .then(|| B256::from_slice(first))
-                .and_then(|h| s.storage.get(&h));
-            if let Some(x) = acct {
-                for path in rest {
-                    loads += 1;
-                    let n = from_compact(path).and_then(|p| x.trie.node(&p));
-                    push(&mut out, n, &mut size);
-                    if size > budget || loads > MAX_LOOKUPS {
-                        break;
-                    }
-                }
-            }
-        }
-        if size > budget || loads > MAX_LOOKUPS {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-/// Most peers whose strikes are remembered at one time.
-const MAX_STRIKE_PEERS: usize = 4096;
 
 /// ADR-007 Q15.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,44 +110,94 @@ pub enum Handled {
     Disconnect,
 }
 
-pub struct Server {
-    snap: Snapshot,
+/// Entries kept in the strike map before old ones go.
+pub const MAX_STRIKE_PEERS: usize = 1024;
+/// A strike older than this is forgotten when the map is full.
+pub const STRIKE_TTL_MS: u64 = 60_000;
+
+/// Refused requests per peer, with the time of the last one. Bounded: a peer that was refused
+/// and left does not keep its entry for the life of the process.
+#[derive(Debug, Default)]
+struct Strikes(HashMap<B512, (u32, u64)>);
+
+impl Strikes {
+    /// Counts one refusal of `peer` and returns its count.
+    fn hit(&mut self, peer: B512, now_ms: u64) -> u32 {
+        if !self.0.contains_key(&peer) && self.0.len() >= MAX_STRIKE_PEERS {
+            self.0
+                .retain(|_, (_, last)| now_ms.saturating_sub(*last) < STRIKE_TTL_MS);
+            if self.0.len() >= MAX_STRIKE_PEERS {
+                if let Some(old) = self.0.iter().min_by_key(|(_, (_, l))| *l).map(|(k, _)| *k) {
+                    self.0.remove(&old);
+                }
+            }
+        }
+        let e = self.0.entry(peer).or_insert((0, now_ms));
+        e.0 += 1;
+        e.1 = now_ms;
+        e.0
+    }
+
+    fn clear(&mut self, peer: &B512) {
+        self.0.remove(peer);
+    }
+}
+
+/// One second of serving time costs this many seconds of the byte rate, so the serving
+/// task is busy at most about 1 / (1 + WORK_WEIGHT) of the time on answers that send little.
+pub const WORK_WEIGHT: i128 = 4;
+
+/// Rate tokens one answer costs: its bytes, or [`WORK_WEIGHT`] times the byte rate for the time it
+/// took, whichever is larger.
+pub fn cost(sent: usize, took: Duration, bytes_per_sec: u64) -> i128 {
+    let bytes = i128::try_from(sent).unwrap_or(i128::MAX);
+    let work = i128::try_from(took.as_millis())
+        .unwrap_or(i128::MAX)
+        .saturating_mul(i128::from(bytes_per_sec))
+        .saturating_mul(WORK_WEIGHT)
+        / 1000;
+    bytes.max(work)
+}
+
+/// The Q15 admission of snap answers: sessions, sessions per peer, a byte-rate bucket charged
+/// by [`cost`], and consecutive refusals per peer ([`Limits::strikes`]). The node's snap server and
+/// the test server both use this one type. No clock: `now_ms` and the serving time are arguments.
+#[derive(Debug)]
+pub struct Admission {
     limits: Limits,
     active: Vec<B512>,
     /// Bytes that may still be sent now; negative after a response that went over.
     tokens: i128,
     last_ms: u64,
-    strikes: HashMap<B512, u32>,
+    spent_by: Option<B512>,
+    strikes: Strikes,
 }
 
-impl Server {
-    pub fn new(snap: Snapshot, limits: Limits) -> Self {
+impl Admission {
+    pub fn new(limits: Limits) -> Self {
         Self {
-            snap,
             limits,
             active: Vec::new(),
             tokens: i128::from(limits.bytes_per_sec),
             last_ms: 0,
-            strikes: HashMap::new(),
+            spent_by: None,
+            strikes: Strikes::default(),
         }
     }
 
-    pub fn snapshot(&self) -> &Snapshot {
-        &self.snap
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
-    /// xpre/1: the preimages the snapshot knows, in request order, at most [`MAX_PREIMAGES`]
-    /// lookups. Small and bounded by count, so not admitted against the Q15 byte budget.
-    pub fn preimages(&self, req: &GetPreimages) -> Preimages {
-        Preimages {
-            id: req.id,
-            preimages: req
-                .hashes
-                .iter()
-                .take(MAX_PREIMAGES)
-                .filter_map(|h| self.snap.preimages.get(h).cloned())
-                .collect(),
-        }
+    /// Rate tokens left now (negative after an answer that went over).
+    pub fn tokens(&self) -> i128 {
+        self.tokens
+    }
+
+    /// Sets the rate tokens, for a test that needs the bucket full or spent.
+    #[cfg(feature = "testkit")]
+    pub fn set_tokens(&mut self, tokens: i128) {
+        self.tokens = tokens;
     }
 
     /// Opens a session for `peer`, or says which bound is hit. The rate is a bucket of one
@@ -442,60 +220,45 @@ impl Server {
         }
     }
 
-    /// Closes the session of `peer` and charges the bytes that were sent.
-    pub fn release(&mut self, peer: B512, sent: usize) {
+    /// Ends one admitted request. The rate budget pays for the bytes sent or for the serving time,
+    /// whichever is larger ([`cost`]): an answer that is small but took long to compute costs
+    /// [`WORK_WEIGHT`] times its share of a second of the byte rate, so a peer cannot keep the one
+    /// serving task busy for free.
+    pub fn release(&mut self, peer: B512, sent: usize, took: Duration) {
         if let Some(i) = self.active.iter().position(|p| *p == peer) {
             self.active.swap_remove(i);
         }
-        self.tokens -= i128::try_from(sent).unwrap_or(i128::MAX);
+        self.tokens = self
+            .tokens
+            .saturating_sub(cost(sent, took, self.limits.bytes_per_sec));
+        if self.tokens <= 0 {
+            self.spent_by = Some(peer);
+        }
     }
 
-    /// The answer to a request, with no admission. `Err` is a request to drop the peer for.
-    pub fn respond(&self, msg: &Message) -> Result<Message, BadRequest> {
-        Ok(match msg {
-            Message::GetAccountRange(r) => Message::AccountRange(account_range(&self.snap, r)),
-            Message::GetStorageRanges(r) => Message::StorageRanges(storage_ranges(&self.snap, r)),
-            Message::GetByteCodes(r) => Message::ByteCodes(byte_codes(&self.snap, r)),
-            Message::GetTrieNodes(r) => Message::TrieNodes(trie_nodes(&self.snap, r)?),
-            Message::GetAccessLists(r) => Message::AccessLists(AccessLists {
-                id: r.id,
-                lists: vec![Bytes::new(); r.hashes.len()],
-            }),
-            _ => return Err(BadRequest("not a request")),
-        })
-    }
-
-    /// Admission, answer, charge. A response message from a peer is unsolicited here.
-    pub fn handle(&mut self, peer: B512, now_ms: u64, msg: &Message) -> Handled {
+    /// Admission of one snap message. `None`: admitted, the caller answers and then calls
+    /// [`Admission::release`]. `Some`: a response message (unsolicited, [`Handled::Disconnect`]),
+    /// or a refusal: an empty answer scored `RateExceeded`, or [`Handled::Disconnect`] after more
+    /// than [`Limits::strikes`] refusals in a row. A [`Reject::Rate`] refusal strikes only the peer
+    /// whose answer spent the shared bucket.
+    pub fn check(&mut self, peer: B512, now_ms: u64, msg: &Message) -> Option<Handled> {
         let Some(empty) = empty_reply(msg) else {
-            return Handled::Disconnect;
+            return Some(Handled::Disconnect);
         };
         if let Err(why) = self.admit(peer, now_ms) {
-            // a peer that strikes once and leaves is never removed, so the map is capped.
-            // ponytail: a full map is cleared, which forgives every strike once; an LRU if that matters.
-            if self.strikes.len() >= MAX_STRIKE_PEERS && !self.strikes.contains_key(&peer) {
-                self.strikes.clear();
+            if why == Reject::Rate && self.spent_by != Some(peer) {
+                return Some(Handled::RateExceeded { reply: empty, why });
             }
-            let n = self.strikes.entry(peer).or_insert(0);
-            *n += 1;
-            return if *n > self.limits.strikes {
-                self.strikes.remove(&peer);
+            let n = self.strikes.hit(peer, now_ms);
+            return Some(if n > self.limits.strikes {
+                self.strikes.clear(&peer);
                 Handled::Disconnect
             } else {
                 Handled::RateExceeded { reply: empty, why }
-            };
+            });
         }
-        self.strikes.remove(&peer);
-        match self.respond(msg) {
-            Ok(reply) => {
-                self.release(peer, reply.encode().len());
-                Handled::Reply(reply)
-            }
-            Err(_) => {
-                self.release(peer, 0);
-                Handled::Disconnect
-            }
-        }
+        self.strikes.clear(&peer);
+        None
     }
 }
 
@@ -582,28 +345,157 @@ mod bytecode_tests {
 }
 
 #[cfg(test)]
-mod strike_tests {
+mod admission_tests {
     use super::*;
+    use crate::codec::GetByteCodes;
 
-    #[test]
-    fn strike_map_stays_bounded() {
-        let mut s = Server::new(
-            Snapshot::default(),
-            Limits {
-                sessions: 0,
-                ..Limits::default()
-            },
-        );
-        let req = Message::GetByteCodes(GetByteCodes {
+    fn peer(i: u64) -> B512 {
+        let mut k = [0u8; 64];
+        k[..8].copy_from_slice(&i.to_be_bytes());
+        B512::from(k)
+    }
+
+    fn req() -> Message {
+        Message::GetByteCodes(GetByteCodes {
             id: 1,
             hashes: vec![],
             bytes: 1,
-        });
-        for i in 0..(u64::try_from(MAX_STRIKE_PEERS).unwrap_or(u64::MAX) * 2) {
-            let mut p = [0u8; 64];
-            p[..8].copy_from_slice(&i.to_be_bytes());
-            s.handle(B512::from(p), 0, &req);
+        })
+    }
+
+    /// an empty answer that took a second costs WORK_WEIGHT seconds of the byte rate; a
+    /// fast answer of many bytes costs its bytes; a fast empty answer costs almost nothing.
+    #[test]
+    fn audit_sec1295_slow_small_answers_pay_for_serving_time() {
+        let rate = 16 * 1024 * 1024u64;
+        let r = i128::from(rate);
+        assert_eq!(cost(10, Duration::from_secs(1), rate), r * WORK_WEIGHT);
+        assert_eq!(
+            cost(0, Duration::from_millis(250), rate),
+            r * WORK_WEIGHT / 4
+        );
+        assert_eq!(cost(1_000_000, Duration::ZERO, rate), 1_000_000);
+        assert_eq!(cost(0, Duration::ZERO, rate), 0);
+        // the full budget of one second refills in one second, so one second of work locks the
+        // server out of new requests for WORK_WEIGHT seconds less the one it already holds
+        assert!(cost(0, Duration::from_secs(1), rate) > r);
+        assert!(cost(usize::MAX, Duration::MAX, u64::MAX) > 0);
+    }
+
+    /// release charges bytes for a fast answer and serving time for a slow small one.
+    #[test]
+    fn release_charges_bytes_or_serving_time() {
+        let limits = Limits::default();
+        let full = i128::from(limits.bytes_per_sec);
+        let mut a = Admission::new(limits);
+        a.admit(peer(1), 0).unwrap();
+        a.release(peer(1), 1000, Duration::ZERO);
+        assert_eq!(a.tokens(), full - 1000);
+        // a refill of one second fills the bucket again, no more
+        a.admit(peer(1), 1000).unwrap();
+        assert_eq!(a.tokens(), full);
+        a.release(peer(1), 0, Duration::from_millis(500));
+        assert_eq!(a.tokens(), full - full * WORK_WEIGHT / 2);
+        // spent: the next request is refused for the rate until time has passed
+        assert_eq!(a.admit(peer(2), 1000), Err(Reject::Rate));
+    }
+
+    /// sessions and sessions per peer are bounded, and a release frees the session.
+    #[test]
+    fn sessions_are_bounded() {
+        let mut a = Admission::new(Limits::default());
+        a.admit(peer(1), 0).unwrap();
+        assert_eq!(a.admit(peer(1), 0), Err(Reject::PerPeer));
+        for i in 2..=4 {
+            a.admit(peer(i), 0).unwrap();
         }
-        assert!(s.strikes.len() <= MAX_STRIKE_PEERS);
+        assert_eq!(a.admit(peer(5), 0), Err(Reject::Sessions));
+        a.release(peer(1), 0, Duration::ZERO);
+        a.admit(peer(5), 0).unwrap();
+    }
+
+    /// a refused peer gets empty answers, then is disconnected after `strikes` refusals in a row;
+    /// a response message is a disconnect; an admitted request clears the strikes.
+    #[test]
+    fn refusals_strike_then_disconnect() {
+        let mut a = Admission::new(Limits {
+            sessions: 0,
+            ..Limits::default()
+        });
+        for _ in 0..3 {
+            assert!(matches!(
+                a.check(peer(1), 0, &req()),
+                Some(Handled::RateExceeded {
+                    why: Reject::Sessions,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(a.check(peer(1), 0, &req()), Some(Handled::Disconnect));
+        // the count starts again after the disconnect
+        assert!(matches!(
+            a.check(peer(1), 0, &req()),
+            Some(Handled::RateExceeded { .. })
+        ));
+        let answer = Message::ByteCodes(ByteCodes {
+            id: 1,
+            codes: vec![],
+        });
+        assert_eq!(a.check(peer(2), 0, &answer), Some(Handled::Disconnect));
+
+        let mut b = Admission::new(Limits::default());
+        b.strikes.hit(peer(1), 0);
+        assert_eq!(b.check(peer(1), 0, &req()), None);
+        assert!(b.strikes.0.is_empty());
+    }
+
+    /// peers refused once and gone do not grow the map without bound; counts still add up; when
+    /// the map is full, strikes older than the TTL go first.
+    #[test]
+    fn strikes_count_and_stay_bounded() {
+        let mut s = Strikes::default();
+        let a = B512::repeat_byte(1);
+        assert_eq!(s.hit(a, 0), 1);
+        assert_eq!(s.hit(a, 1), 2);
+        s.clear(&a);
+        assert_eq!(s.hit(a, 2), 1);
+        for i in 0..5000u64 {
+            s.hit(peer(i), 10 + i);
+            assert!(s.0.len() <= MAX_STRIKE_PEERS);
+        }
+        // a later peer after the TTL still fits, and every stale entry is gone
+        s.hit(B512::repeat_byte(9), 10_000 + STRIKE_TTL_MS);
+        assert!(s.0.len() <= MAX_STRIKE_PEERS);
+        assert_eq!(s.0.len(), 1);
+    }
+
+    /// HUNT H70: the rate bucket is shared by all peers. Peer A's one slow (1 s) answer leaves the
+    /// bucket about 3 s negative; peer B's refusals in that window are not B's doing, so B is
+    /// answered empty and never disconnected. A, which spent the bucket, still is.
+    #[test]
+    fn hunt_h70_one_peers_slow_answer_does_not_disconnect_another_peer() {
+        let mut a = Admission::new(Limits::default());
+        assert_eq!(a.check(peer(1), 0, &req()), None);
+        a.release(peer(1), 0, Duration::from_secs(1));
+        assert!(a.tokens() < 0);
+        for _ in 0..8 {
+            assert!(
+                matches!(
+                    a.check(peer(2), 1000, &req()),
+                    Some(Handled::RateExceeded {
+                        why: Reject::Rate,
+                        ..
+                    })
+                ),
+                "peer B was struck for peer A's spending of the shared bucket"
+            );
+        }
+        for _ in 0..3 {
+            assert!(matches!(
+                a.check(peer(1), 1000, &req()),
+                Some(Handled::RateExceeded { .. })
+            ));
+        }
+        assert_eq!(a.check(peer(1), 1000, &req()), Some(Handled::Disconnect));
     }
 }

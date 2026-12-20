@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Reproduce one sync stage over a block range on a copy of the datadir. Refuses the original, a live lock, a signer safety record, a missing prerequisite, or a checkpoint that is not from-1. Copies --datadir to --copy first, then runs the stage on the copy.
+Deprecated, has no effect: the node never writes stage checkpoints, so no stage can run. Exits 1 with a deprecation error before it reads or copies the datadir. Removed in a later release.
 
 Usage: xone db stage-run [OPTIONS] --copy <dir> --stage <name> --from <n> --to <n>
 

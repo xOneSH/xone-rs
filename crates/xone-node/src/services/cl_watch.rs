@@ -264,7 +264,7 @@ mod tests {
             },
             ..Default::default()
         };
-        // XDC chains and --sync.beacon-light: never watched, never the reason
+        // XDC chains and --beacon.light: never watched, never the reason
         assert!(snap(10_000, 0, 0).not_ready_reasons(30).is_empty());
         // watched, within the grace from start
         assert!(snap(1100, 0, 1000).not_ready_reasons(30).is_empty());

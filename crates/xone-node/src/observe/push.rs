@@ -2,13 +2,12 @@
 //!
 //! A pusher thread renders the same [`Snapshot`] as `/metrics` and sends it with one HTTP `PUT`
 //! to `<url>/metrics/job/<job>` every interval. One request at a time, 5 s socket timeouts; a
-//! failure is counted in `xone_metrics_push_failures_total` and never blocks the node. Plain
-//! `http://` only, and no credentials in the URL (they would land in the config dump).
+//! failure is counted in `xone_metrics_push_failures_total` and never blocks the node. `http://` or `https://`,
+//! and no credentials in the URL (they would land in the config dump).
 
 use std::{
     fmt::Write as _,
     io::{Read, Write},
-    net::{TcpStream, ToSocketAddrs},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
         Arc,
@@ -24,28 +23,22 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct PushCfg {
-    /// `http://host:port[/prefix]` of the Pushgateway.
+    /// `http(s)://host:port[/prefix]` of the Pushgateway.
     pub url: String,
     pub job: String,
     pub interval: Duration,
 }
 
-/// Where one push goes: the socket address text (`host:port`) and the request path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Target {
-    pub host: String,
-    pub path: String,
-}
+/// Where one push goes (shared telemetry URL type; the path already ends in `/metrics/job/<job>`).
+pub type Target = super::wire::Target;
 
-/// Parses the push URL. Refuses another scheme, userinfo, a query and an empty or odd job.
+/// Parses the push URL. Refuses a URL with no scheme, userinfo, a query or fragment, and an
+/// empty or odd job.
 pub fn target(url: &str, job: &str) -> Result<Target, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or("metrics.push.url: only http:// is supported")?;
-    if rest.contains('@') {
-        return Err("metrics.push.url: credentials in the URL are not accepted".into());
+    if !url.contains("://") {
+        return Err("metrics.push.url: use http:// or https://".into());
     }
-    if rest.contains('?') || rest.contains('#') {
+    if url.contains('?') || url.contains('#') {
         return Err("metrics.push.url: no query or fragment".into());
     }
     if job.is_empty()
@@ -55,25 +48,10 @@ pub fn target(url: &str, job: &str) -> Result<Target, String> {
     {
         return Err("metrics.push.job: use letters, digits, '_', '-' or '.'".into());
     }
-    let (hostport, prefix) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')),
-        None => (rest, ""),
-    };
-    if hostport.is_empty() {
-        return Err("metrics.push.url: no host".into());
-    }
-    let host = if hostport
-        .rsplit_once(':')
-        .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-    {
-        hostport.to_owned()
-    } else {
-        format!("{hostport}:80")
-    };
-    Ok(Target {
-        host,
-        path: format!("{prefix}/metrics/job/{job}"),
-    })
+    let mut t = super::wire::parse_target(url, ["https", "http"], "")
+        .map_err(|e| format!("metrics.push.url: {e}"))?;
+    t.path = format!("{}/metrics/job/{job}", t.path.trim_end_matches('/'));
+    Ok(t)
 }
 
 /// The pushed text: the `/metrics` page plus the pusher's own failure counter.
@@ -86,35 +64,35 @@ pub fn body(src: &dyn MetricsSource, failures: u64) -> String {
     o
 }
 
-/// One `PUT`; Ok on a 2xx status.
-pub fn push_once(t: &Target, body: &str) -> std::io::Result<()> {
-    let addr = t
-        .host
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| std::io::Error::other("no address for the push host"))?;
-    let mut s = TcpStream::connect_timeout(&addr, TIMEOUT)?;
-    s.set_read_timeout(Some(TIMEOUT))?;
-    s.set_write_timeout(Some(TIMEOUT))?;
-    let req = format!(
-        "PUT {} HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        t.path,
-        t.host,
-        body.len()
-    );
-    s.write_all(req.as_bytes())?;
-    s.write_all(body.as_bytes())?;
+/// Ok when the reply starts with a 2xx status line (`HTTP/1.x 2xx`); `what` names the peer.
+fn check_2xx(s: &mut impl Read, what: &str) -> std::io::Result<()> {
     let mut head = [0u8; 12];
     s.read_exact(&mut head)?;
-    // "HTTP/1.1 2xx"
     if head.starts_with(b"HTTP/1.") && head.get(9) == Some(&b'2') {
         Ok(())
     } else {
         Err(std::io::Error::other(format!(
-            "push refused: {}",
+            "{what} refused: {}",
             String::from_utf8_lossy(&head)
         )))
     }
+}
+
+/// One `PUT`; Ok on a 2xx status.
+pub fn push_once(t: &Target, body: &str) -> std::io::Result<()> {
+    // plain http:// was always allowed for the Pushgateway (it carries no credentials)
+    let (mut s, ctl) = super::wire::connect(t, true, TIMEOUT)?;
+    ctl.set_read_timeout(Some(TIMEOUT))?;
+    ctl.set_write_timeout(Some(TIMEOUT))?;
+    let req = format!(
+        "PUT {} HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        t.path,
+        t.authority(),
+        body.len()
+    );
+    s.write_all(req.as_bytes())?;
+    s.write_all(body.as_bytes())?;
+    check_2xx(&mut s, "push")
 }
 
 pub struct Pusher {
@@ -189,7 +167,8 @@ impl Service for Pusher {
 /// `POST /api/v2/write?org=<org>&bucket=<bucket>` with `Authorization: Token`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfluxTarget {
-    pub host: String,
+    /// `http://` or `https://` endpoint; its path is not used.
+    pub to: super::wire::Target,
     pub database: String,
     pub username: Option<String>,
     pub tags: String,
@@ -230,7 +209,7 @@ pub fn influx_request(t: &InfluxTarget, secret: Option<&str>, body_len: usize) -
     };
     let mut req = format!(
         "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body_len}\r\nConnection: close\r\n",
-        t.host
+        t.to.authority()
     );
     match (&t.v2, &t.username, secret) {
         (Some(_), _, Some(token)) => {
@@ -241,7 +220,10 @@ pub fn influx_request(t: &InfluxTarget, secret: Option<&str>, body_len: usize) -
         (None, Some(user), Some(pass)) => {
             let raw = format!("{user}:{pass}");
             req.push_str("Authorization: Basic ");
-            req.push_str(&b64(&raw));
+            req.push_str(&base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                raw.as_bytes(),
+            ));
             req.push_str("\r\n");
         }
         _ => {}
@@ -250,7 +232,7 @@ pub fn influx_request(t: &InfluxTarget, secret: Option<&str>, body_len: usize) -
     req
 }
 
-/// Parses an InfluxDB HTTP endpoint (`http://host:port` only, no credentials in the URL).
+/// Parses an InfluxDB endpoint (`http://` or `https://host:port`, no credentials in the URL).
 pub fn influx_target(
     endpoint: &str,
     database: &str,
@@ -264,9 +246,13 @@ pub fn influx_target(
     {
         return Err("metrics.influxdb.database: use letters, digits, '_', '-' or '.'".into());
     }
-    let t = target(endpoint, "influx")?;
+    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+        return Err("metrics.influxdb.endpoint: use http:// or https://".into());
+    }
+    let to = super::wire::parse_target(endpoint, ["https", "http"], "/")
+        .map_err(|e| format!("metrics.influxdb.endpoint: {e}"))?;
     Ok(InfluxTarget {
-        host: t.host,
+        to,
         database: database.to_owned(),
         username: username.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
         tags: tags.to_owned(),
@@ -309,60 +295,21 @@ pub fn influx_lines(prom: &str, extra_tags: &str) -> String {
 
 /// One `POST /write?db=...`; optional basic auth from a password loaded from a file (never logged).
 pub fn push_influx(t: &InfluxTarget, password: Option<&str>, body: &str) -> std::io::Result<()> {
-    let addr = t
-        .host
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| std::io::Error::other("no address for the Influx host"))?;
-    let mut s = TcpStream::connect_timeout(&addr, TIMEOUT)?;
-    s.set_read_timeout(Some(TIMEOUT))?;
-    s.set_write_timeout(Some(TIMEOUT))?;
+    // plaintext was already allowed or refused at start (`guard_secret_in_clear`)
+    let (mut s, ctl) = super::wire::connect(&t.to, true, TIMEOUT)?;
+    ctl.set_read_timeout(Some(TIMEOUT))?;
+    ctl.set_write_timeout(Some(TIMEOUT))?;
     let req = influx_request(t, password, body.len());
     s.write_all(req.as_bytes())?;
     s.write_all(body.as_bytes())?;
-    let mut head = [0u8; 12];
-    s.read_exact(&mut head)?;
-    if head.starts_with(b"HTTP/1.") && head.get(9) == Some(&b'2') {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "influx refused: {}",
-            String::from_utf8_lossy(&head)
-        )))
-    }
-}
-
-fn b64(s: &str) -> String {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let b = s.as_bytes();
-    let mut o = String::new();
-    let mut i = 0;
-    while i < b.len() {
-        let n = (b.len() - i).min(3);
-        let mut v = 0u32;
-        for j in 0..n {
-            v |= u32::from(b[i + j]) << (16 - 8 * j);
-        }
-        o.push(T[(v >> 18) as usize] as char);
-        o.push(T[((v >> 12) & 63) as usize] as char);
-        o.push(if n > 1 {
-            T[((v >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        o.push(if n > 2 {
-            T[(v & 63) as usize] as char
-        } else {
-            '='
-        });
-        i += n;
-    }
-    o
+    check_2xx(&mut s, "influx")
 }
 
 /// A second pusher that writes Influx line protocol. Same bounds as the Pushgateway path.
 pub struct InfluxPusher {
     target: InfluxTarget,
+    /// `--metrics.influxdb.allow-plaintext` (default false: refuse a remote http:// credential).
+    pub allow_plaintext: bool,
     password: Option<String>,
     interval: Duration,
     src: Arc<dyn MetricsSource>,
@@ -394,6 +341,7 @@ impl InfluxPusher {
         Ok(Self {
             target: influx_target(endpoint, database, username, tags)?,
             password,
+            allow_plaintext: false,
             interval: interval.max(Duration::from_secs(1)),
             src,
             stop: Arc::default(),
@@ -427,6 +375,7 @@ impl InfluxPusher {
         Ok(Self {
             target,
             password: Some(token),
+            allow_plaintext: false,
             interval: interval.max(Duration::from_secs(1)),
             src,
             stop: Arc::default(),
@@ -442,8 +391,13 @@ impl Service for InfluxPusher {
     }
 
     fn start(&mut self) -> Result<(), ServiceError> {
-        if self.password.is_some() {
-            crate::endpoints::warn_secret_in_clear("metrics.influxdb", &self.target.host);
+        if self.password.is_some() && !self.target.to.tls {
+            crate::endpoints::guard_secret_in_clear(
+                "metrics.influxdb",
+                &self.target.to.authority(),
+                self.allow_plaintext,
+            )
+            .map_err(ServiceError)?;
         }
         let (t, pass, every, src, stop, failures) = (
             self.target.clone(),
@@ -463,7 +417,7 @@ impl Service for InfluxPusher {
                         let text = influx_lines(&body(&*src, failures.load(SeqCst)), &t.tags);
                         if let Err(e) = push_influx(&t, pass.as_deref(), &text) {
                             failures.fetch_add(1, SeqCst);
-                            tracing::debug!(target: "metrics", "influx push to {}: {e}", t.host);
+                            tracing::debug!(target: "metrics", "influx push to {}: {e}", t.to.host);
                         }
                     }
                     thread::sleep(Duration::from_millis(50));
@@ -497,7 +451,7 @@ mod tests {
     #[test]
     fn influx_endpoint_refuses_credentials_in_the_url() {
         let e = influx_target("http://user:pass@127.0.0.1:8086", "xone", None, "").unwrap_err();
-        assert!(e.contains("credentials"), "{e}");
+        assert!(e.contains("userinfo"), "{e}");
     }
 
     /// a v2 write goes to /api/v2/write with org, bucket and a token header; v1 is unchanged.
@@ -583,8 +537,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A credential to a remote `http://` Influx is refused at start unless
+    /// `--metrics.influxdb.allow-plaintext` is given (off by default, as is the pprof one);
+    /// `https://` is a TLS target.
+    #[test]
+    fn influx_credential_over_remote_http_is_refused_without_the_opt_in() {
+        struct Empty;
+        impl MetricsSource for Empty {
+            fn snapshot(&self) -> crate::observe::metrics::Snapshot {
+                crate::observe::metrics::Snapshot::default()
+            }
+        }
+        let mut p = InfluxPusher {
+            target: influx_target("http://203.0.113.9:8086", "xone", Some("u"), "").unwrap(),
+            allow_plaintext: crate::config::Config::default()
+                .metrics_push
+                .influx_allow_plaintext,
+            password: Some("pw".into()),
+            interval: Duration::from_secs(10),
+            src: Arc::new(Empty),
+            stop: Arc::default(),
+            failures: Arc::default(),
+            th: None,
+        };
+        let e = p.start().unwrap_err();
+        assert!(
+            e.0.contains("--metrics.influxdb.allow-plaintext"),
+            "{}",
+            e.0
+        );
+        assert!(p.th.is_none());
+        let t = influx_target("https://influx.example.org", "xone", None, "").unwrap();
+        assert!(t.to.tls && t.to.port == 443);
+        assert!(influx_target("influx.example.org:8086", "xone", None, "").is_err());
+    }
+
     #[test]
     fn b64_matches_a_known_vector() {
-        assert_eq!(b64("Aladdin:open sesame"), "QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+        assert_eq!(
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"Aladdin:open sesame"
+            ),
+            "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+    }
+
+    #[test]
+    fn pushgateway_target_uses_the_shared_parser() {
+        let t = target("http://gw.example:9091/", "xone-1").unwrap();
+        assert_eq!(
+            (t.host.as_str(), t.port, t.tls),
+            ("gw.example", 9091, false)
+        );
+        assert_eq!(t.path, "/metrics/job/xone-1");
+        let t = target("http://gw.example/pre/", "j").unwrap();
+        assert_eq!((t.port, t.path.as_str()), (80, "/pre/metrics/job/j"));
+        assert_eq!(t.authority(), "gw.example");
+        let t = target("https://gw.example", "j").unwrap();
+        assert!(t.tls && t.port == 443, "{t:?}");
+        assert!(target("http://gw.example", "bad job").is_err());
+        assert!(target("http://gw.example", "").is_err());
+        for bad in [
+            "http://gw/x?a=1",
+            "http://gw/#f",
+            "gw.example:9091",
+            "ftp://gw",
+            "http://u:p@gw",
+        ] {
+            assert!(target(bad, "j").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn status_line_must_be_2xx() {
+        assert!(check_2xx(&mut &b"HTTP/1.1 202 Accepted"[..], "push").is_ok());
+        let e = check_2xx(&mut &b"HTTP/1.1 500 Internal"[..], "push").unwrap_err();
+        assert!(e.to_string().contains("push refused"), "{e}");
     }
 }

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{keccak256, Address, Bytes, B256};
 use alloy_rlp::RlpEncodable;
-use xone_primitives::{ecrecover, BlockInfo, QuorumCert, TimeoutCert};
+use xone_primitives::{signer_cache, BlockInfo, QuorumCert, TimeoutCert};
 
 use super::Error;
 
@@ -31,18 +31,28 @@ struct TimeoutForSign {
 
 /// geth `VoteSigHash` (`core/types/consensus_v2.go:233`): what a vote of `info` in the epoch of `gap` signs.
 pub fn vote_digest(info: &BlockInfo, gap: u64) -> B256 {
-    keccak256(alloy_rlp::encode(VoteForSign {
+    keccak256(vote_payload(info, gap))
+}
+
+/// `rlp(VoteForSign)`, the bytes [`vote_digest`] hashes.
+pub fn vote_payload(info: &BlockInfo, gap: u64) -> Vec<u8> {
+    alloy_rlp::encode(VoteForSign {
         proposed_block_info: info,
         gap_number: gap,
-    }))
+    })
 }
 
 /// geth `TimeoutSigHash` (`core/types/consensus_v2.go:244`).
 pub fn timeout_digest(round: u64, gap: u64) -> B256 {
-    keccak256(alloy_rlp::encode(TimeoutForSign {
+    keccak256(timeout_payload(round, gap))
+}
+
+/// `rlp(TimeoutForSign)`, the bytes [`timeout_digest`] hashes.
+pub fn timeout_payload(round: u64, gap: u64) -> Vec<u8> {
+    alloy_rlp::encode(TimeoutForSign {
         round,
         gap_number: gap,
-    }))
+    })
 }
 
 pub fn qc_digest(qc: &QuorumCert) -> B256 {
@@ -60,13 +70,15 @@ pub trait Scheme {
     fn recover(&self, digest: &B256, sig: &[u8]) -> Result<Address, Error>;
 }
 
-/// geth `verifyMsgSignature` and `hasLowS`: secp256k1 recovery, then the low-S form.
+/// geth `verifyMsgSignature` and `hasLowS`: secp256k1 recovery, then the low-S form. The recovery goes
+/// through `signer_cache` (keyed by the exact digest and signature), so QC signatures the sender
+/// workers recovered ahead of import are lookups here; the low-S and membership checks still run.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Secp;
 
 impl Scheme for Secp {
     fn recover(&self, digest: &B256, sig: &[u8]) -> Result<Address, Error> {
-        let who = ecrecover(digest, sig).map_err(|_| Error::SignatureUnrecoverable)?;
+        let who = signer_cache::recover(digest, sig).map_err(|_| Error::SignatureUnrecoverable)?;
         if !low_s(sig) {
             return Err(Error::SignatureHighS);
         }
@@ -96,7 +108,7 @@ pub fn unique_signers_with<S: Scheme + ?Sized>(
 }
 
 /// geth `hasLowS` (`utils.go:86-101`): `s` is at most half the curve order.
-pub(crate) fn low_s(sig: &[u8]) -> bool {
+pub fn low_s(sig: &[u8]) -> bool {
     use k256::ecdsa::Signature;
     sig.get(..64)
         .and_then(|rs| Signature::from_slice(rs).ok())
@@ -136,14 +148,30 @@ pub fn verify_qc(qc: &QuorumCert, masternodes: &[Address], threshold: f64) -> Re
         return Err(Error::NoMasternodes);
     }
     verify_qc_with(
-        &Recovered::new(&qc_digest(qc), &qc.signatures, masternodes),
+        &Recovered::new(&Secp, true, &qc_digest(qc), &qc.signatures, masternodes),
         qc,
         masternodes,
         threshold,
     )
 }
 
-/// [`Secp`] with the distinct signatures of one certificate recovered up front on worker threads, as
+/// [`verify_qc_with`] with the signatures of `qc` checked up front by `scheme` on worker threads,
+/// as [`verify_qc`] does for [`Secp`]. The signer cache is not read: it holds [`Secp`] results only.
+pub fn verify_qc_batched<S: Scheme + Sync>(
+    scheme: &S,
+    qc: &QuorumCert,
+    masternodes: &[Address],
+    threshold: f64,
+) -> Result<(), Error> {
+    verify_qc_with(
+        &Recovered::new(scheme, false, &qc_digest(qc), &qc.signatures, masternodes),
+        qc,
+        masternodes,
+        threshold,
+    )
+}
+
+/// A [`Scheme`] (production: [`Secp`]) with the distinct signatures of one certificate recovered up front on worker threads, as
 /// geth's `recoverUniqueSigners` does (`engine_v2/utils.go:147-150`). The checks then read the results
 /// in signature order, so a certificate passes or fails with the error of the sequential loop.
 ///
@@ -153,13 +181,39 @@ pub fn verify_qc(qc: &QuorumCert, masternodes: &[Address], threshold: f64) -> Re
 /// costs one batch, not one recovery per signature (CertiK P3, signature bomb). A signature that was not
 /// recovered here is recovered by the sequential loop when it reads it, so the verdict and the error
 /// are those of the sequential loop in every case. A valid certificate is recovered in full.
-struct Recovered<'a>(BTreeMap<&'a [u8], Result<Address, Error>>);
+struct Recovered<'a, S> {
+    scheme: &'a S,
+    out: BTreeMap<&'a [u8], Result<Address, Error>>,
+}
 
 /// Signatures recovered per worker in one batch.
-const BATCH_PER_WORKER: usize = 4;
+pub const BATCH_PER_WORKER: usize = 4;
 
-impl<'a> Recovered<'a> {
-    fn new(digest: &B256, signatures: &'a [Bytes], masternodes: &[Address]) -> Self {
+type Resolved<'a> = (&'a [u8], Result<Address, Error>);
+
+/// Splits a batch into the signatures the signer cache holds (resolved as [`Secp::recover`]
+/// resolves them, the high-s check included) and the ones it does not.
+fn split_cached<'a>(digest: &B256, batch: &[&'a [u8]]) -> (Vec<Resolved<'a>>, Vec<&'a [u8]>) {
+    let (mut hits, mut misses) = (Vec::new(), Vec::new());
+    for &sig in batch {
+        match signer_cache::get(digest, sig) {
+            Some(who) if low_s(sig) => hits.push((sig, Ok(who))),
+            Some(_) => hits.push((sig, Err(Error::SignatureHighS))),
+            None => misses.push(sig),
+        }
+    }
+    (hits, misses)
+}
+
+impl<'a, S: Scheme + Sync> Recovered<'a, S> {
+    /// `cached`: resolve signer-cache hits under the [`Secp`] rule (true only for [`Secp`]).
+    fn new(
+        scheme: &'a S,
+        cached: bool,
+        digest: &B256,
+        signatures: &'a [Bytes],
+        masternodes: &[Address],
+    ) -> Self {
         let mut seen = BTreeSet::new();
         let distinct: Vec<&[u8]> = signatures
             .iter()
@@ -169,23 +223,31 @@ impl<'a> Recovered<'a> {
         let workers = xone_primitives::cpus::cpus().clamp(1, distinct.len().max(1));
         let mut out = BTreeMap::new();
         for batch in distinct.chunks(workers * BATCH_PER_WORKER) {
-            let chunk = batch.len().div_ceil(workers).max(1);
-            let done: Vec<(&[u8], Result<Address, Error>)> = std::thread::scope(|s| {
-                let parts: Vec<_> = batch
-                    .chunks(chunk)
-                    .map(|part| {
-                        s.spawn(move || {
-                            part.iter()
-                                .map(|sig| (*sig, Secp.recover(digest, sig)))
-                                .collect::<Vec<_>>()
+            // Cache hits resolve here, under the `Secp` rule; only the misses need worker threads.
+            let (mut done, misses) = if cached {
+                split_cached(digest, batch)
+            } else {
+                (Vec::new(), batch.to_vec())
+            };
+            if !misses.is_empty() {
+                let chunk = misses.len().div_ceil(workers).max(1);
+                done.extend(std::thread::scope(|s| {
+                    let parts: Vec<_> = misses
+                        .chunks(chunk)
+                        .map(|part| {
+                            s.spawn(move || {
+                                part.iter()
+                                    .map(|sig| (*sig, scheme.recover(digest, sig)))
+                                    .collect::<Vec<_>>()
+                            })
                         })
-                    })
-                    .collect();
-                parts
-                    .into_iter()
-                    .flat_map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                    .collect()
-            });
+                        .collect();
+                    parts
+                        .into_iter()
+                        .flat_map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                        .collect::<Vec<_>>()
+                }));
+            }
             let bad = done
                 .iter()
                 .any(|(_, r)| r.as_ref().map_or(true, |who| !masternodes.contains(who)));
@@ -194,15 +256,15 @@ impl<'a> Recovered<'a> {
                 break;
             }
         }
-        Self(out)
+        Self { scheme, out }
     }
 }
 
-impl Scheme for Recovered<'_> {
+impl<S: Scheme> Scheme for Recovered<'_, S> {
     fn recover(&self, digest: &B256, sig: &[u8]) -> Result<Address, Error> {
-        match self.0.get(sig) {
+        match self.out.get(sig) {
             Some(r) => r.clone(),
-            None => Secp.recover(digest, sig),
+            None => self.scheme.recover(digest, sig),
         }
     }
 }
@@ -327,6 +389,65 @@ mod tests {
         xone_primitives::cpus::cpus() * BATCH_PER_WORKER
     }
 
+    /// The high-s twin of a signature: `s` negated, the recovery id flipped (it recovers the same key).
+    fn high_s(sig: &[u8]) -> Bytes {
+        use k256::ecdsa::Signature;
+        let s = Signature::from_slice(&sig[..64]).unwrap();
+        let hi = Signature::from_scalars(*s.r(), -*s.s().as_ref()).unwrap();
+        let mut b = hi.to_bytes().to_vec();
+        b.push(sig[64] ^ 1);
+        b.into()
+    }
+
+    /// A signature in the signer cache is resolved on the calling thread (no worker for it), with
+    /// the verdict of `Secp`, a cached high-s signature included; only the misses are left over.
+    #[test]
+    fn cached_signatures_resolve_without_workers_and_keep_the_secp_verdict() {
+        let digest = B256::repeat_byte(0x5c);
+        let (a, b, c) = (key(7001), key(7002), key(7003));
+        let (sa, sb, sc) = (sign(&a, &digest), sign(&b, &digest), sign(&c, &digest));
+        let hs = high_s(&sign(&key(7004), &digest));
+        assert!(!low_s(&hs));
+        // warm a, b and the high-s signature; c stays cold
+        for s in [&sa, &sb, &hs] {
+            signer_cache::recover(&digest, s).unwrap();
+        }
+        let all: Vec<&[u8]> = vec![&hs, &sa, &sc, &sb];
+        let (hits, misses) = split_cached(&digest, &all);
+        assert_eq!(misses, vec![&sc[..]]);
+        for (sig, got) in &hits {
+            assert_eq!(*got, Secp.recover(&digest, sig));
+        }
+        assert_eq!(hits[0].1, Err(Error::SignatureHighS));
+        // an all-hit batch has no misses: `Recovered::new` spawns nothing
+        let warm: Vec<&[u8]> = vec![&sa, &sb];
+        let (hits, misses) = split_cached(&digest, &warm);
+        assert!(misses.is_empty());
+        assert_eq!(hits.len(), 2);
+        // the full set, mixed and cached: same map as the sequential recovery, in any order
+        let list: Vec<Address> = [&a, &b, &c].map(who).to_vec();
+        let sigs = vec![hs.clone(), sa.clone(), sc.clone(), sb.clone()];
+        let r = Recovered::new(&Secp, true, &digest, &sigs, &list);
+        for s in &sigs {
+            assert_eq!(r.out.get(&s[..]), Some(&Secp.recover(&digest, s)));
+        }
+        // a cached high-s signature is refused as the sequential loop refuses it, and is the
+        // first error when it comes first
+        let qc = QuorumCert {
+            signatures: sigs,
+            ..qc_of(vec![])
+        };
+        assert_eq!(
+            unique_signers_with(
+                &Recovered::new(&Secp, true, &digest, &qc.signatures, &list),
+                &digest,
+                &qc.signatures,
+                &list
+            ),
+            Err(Error::SignatureHighS)
+        );
+    }
+
     /// CertiK P3: a certificate full of signatures of keys outside the epoch costs one batch of
     /// recoveries, not one per signature.
     #[test]
@@ -337,11 +458,11 @@ mod tests {
         let digest = qc_digest(&qc);
         // 2,000 distinct valid signatures of keys that are not masternodes
         qc.signatures = (100..2100).map(|n| sign(&key(n), &digest)).collect();
-        let r = Recovered::new(&digest, &qc.signatures, &list);
+        let r = Recovered::new(&Secp, true, &digest, &qc.signatures, &list);
         assert!(
-            r.0.len() <= batch().max(1) + batch(),
+            r.out.len() <= batch().max(1) + batch(),
             "{} recovered",
-            r.0.len()
+            r.out.len()
         );
         assert!(matches!(
             verify_qc(&qc, &list, 0.667),
@@ -351,8 +472,8 @@ mod tests {
         qc.signatures = (0..2000u16)
             .map(|n| Bytes::from(vec![u8::try_from(n % 251).unwrap(); 65]))
             .collect();
-        let r = Recovered::new(&digest, &qc.signatures, &list);
-        assert!(r.0.len() <= batch(), "{} recovered", r.0.len());
+        let r = Recovered::new(&Secp, true, &digest, &qc.signatures, &list);
+        assert!(r.out.len() <= batch(), "{} recovered", r.out.len());
         assert!(verify_qc(&qc, &list, 0.667).is_err());
     }
 
@@ -391,9 +512,9 @@ mod tests {
             }
         }
         let full = qc_of(good.clone());
-        let r = Recovered::new(&qc_digest(&full), &full.signatures, &list);
+        let r = Recovered::new(&Secp, true, &qc_digest(&full), &full.signatures, &list);
         assert_eq!(
-            r.0.len(),
+            r.out.len(),
             good.len(),
             "a valid certificate is recovered in full"
         );

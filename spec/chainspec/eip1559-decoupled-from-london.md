@@ -31,7 +31,7 @@ All four. Devnet (5551) and devnet551 (551) have London at 0 and `Eip1559Block` 
 
 ## Rust
 
-- `ChainSpec::is_eip1559`, `is_eip2929`, `is_eip3860`; `genesis::Genesis::to_header` uses `eip1559` for the base fee.
+- `ChainSpec::is_eip1559`, `is_eip3860`; EIP-2929 follows `is_eip1559` through `xone-evm spec.rs eip1559_bundle`; `genesis::Genesis::to_header` uses `eip1559` for the base fee.
 - Tests: `eip1559_is_its_own_row_not_london` (minus one, exact, plus one for 50 and 51; London alone does not enable it; no fallback when the row is `Never`), `base_fee_follows_eip1559_block_not_london`.
 - Execution behaviour is not implemented.
 

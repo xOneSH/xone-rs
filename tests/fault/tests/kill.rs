@@ -5,7 +5,7 @@
     clippy::disallowed_methods
 )]
 //! The ADR-005 kill matrix on the real store (tests/fault/PLAN.md sections 1, 2 and 5): a kill at
-//! every point K01-K19 and U1a-U5b during insert, reorg, sibling adoption and set-head, then every
+//! every point K05-K17 and U3a-U4b during insert, reorg, sibling adoption and set-head, then every
 //! crash image of the disk the faults F1 to F5 can leave (`Pick`), and the failures F6 to F8.
 //! MDBX is real, in a scratch directory; the segments and the journal are on the in-memory disk.
 //! After each image the restart is `Chain::open` with no help, and it is held to the oracle of

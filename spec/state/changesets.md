@@ -33,8 +33,8 @@ All four.
 
 - `xone_state::{StateDiff, ChangeSet}` (`src/changeset.rs`): `StateDiff::apply` returns the changeset; `ChangeSet::revert`. `apply` refuses a balance above `MAX_WIDE_BITS` before any write.
 - `xone_state::{FlatRead, FlatWrite, MemFlat}` (`src/flat.rs`): flat tables. They never see a trie.
-- `xone_state::{StateProvider, StateView, StateRead, Missing, CommitError}` (`src/provider.rs`): `commit_block`, `unwind_to`, `insert_side`, `at(hash)`, `StateView::child(&diff)`. `StateView` also implements `xone_db::StateProvider` (`account_rlp`, `storage`).
-- Tests: `apply_n_then_revert_n_restores_state_and_root`, `every_retained_block_opens_to_its_state_and_unwinds_to_it`, `generated_sibling_pairs_on_one_parent` (1,000 cases), `illegal_balance_is_refused_before_any_write`, `fifty_mutations_unwind_to_every_step_root_and_open_every_block` (unwinds to each oracle root), the provider tests (`outside_the_retained_window_is_a_typed_missing`, `side_branch_stacks_on_a_side_parent_and_head_does_not_move`, `readers_share_a_view_across_threads`, the two `compile_fail` doctests on `StateView`), and the real-data tests in `tests/siblings.rs`.
+- `xone_state::{StateProvider, StateView, StateRead, Missing, CommitError}` (`src/provider.rs`): `commit_block`, `unwind_to`, `at(hash)`, `StateView::child(&diff)`. `StateView` also implements `xone_db::StateProvider` (`account_rlp`, `storage`).
+- Tests: `apply_n_then_revert_n_restores_state_and_root`, `every_retained_block_opens_to_its_state_and_unwinds_to_it`, `generated_sibling_pairs_on_one_parent` (1,000 cases), `illegal_balance_is_refused_before_any_write`, `fifty_mutations_unwind_to_every_step_root_and_open_every_block` (unwinds to each oracle root), the provider tests (`outside_the_retained_window_is_a_typed_missing`, `side_branch_stacks_children_on_a_canonical_parent_and_head_does_not_move`, `readers_share_a_view_across_threads`, the two `compile_fail` doctests on `StateView`), and the real-data tests in `tests/siblings.rs`.
 
 ## Limits of the real-data tests
 

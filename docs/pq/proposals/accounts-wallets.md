@@ -22,7 +22,7 @@ Pins: geth-XDC `6fc8e8c2088b7f18264f5663036669d04fa7becf`; xOne `main` of 2026-1
 
 | Option | How a PQ-authenticated account works | Gains | Costs and risks |
 | --- | --- | --- | --- |
-| A. New transaction type | A type byte (not 0x00-0x04, and not 0x05, which is the EIP-7702 authorization magic of T08) carries `alg_id`, signature and, at first use, the public key. The sender is the address derived from the key | Clean separation; a PQ account has no ECDSA fallback by construction | New address derivation and a new account class; every wallet, explorer and contract that assumes `ecrecover` must change; address derivation needs a domain tag (threat model section 9, item 3) |
+| A. New transaction type | A type byte (not 0x00-0x04, and not 0x05, which is the EIP-7702 authorization magic of T08) carries `alg_id`, signature and, at first use, the public key. The sender is the address derived from the key | Clean separation; a PQ account has no ECDSA fallback by construction | New address derivation and a new account class; every wallet, explorer and contract that assumes `ecrecover` must change; address derivation needs a domain tag (threat model section 9, item 3). **Not adopted** for the first activation (decision of 7 Dec 2026): no derived PQ address; accounts keep the secp256k1-derived address and the registry stores the full PQ key under it |
 | B. Key registry (system contract or state field) | An existing address registers a PQ key. From the registration block, a transaction from that address must carry a valid PQ signature in addition to, or instead of, the ECDSA signature, according to the account's mode | Addresses and balances do not move; contracts that know the address keep working; fits the 0x88-style system contract pattern (T19) | Registration is the weak moment: it must be authorised by ECDSA while ECDSA is still trusted, plus a PQ proof of possession (both required). A rule per account mode must be part of consensus |
 | C. Delegated verifier (code at the EOA, EIP-7702 style) | The EOA delegates to code that verifies a PQ signature carried in the transaction data | No new transaction type | The ECDSA key still authorises the EOA itself (T08, T01), so it protects nothing unless the legacy path is also closed; gas for verification must be a precompile or a very expensive contract |
 
@@ -35,6 +35,22 @@ Direction for review: **B with a type-A style envelope for the PQ signature**: r
 | `pq-only` | PQ only; any ECDSA-only transaction from this address is invalid | none (no way back) |
 
 AND, never OR: a verifier that accepts either signature leaves the weaker route open (threat model section 8). `pq-only` is what actually closes the classical forgery route for that address. A transaction type that is not in the account's mode is invalid at admission and at execution.
+
+### Decision record: `pq-only` is not in the first activation
+
+**Decided 7 Dec 2026: option c, no `pq-only` in the first activation.** Mode 2 (`pq-only`) and the masternode `PqOnly` row stay designed but unscheduled, and refused: no id is approved for mode 2 now, no fork row is added and no height is set. The first activation is `hybrid` only. A later change needs its own decision and its own fork row.
+
+Why (outside statements are theirs, read 2026-12-06, not verified by us):
+
+- ECCG Agreed Cryptographic Mechanisms v3.0 (December 2026), section 5.2, Note 52, says ML-DSA "shouldn't be used in a standalone way"; Note 54 says hash-based signatures (XMSS, LMS, SLH-DSA) "can be used in a standalone way". The same document, Note 41, asks that lattice mechanisms be combined with a well established classical one.
+- BSI TR-02102-1 (2026-01), section 5.3.4, recommends a post-quantum signature "only in combination with a classic signature scheme", allows hash-based signatures alone, and says hybrid key material should not also serve "non-hybrid signatures".
+- ANSSI follow-up position paper (21 Dec 2023), section 4: hybridation unless the mitigation relies only on hash-based signatures.
+- Counterpoint: NIST IR 8547 (final), section 3.2, expects hybrid solutions to be temporary and leaves the decision to each application.
+- Our own rule: `pq-only` has no way back to ECDSA. A rotation path is proposed (mode 3 in [pq-tx-type.md](../pq-tx-type.md) section 3.1), but it is signed by the current key, so it is only safe before that key is forgeable. If id `2` were retired under the trigger rule of [standards.md](../standards.md) section 11.2, a `pq-only` ML-DSA account that did not rotate before the retirement height would be frozen (section 3.2 of that document) and have no safe path.
+
+These sources are guidance for EU certification and French evaluations; no obligation on this client is claimed. This record makes no claim about the strength of any algorithm.
+
+What changes and what does not: the `pq-only` rows above and V-A5 describe the design for a later fork. If a later decision allows `pq-only`, it must say which ids may enter it (a hash-based id, or a written deviation for ML-DSA) and must not reuse the hybrid key for a stand-alone signature without that decision.
 
 ## 4. Legacy balances: the decision that is not technical
 
@@ -53,8 +69,8 @@ Measurement owed before any choice: from an archive state at a pinned block, the
 
 - Wallet and signer readiness is a gate (see governance proposal). A hardware wallet that cannot sign ML-DSA cannot hold a `pq-only` account; T24 (Ledger, smartcard, external signer) is unknown for PQ support.
 - Key storage: the keystore v3 pattern (T23: scrypt or pbkdf2, AES-128-CTR, Keccak MAC) is symmetric and carries over; a PQ key is much larger (ML-DSA-65 secret key size is in FIPS 204 Table 2; the signature is 3,309 B and the public key 1,952 B, `../bandwidth-model.md` table 1).
-- Recovery of a lost classical key after `pq-only` is impossible by design. A recovery scheme (guardians, time-locked recovery key) is an open question, not part of this proposal.
-- Stateless schemes only for accounts. A stateful scheme (SP 800-208) needs a durable one-time-state reservation that a datadir restore must never roll back (`../../adr/ADR-010-signer-safety.md`, `xone-rs-pq-readiness` rule 6); that burden is unacceptable for ordinary wallets.
+- Rotation of a registered PQ key or algorithm is proposed as `mode 3` in [../pq-tx-type.md](../pq-tx-type.md) section 3.1. Recovery of a lost classical key after `pq-only` is impossible by design. A recovery scheme (guardians, time-locked recovery key) is an open question, not part of this proposal. Two written proposals bear on it: a dormant backup commitment made in advance ([dormant-backup.md](dormant-backup.md)) and recovery by a proof of the seed ([emergency-recovery.md](emergency-recovery.md), no prototype); the emergency path that uses both is in [governance-activation.md](governance-activation.md) section 5a.
+- Stateless schemes only for accounts. A stateful scheme (SP 800-208, or `leanXMSS-Keccak256-2L16`) needs a durable one-time-state reservation that a datadir restore must never roll back (`../../adr/ADR-010-signer-safety.md`); that burden is unacceptable for ordinary wallets. A second signature at the same leaf, including replace-by-fee, breaks the key, so stateful schemes are not account schemes (`auth_bytes(0x0006, _)` is `None`).
 
 ## 6. ecrecover-dependent contracts
 
@@ -95,11 +111,20 @@ All run on a private devnet only (chain 5551 or 551 profile, or a new private ch
 | V-A3 `hybrid` transaction with both signatures valid | accepted |
 | V-A4 `hybrid` with one signature valid and one invalid, both orders | rejected (AND) |
 | V-A5 `pq-only` account, ECDSA-only transaction | rejected |
-| V-A6 algorithm id changed in the envelope to an unregistered or experimental id (`0xF000-0xFFFF` is reserved) | rejected, no fallback |
+| V-A6 algorithm id changed in the envelope to an unregistered id | rejected, no fallback |
 | V-A7 signature made for another domain (a V2 vote digest, T12) replayed as a transaction | rejected (domain tag) |
 | V-A8 signature replayed on another chain id | rejected |
 | V-A9 oversize and malformed encodings | rejected before full verification |
 | V-A10 two clients on the same blocks, including a reorg across a mode move | identical state roots |
+| V-A11 rotate a `hybrid` account to a new key (current key, new key and secp256k1 all sign) | accepted; the old key is refused from the next block |
+| V-A12 rotate a `pq-only` account to a new algorithm (current key and new key sign) | accepted; registry holds the new algorithm |
+| V-A13 rotation with a stale nonce | rejected |
+| V-A14 rotation to a key registered to another address | rejected (unique key) |
+| V-A15 spend with an algorithm id that is no longer in the enabled set | rejected at admission and at execution |
+| V-A15a mode 3 rotation away from an id, included one block before that id's retirement height | accepted; the account is registered under the new id and keeps working after the height |
+| V-A15b the same rotation included at the retirement height | rejected; the account is frozen and its balance is unchanged |
+| V-A16 registration (mode 0) from an account whose code is a `0xef0100` delegation designator (synthetic state; delegated decision of 7 Dec 2026) | rejected at admission and at execution; no registry write; designator unchanged |
+| V-A17 the same registration against a second fixture whose designator is already removed (the clearing transaction itself is tested separately under rules that enable EIP-7702) | registration accepted |
 
 V-A10 needs at least two independent clients: the gate that no single client satisfies.
 
@@ -107,6 +132,6 @@ V-A10 needs at least two independent clients: the gate that no single client sat
 
 1. Which of options A, B, C (direction: B).
 2. Which legacy-balance policy, P0 to P3, or a different one.
-3. Whether `pq-only` is allowed at all in the first activation, or only `hybrid`.
+3. ~~Whether `pq-only` is allowed at all in the first activation, or only `hybrid`.~~ Decided 7 Dec 2026: only `hybrid` (see the decision record in section 3).
 4. Address strength: the 160-bit hash of the public key (threat model Q1) has no cited quantum-search source yet.
 5. Owner of the registry contract and its upgrade authority (T21 is unknown).

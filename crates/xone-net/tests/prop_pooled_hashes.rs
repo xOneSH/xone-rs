@@ -30,6 +30,8 @@ proptest! {
             sizes: vec![size; n + ds],
             hashes: vec![B256::repeat_byte(7); n + dh],
             mask: with_mask.then_some([0xffu8; 16]),
+            sources: None,
+            nonces: None,
         };
         let wire = msg.encode();
         let got = NewPooledHashes::decode(&wire);

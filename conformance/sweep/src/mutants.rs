@@ -1,8 +1,7 @@
 //! One deliberately wrong rule per named regression. A named case must replay clean under the real
 //! rules and diverge from the archive under its mutant; the sweep only keeps a case that does.
 
-use revm::primitives::hardfork::SpecId;
-use xone_evm::spec::XdcRules;
+use xone_evm::spec::{SpecId, XdcRules};
 
 pub type Mutant = fn(&mut XdcRules);
 

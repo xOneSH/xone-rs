@@ -78,9 +78,9 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
 
 ## `flashbots_validateBuilderSubmissionV6`
 
-- Class: C0 (1 units, 2 s)
+- Class: C3 (100 units, 30 s)
 - Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
+- Result: `null` when the block is valid and pays the proposer, as V5. V6 is the Gloas (EIP-7732) submission: the payload also carries `block_access_list` (EIP-7928; its keccak is the header commitment) and `slot_number` (EIP-7843), and `execution_requests` may carry the EIP-8282 `builder_deposits` (type 0x03) and `builder_exits` (type 0x04). Names as in ethereum/consensus-specs `4285d8aeeb2da9b19fa0eb2c80240671601be2ba`, `specs/gloas/beacon-chain.md`: lines 1002-1032 (`ExecutionPayload`), 466-475 (`BlockAccessList`), 1034-1048 (`ExecutionRequests`), 752-768 (`BuilderDepositRequest`, `BuilderExitRequest`), 2159-2178 (`get_execution_requests_list`).
 - Errors: the common set above; `-32000` when the block or state is outside the retained window
 
 Example:

@@ -12,9 +12,17 @@ alloy-primitives.workspace = true
 xone-net = { path = "../../crates/xone-net" }
 xone-snap = { workspace = true, features = ["testkit"] }
 xone-state.workspace = true
-xone-sync.workspace = true
 xone-primitives.workspace = true
 xone-chainspec.workspace = true
-reth-network-peers = { git = "https://github.com/paradigmxyz/reth", rev = "9384bc53d8c0c77e59cac83fdaaf3b372c6d2216", features = ["secp256k1"] }
-secp256k1 = { version = "0.30", default-features = false, features = ["global-context", "recovery", "std"] }
+reth-network-peers = { workspace = true, features = ["secp256k1"] }
+secp256k1 = { workspace = true, features = ["global-context", "std"] }
 tokio = { version = "1", features = ["net", "rt", "macros", "time", "sync", "io-util"] }
+
+[dev-dependencies]
+# tests/plan.rs checks the pivot plan of xone-sync.
+xone-sync.workspace = true
+
+# Not a rule crate: it keeps the default rustc and clippy lints rather than the workspace set
+# (see the `[workspace.lints]` comment in the root Cargo.toml). Silences cargo's reminder.
+[lints.cargo]
+missing_lints_inheritance = "allow"

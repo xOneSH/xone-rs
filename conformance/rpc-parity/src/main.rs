@@ -9,7 +9,10 @@
 //!   the reason is in the report;
 //! * `allowlisted`: the oracle's value is node-local (head, peers, pool, clock), with the reason.
 //!
-//! Usage: `rpc-parity [--network apothem|net2040|all] [--out DIR] [--tip N]`. Exit 1 on a `differ`.
+//! Usage: `rpc-parity [--network apothem|net2040|all] [--out DIR] [--tip N] [--exec.backend
+//! revm|evm2]`. Exit 1 on a `differ`. `--exec.backend evm2` (a build with `--features
+//! evm2-backend`) runs the replay and the traced messages on evm2 where they can, and prints what
+//! ran on which engine.
 
 mod backing;
 mod diff;
@@ -146,6 +149,11 @@ fn classify(
             return ("not-backed", why, vec![]);
         }
     }
+    let (req, want) = if method == "eth_getCandidateStatus" {
+        candidate_status_at_epoch(req, want)
+    } else {
+        (req.clone(), want.clone())
+    };
     let got: Value = match rpc
         .handle_bytes(req.to_string().as_bytes())
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -185,20 +193,27 @@ fn classify(
         )
     } else if method == "XDPoS_getBlockInfoByEpochNum" {
         v1_epoch_row(line, &got, backing.tip, d)
-    } else if method == "eth_getCandidateStatus" {
-        // The archives that recorded these answers read the second argument as a block number (the
-        // reported epoch is number / 900). geth xdc.23 and the public Apothem node (v3.0.0) read it as an
-        // epoch and echo it (F-2026-20640; pinned by `audit_f20640_*` in xone-rpc). The
-        // recording is of the old reading and cannot be redone from a public node, which holds no state
-        // at the recorded heads.
-        (
-            "allowlisted",
-            "recorded by a build that read the epoch argument as a block number; xOne reads it as an epoch as geth xdc.23 does".into(),
-            d,
-        )
     } else {
         ("differ", String::new(), d)
     }
+}
+
+/// The archives that recorded `eth_getCandidateStatus` read argument 2 as a block number B (checkpoint
+/// `max(1, B/900) * 900`, reported epoch k = `max(1, B/900)`). xOne reads it as an epoch, as geth xdc.23 and
+/// XDPoSChain v3 do (F-2026-20640), and epoch k+1 has that checkpoint. So the request is asked at epoch k+1
+/// and the recorded epoch is compared as k+1; status, capacity and success compare as recorded.
+fn candidate_status_at_epoch(req: &Value, want: &Value) -> (Value, Value) {
+    let (mut req, mut want) = (req.clone(), want.clone());
+    let b = req["params"][1]
+        .as_str()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+    if let Some(b) = b {
+        req["params"][1] = json!(format!("{:#x}", (b / V1_EPOCH).max(1) + 1));
+        if let Some(e) = want["result"]["epoch"].as_u64() {
+            want["result"]["epoch"] = json!(e + 1);
+        }
+    }
+    (req, want)
 }
 
 /// Apothem's V1 epoch length.
@@ -255,7 +270,7 @@ fn run_network(net: &str, out: &Path, tip: u64) -> Result<(usize, usize), String
     let dir = vectors_dir().join(net);
     if !dir.is_dir() {
         return Err(format!(
-            "no vectors for {net}: run conformance/vectors/rpc/build/build.py {net}"
+            "no vectors for {net}: run conformance/vectors/rpc/built/build.py {net}"
         ));
     }
     let backing = backing::Backing::load(net, tip)?;
@@ -355,21 +370,36 @@ fn run_network(net: &str, out: &Path, tip: u64) -> Result<(usize, usize), String
     Ok((tot[1], tot[0]))
 }
 
+/// Default report directory: the workspace `target/rpc-parity`, which git ignores.
+fn default_out() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/rpc-parity")
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
-    let (mut net, mut out, mut tip) = (
-        "all".to_owned(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("report"),
-        1800u64,
-    );
+    let (mut net, mut out, mut tip) = ("all".to_owned(), default_out(), 1800u64);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--network" => net = args.next().unwrap_or_default(),
             "--out" => out = args.next().map(PathBuf::from).unwrap_or(out),
             "--tip" => tip = args.next().and_then(|t| t.parse().ok()).unwrap_or(tip),
+            "--exec.backend" => {
+                let e = match args.next().as_deref() {
+                    Some("evm2") => xone_evm::api::Engine::Evm2,
+                    Some("revm") => xone_evm::api::Engine::Revm,
+                    other => {
+                        eprintln!("--exec.backend: revm or evm2, not {other:?}");
+                        std::process::exit(2);
+                    }
+                };
+                if let Err(e) = xone_executor::set_exec_backend(e) {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            }
             _ => {
                 eprintln!(
-                    "usage: rpc-parity [--network apothem|net2040|all] [--out DIR] [--tip N]"
+                    "usage: rpc-parity [--network apothem|net2040|all] [--out DIR] [--tip N] [--exec.backend revm|evm2]"
                 );
                 std::process::exit(2);
             }
@@ -390,5 +420,32 @@ fn main() {
             }
         }
     }
+    if xone_executor::exec_backend() == xone_evm::api::Engine::Evm2 {
+        eprintln!("{}", xone_executor::evm2_counts());
+    }
     std::process::exit(i32::from(differ > 0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_report_dir_is_outside_the_crate_tree() {
+        let out = default_out();
+        assert!(out.ends_with("target/rpc-parity"));
+        assert!(!out.starts_with(Path::new(env!("CARGO_MANIFEST_DIR")).join("report")));
+    }
+
+    #[test]
+    fn candidate_status_block_reading_vectors_compare_at_the_translated_epoch() {
+        let req = json!({"method": "eth_getCandidateStatus", "params": ["0xaa", "0x708"]});
+        let want = json!({"result": {"epoch": 2, "status": "", "success": true}});
+        let (r, w) = candidate_status_at_epoch(&req, &want);
+        assert_eq!(r["params"][1], "0x3");
+        assert_eq!(w["result"]["epoch"], 3);
+        // block 0 and 2 are both epoch 1 of the old reading: asked at epoch 2
+        let (r, _) = candidate_status_at_epoch(&json!({"params": ["0xaa", "0x0"]}), &want);
+        assert_eq!(r["params"][1], "0x2");
+    }
 }

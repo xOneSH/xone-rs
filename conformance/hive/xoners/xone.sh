@@ -77,9 +77,9 @@ fi
 set -e
 
 # Hive Engine JWT (hivesim.ENGINEAPI_JWT_SECRET): 32 ASCII bytes of "secret".
-# Owner-only from creation: the node refuses a JWT secret file
-# that others can read or write. The chmod also covers a file left by an earlier start.
-# Older releases accept any mode, so this works for them too.
+# Owner-only from creation: v0.2.20 and earlier refuse an authrpc JWT secret file that
+# others can read or write (later releases load it with a warning). The chmod also covers a file
+# left by an earlier start. Other releases accept any mode, so this works for them too.
 (umask 077 && echo "0x7365637265747365637265747365637265747365637265747365637265747365" > /jwtsecret)
 chmod 600 /jwtsecret
 
@@ -126,6 +126,12 @@ fi
 # Hive test setting only (geth's Hive client does the same); the client default stays safe and refuses unprotected txs.
 if [ -n "${HIVE_ALLOW_UNPROTECTED_TX:-}" ] && [ "$HIVE_ALLOW_UNPROTECTED_TX" != "0" ]; then
     FLAGS+=(--rpc.allow-unprotected-txs)
+fi
+
+# The block executor's engine for this image (Dockerfile ARG exec_backend, evm2-diff.yaml). Only
+# the node takes it: `xone import` above runs /chain.rlp and /blocks on revm whatever is set here.
+if [ -n "${XONE_EXEC_BACKEND:-}" ]; then
+    FLAGS+=(--exec.backend "$XONE_EXEC_BACKEND")
 fi
 
 if [ -n "${HIVE_BOOTNODE:-}" ]; then

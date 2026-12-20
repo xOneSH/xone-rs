@@ -1,0 +1,13 @@
+# Hive client file (`--client-file`) for the revm vs evm2 diff: the same xoners image built twice,
+# with the block executor pinned to each engine (Dockerfile ARG exec_backend). Hive names them
+# xoners_revm and xoners_evm2 and runs every test of a simulator on both. evm2-diff.sh drives it.
+# Hive (9a8517a3) logs `unknown build arg "exec_backend"` (it knows only tag, github, baseimage and
+# local_path) and still passes the argument to docker build.
+- client: xoners
+  nametag: revm
+  build_args:
+    exec_backend: revm
+- client: xoners
+  nametag: evm2
+  build_args:
+    exec_backend: evm2

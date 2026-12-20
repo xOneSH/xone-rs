@@ -1,259 +1,165 @@
-# xOneRS
+<h1 align="center">xOne</h1>
 
-[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
-[![Rust 1.94.0](https://img.shields.io/badge/rust-1.94.0-orange.svg)](rust-toolchain.toml)
+<p align="center">
+  <strong>An independent Rust execution client for XDC and Ethereum.</strong>
+  <br />
+  Pre-1.0. Follows XDC Apothem and private devnets. Ethereum networks are experimental.
+  <br />
+  <a href="https://xone.sh">xone.sh</a>
+</p>
 
-**A Rust execution client for the XDC Network.**
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg" alt="License: AGPL-3.0-or-later" /></a>
+  <a href="https://xone.sh/docs/"><img src="https://img.shields.io/badge/docs-xone.sh-informational.svg" alt="Docs" /></a>
+</p>
 
-xOneRS is the Rust client of the xOne family (xOneRS, xOneTS, xOneC, xOnePy). It is an independent implementation of the XDC protocol (XDPoS V1 and V2), not a fork of [geth-XDC](https://github.com/XinFinOrg/XDPoSChain). The node binary is `xone`; library crates keep the `xone-*` names.
+<p align="center">
+  <a href="#quick-start">Quick start</a> &middot;
+  <a href="#supported-networks">Networks</a> &middot;
+  <a href="#documentation">Docs</a> &middot;
+  <a href="#status">Status</a> &middot;
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
-**[Quick start](#quick-start)**
-| [Docs](docs/README.md)
-| [Flags](docs/cli/flags.md)
-| [JSON-RPC](docs/rpc/README.md)
-| [Support matrix](docs/ops/support-matrix.md)
-| [Contributing](CONTRIBUTING.md)
+---
 
-## Why xOneRS
+xOne is an independent Rust implementation of the XDC protocol (XDPoS V1 and V2). It is not a fork of [geth-XDC](https://github.com/XinFinOrg/XDPoSChain), and it also runs Ethereum rules. The node binary is `xone`. Results below are dated and name the build they came from. We publish no sync-time, disk or throughput claim for any public network, and none for mainnet.
 
-- **Client diversity.** A second, independent XDC implementation, written from scratch in Rust, so a bug in the go-ethereum-based client is not the only path the network has.
-- **Modular crates.** Consensus, EVM, state, sync, networking and RPC are separate libraries with an enforced dependency direction. The same crates can be tested and reused without running a full node.
-- **Familiar operations.** Flags, environment variables and RPC namespaces follow geth-XDC where the behaviour matches, including `GETH_*` fallbacks when `XONE_*` is unset.
-- **Measured conformance.** Hive and official Ethereum state-test results below are recorded counts, not estimates. No sync-time or hardware benchmark is published yet.
+## Contents
 
-## Status
+- [Highlights](#highlights)
+- [Quick start](#quick-start)
+- [Supported networks](#supported-networks)
+- [Documentation](#documentation)
+- [Performance and conformance](#performance-and-conformance)
+- [Status](#status)
+- [Community and contact](#community-and-contact)
+- [Contributing and security](#contributing-and-security)
+- [License](#license)
 
-This section describes `main`. A cell is `working` only when the linked guide records a run. The [support matrix](docs/ops/support-matrix.md) is generated from `docs/ops/capabilities.json`.
+## Highlights
 
-| Area | What runs on `main` | Guide |
-| --- | --- | --- |
-| Follow net2040 (chain 2040) | Full sync from genesis on its own MDBX state; roots, receipts, gas and bloom checked per block; restart resumes | [net2040-follow](docs/ops/net2040-follow.md) |
-| Follow Apothem (chain 51) | Full sync from genesis; built-in bootnodes, or `ops/bootnodes/apothem.txt` | [apothem-follow](docs/ops/apothem-follow.md) |
-| Sync modes | `--syncmode full` (default), `snap` and `fast` (same mode) from any snap/1 peer, geth-XDC included; `light` follows verified headers and serves a bounded RPC view; `--gcmode archive` keeps the state of every block (empty datadir, full sync only) | [sync modes](docs/ops/net2040-sync-modes.md), [light](docs/ops/light.md), [archive](docs/ops/archive.md) |
-| Snapshots, minimal node | `xone snapshot export` and `import`; `--minimal` keeps only what consensus reads | [snapshot](docs/ops/snapshot.md) |
-| Disk state | `--state.disk` keeps the head state on disk instead of in memory | [disk-state](docs/ops/disk-state.md) |
-| Producer (`--mine`) | Runs on private devnets (V1 into V2, kill -9 safe) and is allowed on Apothem; refused on mainnet (chain 50). A mint on a public network needs the owner's approval | [first-mint-local](docs/ops/first-mint-local.md), [keys](docs/ops/keys.md) |
-| JSON-RPC, GraphQL | HTTP, WebSocket and IPC; `--graphql` serves EIP-1767 at `/graphql` | [JSON-RPC](docs/rpc/README.md) |
-| Private-loopback follow | A follower of a private geth-XDC chain | [first-follow](docs/ops/first-follow.md) |
-| Release and operations | Local release script; systemd and Docker install from a signed tarball | [release](docs/ops/release.md), [install](ops/install.md) |
-
-**Not qualified:** a mainnet (chain 50) follow or mint, a 72 h producer soak, and full-history replay on real disk. `--mine` is refused on chain 50. Replay records are in [conformance/harness/RUNS.md](conformance/harness/RUNS.md).
-
-Published v0.2.9 binaries, with `SHA256SUMS`, are at [dl.xone.sh](https://dl.xone.sh/xone/v0.2.9/xone-rs-v0.2.9-linux-amd64). This repository has no public release tags yet. Prefer building from `main`.
-
-## Compared with other clients
-
-xOneRS is for XDC. [reth](https://github.com/paradigmxyz/reth) and [Erigon](https://github.com/erigontech/erigon) are Ethereum execution clients. The similarity is architectural: xOneRS, like reth, is a modular Rust node built as libraries; like Erigon it stores chain data in MDBX. That is not a performance claim — no sync-time, disk-size or RPC-throughput comparison with reth, Erigon or geth-XDC has been published.
-
-Ethereum-rules mode exists so official [Hive](https://github.com/ethereum/hive) suites and [EEST](https://github.com/ethereum/execution-spec-tests) fixtures can run. A short Ethereum `extraData` in a genesis file selects Ethereum fork order for that datadir. XDC networks keep XDC rules and genesis hashes.
-
-### xOneRS and geth-XDC
-
-geth-XDC ([XinFinOrg/XDPoSChain](https://github.com/XinFinOrg/XDPoSChain)) is the production Go client. The table states only facts that can be checked in this repository or in a recorded run.
-
-| | xOneRS | geth-XDC (XDPoSChain) |
-| --- | --- | --- |
-| Language | Rust (toolchain pinned to 1.94.0) | Go (go-ethereum fork) |
-| Lineage | Independent implementation | Downstream of go-ethereum |
-| Consensus | XDPoS V1 and V2 | XDPoS V1 and V2 |
-| Storage | MDBX | LevelDB (`syndtr/goleveldb` in that module) |
-| CLI | geth-style flags; `XONE_*`, with `GETH_*` fallback | geth flags |
-| JSON-RPC | `eth`, `xdc`, `net`, `web3`, `txpool`, `admin`, `perm`, `debug`, `xdpos`, `ots`, `trace` on HTTP, WS and IPC | geth JSON-RPC plus XDC extensions |
-| GraphQL | EIP-1767 at `/graphql` (`--graphql`) | geth GraphQL |
-| Hive `rpc-compat` | **325/325** on the 28 Nov 2026 `main` build, Hive `9a8517a3`, 28 Nov 2026 (was 273/273 at the 16 Nov 2026 `main` build on an older Hive) | not recorded here |
-| Hive `devp2p` | **60/62** on the 16 Nov 2026 `main` build: discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4. The two discv5 failures also fail on geth in that Docker SNAT setup | discv5 9/11 in the same comparison run |
-| Hive `graphql` | **48/52** on the 28 Nov 2026 `main` build, Hive `9a8517a3`, 28 Nov 2026 (was 46/52 at the 16 Nov 2026 GraphQL fix build) | **40/52** at the 16 Nov 2026 GraphQL fix build |
-| EEST state tests | Under `xone evm statetest --state.eth`: Cancun **11,568**, Prague **13,919**, Osaka **14,665**, Amsterdam **16,908**, all passed ([RUNS.md](conformance/statetest/RUNS.md)). One Cancun case is skipped, never passed: the fixture omits the block-0 hash | not recorded here |
-| Mainnet (chain 50) | Not qualified; `--mine` refused | Production client |
-| Apothem (chain 51) | Follow and RPC qualified on `main` | Production testnet client |
-| License | [AGPL-3.0-or-later](LICENSE) (open source), or a commercial license from xOneSH | LGPL-3.0 / GPL-3.0 (`COPYING.LESSER` and `COPYING`, same split as go-ethereum) |
-
-Current `main` includes the Hive commits above.
-
-## Architecture
-
-Crate dependencies point downward only. `ci/check-layering.sh` enforces the ranks.
-
-```mermaid
-flowchart TB
-  subgraph types ["Types and rules"]
-    primitives["xone-primitives"]
-    chainspec["xone-chainspec"]
-  end
-  subgraph execution ["Execution and state"]
-    evm["xone-evm"]
-    state["xone-state"]
-    executor["xone-executor"]
-  end
-  subgraph consensus ["Consensus and signing"]
-    signer["xone-signer"]
-    xdpos["xone-consensus"]
-  end
-  subgraph storage ["Storage"]
-    db["xone-db"]
-    snap["xone-snap"]
-  end
-  subgraph network ["Network and sync"]
-    net["xone-net"]
-    sync["xone-sync"]
-  end
-  subgraph node ["Node"]
-    builder["xone-builder"]
-    rpc["xone-rpc"]
-    xnode["xone-node"]
-    bin["xone binary"]
-  end
-  primitives --> chainspec
-  primitives --> evm
-  primitives --> state
-  primitives --> signer
-  chainspec --> executor
-  evm --> executor
-  state --> executor
-  signer --> xdpos
-  chainspec --> xdpos
-  executor --> db
-  db --> net
-  db --> sync
-  snap --> sync
-  net --> xnode
-  sync --> xnode
-  builder --> xnode
-  rpc --> xnode
-  xnode --> bin
-```
-
-The binary lives in `bin/xone`. A second binary, `xone-enrtree` (from `xone-net`), builds and signs an EIP-1459 DNS tree. Rule specs are in `spec/`, decisions in `docs/adr/`, flags in [docs/cli/flags.md](docs/cli/flags.md), JSON-RPC methods in [docs/rpc](docs/rpc/README.md).
+- **XDC, independently.** XDPoS V1 and V2, XDC system transactions and the XDCx precompiles, so XDC has a second implementation besides the Go client.
+- **Ethereum rules too.** Engine API V1 to V5 under `--chain mainnet|sepolia|hoodi`, which is experimental. Hive and EEST suites run against it.
+- **evm2 engine.** In this source tree, evm2 is the default engine and revm stays available with `--exec.backend revm`. Releases built before that change default to revm. Both engines run the same state, and a transaction evm2 refuses runs on revm ([execution engine](docs/ops/exec-backend.md)).
+- **Modular crates.** Consensus, EVM, state, sync, networking and RPC are separate libraries with a checked dependency direction (`ci/check-layering.sh`).
+- **geth-style operations.** Flags, environment variables and RPC namespaces follow geth-XDC where the behaviour matches, including `GETH_*` fallbacks.
+- **Release artifacts.** Releases publish `SHA256SUMS`, provenance and an SBOM. A signed release also has `SHA256SUMS.minisig`, a minisign signature over `SHA256SUMS`: v0.2.11 to v0.2.13 are signed by release key `0284F88EE0FDBA19`, and v0.2.14 to v0.2.19 were published unsigned. A release without `SHA256SUMS.minisig` is unsigned. Key ids and how to verify: [security policy](SECURITY.md#release-signatures) and [release](docs/ops/release.md).
 
 ## Quick start
 
-New here? Start at the [first-node guide](docs/ops/first-node.md). On a clean build host, `ops/check-build-deps.sh` lists missing native prerequisites (C compiler and make for libmdbx, clang and libclang for bindgen, git, python3, rustup) and changes nothing unless you pass `--install`.
+### Install with the xone.sh installer
+
+```sh
+curl -fsSL https://xone.sh | bash -s -- apothem
+```
+
+This installs a pinned, sha256-checked release binary and starts an Apothem follower. Run it again with `status`, `logs`, `update` or `stop`. For systemd from a verified tarball, see [ops/install.md](ops/install.md).
 
 ### Build from source
 
-The toolchain is pinned in `rust-toolchain.toml` (Rust 1.94.0). Linux x86_64 and aarch64 are the documented build hosts. On Windows, run the Linux binary inside WSL2 with the datadir on the Linux filesystem ([WSL2](docs/ops/wsl2.md)). macOS and Nix notes: [macos-arm64](docs/ops/macos-arm64.md), [nix](docs/ops/nix.md).
+The Rust toolchain is pinned in `rust-toolchain.toml`. Linux x86_64 and aarch64 are the documented build hosts, with notes for [macOS](docs/ops/macos-arm64.md), [Nix](docs/ops/nix.md) and [WSL2](docs/ops/wsl2.md).
 
 ```sh
-git clone https://github.com/xOneSH/xone-rs.git
-cd xone-rs
+git clone https://github.com/xOneSH/xone-rs.git && cd xone-rs
 ops/check-build-deps.sh
 cargo build --locked --release -p xone
-./target/release/xone --version
-```
-
-Or, in the Nix development shell: `nix develop -c cargo build --locked -p xone`.
-
-### Follow Apothem
-
-```sh
-./target/release/xone doctor
-./target/release/xone --network apothem --datadir ./apothem-data checkconfig
 ./target/release/xone --network apothem --datadir ./apothem-data --http
 ```
 
-The node uses the built-in Apothem bootnodes when `--bootnodes` is omitted (every XDC network's list starts with its `seed.xdc.dev` nodes), imports every block on its own state, and serves JSON-RPC on `127.0.0.1:8545` (APIs `eth,net,web3`). To pin the bootnode list yourself: `--bootnodes "$(grep ^enode ops/bootnodes/apothem.txt | paste -sd,)"`. The [Apothem guide](docs/ops/apothem-follow.md) covers ports, metrics and the SkyNet report. For net2040 use [net2040-follow](docs/ops/net2040-follow.md).
+JSON-RPC answers on `127.0.0.1:8545`, and `eth_chainId` returns `0x33`. For a local chain with a funded developer account, run `./target/release/xone --dev`. Next steps: the [first-node guide](docs/ops/first-node.md) and [troubleshooting](docs/ops/troubleshooting.md).
 
-In another terminal:
+### Docker
 
-```sh
-./target/release/xone wait-ready --network apothem --timeout 600
-./target/release/xone sync-status --rpc http://127.0.0.1:8545 --count 3
-curl -s -X POST -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' 127.0.0.1:8545
-# Apothem returns "0x33"
-```
+The [Dockerfile](Dockerfile) wraps the release tarball. Published images (`docker.io/xonesh/xone`) carry `<version>`, plus `latest` for a stable release. `latest` moves with each release, so pin a validator's image by digest. The Compose file is [ops/compose/follower.yml](ops/compose/follower.yml).
 
-Stop with Ctrl-C or SIGTERM; the next start resumes at the same head. Hardware sizing and sync duration are not published; time and disk depend on the machine and the sync mode.
+## Supported networks
 
-### Local dev chain
+| Network | Chain id | Flag | State on `main` |
+|---|---|---|---|
+| XDC Apothem testnet | 51 | `--network apothem` | Follow and RPC supported. Producing blocks is not open yet |
+| XDC mainnet | 50 | `--network mainnet` | Not qualified. `--mine` needs `--mine.mainnet` |
+| Private XDC devnets | any | `xone network init`, `--dev` | Follow, snapshot, archive and producing blocks all work ([devnet](docs/ops/devnet.md)) |
+| net2040 | 2040 | `--net2040` | Retired on 1 Dec 2026. Past runs only |
+| Ethereum mainnet, Sepolia, Hoodi | 1, 11155111, 560048 | `--chain` | Experimental, driven by a consensus client ([ethereum](docs/ops/ethereum.md)) |
 
-```sh
-./target/release/xone --dev
-```
+The [support matrix](docs/ops/support-matrix.md) is generated from `docs/ops/capabilities.json` and links the evidence for each cell.
 
-`--dev` starts an isolated chain (id 1337) with one in-memory validator, a funded developer account, and implied `--mine`, `--http` and `--nodiscover`. It is refused together with a network flag, `--keystore` or `--password`. See the `--dev` row in [flags](docs/cli/flags.md).
+## Documentation
 
-## Install, Docker and configuration
+| Topic | Where |
+|---|---|
+| Documentation index | [docs/README.md](docs/README.md) |
+| Operator book (install, run, operate) | [docs/operator](docs/operator/README.md) and [xone.sh/docs](https://xone.sh/docs/) |
+| CLI flags | [docs/cli/flags.md](docs/cli/flags.md) |
+| JSON-RPC and GraphQL | [docs/rpc](docs/rpc/README.md) |
+| Post-quantum research | [docs/pq](docs/pq/README.md) |
+| TLS for RPC | [docs/ops/rpc-tls.md](docs/ops/rpc-tls.md) |
+| Keys and remote signing | [keys](docs/ops/keys.md) and [remote signer](docs/ops/remote-signer.md) |
+| Execution engine (evm2 and revm) | [docs/ops/exec-backend.md](docs/ops/exec-backend.md) |
+| Monitoring | [docs/ops/monitoring.md](docs/ops/monitoring.md) |
+| Migrating from geth-XDC | [docs/ops/migrate-from-geth-xdc.md](docs/ops/migrate-from-geth-xdc.md) |
+| Architecture decisions | [docs/adr](docs/adr) |
 
-Operator book (install, run, Ethereum, operations, CLI and JSON-RPC): [`docs/operator`](docs/operator/README.md), built with `mdbook build docs/operator`. The operator guides on the website are at https://xone.sh/docs/.
+## Performance and conformance
 
-- **Verified release tarball and systemd:** [ops/install.md](ops/install.md). The [Dockerfile](Dockerfile) wraps that same signed musl tarball (`make release && make docker`) as `xone:<version>`. It does not compile from source, and there is no `latest` tag on purpose.
-- **Compose (after the image exists):** [ops/compose/follower.yml](ops/compose/follower.yml).
-- **Config file:** flags override the file; the file overrides defaults. Environment variables are `XONE_<NAME>` (for example `--http.api` is `XONE_HTTP_API`).
+xOne publishes no sync-time, disk or throughput claim for any public network.
 
-```sh
-./target/release/xone --network apothem dumpconfig
-./target/release/xone --config ./xone.toml checkconfig
-```
+- **Execution engine:** in this source tree, evm2 is the default; revm stays available with `--exec.backend revm` on the same datadir ([execution engine](docs/ops/exec-backend.md)).
+- **Engine parity:** in this source tree, evm2 and revm gave the same state, receipts and roots on every XDC case checked, which is a sample and not a proof.
 
-`xone --help` lists flags; `xone completions <bash|zsh|fish>` and `xone manpage` emit shell completions and a man page. Other useful commands: `xone genesis-hash --network apothem`, `xone attach`, `xone rpc check`, `xone evm statetest`, `xone evm t8n`, `xone snapshot export` / `import`.
+**Measured conformance.** Hive and official Ethereum state-test results below are recorded counts, not estimates.
 
-### JSON-RPC, GraphQL and authenticated RPC
+**Conformance results** (Ethereum-rules mode, not mainnet, not a chain follow). Hive checkout `9a8517a3`. Each row names the build and the date. Raw files for the v0.2.9 rows: `https://github.com/xOneSH/xone-rs/tree/v0.2.10/conformance/hive/results/v0.2.9`. Misses are listed.
 
-HTTP and WebSocket are off until enabled. IPC is on by default at `<datadir>/xone.ipc`. Default HTTP/WS APIs are `eth,net,web3`. Do not bind HTTP or WS to a public address without understanding the risk; `admin`, `debug`, `trace`, `ots` and `perm` are never on public HTTP unless listed.
+| Suite | xOne build | Result | Misses | Date |
+|---|---|---|---|---|
+| Hive `rpc-compat` | v0.2.9 release | 325/325 | none | 28 Nov 2026 |
+| Hive `graphql` | v0.2.9 release | **48/52** | `04_eth_estimateGas_contractDeploy`, `05_eth_estimateGas_noParams` (estimateGas search; fixed on `main` after v0.2.9). `35_graphql_pending`, `38_eth_sendRawTransaction_transferEther`: we attribute these to the Hive fixtures (ethereum/hive#1683, open) and still count them as misses | 28 Nov 2026 |
+| Hive `engine` (`engine-api`) | v0.2.9 release | **4 of 5 runs 119/119; 1 run 118/119** | `Invalid NewPayload, Timestamp, Syncing=True, EmptyTxs=False, DynFeeTxs=False (Paris)` (engine-sync race, fixed on `main` after v0.2.9). An earlier build (v0.2.8, 28 Nov) scored 117/119: `Invalid Missing Ancestor ReOrg, StateRoot` P9 and P10 | 28 Nov 2026 |
+| Hive `devp2p` | not listed | A current devp2p result is not published yet. We do not quote an older count without its raw file. | (the discv5 and eth cases that miss are in the unpublished run) | |
+| EEST state tests (`--state.eth`, tests@v21.0.3) | v0.2.9 release | Amsterdam 16,907/16,907; Osaka 14,664/14,664; Prague 13,919/13,919; Cancun 11,569/11,569 | none | 28 Nov 2026 |
+| EEST offline gate (tests@v21.0.3) | `main` of 4 Dec 2026 plus two error-text mappings, not a release | state 83,559/83,559; blockchain 104,901/104,901; transaction 750/750 | the first run on unmodified `main` failed 11 blockchain cases (error text did not map to the EEST name); fixed | 4 Dec 2026, see `conformance/statetest/RUNS.md` |
+| EEST state tests (tests@v21.0.2) | `main` build of 16 Nov | Cancun 11,568; Prague 13,919; Osaka 14,665; Amsterdam 16,908, all passed | one Cancun case skipped, never counted as a pass (fixture omits `env.blockHashes`) | 16 Nov 2026 |
 
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--http` | off | Enable HTTP JSON-RPC |
-| `--http.addr` / `--http.port` | `localhost` / `8545` | HTTP listen address |
-| `--http.api` | `eth,net,web3` | Namespaces on HTTP |
-| `--ws` | off | Enable WebSocket JSON-RPC |
-| `--ws.addr` / `--ws.port` | `localhost` / `8546` | WebSocket listen address |
-| `--graphql` | off | EIP-1767 GraphQL at `/graphql` on the HTTP listener (implies `--http`) |
-| `--authrpc.addr` / `--authrpc.port` | `localhost` / `8551` | Authenticated RPC (JWT via `--authrpc.jwtsecret`) |
-| `--metrics` | off | Metrics on `127.0.0.1:6060` |
-| `--port` / `--discovery.port` | `30303` | P2P TCP and UDP |
+Newer builds have newer runs that are not published yet. This table is only what a stranger can open today. Hive's public listing (hive.ethpandaops.io) has no xOne rows (checked 9 Dec 2026).
 
-Authenticated RPC (`--authrpc`, JWT via `--authrpc.jwtsecret`) serves the Engine API on the `engine` namespace: `engine_newPayloadV1`–`V5`, `engine_forkchoiceUpdatedV1`–`V4`, `engine_getPayloadV1`–`V5`, payload-body and blob methods, and `engine_exchangeCapabilities`. `engine_newPayloadV6`, `engine_forkchoiceUpdatedV5` and `engine_getPayloadV6` are offered when Bogota is scheduled. These methods execute only under Ethereum rules (`--chain mainnet|sepolia|hoodi` and Ethereum Hive/EEST fixtures); on XDC networks `engine_newPayload*` answers method not found. Pairing with a consensus client is documented in [docs/ops/ethereum.md](docs/ops/ethereum.md). That path is experimental: no released build has followed an Ethereum network to the head from genesis, and it is not for validators yet.
+What this is not:
 
-Namespaces and method lists: [docs/rpc](docs/rpc/README.md).
+- No mainnet performance claim, for Ethereum or XDC. Hive and EEST results are not mainnet qualification. XDC mainnet follow and block production are not qualified.
+- No cross-client comparison appears in this README.
+- The installer pins its own release; check `xone.sh` for which one.
+- No results from the Apothem follow are published yet.
 
-## Conformance
+## Status
 
-Counts below are from recorded runs, not reconstructions. EEST tables live in [conformance/statetest/RUNS.md](conformance/statetest/RUNS.md). The Hive adapter is [conformance/hive](conformance/hive/README.md).
+xOne is pre-1.0 and under active development.
 
-| Suite | Result | Commit |
-| --- | --- | --- |
-| Hive `ethereum/rpc-compat` | 325/325 (Hive `9a8517a3`, 28 Nov 2026) | the 28 Nov 2026 `main` build |
-| Hive `devp2p` | 60/62 (discv4 16/16, discv5 9/11, eth 25/25, snap 6/6, snap2 4/4) | the 16 Nov 2026 `main` build. The two discv5 failures also fail on geth under Docker SNAT |
-| Hive `ethereum/graphql` | 48/52 (Hive `9a8517a3`, 28 Nov 2026; geth 40/52 at the 16 Nov 2026 GraphQL fix build) | the 28 Nov 2026 `main` build |
-| Hive `ethereum/engine` (`engine-api`) | 119/119 (Hive `9a8517a3`, 28 Nov 2026, `--sim.parallelism 2`). The earlier 117/119 failures, `Invalid Missing Ancestor ReOrg, StateRoot` P9 and P10, came from a disk guard `df` child that timed out on a loaded host and stopped block import; fixed in the statvfs disk guard change. | [conformance/hive](conformance/hive/README.md) |
-| EEST `state_tests` `--state.eth` | Cancun 11,568/11,568, Prague 13,919/13,919, Osaka 14,665/14,665, Amsterdam 16,908/16,908 | [RUNS.md](conformance/statetest/RUNS.md) (after the EIP-8037 transaction caps change) |
-
-One Cancun state-test is skipped (never counted as a pass): `blockhash_zero_in_window_control.json` omits `env.blockHashes`, so the executor does not invent the hash of block 0.
-
-The oracle pin for the XDC fork table is in `conformance/PIN`. `crates/xone-chainspec/generated/forks.json` is generated from that geth-XDC source. Regeneration needs read access to the private oracle repository (`conformance/fetch-geth.sh`).
-
-## Contributing
-
-Please read [CONTRIBUTING.md](CONTRIBUTING.md). Pull requests go against `main`. The usual local gate is `cargo fmt --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace`.
-
-- [First node](docs/ops/first-node.md) and [troubleshooting](docs/ops/troubleshooting.md)
-- [Documentation index](docs/README.md)
-- [Architecture review](docs/reviews/2026-11-10-architecture-scale-pq-review.md)
+- **Ready to try:** following Apothem, RPC, and private devnets with snapshots and archive mode.
+- **Not qualified:** XDC mainnet follow or block production, a 72-hour producer soak, and full-history replay on real disk ([replay records](conformance/harness/RUNS.md)).
+- **Experimental:** Ethereum networks. No released build has followed one to the head from genesis.
 
 Post-quantum work is a separate research stream in `docs/pq/`. It does not establish quantum resistance for the current XDC protocol or authorize a network change.
 
-## Security
+Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
-Do not file a public issue for a vulnerability: see [SECURITY.md](SECURITY.md) for the report channel, supported versions and response times. Operator checking of signed client advisories is documented in [docs/ops/advisories.md](docs/ops/advisories.md).
+## Community and contact
+
+- Website: [xone.sh](https://xone.sh)
+- X: [@xone_sh](https://x.com/xone_sh)
+- Email: [hello@xone.sh](mailto:hello@xone.sh)
+
+## Contributing and security
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md). Pull requests go against `main`, and outside contributions need the [CLA](CLA.md).
+- Don't file a public issue for a vulnerability. [SECURITY.md](SECURITY.md) has the report channel and response times.
 
 ## License
 
-xOneRS is copyright 2026 xOneSH and open source under the [GNU Affero General Public License v3.0 or later](LICENSE) (AGPL-3.0-or-later). xOneSH also sells a commercial license.
+Copyright 2026 xOneSH. Released versions of xOne are licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (AGPL-3.0-or-later). xOneSH also offers a **commercial license**, for embedding xOne in a closed product or running a modified node as a service without publishing the changes. Email hello@xone.sh. [LICENSING.md](LICENSING.md) explains which one you need, and [NOTICE](NOTICE) lists attributions. Versions released under GPL-3.0-or-later keep those rights.
 
-- **Free under the AGPL:** use, study, modify and redistribute xOneRS for any purpose, including running your own nodes, validators and masternodes in production. If you distribute a modified version, or let users interact with a modified version over a network, you must offer them its source under the AGPL.
-- **Commercial license:** for companies that want to keep their changes private, embed xOneRS in a closed product, or run a modified node as a hosted service without publishing the changes. Contact hello@xone.sh. [LICENSING.md](LICENSING.md) explains when you need one.
-- **Earlier releases:** versions released under GPL-3.0-or-later keep those GPL rights.
-
-See [LICENSE](LICENSE) for the binding terms, [LICENSING.md](LICENSING.md) for a plain-language guide, and [NOTICE](NOTICE) for attributions. Contributions need the [Contributor License Agreement](CLA.md).
-
-**Separately licensed component:** [`crates/xone-xdcx-precompiles`](crates/xone-xdcx-precompiles/NOTICE) (the XDCx ring-signature and bulletproof precompiles at 0x1e and 0x28, ported from XDPoSChain) is **LGPL-3.0-or-later** and is not part of the dual license. XDC chains need it to validate their history (XDC mainnet from block 4 to 80,369,999), so the default build links it. `RUSTFLAGS="--cfg xone_no_xdcx_privacy" cargo build -p xone` leaves it out; that build can't validate XDC blocks that call those precompiles, and stops with a fatal error if it meets one.
+[`crates/xone-xdcx-precompiles`](crates/xone-xdcx-precompiles/NOTICE) (the XDCx ring-signature and bulletproof precompiles at 0x1e and 0x28, ported from XDPoSChain) is **LGPL-3.0-or-later** and is not part of the dual license. XDC needs it to validate its history, so the default build links it. `RUSTFLAGS="--cfg xone_no_xdcx_privacy"` leaves it out.
 
 ## Acknowledgements
 
-xOneRS is an independent implementation, but it would be slower and weaker without the work it is measured against:
-
-- [XDPoSChain / geth-XDC](https://github.com/XinFinOrg/XDPoSChain) — the production XDC client, the fork-table oracle, and the behaviour xOneRS has to match on XDC networks.
-- [go-ethereum](https://github.com/ethereum/go-ethereum) — CLI shape, RPC namespaces and the Hive suites used above.
-- [reth](https://github.com/paradigmxyz/reth) and [Erigon](https://github.com/erigontech/erigon) — modular Rust client design and the MDBX storage tradition.
-- [revm](https://github.com/bluealloy/revm) and [Alloy](https://github.com/alloy-rs/alloy) — the EVM and primitive crates this node is built on.
+[XDPoSChain / geth-XDC](https://github.com/XinFinOrg/XDPoSChain), [go-ethereum](https://github.com/ethereum/go-ethereum), [reth](https://github.com/paradigmxyz/reth), [Erigon](https://github.com/erigontech/erigon), [revm](https://github.com/bluealloy/revm), [Alloy](https://github.com/alloy-rs/alloy) and [rustls](https://github.com/rustls/rustls). xOne is measured against them and built on their work.

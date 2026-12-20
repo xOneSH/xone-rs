@@ -17,6 +17,7 @@ use xone_node::services::{
     pool::PoolShared,
     producer::reinject,
 };
+use xone_rpc::api::PoolApi;
 
 #[test]
 fn a_branch_switch_reinjects_discarded_minus_included_once() {
@@ -64,6 +65,11 @@ fn a_branch_switch_reinjects_discarded_minus_included_once() {
     for r in &discarded[1..] {
         assert!(raws.contains_key(&keccak256(r)));
     }
+    // the lifecycle says so: reinjected, not pending
+    for r in &discarded[1..] {
+        let v = pool.lifecycle(keccak256(r)).unwrap();
+        assert_eq!(v["status"], "reinjected");
+    }
     // a repeated or late notification does nothing
     assert_eq!(pool.reset(), 0);
     assert_eq!(pool.pending_count(), back);
@@ -96,6 +102,37 @@ fn a_branch_switch_reinjects_discarded_minus_included_once() {
     assert_eq!(pool.reset(), 0, "already known");
     assert_eq!(pool.pending_count(), back + again);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// a lost transaction whose nonce the new branch already used is refused on the new head state,
+/// not reinjected (the case `Pool::reset_reorg` had its own test for).
+#[test]
+fn a_lost_transaction_with_a_used_nonce_is_not_reinjected() {
+    let net = Network::Apothem;
+    let (spec, genesis) = (net.spec(), net.genesis().unwrap());
+    let dir = scratch("txpool-used-nonce");
+    let core = Arc::new(Core::open(spec, &genesis, &dir.join("xone"), 0).unwrap());
+    let mut discarded: Vec<Bytes> = Vec::new();
+    for b in &vectors(17)[1..=17] {
+        let (h, body) = parts(b);
+        discarded.extend(body.transactions.iter().cloned());
+        core.import(h, body, now()).unwrap();
+    }
+    let pool = PoolShared::new(core.clone()).unwrap();
+    // the head stays at 17: the nonces of blocks 16 and 17 are used
+    assert!(!discarded.is_empty());
+    core.note_branch(BranchDelta {
+        depth: 1,
+        discarded: discarded.clone(),
+        included: Default::default(),
+        head: core.head().1,
+    });
+    assert_eq!(pool.reset(), 0);
+    assert_eq!(pool.pending_count(), 0);
+    assert!(pool
+        .lifecycle(keccak256(&discarded[0]))
+        .is_none_or(|v| v["status"] != "reinjected"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

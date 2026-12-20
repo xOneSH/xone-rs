@@ -587,6 +587,20 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"xdc_getUncleCountByBlockNumber","params":[]}'
 ```
 
+## `xdc_pqPolicy`
+
+- Class: C0 (1 units, 2 s)
+- Parameters: none
+- Result: JSON-RPC result for this method (shape is method-specific)
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"xdc_pqPolicy","params":[]}'
+```
+
 ## `xdc_simulateV1`
 
 - Class: C3 (100 units, 30 s)

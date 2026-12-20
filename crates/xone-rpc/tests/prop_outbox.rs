@@ -4,6 +4,9 @@
 //! shared budget equals what the queues hold, and a connection outbox never refuses a reply into
 //! an empty queue (a refused reply would leave its sender waiting forever).
 //!
+//! The queues run under all three overflow policies (refuse, drain-and-close, drop-oldest), so the
+//! per-queue byte cap is checked on each path.
+//!
 //! Covers three earlier fixes: queues capped by bytes, a reply larger than the outbox never
 //! blocking forever, and a shared budget for all polling filters.
 
@@ -42,11 +45,18 @@ proptest! {
     fn queues_stay_within_their_caps(
         cap_msgs in 1usize..8,
         cap_bytes in 1usize..64,
-        refuse in any::<bool>(),
+        policy in 0u8..3,
         shared in prop::option::of(1usize..160),
         ops in prop::collection::vec(op(160), 1..80),
     ) {
-        let overflow = if refuse { Overflow::Refuse } else { Overflow::DrainAndClose };
+        let refuse = policy == 0;
+        // DropOldest evicts and may close queues, so its message count is only an upper bound
+        let drop_oldest = policy == 2;
+        let overflow = match policy {
+            0 => Overflow::Refuse,
+            1 => Overflow::DrainAndClose,
+            _ => Overflow::DropOldest,
+        };
         let budget = shared.map(Budget::new);
         let mut lanes: Vec<Lane> = (0..QUEUES)
             .map(|_| {
@@ -64,6 +74,7 @@ proptest! {
                     match &r {
                         Ok(()) => l.msgs += 1,
                         Err(TrySendError::Full(_)) if !refuse => l.msgs = 0,
+                        Err(TrySendError::Closed(_)) if drop_oldest => l.msgs = 0,
                         Err(_) => {}
                     }
                     // A reply larger than the outbox: a connection outbox admits any one reply into an empty queue
@@ -91,7 +102,7 @@ proptest! {
                 // Bytes are capped; only an outbox may hold one reply past the cap
                 let slack = if refuse && l.msgs > 0 { 160 } else { 0 };
                 prop_assert!(b <= cap_bytes + slack, "{} bytes held, cap {}", b, cap_bytes);
-                prop_assert!(l.msgs <= cap_msgs, "{} msgs, cap {}", l.msgs, cap_msgs);
+                prop_assert!(drop_oldest || l.msgs <= cap_msgs, "{} msgs, cap {}", l.msgs, cap_msgs);
             }
             // The shared budget is what the queues hold, and never past its cap
             if let (Some(b), Some(cap)) = (&budget, shared) {

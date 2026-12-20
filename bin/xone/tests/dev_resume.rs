@@ -2,7 +2,9 @@
 //! datadir is refused before anything is written.
 mod fixture;
 
+mod ports;
 use fixture::DevNode;
+use ports::free_port;
 
 const SEED: &[&str] = &["--dev.seed", "resume-fixture", "--dev.period", "1"];
 
@@ -137,10 +139,12 @@ fn db_re_execute_matches_a_stopped_dev_datadir() {
     let chain = hexnum(n.rpc("eth_chainId", "[]"));
     let price = u128::from(hexnum(n.rpc("eth_gasPrice", "[]"))) * 2;
     // the first developer account of the public test mnemonic
-    let key = secp256k1::SecretKey::from_slice(
-        &alloy_primitives::hex::decode(
+    let key = secp256k1::SecretKey::from_secret_bytes(
+        alloy_primitives::hex::decode(
             "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
         )
+        .unwrap()
+        .try_into()
         .unwrap(),
     )
     .unwrap();
@@ -203,10 +207,12 @@ fn bench_big_block_merges_stored_blocks_and_matches_their_roots() {
     let chain = hexnum(n.rpc("eth_chainId", "[]"));
     let price = u128::from(hexnum(n.rpc("eth_gasPrice", "[]"))) * 2;
     // the first developer account of the public test mnemonic
-    let key = secp256k1::SecretKey::from_slice(
-        &alloy_primitives::hex::decode(
+    let key = secp256k1::SecretKey::from_secret_bytes(
+        alloy_primitives::hex::decode(
             "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
         )
+        .unwrap()
+        .try_into()
         .unwrap(),
     )
     .unwrap();
@@ -301,10 +307,12 @@ fn db_shadow_replay_reports_what_a_candidate_fork_changes() {
     };
     let chain = hexnum(n.rpc("eth_chainId", "[]"));
     let price = u128::from(hexnum(n.rpc("eth_gasPrice", "[]"))) * 2;
-    let key = secp256k1::SecretKey::from_slice(
-        &alloy_primitives::hex::decode(
+    let key = secp256k1::SecretKey::from_secret_bytes(
+        alloy_primitives::hex::decode(
             "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
         )
+        .unwrap()
+        .try_into()
         .unwrap(),
     )
     .unwrap();
@@ -548,14 +556,6 @@ fn a_precomputed_witness_equals_the_executed_one() {
     let _ = std::fs::remove_dir_all(kept);
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// One value of the node's `/metrics` text.
 fn scrape(port: u16, name: &str) -> u64 {
     use std::io::{Read, Write};
@@ -735,10 +735,12 @@ fn block_import_series_are_exported_and_move() {
     let chain = hexnum(n.rpc("eth_chainId", "[]"));
     let price = u128::from(hexnum(n.rpc("eth_gasPrice", "[]"))) * 2;
     // the first developer account of the public test mnemonic
-    let key = secp256k1::SecretKey::from_slice(
-        &alloy_primitives::hex::decode(
+    let key = secp256k1::SecretKey::from_secret_bytes(
+        alloy_primitives::hex::decode(
             "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
         )
+        .unwrap()
+        .try_into()
         .unwrap(),
     )
     .unwrap();

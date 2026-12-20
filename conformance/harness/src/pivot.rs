@@ -23,7 +23,7 @@ use xone_primitives::WideBalance;
 use xone_state::{trie::flat_root, Account, FlatWrite, MemFlat};
 use xone_sweep::fetch::Rpc;
 
-/// The accounts that are, or ever were, above 2^256 on Apothem (`spikes/wide-balance/REPORT.md`):
+/// The accounts that are, or ever were, above 2^256 on Apothem (`docs/research/wide-balance-spike-report.md`):
 /// the genesis whales are added from the chain spec. Their true balance is read from the leaf.
 const APOTHEM_WIDE: [&str; 5] = [
     "0xa65010026b83368ca05df6e8b467985d6de3eac5",

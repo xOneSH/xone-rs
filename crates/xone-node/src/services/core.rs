@@ -25,12 +25,20 @@ use xone_consensus::{
     verify::{Body, HeaderError, HeaderVerifier},
 };
 use xone_db::mdbx::T;
-use xone_executor::{code_cache::CodeCache, execute_verified_pull};
+use xone_db::{
+    segments::{
+        freeze::{build_frozen, FreezeJob, Frozen},
+        SegError,
+    },
+    Segment,
+};
+use xone_executor::{adopt_built, execute_verified_pull};
 use xone_primitives::{Header, WideBalance};
 use xone_rpc::subscriptions::Hub;
 use xone_state::{
     trie::flat_root, Account, FlatRead, FlatWrite, MemFlat, Missing, StateDiff, StateRead,
 };
+use xone_sync::chain::lock_rank::HistoryHeld;
 use xone_sync::{
     bootstrap::{
         minimal::{self, Held},
@@ -136,6 +144,8 @@ pub const PRUNE_SLACK: u64 = 256;
 /// index rows and time one inline prune call may spend (reth's pruner limits).
 const PRUNE_STEP_ROWS: usize = 20_000;
 const PRUNE_STEP_TIME: std::time::Duration = std::time::Duration::from_millis(100);
+/// A prune and freeze after an import that takes longer logs the time of each of its sub-steps.
+const SLOW_TIDY: Duration = Duration::from_secs(1);
 
 /// Blocks above the anchor whose state can be opened (RPC reads at a block, unwind window, the roots
 /// a node serves over snap/1). 4096: a snap client needs the 0x88 state of every gap block up to
@@ -254,6 +264,11 @@ pub struct Opts {
     pub history_state: Option<u64>,
     /// `--cache` in megabytes: sizes the disk-state caches.
     pub cache_mb: u32,
+    /// `--state.trie-cache` in megabytes; 0 is off.
+    pub trie_cache_mb: u32,
+    /// `--state.warm-start`: a clean close writes the hot keys of the disk-state caches
+    /// (`crate::warm_keys`) and the next open fills the caches from them. Off by default.
+    pub warm_start: bool,
     /// `--db.segment-readers`: read handles of closed segment chunks kept open.
     pub segment_readers: usize,
     /// The MDBX map geometry of `--db.max-size` and `--db.growth-step`.
@@ -277,6 +292,9 @@ pub struct Opts {
     /// An archive catch-up builds its transaction and log index rows in bulk at the end instead of per block
     /// ([`Core::finish_index`]).
     pub defer_index: bool,
+    /// `--sync.batch-blocks`: catch-up blocks per MDBX write transaction with group commit
+    /// ([`xone_sync::mdbx::MdbxStore::set_batch`]); 0 or 1 is one per block.
+    pub batch_blocks: u64,
     /// A crash test: the start-up replay stops with an error after this many blocks, as a crash
     /// in the replay would. `None` in a node.
     #[doc(hidden)]
@@ -293,6 +311,8 @@ impl Default for Opts {
             retention: RETENTION,
             history_state: None,
             cache_mb: xone_sync::mdbx::diskflat::DEFAULT_CACHE_MB,
+            trie_cache_mb: 0,
+            warm_start: false,
             segment_readers: xone_db::segments::DEFAULT_READERS,
             geometry: xone_db::mdbx::Geometry::default(),
             chunk_bytes: xone_db::segments::DEFAULT_CHUNK_BYTES,
@@ -304,6 +324,7 @@ impl Default for Opts {
             log_history: 0,
             tx_history: 0,
             defer_index: false,
+            batch_blocks: 0,
             replay_fault: None,
         }
     }
@@ -327,6 +348,50 @@ impl StateRead for Dyn<'_> {
     }
     fn warm(&self, keys: &[(Address, Option<B256>)]) {
         self.0.warm(keys);
+    }
+}
+
+/// The post-state of a block on an owned view ([`Core::owned_state`]): an `eth_call` or a trace
+/// runs on it with no store lock held while blocks commit. A state root on it (a block
+/// replayed by a trace, `eth_simulateV1`) takes the store read lock for the hashing only, on the
+/// block resolved again then: `Missing` once imports pushed it out of the retained window.
+pub struct OwnedState<'a> {
+    view: xone_sync::mdbx::LongView,
+    core: &'a Core,
+    hash: B256,
+}
+
+impl OwnedState<'_> {
+    /// A disk read failed: what the caller computed may rest on a default, not the state.
+    pub fn read_failed(&self) -> bool {
+        self.view.read_failed()
+    }
+}
+
+impl StateRead for OwnedState<'_> {
+    fn as_sync(&self) -> Option<&(dyn StateRead + Sync)> {
+        self.view.as_sync().map(|_| self as _)
+    }
+    fn account(&self, address: Address) -> Option<Account> {
+        self.view.account(address)
+    }
+    fn storage(&self, address: Address, slot: B256) -> U256 {
+        self.view.storage(address, slot)
+    }
+    fn root_with(&self, diff: &StateDiff) -> Result<B256, Missing> {
+        self.core
+            .chain
+            .with_store(|s| s.state_at(self.hash)?.root_with(diff))
+    }
+    fn root_with_side(&self, diff: &StateDiff) -> Result<B256, Missing> {
+        self.core
+            .chain
+            .with_store(|s| s.state_at(self.hash)?.root_with_side(diff))
+    }
+    fn root_task(&self) -> Option<xone_state::RootTask> {
+        self.core
+            .chain
+            .with_store(|s| s.state_at(self.hash).ok()?.root_task())
     }
 }
 
@@ -356,8 +421,67 @@ struct Pending {
     codes: BTreeMap<B256, Bytes>,
     wide: Vec<(Address, Option<WideBalance>)>,
     receipts: Vec<Bytes>,
+    /// Request-data bytes of the EIP-8483 types 0x05 and 0x06 in the block's request list.
+    requests: [u64; 2],
     /// The accounts the block changed.
     touched: Vec<Address>,
+}
+
+/// Code hashes of the two registration contracts at `hash`. `Err` when the state cannot be
+/// opened. [`Chain::with_state_open`] sees a block whose commit is still in flight
+/// (`--sync.overlap`); [`ChainRead::with_state`] does not, and a swallowed error there counted
+/// a devnet-1 block at 140 and 104. The store lock is not held on return.
+pub(crate) fn registration_code_hashes(
+    chain: &NodeChain,
+    hash: B256,
+) -> Result<[Option<B256>; 2], Missing> {
+    let addrs = [
+        xone_executor::VALIDATOR_PQ_REGISTRATION,
+        xone_executor::BUILDER_PQ_REGISTRATION,
+    ];
+    let mut code_hash = [None, None];
+    chain.with_state_open(hash, &mut |state| {
+        for (i, addr) in addrs.into_iter().enumerate() {
+            code_hash[i] = state.account(addr).map(|a| a.code_hash);
+        }
+    })?;
+    Ok(code_hash)
+}
+
+/// Request-data bytes of types 0x05 and 0x06 in an EIP-7685 request list (type byte, then data).
+fn pq_request_bytes(list: Option<&[Bytes]>) -> [u64; 2] {
+    let mut out = [0u64; 2];
+    for r in list.unwrap_or_default() {
+        if let Some((t @ (5 | 6), data)) = r.split_first() {
+            out[usize::from(*t - 5)] += data.len() as u64;
+        }
+    }
+    out
+}
+
+/// How many pruned side hashes [`History`] remembers.
+const PRUNED_SIDES_KEEP: usize = 4096;
+
+/// History guards that mark the thread for the debug lock-order check (`xone_sync::chain::lock_rank`).
+pub struct HistRead<'a>(std::sync::RwLockReadGuard<'a, HistInner>, HistoryHeld);
+pub struct HistWrite<'a>(std::sync::RwLockWriteGuard<'a, HistInner>, HistoryHeld);
+
+impl std::ops::Deref for HistRead<'_> {
+    type Target = HistInner;
+    fn deref(&self) -> &HistInner {
+        &self.0
+    }
+}
+impl std::ops::Deref for HistWrite<'_> {
+    type Target = HistInner;
+    fn deref(&self) -> &HistInner {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for HistWrite<'_> {
+    fn deref_mut(&mut self) -> &mut HistInner {
+        &mut self.0
+    }
 }
 
 pub struct History {
@@ -368,27 +492,37 @@ pub struct History {
     phases: Mutex<Phases>,
     /// Headers of Engine-API payloads stored without setting the head.
     sides: Mutex<BTreeMap<B256, Header>>,
+    /// Hashes of the last side headers [`History::prune_sides`] forgot (at or below finalized, or
+    /// outside the retained window), oldest first, at most [`PRUNED_SIDES_KEEP`]. A forkchoice to
+    /// one of them is a reorg that can no longer be taken: -38006, not SYNCING.
+    pruned_sides: Mutex<VecDeque<B256>>,
     /// Execution leftovers of those payloads, used when `forkchoiceUpdated` adopts them.
-    engine_pending: Mutex<BTreeMap<B256, Pending>>,
+    engine_pending: Mutex<VecDeque<Pending>>,
     /// the tip's number while its commit is in flight (`u64::MAX`: none). RPC answers below it.
     unpublished: std::sync::atomic::AtomicU64,
     /// Raw block access lists of the last executed Amsterdam blocks, so `getPayloadBodiesV2` and
     /// `debug_getRawBlockAccessList` need no re-execution for recent blocks.
     bals: Mutex<BalCache>,
+    /// EIP-8037 gas counters `(execution, state)` of the same blocks, which the EIP-7805
+    /// inclusion-list check reads.
+    gas_dims: Mutex<BalCache<(u64, u64)>>,
+    /// [`Core::import_built`]: the sealed block's hash, its author and the outcome the producer built.
+    built: Mutex<Option<(B256, Address, xone_executor::BlockOutcome)>>,
 }
 
 /// How many recent block access lists [`History`] keeps.
 pub const BAL_CACHE_BLOCKS: usize = 256;
 
-/// Insertion-ordered, bounded map from block hash to its raw access list.
+/// Insertion-ordered, bounded map from block hash to what its execution left: its raw access list
+/// unless another value type is named.
 #[derive(Default)]
-pub struct BalCache {
-    map: std::collections::HashMap<B256, Bytes>,
+pub struct BalCache<V = Bytes> {
+    map: std::collections::HashMap<B256, V>,
     order: std::collections::VecDeque<B256>,
 }
 
-impl BalCache {
-    pub fn put(&mut self, hash: B256, raw: Bytes, cap: usize) {
+impl<V: Clone> BalCache<V> {
+    pub fn put(&mut self, hash: B256, raw: V, cap: usize) {
         if self.map.insert(hash, raw).is_none() {
             self.order.push_back(hash);
         }
@@ -398,7 +532,7 @@ impl BalCache {
             }
         }
     }
-    pub fn get(&self, hash: &B256) -> Option<Bytes> {
+    pub fn get(&self, hash: &B256) -> Option<V> {
         self.map.get(hash).cloned()
     }
 }
@@ -418,12 +552,32 @@ impl History {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&hash)
     }
-
-    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, HistInner> {
-        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    /// Keeps the EIP-8037 gas counters an execution produced, as many blocks as the access lists.
+    pub fn remember_gas_dims(&self, hash: B256, dims: (u64, u64)) {
+        self.gas_dims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put(hash, dims, BAL_CACHE_BLOCKS);
     }
-    pub fn write(&self) -> std::sync::RwLockWriteGuard<'_, HistInner> {
-        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    /// The EIP-8037 gas counters `(execution, state)` of a recently executed block, if still kept.
+    pub fn recent_gas_dims(&self, hash: B256) -> Option<(u64, u64)> {
+        self.gas_dims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&hash)
+    }
+
+    pub fn read(&self) -> HistRead<'_> {
+        let g = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        // The body lock test parks this first read so a history writer can queue
+        // before `engine_body` reads the history again. No-op unless armed.
+        #[cfg(test)]
+        engine_lock_tests::park_first_read();
+        HistRead(g, HistoryHeld::new())
+    }
+    pub fn write(&self) -> HistWrite<'_> {
+        let g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        HistWrite(g, HistoryHeld::new())
     }
     fn pending(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
@@ -448,12 +602,38 @@ impl History {
             .insert(header.hash(), header);
     }
 
-    /// forgets the side headers numbered `below` or lower.
+    /// forgets the side headers numbered `below` or lower, and remembers their hashes.
     pub fn prune_sides(&self, below: u64) {
+        let mut gone = Vec::new();
         self.sides
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, h| h.number > below);
+            .retain(|hash, h| {
+                let keep = h.number > below;
+                if !keep {
+                    gone.push(*hash);
+                }
+                keep
+            });
+        if gone.is_empty() {
+            return;
+        }
+        let mut pruned = self
+            .pruned_sides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pruned.extend(gone);
+        while pruned.len() > PRUNED_SIDES_KEEP {
+            pruned.pop_front();
+        }
+    }
+
+    /// `hash` was a side header that [`History::prune_sides`] forgot.
+    pub fn side_was_pruned(&self, hash: B256) -> bool {
+        self.pruned_sides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&hash)
     }
 
     pub fn side_header(&self, hash: B256) -> Option<Header> {
@@ -469,31 +649,67 @@ impl History {
         self.read().by_hash(hash).map(|s| s.header.clone())
     }
 
-    fn stash_engine_pending(&self, hash: B256) {
-        if let Some(p) = self.pending().take() {
-            if p.hash == hash {
-                let mut m = self
+    fn stash_engine_pending(&self, hash: B256, chain: &NodeChain) -> Result<(), StoreError> {
+        // Execution takes the history lock before the pending lock.
+        let p = self.pending().take();
+        let needs_eviction = {
+            let p = p.filter(|p| p.hash == hash);
+            if let Some(p) = &p {
+                // Child payloads need the code before forkchoice commits the parent.
+                self.write().codes.extend(p.codes.clone());
+            }
+            let mut records = self
+                .engine_pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(p) = p {
+                records.retain(|record| record.hash != hash);
+                records.push_back(p);
+            }
+            records.len() > 16
+        };
+        if needs_eviction {
+            // Overflow can delay newPayload while queued imports flush. Serialize the
+            // code write with imports before dropping the only pending copy.
+            chain.with_store_mut(|store| -> Result<(), StoreError> {
+                let mut records = self
                     .engine_pending
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                // ponytail: 16 side records, the oldest hash goes first; a deeper side branch is re-executed
-                if m.len() >= 16 {
-                    m.pop_first();
+                while records.len() > 16 {
+                    let Some(oldest) = records.front() else {
+                        break;
+                    };
+                    // Keep the record available for adoption or retry if the write fails.
+                    store.put_codes(oldest.codes.iter().map(|(h, c)| (*h, c.clone())))?;
+                    records.pop_front();
                 }
-                m.insert(hash, p);
-            }
+                Ok(())
+            })?;
         }
+        Ok(())
+    }
+
+    fn take_built(&self, hash: B256) -> Option<(Address, xone_executor::BlockOutcome)> {
+        let mut b = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        if b.as_ref().is_some_and(|(h, _, _)| *h == hash) {
+            return b.take().map(|(_, a, o)| (a, o));
+        }
+        None
     }
 
     fn take_engine_pending(&self, hash: B256) -> Option<Pending> {
-        self.engine_pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&hash)
-            .or_else(|| {
-                let p = self.pending().take();
-                p.filter(|p| p.hash == hash)
-            })
+        let record = {
+            let mut records = self
+                .engine_pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            records
+                .iter()
+                .position(|record| record.hash == hash)
+                .and_then(|index| records.remove(index))
+        };
+        record.or_else(|| self.pending().take().filter(|p| p.hash == hash))
     }
 }
 
@@ -519,11 +735,16 @@ impl BlockExecutor for NodeExec {
         // start recovery at once so it overlaps the tip checks and pre-execution work;
         // run_block pulls transaction i as soon as its sender is known.
         let homestead = self.spec.homestead.is_active(header.number);
-        let mut recovered = {
+        let profile = xone_evm::spec::frame_profile(&self.spec, header.number, header.timestamp);
+        let pq_tx = xone_evm::spec::pq_tx_at(&self.spec, header.number);
+        // the producer's own block comes with the outcome it built (`Core::import_built`)
+        let built = self.hist.take_built(header.hash());
+        let mut recovered = built.is_none().then(|| {
             let _span = tracing::trace_span!(target: crate::observe::otlp::TRACE_TARGET, "senders")
                 .entered();
-            self.senders.stream(&body.transactions, homestead)
-        };
+            self.senders
+                .stream(&body.transactions, homestead, profile, pq_tx)
+        });
         let t1 = Instant::now();
         self.hist.phases().senders = t1.duration_since(t0);
         let h = self.hist.read();
@@ -541,7 +762,8 @@ impl BlockExecutor for NodeExec {
         drop(pending);
         drop(h);
         let side_buf =
-            if header.ethereum_layout && !extends_tip && !extends_pending && sibling.is_none() {
+            if header.is_ethereum_layout() && !extends_tip && !extends_pending && sibling.is_none()
+            {
                 self.hist.side_header(header.parent_hash)
             } else {
                 None
@@ -562,19 +784,45 @@ impl BlockExecutor for NodeExec {
         let snap = h.snaps.get(&parent_header.number);
         let _espan =
             tracing::trace_span!(target: crate::observe::otlp::TRACE_TARGET, "execute").entered();
-        let out = execute_verified_pull(
-            &self.spec,
-            &Dyn(parent),
-            header,
-            body,
-            |txs, up_to| recovered.fill(txs, up_to),
-            parent_header,
-            &*h,
-        )
-        .map_err(|e| fail(e.to_string()))?;
-        self.hist.phases().execute = t1.elapsed();
+        let adopted = match built {
+            Some((author, o)) => adopt_built(&self.spec, &Dyn(parent), header, author, o)
+                .map_err(|e| fail(e.to_string()))?,
+            None => None,
+        };
+        let out = match adopted {
+            Some(o) => o,
+            None => execute_verified_pull(
+                &self.spec,
+                &Dyn(parent),
+                header,
+                body,
+                |txs, up_to| {
+                    recovered
+                        .get_or_insert_with(|| {
+                            self.senders
+                                .stream(&body.transactions, homestead, profile, pq_tx)
+                        })
+                        .fill(txs, up_to)
+                },
+                parent_header,
+                &*h,
+            )
+            .map_err(|e| fail(e.to_string()))?,
+        };
+        {
+            let mut p = self.hist.phases();
+            p.execute = t1.elapsed();
+            p.writes = slow::Writes::of(&out.diff, &out.codes);
+            p.state_hash = out.state_hash;
+            p.txs = out
+                .tx_times
+                .iter()
+                .zip(&out.receipts)
+                .map(|(d, r)| (*d, r.gas_used))
+                .collect();
+        }
         // Ethereum-layout blocks have no XDPoS seal to apply to the V1 snapshot.
-        let v1 = !header.ethereum_layout
+        let v1 = !header.is_ethereum_layout()
             && self
                 .spec
                 .xdpos
@@ -587,7 +835,7 @@ impl BlockExecutor for NodeExec {
                     .map_err(|e| fail(e.to_string()))?,
             ),
             // Keep the last snapshot so the next Ethereum-layout block has a parent snap.
-            (false, Some(s)) if header.ethereum_layout => Some(s.clone()),
+            (false, Some(s)) if header.is_ethereum_layout() => Some(s.clone()),
             _ => None,
         };
         if let Some(t) = crate::supply::tracer() {
@@ -614,6 +862,9 @@ impl BlockExecutor for NodeExec {
         if let Some(raw) = &out.bal {
             self.hist.remember_bal(out.hash, raw.clone());
         }
+        if let Some(dims) = out.gas_dims {
+            self.hist.remember_gas_dims(out.hash, dims);
+        }
         let reward = out.reward.as_ref().map(|r| reward_row(out.hash, r));
         *self.hist.pending() = Some(Pending {
             hash: out.hash,
@@ -623,6 +874,7 @@ impl BlockExecutor for NodeExec {
             codes: out.codes,
             wide,
             receipts: out.receipt_encodings.clone(),
+            requests: pq_request_bytes(out.requests.as_deref()),
             touched: out.diff.accounts.keys().copied().collect(),
         });
         Ok(Execution {
@@ -665,7 +917,7 @@ impl HeaderCheck for NodeCheck {
         let t0 = Instant::now();
         let _span =
             tracing::trace_span!(target: crate::observe::otlp::TRACE_TARGET, "verify").entered();
-        if header.ethereum_layout {
+        if header.is_ethereum_layout() {
             // Hive/Ethereum headers: parent link plus the post-Merge rules (HeaderVerifier).
             let dummy = xone_consensus::verify::Context::V2(Default::default());
             let r = HeaderVerifier::new(&self.spec).verify(header, parent, now, &dummy);
@@ -716,6 +968,8 @@ pub struct Core {
     pub archive: bool,
     /// `--state.disk`: flat state and contract codes live in MDBX, not `HistInner` or `Ckpt`.
     pub disk_state: bool,
+    /// `--state.warm-start` ([`Opts::warm_start`]).
+    pub warm_start: bool,
     /// Effective state window of this process (`--history.state`, or the persisted datadir policy).
     pub retention: u64,
     /// Blocks the retention floor moves before the store is rewritten ([`PRUNE_SLACK`]; a test sets 0).
@@ -739,11 +993,20 @@ pub struct Core {
     pub hubs: Mutex<Vec<std::sync::Arc<Hub>>>,
     /// Vote and proposal equivocation evidence, `XDPoS_getEvidence`.
     pub evidence: std::sync::Arc<crate::evidence::Evidence>,
+    /// Verified Option B PQ epoch proofs cached for `eth_getPqEpochProof` (bounded to 64 epochs).
+    #[cfg(feature = "pq-devnet")]
+    pub pq_epoch_proofs:
+        std::sync::RwLock<std::collections::BTreeMap<u64, xone_rpc::api::PqEpochProofView>>,
     /// Blocks this process has imported onto the head ([`Self::import`] returned `Extended`
     /// after the commit, history push and publication). Starts at 0 on every start, never
     /// decreases (a reorg or set-head does not take blocks off it), and counts no failed
     /// import, side block or start-up replay: the `xone_blocks_imported_total` counter.
     pub imported: std::sync::atomic::AtomicU64,
+    /// Prune and freeze rounds after an import left in a row to the next import, a lock being busy.
+    tidy_skips: std::sync::atomic::AtomicU64,
+    /// The v2 build of one closed chunk running off the store lock after an import, and what it left
+    /// ([`Core::freeze_off_lock`]).
+    freezing: Mutex<Freezer>,
     /// Blocks re-executed on start to reach the durable head. Zero when a disk-state node
     /// reopened an intact head without EVM replay.
     pub evm_replayed: u64,
@@ -756,6 +1019,8 @@ pub struct Core {
     touched: Mutex<Option<std::collections::BTreeSet<Address>>>,
     /// `--debug.logslowblock`: log an imported block that took at least this long; `None` is off.
     pub slow_block: Option<Duration>,
+    /// `--debug.logslowblock.tx`: list each transaction of a logged block that took at least this long.
+    pub slow_tx: Option<Duration>,
     /// Blocks the slow-block log wrote (`xone_slow_blocks_total`).
     pub slow_blocks: AtomicU64,
     /// Engine API outcomes: `xone_engine_*`.
@@ -765,8 +1030,6 @@ pub struct Core {
     pub import_tallies: crate::observe::metrics::ImportTallies,
     /// Evidence entries of invalid blocks dropped to stay inside the bounds ([`crate::invalid`]).
     pub invalid_dropped: crate::invalid::Dropped,
-    /// Kafka (or other) chain-data exporter. Off when None. Import never waits on it.
-    pub exporter: Mutex<Option<std::sync::Arc<crate::kafka::Exporter>>>,
     /// In-process live chain hooks. Import never waits on them.
     pub hooks: Mutex<Vec<std::sync::Arc<dyn crate::hooks::LiveHooks>>>,
     /// Optional Parity `trace_*` store. Off (None) by default.
@@ -800,11 +1063,17 @@ pub struct Core {
     /// The import gate (disk guard, `admin_pauseBlockProcessing`), `--synctarget` and
     /// `--halt.*` the Engine API path obeys as the peer follower does ([`Self::engine_held`]).
     engine_limits: std::sync::OnceLock<EngineLimits>,
-    /// The one shared read view of an in-memory state ([`Self::state_view`]): snap/1 answers and
-    /// `eth_getProof` at the same block borrow it instead of each copying the whole state.
-    state_view: Mutex<Option<(B256, std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>)>>,
+    /// The shared read views of in-memory states ([`Self::state_view`]), least recently used
+    /// first: snap/1 answers and `eth_getProof` at a held block borrow one instead of each
+    /// copying the whole state.
+    state_view: Mutex<Vec<(B256, std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>)>>,
+    /// `--rpc.proof-views-mb` in bytes: memory the views may use together; 0 holds one view.
+    proof_views_bytes: AtomicU64,
     /// Held while one state copy for [`Self::state_view`] is built: builds run one at a time.
     pub(crate) state_view_build: Mutex<()>,
+    /// [`Self::state_view_build`] for archived (history) views under a cap: a slow history
+    /// rebuild queues other history builds only, not snap/1 and in-window proofs.
+    pub(crate) history_view_build: Mutex<()>,
 }
 
 /// What a branch switch changed for the pool (geth `legacypool.go:1736-1816`): the consensus encodings
@@ -865,13 +1134,9 @@ impl BranchDelta {
 /// allows no time ahead; a block further ahead is dumped like any other invalid block.
 pub const FUTURE_WINDOW: u64 = 30;
 
-/// True when the import was refused only because the block's timestamp is ahead of our clock.
-pub fn is_future(e: &InsertError) -> bool {
-    matches!(e, InsertError::Header(HeaderError::FutureBlock { .. }))
-}
-
-/// True when [`is_future`] and the timestamp is at most [`FUTURE_WINDOW`] ahead of the clock
-/// used for the check: the block is not dumped and may be retried once the clock reaches it.
+/// True when the import was refused with `HeaderError::FutureBlock` and the timestamp is at most
+/// [`FUTURE_WINDOW`] ahead of the clock used for the check: the block is not dumped and may be
+/// retried once the clock reaches it.
 pub fn is_near_future(e: &InsertError) -> bool {
     match e {
         InsertError::Header(HeaderError::FutureBlock { time, now }) => {
@@ -930,7 +1195,7 @@ pub(crate) fn miner_of(spec: &ChainSpec, h: &Header) -> Result<Address, CoreErro
     if h.number == 0 {
         return Ok(Address::ZERO);
     }
-    if h.ethereum_layout {
+    if h.is_ethereum_layout() {
         return Ok(h.coinbase);
     }
     if spec
@@ -954,58 +1219,126 @@ fn save(dir: &Path, c: &Ckpt, keep_from: u64) -> Result<(), FileError> {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        // a freeze build holds a handle on the datadir: stop it and wait, so a reopen finds the directory free
+        let f = self
+            .freezing
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        f.stop.store(true, Ordering::Relaxed);
+        if let Some((_, h)) = f.running.take() {
+            let _ = h.join();
+        }
         if let Err(e) = self.join_save() {
             eprintln!("chain: {e}");
         }
-        if let Err(e) = self.chain.with_store_mut(NodeStore::steady) {
-            eprintln!("store: the last blocks are not steady on close: {e}");
+        match self.chain.with_store_mut(NodeStore::steady) {
+            Err(e) => eprintln!("store: the last blocks are not steady on close: {e}"),
+            // only a steady close writes the hot keys: the file names the head it was taken at
+            Ok(()) if self.warm_start => {
+                let codes = self
+                    .hist
+                    .read()
+                    .code_cache
+                    .hot_hashes(crate::warm_keys::WRITE_CODE_MAX);
+                self.chain
+                    .with_store(|s| warm_start_write(&self.dir, s, &codes));
+            }
+            Ok(()) => {}
         }
         self.flush_persisted();
     }
 }
 
-fn export_block(s: &Stored) -> crate::kafka::BlockExport {
-    use serde_json::{json, Value};
-    use xone_consensus::verify::Receipt;
-    let receipts: Vec<Value> = s
-        .receipts
-        .iter()
-        .map(|r| json!(format!("0x{}", alloy_primitives::hex::encode(r))))
-        .collect();
-    let mut logs = Vec::new();
-    // `logIndex` is the position of the log in the block, as in the JSON-RPC
-    let mut index = 0usize;
-    let mut undecoded = 0usize;
-    for (i, raw) in s.receipts.iter().enumerate() {
-        let Ok(rc) = Receipt::decode(raw) else {
-            undecoded += 1;
-            continue;
-        };
-        for log in &rc.logs {
-            logs.push(json!({
-                "address": format!("{:#x}", log.address),
-                "topics": log.topics().iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
-                "data": format!("0x{}", alloy_primitives::hex::encode(&log.data.data)),
-                "logIndex": index,
-                "transactionIndex": i,
-            }));
-            index += 1;
+/// `--state.warm-start` at a steady close: the hot keys of the disk-state caches, the code cache
+/// and the kept-trie cache, and the head, to `<dir>/hot-keys.bin`. A failure is logged; the next
+/// start then runs with cold caches.
+fn warm_start_write(dir: &Path, store: &NodeStore, codes: &[B256]) {
+    let Some((accounts, slots)) = store.hot_state_keys(crate::warm_keys::WRITE_MAX) else {
+        return;
+    };
+    let (head_number, head_hash) = store.head();
+    let keys = crate::warm_keys::HotKeys {
+        head_hash,
+        head_number,
+        accounts,
+        slots,
+        codes: codes.to_vec(),
+        tries: store.kept_trie_keys(crate::warm_keys::WRITE_TRIE_MAX),
+    };
+    match crate::warm_keys::write(dir, &keys) {
+        Ok(()) => eprintln!(
+            "xone: warm start: wrote {} hot keys at block {head_number}",
+            keys.len()
+        ),
+        Err(e) => eprintln!("xone: warm start: hot keys not written: {e}"),
+    }
+}
+
+/// Codes in the file are newest first. `CodeCache::warm` appends, so the oldest is restored
+/// first and a cache over its bound drops that oldest entry.
+fn warm_saved_codes(
+    cache: &xone_executor::code_cache::CodeCache,
+    codes: &[B256],
+    deadline: std::time::Instant,
+    mut load: impl FnMut(B256) -> Option<Bytes>,
+) -> usize {
+    let mut n = 0;
+    for hash in codes.iter().rev() {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        if let Some(code) = load(*hash) {
+            cache.warm(*hash, code);
+            n += 1;
         }
     }
-    if undecoded > 0 {
-        eprintln!(
-            "kafka: block {}: {undecoded} receipts do not decode; their logs are not exported",
-            s.header.number
-        );
-    }
-    crate::kafka::BlockExport {
-        number: s.header.number,
-        hash: format!("{:#x}", s.hash),
-        parent: format!("{:#x}", s.header.parent_hash),
-        receipts: json!(receipts),
-        logs: json!(logs),
-        traces: json!([]),
-    }
+    n
+}
+
+/// `--state.warm-start` at open, before the import runs and before anything else reads the store:
+/// fills the disk-state caches, the revm code cache and the kept-trie cache from `<dir>/hot-keys.bin`
+/// when it was taken at the store's head, for at most [`crate::warm_keys::START_BUDGET`]. Values
+/// come from the tables; a missing, stale or damaged file only means cold caches. The default
+/// engine's code cache is not written or warmed.
+fn warm_start_fill(
+    dir: &Path,
+    store: &NodeStore,
+    code_cache: &xone_executor::code_cache::CodeCache,
+) {
+    use crate::observe::metrics::{
+        WARM_START_CODES, WARM_START_IGNORED, WARM_START_KEYS, WARM_START_MS, WARM_START_TRIES,
+    };
+    let t0 = std::time::Instant::now();
+    let deadline = t0 + crate::warm_keys::START_BUDGET;
+    let keys = match crate::warm_keys::read_for_head(dir, store.head().1) {
+        Ok((Some(k), _)) => k,
+        Ok((None, None)) => return,
+        Ok((None, Some(why))) => {
+            WARM_START_IGNORED.fetch_add(1, Ordering::Relaxed);
+            eprintln!("xone: warm start: hot keys file ignored ({why:?}); caches start cold");
+            return;
+        }
+        Err(e) => {
+            WARM_START_IGNORED.fetch_add(1, Ordering::Relaxed);
+            eprintln!("xone: warm start: hot keys file unreadable: {e}; caches start cold");
+            return;
+        }
+    };
+    let n_state = store.prefill_state(&keys.accounts, &keys.slots, deadline);
+    let n_code = warm_saved_codes(code_cache, &keys.codes, deadline, |hash| store.code(hash));
+    let n_trie = store.preload_kept_tries(&keys.tries, deadline);
+    let n = n_state + n_code + n_trie;
+    let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let gauge = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    // account and slot keys only: codes and tries have their own gauges
+    WARM_START_KEYS.store(gauge(n_state), Ordering::Relaxed);
+    WARM_START_CODES.store(gauge(n_code), Ordering::Relaxed);
+    WARM_START_TRIES.store(gauge(n_trie), Ordering::Relaxed);
+    WARM_START_MS.store(ms, Ordering::Relaxed);
+    eprintln!(
+        "xone: warm start: read {n} of {} hot keys in {ms} ms ({n_code} codes, {n_trie} tries)",
+        keys.len()
+    );
 }
 
 /// The store's tables already sit at `l` and their trie root matches that header.
@@ -1030,8 +1363,14 @@ fn signs_of_records(
         |e: String| CoreError::Inconsistent(format!("sign transactions of a stored block: {e}"));
     let mut out = Vec::new();
     for (raw, r) in body.transactions.iter().zip(receipts) {
-        let t = xone_executor::tx::decode(raw, chain_id).map_err(|e| bad(e.to_string()))?;
+        // A stored body was verified on import, so the sender of a transaction that is not a sign
+        // transaction is not needed: decode it with a known sender (no ecrecover) and recover
+        // only the sender of a sign transaction, the one the caller keeps.
+        let t = xone_executor::tx::decode_stored(raw, chain_id, Some(Address::ZERO))
+            .map_err(|e| bad(e.to_string()))?;
         if let Some(signed) = xone_consensus::chain::signed_hash(t.to, &t.data) {
+            let t = xone_executor::tx::decode_stored(raw, chain_id, None)
+                .map_err(|e| bad(e.to_string()))?;
             let r = xone_consensus::verify::Receipt::decode(r).map_err(|e| bad(e.to_string()))?;
             out.push(SignTx {
                 sender: t.from,
@@ -1156,6 +1495,14 @@ fn hist_parts() -> [u64; 4] {
 }
 
 impl Core {
+    /// Publishes the kept-trie cache state as `xone_trie_cache_*`, for every import path (staged
+    /// run, single import, engine API). Skipped when a writer holds the store lock.
+    pub fn sample_trie_cache(&self) {
+        if let Some(t) = self.chain.try_with_store(|s| s.trie_cache_stats()) {
+            crate::observe::metrics::set_trie_cache(&t);
+        }
+    }
+
     /// Opens `<dir>`: genesis on a new datadir, else the checkpoint and the stored blocks above it,
     /// replayed and verified. Refuses a datadir whose files do not fit `genesis`.
     pub fn open(
@@ -1215,6 +1562,7 @@ impl Core {
     ) -> Result<Self, CoreError> {
         let Opts {
             defer_index,
+            batch_blocks,
             minimal,
             group_commit,
             disk_state,
@@ -1222,6 +1570,8 @@ impl Core {
             retention,
             history_state,
             cache_mb,
+            trie_cache_mb,
+            warm_start,
             segment_readers,
             geometry,
             chunk_bytes,
@@ -1247,6 +1597,7 @@ impl Core {
             group_commit.then_some(group_commit_period(&spec)),
             disk_state,
             cache_mb,
+            trie_cache_mb,
             geometry,
             chunk_bytes,
             preimages,
@@ -1258,6 +1609,10 @@ impl Core {
         // of a steady commit each (on XDC after a snap install: 15 of 24 catch-up blocks paid a steady commit
         // of about 50 ms for these rows). A signer has no group commit, so its rows stay steady.
         node_store.set_defer_side_writes(group_commit);
+        node_store.set_batch((batch_blocks > 1).then_some(xone_sync::mdbx::BatchLimits {
+            blocks: batch_blocks,
+            bytes: xone_sync::mdbx::BATCH_BYTES,
+        }));
         let stored = node_store
             .state_history()
             .map_err(|e| CoreError::Inconsistent(format!("history.state: {e}")))?;
@@ -1273,6 +1628,18 @@ impl Core {
                 .map_err(|e| CoreError::Inconsistent(format!("history.state: {e}")))?;
         }
         let retention = window;
+        // the memory state copies its tables into memory on resume: warn first when they come
+        // near the cgroup memory limit (the node does not change mode for it)
+        if !disk_state {
+            let stats = node_store.table_stats();
+            match crate::doctor::memory_state_check(
+                &crate::doctor::Host::default(),
+                stats.as_deref(),
+            ) {
+                Some(w) => tracing::warn!("state: {w}"),
+                None => tracing::debug!("state: no memory-state warning (no cgroup limit, no table sizes, or below the line)"),
+            }
+        }
         let resumed = resume(&mut node_store)?;
         // the gcmode is the datadir's: set with its first block, checked on every later start
         match (&resumed, node_store.archive()) {
@@ -1406,9 +1773,10 @@ impl Core {
                     gaps,
                     switches: vec![],
                     td: U256::ZERO,
-                    code_cache: CodeCache::default(),
+                    code_cache: Default::default(),
                     fork: None,
                     subnet_snaps: Default::default(),
+                    pq: Default::default(),
                 };
                 // each block of the window costs a store read and the sender recovery of
                 // its transactions and seal; the blocks are read on all cores, then indexed in order
@@ -1524,7 +1892,7 @@ impl Core {
                 (c.number, flat, inner)
             }
             _ => {
-                let signers = if g.ethereum_layout {
+                let signers = if g.is_ethereum_layout() {
                     // Ethereum genesis extraData is not an XDPoS vanity+seal.
                     Vec::new()
                 } else {
@@ -1552,10 +1920,16 @@ impl Core {
                     gaps: BTreeMap::new(),
                     switches: vec![],
                     td: g.difficulty,
-                    code_cache: CodeCache::default(),
+                    code_cache: Default::default(),
                     fork: None,
                     subnet_snaps: Default::default(),
+                    pq: Default::default(),
                 };
+                // a chain that starts in V2 (`switchBlock` 0): the genesis block is its first epoch switch,
+                // as the first block that `push` indexes is on any other chain
+                if let Some(g0) = inner.blocks.front().cloned() {
+                    inner.index(&g0, 0);
+                }
                 if spec.xdpos.subnet {
                     if let Ok(s) =
                         xone_consensus::v2::subnet_snapshot::SubnetSnapshot::from_genesis_extra(
@@ -1650,14 +2024,21 @@ impl Core {
                 "an anchored datadir without a state checkpoint at or below its head".into(),
             ));
         }
+        // devnet only: the registry keys of each epoch, as read at its gap block
+        if cfg!(feature = "pq-devnet") && spec.pq_devnet() {
+            inner.pq_load(dir.join("pq-keys"));
+        }
         let hist = std::sync::Arc::new(History {
             inner: RwLock::new(inner),
             pending: Mutex::new(None),
             phases: Mutex::default(),
             sides: Mutex::default(),
+            pruned_sides: Mutex::default(),
             engine_pending: Mutex::default(),
             unpublished: std::sync::atomic::AtomicU64::new(u64::MAX),
             bals: Mutex::default(),
+            gas_dims: Mutex::default(),
+            built: Mutex::default(),
         });
         // The blocks above the checkpoint are read before the store goes back to it, and replayed
         // below. A disk-state node that already reopened at the head skips this.
@@ -1776,6 +2157,10 @@ impl Core {
             hist: hist.clone(),
             evidence: evidence.clone(),
         };
+        if warm_start {
+            let cache = hist.read().code_cache.clone();
+            warm_start_fill(dir, &node_store, &cache);
+        }
         let reader = node_store.reader();
         let chain = Chain::new(spec.clone(), node_store, exec, check);
         let (head, _) = watch::channel((start, hist.read().tip().hash));
@@ -1791,6 +2176,7 @@ impl Core {
             minimal,
             archive,
             disk_state,
+            warm_start,
             retention,
             prune_slack: PRUNE_SLACK,
             body_history,
@@ -1801,20 +2187,26 @@ impl Core {
             senders,
             fork: None,
             saving: Mutex::new(None),
-            state_view: Mutex::new(None),
+            state_view: Mutex::new(Vec::new()),
+            proof_views_bytes: AtomicU64::new(0),
             state_view_build: Mutex::new(()),
+            history_view_build: Mutex::new(()),
             hubs: Mutex::default(),
             evidence,
+            #[cfg(feature = "pq-devnet")]
+            pq_epoch_proofs: std::sync::RwLock::new(std::collections::BTreeMap::new()),
             branch: Mutex::default(),
             touched: Mutex::default(),
             imported: std::sync::atomic::AtomicU64::new(0),
+            tidy_skips: std::sync::atomic::AtomicU64::new(0),
+            freezing: Mutex::default(),
             evm_replayed: 0,
             slow_block: None,
+            slow_tx: None,
             slow_blocks: AtomicU64::new(0),
             engine_tallies: Default::default(),
             import_tallies: Default::default(),
             invalid_dropped: crate::invalid::Dropped::default(),
-            exporter: Mutex::new(None),
             hooks: Mutex::new(Vec::new()),
             trace_store: None,
             ots_index: None,
@@ -1877,6 +2269,18 @@ impl Core {
                     eprintln!("xone: start: stashed block {number} not replayed: {o:?}");
                     break;
                 }
+            }
+        }
+        // devnet only: a start past a gap block has no keys for the epoch of the tip
+        #[cfg(feature = "pq-devnet")]
+        if core.spec.pq_devnet() {
+            core.eq_backfill();
+            let notes = core.pq_backfill();
+            if !notes.is_empty() {
+                eprintln!(
+                    "xone: pq: epoch refused until its keys are backfilled ({})",
+                    notes.join("; ")
+                );
             }
         }
         // the replay re-executes stored blocks: it is not an import by this process
@@ -1967,6 +2371,65 @@ impl Core {
 
     /// Imports one block: header check, execution, root comparison and the store commit. `Extended`
     /// adds it to the history.
+    /// [`Core::import`] of the producer's own sealed block with the outcome `execute_unsealed` built for
+    /// it (`author`): every header and consensus check runs, the execution does not when the outcome is
+    /// bound to the block (`xone_executor::adopt_built`), else the block is executed as any other.
+    pub fn import_built(
+        &self,
+        header: Header,
+        body: Body,
+        author: Address,
+        out: xone_executor::BlockOutcome,
+        now: u64,
+    ) -> Result<Outcome, CoreError> {
+        *self
+            .hist
+            .built
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((header.hash(), author, out));
+        let r = self.import(header, body, now);
+        self.hist
+            .built
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        r
+    }
+
+    /// Count the EIP-8483 requests of an imported block. Empty request data divides evenly at
+    /// either record width, so it skips the state read. A runtime that names a width (140 and 104
+    /// on devnet-0, 150 and 108 on devnet-1) is counted at that width; any other block keeps the
+    /// devnet-0 widths.
+    pub(crate) fn tally_requests(&self, hash: B256, bytes: [u64; 2]) {
+        use crate::observe::metrics::select_request_record_bytes;
+        if bytes == [0, 0] {
+            self.import_tallies.requests(bytes);
+            return;
+        }
+        let hashes = match registration_code_hashes(&self.chain, hash) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(
+                    target: "exec",
+                    %hash,
+                    error = %e,
+                    "EIP-8483 request count: block state could not be opened; using the devnet-0 record widths"
+                );
+                self.import_tallies.requests(bytes);
+                return;
+            }
+        };
+        // A missing account or a code hash with no bytes names no width, so the devnet-0
+        // widths apply. A runtime that names 0 counts no records.
+        let found = std::array::from_fn(|i| {
+            hashes[i]
+                .and_then(|h| self.code(h))
+                .and_then(|code| xone_executor::registration_record_width(&code))
+        });
+        self.import_tallies
+            .requests_with(bytes, select_request_record_bytes(found));
+    }
+
     pub fn import(&self, header: Header, body: Body, now: u64) -> Result<Outcome, CoreError> {
         let t0 = Instant::now();
         *self.hist.phases() = Phases::default();
@@ -1982,16 +2445,33 @@ impl Core {
         let body = block.body.clone();
         let header = block.header.clone();
         *self.hist.pending() = None;
+        let disk = || self.chain.with_store(|s| s.disk_stats());
+        let reads_before = disk();
+        let code_cache = Some(self.hist.read().code_cache.clone());
+        let code_before = code_cache.as_ref().map(|c| c.stats());
         let out = self.chain.insert(block, now).map_err(|error| {
             self.dump_invalid(number, hash, &header, &body, &error);
             CoreError::Insert { number, error }
         })?;
+        if let (Some(c), Some(cb)) = (&code_cache, &code_before) {
+            // account/storage counters need disk state; the code-cache counters work on every node
+            let after = disk();
+            let disk = reads_before.as_ref().zip(after.as_ref());
+            let reads = slow::Reads::over_import(disk, (cb, &c.stats()));
+            self.import_tallies.reads(&reads);
+            self.hist.phases().reads = reads;
+        }
+        // the slow-block line only; the `xone_trie_cache_*` series come from `sample_trie_cache`
+        // (a skipped sample leaves 0 loads, as does a block that loaded none)
+        if let Some(t) = self.chain.try_with_store(|s| s.trie_cache_stats()) {
+            self.hist.phases().trie_node_loads = t.loads;
+        }
         if out != Outcome::Extended {
             self.touched_invalid();
             // an executed side block keeps its record under its hash: when its branch is adopted the
             // chain settles it without executing it again, and history needs that record
             if out == Outcome::Side {
-                self.hist.stash_engine_pending(hash);
+                self.hist.stash_engine_pending(hash, &self.chain)?;
             }
             *self.hist.pending() = None;
             if out == Outcome::Side {
@@ -2007,46 +2487,13 @@ impl Core {
             tracing::trace_span!(target: crate::observe::otlp::TRACE_TARGET, "history").entered();
         // The block is committed. If its history context cannot be built, rewind the chain to the
         // parent so the store head and the history tip stay the same block.
-        let derived = (|| -> Result<_, CoreError> {
-            let mut p = self.hist.take_engine_pending(hash).ok_or_else(|| {
-                CoreError::Inconsistent(format!("no execution record for {hash}"))
+        let (p, snap, gap, miner) =
+            self.derive_history(self.take_pending(hash), &header, &mut |f| {
+                self.chain.reader().with_state(hash, f)
             })?;
-            let (mut snap, mut gap, mut err) = (p.snap.take(), None, None);
-            let want_gap = self.hist.read().is_gap_block(number);
-            self.chain
-                .reader()
-                .with_state(hash, &mut |s| {
-                    if let Some(sn) = snap.as_mut() {
-                        err = reseed(&self.spec, sn, &Dyn(s), number).err();
-                    }
-                    if want_gap && err.is_none() {
-                        match gap_snapshot::build(&Dyn(s), number) {
-                            Ok(g) => gap = Some(g),
-                            Err(e) => err = Some(e.to_string()),
-                        }
-                    }
-                })
-                .map_err(|e| CoreError::Inconsistent(e.to_string()))?;
-            if let Some(e) = err {
-                return Err(CoreError::Inconsistent(format!("block {number}: {e}")));
-            }
-            let miner = miner_of(&self.spec, &header)?;
-            Ok((p, snap, gap, miner))
-        })();
-        let (p, snap, gap, miner) = derived.inspect_err(|_| {
-            self.touched_invalid();
-            let _ = self.chain.set_head(number - 1);
-        })?;
-        if let Some(t) = self
-            .touched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
-            t.extend(p.touched.iter().copied());
-        }
         let gap_row = gap.as_ref().map(|g| (g.number, gap_row(g)));
         self.import_tallies.receipts(&p.receipts);
+        self.tally_requests(hash, p.requests);
         let switch = self.hist.write().push(
             Stored {
                 hash,
@@ -2062,38 +2509,14 @@ impl Core {
             gap,
         );
         if self.spec.xdpos.subnet {
-            if let Err(e) = self.hist.write().record_subnet_gap(number, hash) {
-                self.touched_invalid();
-                let _ = self.chain.set_head(number - 1);
-                return Err(CoreError::Inconsistent(format!("subnet gap {number}: {e}")));
-            }
+            self.record_subnet_gap_or_rewind(number, hash)?;
         }
         // What the history keeps of a block beyond its window, in the store's consensus tables. They
         // are written before any checkpoint of this block, so a restart that replays from a checkpoint
         // finds the rows of every block at or below it, and an unwind deletes the rows above its
         // target with the blocks. New contract code is written into `Bytecodes` here too.
         if !p.codes.is_empty() || switch.is_some() || gap_row.is_some() || p.reward.is_some() {
-            self.chain.with_store_mut(|s| -> Result<(), StoreError> {
-                if !p.codes.is_empty() {
-                    s.put_codes(p.codes.iter().map(|(h, c)| (*h, c.clone())))?;
-                }
-                if let Some(row) = &p.reward {
-                    s.put_consensus(T::Rewards, number, row)?;
-                }
-                if let Some(w) = &switch {
-                    s.put_consensus(T::ConsensusEpoch, w.number, &switch_row(w))?;
-                }
-                if let Some((n, row)) = &gap_row {
-                    s.put_consensus(T::ConsensusSnapshot, *n, row)?;
-                }
-                Ok(())
-            })?;
-            if self.disk_state && !p.codes.is_empty() {
-                let mut g = self.hist.write();
-                for h in p.codes.keys() {
-                    g.codes.remove(h);
-                }
-            }
+            self.put_history_rows(number, &p.codes, &p.reward, &switch, &gap_row)?;
         }
         self.head.send_replace((number, hash));
         self.import_tallies
@@ -2105,13 +2528,12 @@ impl Core {
         }
         self.imported
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        after_commit("prune", self.prune());
-        after_commit("freeze", self.freeze_history());
+        self.prune_and_freeze();
         let total = t0.elapsed();
         let gas_used = self.hist.read().tip().header.gas_used;
         self.import_tallies.block(gas_used, total);
         if slow::is_slow(self.slow_block, total) {
-            let mut p = *self.hist.phases();
+            let mut p = self.hist.phases().clone();
             p.insert = t_insert.duration_since(t0);
             p.history = t_insert.elapsed();
             p.total = total;
@@ -2120,6 +2542,7 @@ impl Core {
                 let t = h.tip();
                 (t.header.gas_used, t.body.transactions.len())
             };
+            p.find_slow_txs(self.slow_tx, &self.hist.read().tip().body.transactions);
             self.slow_blocks.fetch_add(1, Ordering::Relaxed);
             // geth `logSlow` ends in `log.Warn(string(jsonBytes))`: the JSON is the message of a warn record, so the
             // line follows `--log.format` and the verbosity like every other record
@@ -2153,7 +2576,7 @@ impl Core {
                 self.senders.warm(b.transactions.clone());
                 // the seal too (9.6% of import CPU on Apothem V1); the popped block is not warmed: nothing
                 // runs ahead of it, so the import thread recovers its seal inline
-                if h.number != 0 && !h.ethereum_layout {
+                if h.number != 0 && !h.is_ethereum_layout() {
                     let v2 = self
                         .spec
                         .xdpos
@@ -2208,16 +2631,11 @@ impl Core {
                     })?;
                 this += t.elapsed();
                 if out != Outcome::Extended {
-                    self.chain.flush_pipeline().map_err(|e| CoreError::Insert {
-                        number,
-                        error: e.into(),
-                    })?;
+                    self.flush_at(number)?;
                     self.touched_invalid();
                     return Ok(n);
                 }
-                let p = self.hist.take_engine_pending(hash).ok_or_else(|| {
-                    CoreError::Inconsistent(format!("no execution record for {hash}"))
-                })?;
+                let p = self.take_pending(hash)?;
                 stash = Some((header, body, p, this));
                 n += 1;
                 continue;
@@ -2227,10 +2645,7 @@ impl Core {
             // every run of two or more blocks failed "does not extend the tip" and the import stalled).
             if let Some((h, b, p, own)) = stash.take() {
                 let number = h.number;
-                self.chain.flush_pipeline().map_err(|e| CoreError::Insert {
-                    number,
-                    error: e.into(),
-                })?;
+                self.flush_at(number)?;
                 self.finish_timed(h, b, p, own)?;
             }
             let block = block.ok_or_else(|| CoreError::Inconsistent("no block".into()))?;
@@ -2241,16 +2656,11 @@ impl Core {
             })?;
             let this = t.elapsed();
             if out != Outcome::Extended {
-                self.chain.flush_pipeline().map_err(|e| CoreError::Insert {
-                    number,
-                    error: e.into(),
-                })?;
+                self.flush_at(number)?;
                 self.touched_invalid();
                 return Ok(n);
             }
-            let p = self.hist.take_engine_pending(hash).ok_or_else(|| {
-                CoreError::Inconsistent(format!("no execution record for {hash}"))
-            })?;
+            let p = self.take_pending(hash)?;
             stash = Some((header, body, p, this));
             n += 1;
         }
@@ -2283,6 +2693,199 @@ impl Core {
             );
         }
         Ok(n)
+    }
+
+    /// Records the subnet gap snapshot of block `number` (`hash`); when it cannot, the chain goes
+    /// back to the parent. The history write guard ends before `set_head` takes the store lock:
+    /// an `if let` scrutinee would keep it through the body (lock order: store, then history).
+    fn record_subnet_gap_or_rewind(&self, number: u64, hash: B256) -> Result<(), CoreError> {
+        let recorded = self.hist.write().record_subnet_gap(number, hash);
+        if let Err(e) = recorded {
+            self.touched_invalid();
+            let _ = self.chain.set_head(number - 1);
+            return Err(CoreError::Inconsistent(format!("subnet gap {number}: {e}")));
+        }
+        Ok(())
+    }
+
+    /// Waits for the pipelined commits; a failure belongs to block `number`.
+    fn flush_at(&self, number: u64) -> Result<(), CoreError> {
+        self.chain.flush_pipeline().map_err(|e| CoreError::Insert {
+            number,
+            error: e.into(),
+        })
+    }
+
+    fn take_pending(&self, hash: B256) -> Result<Pending, CoreError> {
+        self.hist
+            .take_engine_pending(hash)
+            .ok_or_else(|| CoreError::Inconsistent(format!("no execution record for {hash}")))
+    }
+
+    /// The history context of a committed block: reseeded V1 snapshot, V2 gap snapshot and miner.
+    /// `with_state` opens the block's state. On failure the chain rewinds to the parent so the store
+    /// head and the history tip stay the same block. The accounts it touched go to the tracker.
+    #[allow(clippy::type_complexity)]
+    fn derive_history(
+        &self,
+        p: Result<Pending, CoreError>,
+        header: &Header,
+        with_state: &mut dyn FnMut(&mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing>,
+    ) -> Result<
+        (
+            Pending,
+            Option<Snapshot>,
+            Option<gap_snapshot::SnapshotV2>,
+            Address,
+        ),
+        CoreError,
+    > {
+        let number = header.number;
+        let derived = (|| -> Result<_, CoreError> {
+            let mut p = p?;
+            let (mut snap, mut gap, mut err) = (p.snap.take(), None, None);
+            #[allow(unused_mut)]
+            let mut pq: Option<super::hist::PqGap> = None;
+            let want_gap = self.hist.read().is_gap_block(number);
+            with_state(&mut |s| {
+                if let Some(sn) = snap.as_mut() {
+                    err = reseed(&self.spec, sn, &Dyn(s), number).err();
+                }
+                if want_gap && err.is_none() {
+                    match gap_snapshot::build(&Dyn(s), number) {
+                        Ok(g) => gap = Some(g),
+                        Err(e) => err = Some(e.to_string()),
+                    }
+                }
+                #[cfg(feature = "pq-devnet")]
+                if let Some(g) = gap.as_ref() {
+                    pq = super::hist::HistInner::pq_read(
+                        &self.spec,
+                        s,
+                        number,
+                        header.hash(),
+                        &g.candidates,
+                    );
+                }
+            })
+            .map_err(|e| CoreError::Inconsistent(e.to_string()))?;
+            if let Some(e) = err {
+                return Err(CoreError::Inconsistent(format!("block {number}: {e}")));
+            }
+            if let Some(k) = pq {
+                self.hist
+                    .write()
+                    .pq
+                    .put(number, k)
+                    .map_err(|e| CoreError::Inconsistent(format!("block {number}: {e}")))?;
+            }
+            // Keep the exclude-mode equivocation offenders of this block's
+            // post-state, which the next block's epoch switch reads when it is a switch.
+            #[cfg(feature = "pq-devnet")]
+            if self.hist.read().eq_exclude_active(number) {
+                let mut rec = None;
+                with_state(&mut |s| {
+                    rec = Some(super::hist::HistInner::eq_read(s, number, header.hash()));
+                })
+                .map_err(|e| CoreError::Inconsistent(e.to_string()))?;
+                if let Some((n, h, who)) = rec {
+                    self.hist
+                        .write()
+                        .eq_put(n, h, who)
+                        .map_err(|e| CoreError::Inconsistent(format!("block {number}: {e}")))?;
+                }
+            }
+            let miner = miner_of(&self.spec, header)?;
+            Ok((p, snap, gap, miner))
+        })();
+        let (p, snap, gap, miner) = derived.inspect_err(|_| {
+            self.touched_invalid();
+            let _ = self.chain.set_head(number - 1);
+        })?;
+        if let Some(t) = self
+            .touched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            t.extend(p.touched.iter().copied());
+        }
+        Ok((p, snap, gap, miner))
+    }
+
+    /// Devnet only: the keys of the epochs a start past a gap block has none for. Each history
+    /// guard ends before the state reads: store before history.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_backfill(&self) -> Vec<String> {
+        let (todo, mut notes) = self.hist.read().pq_plan();
+        let (got, more) = super::hist::HistInner::pq_fetch(&self.spec, todo, &mut |h, f| {
+            self.chain.with_state_open(h, f).is_ok()
+        });
+        notes.extend(more);
+        notes.extend(self.hist.write().pq_apply(got));
+        notes
+    }
+
+    /// Devnet only: a start whose recent blocks were committed before this record
+    /// existed has no recorded offenders for them. Reads the post-state of the history blocks
+    /// that are still open and records the offenders; a block whose state is gone stays missing,
+    /// and a switch on it is refused rather than derived without the record.
+    #[cfg(feature = "pq-devnet")]
+    fn eq_backfill(&self) {
+        let todo: Vec<(u64, B256)> = {
+            let h = self.hist.read();
+            if !h.eq_exclude_active(h.tip_number()) {
+                return;
+            }
+            h.blocks
+                .iter()
+                .filter(|b| !h.pq.eq_penalties.contains_key(&b.header.number))
+                .map(|b| (b.header.number, b.hash))
+                .collect()
+        };
+        for (n, hash) in todo {
+            let mut rec = None;
+            let _ = self.chain.with_state_open(hash, &mut |s| {
+                rec = Some(super::hist::HistInner::eq_read(s, n, hash));
+            });
+            if let Some((n, h, who)) = rec {
+                let _ = self.hist.write().eq_put(n, h, who);
+            }
+        }
+    }
+
+    /// The `Bytecodes`, `Rewards`, `ConsensusEpoch` and `ConsensusSnapshot` rows of a block, in one
+    /// store write, then the codes the store now holds leave the in-memory map.
+    fn put_history_rows(
+        &self,
+        number: u64,
+        codes: &BTreeMap<B256, Bytes>,
+        reward: &Option<Vec<u8>>,
+        switch: &Option<super::hist::Switch>,
+        gap_row: &Option<(u64, Vec<u8>)>,
+    ) -> Result<(), CoreError> {
+        self.chain.with_store_mut(|s| -> Result<(), StoreError> {
+            if !codes.is_empty() {
+                s.put_codes(codes.iter().map(|(h, c)| (*h, c.clone())))?;
+            }
+            if let Some(row) = reward {
+                s.put_consensus(T::Rewards, number, row)?;
+            }
+            if let Some(w) = switch {
+                s.put_consensus(T::ConsensusEpoch, w.number, &switch_row(w))?;
+            }
+            if let Some((n, row)) = gap_row {
+                s.put_consensus(T::ConsensusSnapshot, *n, row)?;
+            }
+            Ok(())
+        })?;
+        if self.disk_state && !codes.is_empty() {
+            let mut g = self.hist.write();
+            for h in codes.keys() {
+                g.codes.remove(h);
+            }
+        }
+        Ok(())
     }
 
     /// History, head publish and checkpoint of a block whose MDBX commit has already returned.
@@ -2325,53 +2928,17 @@ impl Core {
     /// The history part of [`Self::finish_stashed_history`]: the block goes on the tip, which needs its state
     /// only (the head plus its diff while its commit is in flight). RPC does not serve it until
     /// [`Self::publish_history`].
-    fn stage_history(
-        &self,
-        header: Header,
-        body: Body,
-        mut p: Pending,
-    ) -> Result<Staged, CoreError> {
+    fn stage_history(&self, header: Header, body: Body, p: Pending) -> Result<Staged, CoreError> {
         let hash = header.hash();
         let number = header.number;
         let t = std::time::Instant::now();
-        let derived = (|| -> Result<_, CoreError> {
-            let (mut snap, mut gap, mut err) = (p.snap.take(), None, None);
-            let want_gap = self.hist.read().is_gap_block(number);
-            self.chain
-                .with_state_open(hash, &mut |s| {
-                    if let Some(sn) = snap.as_mut() {
-                        err = reseed(&self.spec, sn, &Dyn(s), number).err();
-                    }
-                    if want_gap && err.is_none() {
-                        match gap_snapshot::build(&Dyn(s), number) {
-                            Ok(g) => gap = Some(g),
-                            Err(e) => err = Some(e.to_string()),
-                        }
-                    }
-                })
-                .map_err(|e| CoreError::Inconsistent(e.to_string()))?;
-            if let Some(e) = err {
-                return Err(CoreError::Inconsistent(format!("block {number}: {e}")));
-            }
-            let miner = miner_of(&self.spec, &header)?;
-            Ok((p, snap, gap, miner))
-        })();
-        let (p, snap, gap, miner) = derived.inspect_err(|_| {
-            self.touched_invalid();
-            let _ = self.chain.set_head(number - 1);
-        })?;
-        if let Some(t) = self
-            .touched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
-            t.extend(p.touched.iter().copied());
-        }
+        let (p, snap, gap, miner) =
+            self.derive_history(Ok(p), &header, &mut |f| self.chain.with_state_open(hash, f))?;
         hist_part(0, t);
         let t = std::time::Instant::now();
         let gap_row = gap.as_ref().map(|g| (g.number, gap_row(g)));
         self.import_tallies.receipts(&p.receipts);
+        self.tally_requests(hash, p.requests);
         let mut h = self.hist.write();
         self.hist.unpublished.store(number, Ordering::Release);
         let switch = h.push(
@@ -2414,27 +2981,7 @@ impl Core {
         let t = std::time::Instant::now();
         if !codes.is_empty() || switch.is_some() || gap_row.is_some() || reward.is_some() {
             HIST_ROW_BLOCKS.fetch_add(1, Ordering::Relaxed);
-            self.chain.with_store_mut(|s| -> Result<(), StoreError> {
-                if !codes.is_empty() {
-                    s.put_codes(codes.iter().map(|(h, c)| (*h, c.clone())))?;
-                }
-                if let Some(row) = &reward {
-                    s.put_consensus(T::Rewards, number, row)?;
-                }
-                if let Some(w) = &switch {
-                    s.put_consensus(T::ConsensusEpoch, w.number, &switch_row(w))?;
-                }
-                if let Some((n, row)) = &gap_row {
-                    s.put_consensus(T::ConsensusSnapshot, *n, row)?;
-                }
-                Ok(())
-            })?;
-            if self.disk_state && !codes.is_empty() {
-                let mut g = self.hist.write();
-                for h in codes.keys() {
-                    g.codes.remove(h);
-                }
-            }
+            self.put_history_rows(number, &codes, &reward, &switch, &gap_row)?;
         }
         hist_part(2, t);
         let t = std::time::Instant::now();
@@ -2457,8 +3004,7 @@ impl Core {
     /// directory listing and possibly a commit per block (68 percent of a catch-up import).
     fn housekeeping(&self) {
         xone_sync::timing::time(xone_sync::timing::Stage::Prune, || {
-            after_commit("prune", self.prune());
-            after_commit("freeze", self.freeze_history());
+            self.prune_and_freeze();
         });
     }
 
@@ -2530,7 +3076,7 @@ impl Core {
         }
         // the header is a side header only once the insert kept the block
         self.hist.note_side(side);
-        self.hist.stash_engine_pending(hash);
+        self.hist.stash_engine_pending(hash, &self.chain)?;
         Ok(out)
     }
 
@@ -2684,16 +3230,21 @@ impl Core {
     }
 
     pub fn engine_header(&self, hash: B256) -> Option<Header> {
-        self.hist
+        // the history guard must be gone before the store read: store, then history
+        let in_hist = self
+            .hist
             .read()
             .header_by_hash(hash)
-            .map(|h| h.into_owned())
+            .map(|h| h.into_owned());
+        in_hist
             .or_else(|| self.hist.side_header(hash))
             .or_else(|| self.chain.with_store(|s| s.header(hash)))
     }
 
     pub fn engine_body(&self, hash: B256) -> Option<Body> {
-        if let Some(n) = self.hist.read().number_of(hash) {
+        // one guard at a time: `body` reads the history again, behind a queued writer
+        let number = self.hist.read().number_of(hash);
+        if let Some(n) = number {
             if let Some(b) = self.body(n, hash) {
                 return Some(b);
             }
@@ -2792,6 +3343,7 @@ impl Core {
             }
         }
         if !dropped.is_empty() {
+            crate::observe::metrics::REORGS.note(dropped.len());
             // as `adopt`, the pool takes back the transactions only the old blocks held
             self.note_branch(self.engine_delta(fork, &dropped));
             self.engine_keep_unwound(&dropped);
@@ -2889,6 +3441,8 @@ impl Core {
                     .chain
                     .with_store(|s| s.record(hash).map(|r| r.receipts))
                     .unwrap_or_default(),
+                // the request list is not kept with the record; this rare path counts none
+                requests: [0; 2],
                 touched: Vec::new(),
             });
         self.finish_stashed_history(header, body, p)?;
@@ -2912,7 +3466,10 @@ impl Core {
         let fork = header.number - 1;
         let dropped = self.unwind_to(fork)?;
         match self.import(header, body, now) {
-            Ok(Outcome::Extended) => Ok(dropped),
+            Ok(Outcome::Extended) => {
+                crate::observe::metrics::REORGS.note(dropped.len());
+                Ok(dropped)
+            }
             r => {
                 for s in &dropped {
                     if !matches!(
@@ -2969,7 +3526,7 @@ impl Core {
             .read()
             .by_hash(first.parent_hash)
             .map(|s| s.header.clone());
-        if let Some(p) = parent.filter(|p| !first.ethereum_layout && p.number < head) {
+        if let Some(p) = parent.filter(|p| !first.is_ethereum_layout() && p.number < head) {
             self.verify_on(first, &p, now)
                 .map_err(|e| bad(format!("the branch does not import: {e}")))?;
         }
@@ -3017,6 +3574,7 @@ impl Core {
             head: new_hash,
         };
         self.note_branch(delta);
+        crate::observe::metrics::REORGS.note(dropped.len());
         Ok((dropped.len(), added))
     }
 
@@ -3125,22 +3683,6 @@ impl Core {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .retain(|(_, h)| !gone.contains(h));
-        }
-        if let Some(exp) = self
-            .exporter
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-        {
-            if removed {
-                for s in blocks.iter().rev() {
-                    exp.revert(s.header.number, &format!("{:#x}", s.hash));
-                }
-            } else {
-                for s in blocks {
-                    exp.commit(&export_block(s));
-                }
-            }
         }
         {
             let hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3362,15 +3904,16 @@ impl Core {
             .chain
             .with_store(|s| {
                 let disk = s.disk_state();
-                (s.head() == (n, hash)).then(|| {
-                    let c = if disk {
-                        Ckpt::without_state(n, hash)
-                    } else {
-                        Ckpt::of_flat(n, hash, s.head_flat())
-                    };
-                    (c, disk)
-                })
-            })
+                if s.head() != (n, hash) {
+                    return Ok(None);
+                }
+                let c = if disk {
+                    Ckpt::without_state(n, hash)
+                } else {
+                    Ckpt::of_flat(n, hash, s.head_flat()?)
+                };
+                Ok::<_, StoreError>(Some((c, disk)))
+            })?
             .ok_or_else(|| {
                 CoreError::Inconsistent("the store head is not the history tip".into())
             })?;
@@ -3439,23 +3982,6 @@ impl Core {
     /// the canonical hash of block `n`, from the window or the store.
     pub fn canonical_hash(&self, n: u64) -> Option<B256> {
         self.hist.read().hash_at(n)
-    }
-
-    /// the export records of canonical block `n`, read back for a resumed Kafka export.
-    pub fn export_at(&self, n: u64) -> Option<crate::kafka::BlockExport> {
-        let (hash, header) = {
-            let h = self.hist.read();
-            (h.hash_at(n)?, h.header_at(n)?.into_owned())
-        };
-        let receipts = self.receipts(n, hash)?;
-        Some(export_block(&Stored {
-            hash,
-            header,
-            miner: Address::ZERO,
-            signs: vec![],
-            body: Body::default(),
-            receipts,
-        }))
     }
 
     /// Body and receipts of canonical block `n` (`hash`): from the history inside its memory window,
@@ -3529,6 +4055,23 @@ impl Core {
             return Err(xone_state::Missing::ReadFailed);
         }
         r
+    }
+
+    /// The post-state of `hash` as an [`OwnedState`], read with no lock held: any retained or side
+    /// block, on memory state or on one pinned read transaction of disk state. Take it and read it
+    /// on one thread, and check [`OwnedState::read_failed`] after. `None` under `--dev.fork`,
+    /// while an older owned view pins a full copy of the memory state, and when no read
+    /// transaction opens: the caller reads under the store lock.
+    pub fn owned_state(&self, hash: B256) -> Option<OwnedState<'_>> {
+        if self.fork.is_some() {
+            return None;
+        }
+        let view = self.chain.with_store(|s| s.owned_state_long(hash))?.ok()?;
+        Some(OwnedState {
+            view,
+            core: self,
+            hash,
+        })
     }
 
     /// The store reader (no chain lock), for a detached snapshot export.
@@ -3632,75 +4175,195 @@ impl Core {
         Some(h)
     }
 
+    /// `--rpc.proof-views-mb`: the memory the shared state views may use together. 0 (the
+    /// default) holds one view, as before the flag.
+    pub fn set_proof_views_mb(&self, mb: u64) {
+        self.proof_views_bytes
+            .store(mb.saturating_mul(1 << 20), Ordering::Relaxed);
+    }
+
     /// The shared read view of the in-memory state after canonical block `hash` (state root
-    /// `root`). One view is kept: a request at the same block borrows it, a request at another
-    /// block replaces it (the old copy is dropped before the new one is made), so the state copies
-    /// alive at once do not grow with peer or RPC traffic. The copy is built outside the slot lock,
-    /// so the held view stays readable during a build, but under `state_view_build`: calls that
+    /// `root`). A request at a held block borrows its view. With no memory cap
+    /// (`--rpc.proof-views-mb 0`) one view is kept: a request at another block replaces it (the
+    /// old copy is dropped before the new one is made), so the state copies alive at once do not
+    /// grow with peer or RPC traffic. With a cap, views at several blocks are kept, least recently
+    /// used dropped first while they are over the cap. The copy is built outside the slot lock,
+    /// so the held views stay readable during a build, but under `state_view_build`: calls that
     /// vary the block build one copy at a time, not one each in parallel, and a call
-    /// queued behind a build at its own block shares that build. The view is dropped once its block
-    /// leaves the state window ([`Self::release_state_view`]). A node on disk state has no such view
-    /// (`Store::state_rows` refuses), it reads its tables instead.
+    /// queued behind a build at its own block shares that build. With no cap the view is dropped
+    /// once its block leaves the state window ([`Self::release_state_view`]). A node on disk
+    /// state has no such view (`Store::state_rows` refuses), it reads its tables instead.
     pub fn state_view(
         &self,
         hash: B256,
         root: B256,
-    ) -> Result<std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>, Missing> {
+    ) -> Result<std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>, String> {
+        self.state_view_cancel(hash, root, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// [`Self::state_view`] for a request that can be cancelled: a cancel seen after the wait
+    /// for the build turn, during the copy of the rows or after it ends the call, so a request
+    /// that gave up frees the build turn and the store read lock.
+    pub fn state_view_cancel(
+        &self,
+        hash: B256,
+        root: B256,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>, String> {
+        self.view_of(hash, root, &self.state_view_build, cancel, || {
+            self.chain
+                .with_store(|s| s.state_rows_cancel(hash, cancel))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "request cancelled".to_string())
+        })
+    }
+
+    /// The view of the archived state after block `number` (`hash`, state root `root`), below the
+    /// state window, rebuilt from the history tables. Under a `--rpc.proof-views-mb` cap it is
+    /// held as [`Self::state_view`] holds a view (also across head advances, until the cap drops
+    /// it), so repeat proofs at that block do not rebuild it; its build takes the history turn
+    /// (`history_view_build`), not the in-window one. With no cap it is built per call and
+    /// not held: it must not evict the in-window view snap/1 and head proofs share, nor wait for
+    /// or hold `state_view_build`.
+    pub fn history_view(
+        &self,
+        number: u64,
+        hash: B256,
+        root: B256,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>, String> {
+        let rows = || {
+            self.history_state_rows(number, hash)
+                .map_err(|e| format!("history of block {hash}: {e}"))?
+                .ok_or_else(|| Missing::Block(hash).to_string())
+        };
+        if self.proof_views_bytes.load(Ordering::Relaxed) != 0 {
+            return self.view_of(hash, root, &self.history_view_build, cancel, rows);
+        }
+        let cancelled = || cancel.load(Ordering::Relaxed);
+        if cancelled() {
+            return Err("request cancelled".into());
+        }
+        let rows = rows()?;
+        if cancelled() {
+            return Err("request cancelled".into());
+        }
+        Ok(std::sync::Arc::new(xone_sync::mdbx::rowsnap::RowSnap::new(
+            root, rows,
+        )))
+    }
+
+    fn view_of(
+        &self,
+        hash: B256,
+        root: B256,
+        build: &Mutex<()>,
+        cancel: &std::sync::atomic::AtomicBool,
+        rows: impl FnOnce() -> Result<xone_sync::store::StateRows, String>,
+    ) -> Result<std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>, String> {
         let slot = || {
             self.state_view
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
-        let held = || match slot().as_ref() {
-            Some((h, v)) if *h == hash && v.root() == root => Some(v.clone()),
-            _ => None,
+        // the held view at this block, made the most recently used
+        let held = |s: &mut Vec<(B256, std::sync::Arc<xone_sync::mdbx::rowsnap::RowSnap>)>| {
+            let i = s.iter().position(|(h, v)| *h == hash && v.root() == root)?;
+            let e = s.remove(i);
+            let v = e.1.clone();
+            s.push(e);
+            Some(v)
         };
-        if let Some(v) = held() {
+        let cancelled = || {
+            cancel
+                .load(Ordering::Relaxed)
+                .then(|| "request cancelled".to_string())
+        };
+        if let Some(v) = held(&mut slot()) {
             return Ok(v);
         }
-        let _build = self
-            .state_view_build
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _build = build.lock().unwrap_or_else(PoisonError::into_inner);
+        let cap = self.proof_views_bytes.load(Ordering::Relaxed);
         {
             let mut s = slot();
-            match s.as_ref() {
-                // the build this call waited behind was at this block: share it
-                Some((h, v)) if *h == hash && v.root() == root => return Ok(v.clone()),
-                _ => *s = None,
+            // the build this call waited behind was at this block: share it
+            if let Some(v) = held(&mut s) {
+                return Ok(v);
+            }
+            if cap == 0 {
+                s.clear();
             }
         }
-        let rows = self.chain.with_store(|s| s.state_rows(hash))?;
+        if let Some(e) = cancelled() {
+            return Err(e);
+        }
+        let rows = rows()?;
+        if let Some(e) = cancelled() {
+            return Err(e);
+        }
         let view = std::sync::Arc::new(xone_sync::mdbx::rowsnap::RowSnap::new(root, rows));
-        *slot() = Some((hash, view.clone()));
+        let mut s = slot();
+        s.push((hash, view.clone()));
+        // ponytail: the size counts the rows of a view, not the proof tries it builds later
+        // (about +50%, so real use can reach ~1.5x the cap); count them too if it must be exact
+        let mut used: u64 = s.iter().map(|(_, v)| v.view().approx_bytes()).sum();
+        while s.len() > 1 && (cap == 0 || used > cap) {
+            used -= s.remove(0).1.view().approx_bytes();
+        }
         Ok(view)
     }
 
-    /// Drops the shared view once the head has moved its block out of the state window, so an
-    /// idle node does not keep a second state copy. Runs as the head advances ([`Self::prune`]).
-    fn release_state_view(&self) {
-        let held = self
-            .state_view
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|(h, _)| *h);
-        let Some(hash) = held else { return };
-        let head = self.chain.head().0;
-        let number = self.chain.with_store(|s| s.header(hash)).map(|h| h.number);
+    /// With no memory cap, drops the shared view once the head has moved its block out of the
+    /// state window, so an idle node does not keep a second state copy. Runs as the head
+    /// advances ([`Self::prune_and_freeze`]). Views under a cap stay until the cap drops them.
+    /// With `wait` false a busy view lock or store lock is not waited for: `false`, and the view
+    /// is looked at again after the next import.
+    fn release_state_view(&self, wait: bool) -> bool {
+        if self.proof_views_bytes.load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        let slot = || match self.state_view.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if wait => Some(
+                self.state_view
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            ),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let Some(held) = slot().map(|s| s.first().map(|(h, _)| *h)) else {
+            return false;
+        };
+        let Some(hash) = held else { return true };
+        let read = |s: &NodeStore| (s.head().0, s.header(hash).map(|h| h.number));
+        let read = if wait {
+            Some(self.chain.with_store(read))
+        } else {
+            self.chain.try_with_store(read)
+        };
+        let Some((head, number)) = read else {
+            return false;
+        };
         if number.is_some_and(|n| head.saturating_sub(n) < self.retention) {
-            return;
+            return true;
         }
-        let mut s = self
-            .state_view
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if s.as_ref().is_some_and(|(h, _)| *h == hash) {
-            *s = None;
-        }
+        let Some(mut s) = slot() else { return false };
+        let mut gone = Vec::new();
+        s.retain(|e| {
+            let keep = e.0 != hash;
+            if !keep {
+                gone.push(e.1.clone());
+            }
+            keep
+        });
+        // the state copy is freed after the view lock is let go
+        drop(s);
+        drop(gone);
+        true
     }
 
-    /// The shared view held now, if any (tests).
+    /// The most recently used shared view held now, if any (tests).
     #[cfg(test)]
     pub(crate) fn held_state_view(
         &self,
@@ -3708,7 +4371,30 @@ impl Core {
         self.state_view
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .last()
+            .cloned()
+    }
+
+    /// Runs `f` with the shared view lock held (tests: a holder the prune after an import must not
+    /// wait for).
+    #[cfg(test)]
+    pub(crate) fn with_view_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _g = self
+            .state_view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f()
+    }
+
+    /// The blocks of the shared views held now, least recently used first (tests).
+    #[cfg(test)]
+    pub(crate) fn held_state_views(&self) -> Vec<B256> {
+        self.state_view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(h, _)| *h)
+            .collect()
     }
 
     /// The state of `block` can be read: within the state window, or anywhere on an archive, which
@@ -3723,24 +4409,179 @@ impl Core {
         })
     }
 
-    /// Deletes what the retention floor of the head has passed, from the store and the history
-    /// (`minimal::prune`; the committed block is a ceiling).
     /// Rewrite closed XSEG chunks below the committed floor as zstd v2.
     pub fn freeze_history(&self) -> Result<usize, CoreError> {
+        self.freeze_with(&mut Tidy::new(true))
+    }
+
+    fn freeze_with(&self, t: &mut Tidy) -> Result<usize, CoreError> {
         let Some(floor) = self.chain.committed().map(|l| l.number) else {
             return Ok(0);
         };
+        self.freeze_to(floor, t)
+    }
+
+    /// [`Self::freeze_with`] up to `floor`.
+    fn freeze_to(&self, floor: u64, t: &mut Tidy) -> Result<usize, CoreError> {
         // a head within two minutes of the clock is the end of a catch-up: the rows it left out are built
+        let at = Instant::now();
         let fresh = self.hist.read().tip().header.timestamp + 120 >= now();
-        self.chain
-            .with_store_mut(|s| {
-                let done = s.freeze_below(floor)?;
-                if fresh {
-                    s.build_deferred_index(INDEX_PAGE)?;
+        t.part("freeze history read", at);
+        if !t.wait {
+            return self.freeze_off_lock(floor, fresh, t);
+        }
+        // A build an import left is waited for, because it writes the same tmp file, and then published or
+        // dropped with its v2 file under the store lock of this round. It is joined with no lock held: the
+        // freezer stays free for a reader of its state. `joining` keeps a second build from starting until
+        // the inline freeze below is done, as that freeze writes the same tmp files.
+        let (running, built) = {
+            let mut f = self.freezing.lock().unwrap_or_else(PoisonError::into_inner);
+            f.joining = f.joining.saturating_add(1);
+            (f.running.take(), f.built.take())
+        };
+        let _joining = Joining(&self.freezing);
+        let mut left: Vec<_> = built.into_iter().collect();
+        if let Some((job, h)) = running {
+            left.push((job, joined(h.join())));
+        }
+        self.tidy_store_mut(t, "freeze", |s| {
+            let mut done = 0;
+            for (job, built) in left {
+                // a stale or failed build is dropped here with its v2 file; the freeze below is the one
+                // that stops on a store that cannot go on
+                match s.publish_frozen(&job, built) {
+                    Ok(true) => done += 1,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(
+                        "freeze: chunk {} of {:?} not published: {e}",
+                        job.chunk,
+                        job.segment
+                    ),
                 }
-                Ok(done)
-            })
-            .map_err(|e: StoreError| CoreError::Minimal(e.to_string()))
+            }
+            done += s.freeze_below(floor)?;
+            if fresh {
+                s.build_deferred_index(INDEX_PAGE)?;
+            }
+            Ok(done)
+        })
+        .unwrap_or(Ok(0))
+        .map_err(|e: StoreError| CoreError::Minimal(e.to_string()))
+    }
+
+    /// The freeze after an import: publishes a build that finished, then picks the next closed chunk
+    /// and starts its build, each under a store try-lock that covers only the short steps (pick; publish:
+    /// index rows, frozen set, v1 removal). The read, compress, write and verify of a chunk (up to
+    /// [`xone_db::segments::DEFAULT_CHUNK_BYTES`]) run on one thread with no lock, so they delay neither an
+    /// import nor the vote that follows it. At most one build runs; one chunk is frozen per finished build.
+    fn freeze_off_lock(&self, floor: u64, fresh: bool, t: &mut Tidy) -> Result<usize, CoreError> {
+        let mut f = self.freezing.lock().unwrap_or_else(PoisonError::into_inner);
+        f.collect(false);
+        let mut done = 0;
+        let mut failed = None;
+        if let Some((job, built)) = f.built.take() {
+            let mut slot = Some(built);
+            let r = self.tidy_store_mut(t, "freeze publish", |s| {
+                slot.take().map(|b| s.publish_frozen(&job, b))
+            });
+            match r.flatten() {
+                Some(Ok(true)) => done = 1,
+                Some(Ok(false)) => {}
+                Some(Err(e)) => {
+                    // not picked again until a restart: a chunk that fails each time must not block the rest
+                    f.skip.push((job.segment, job.chunk));
+                    failed = Some(e);
+                }
+                None => {
+                    if let Some(b) = slot {
+                        f.built = Some((job, b));
+                    }
+                    return Ok(0);
+                }
+            }
+        }
+        let idle = f.running.is_none() && f.joining == 0;
+        let skip = f.skip.clone();
+        let next = self.tidy_store_mut(t, "freeze", |s| {
+            let next = if idle {
+                s.freeze_next(floor, &skip)?
+            } else {
+                None
+            };
+            if fresh {
+                s.build_deferred_index(INDEX_PAGE)?;
+            }
+            Ok::<_, StoreError>(next)
+        });
+        match next {
+            Some(Ok(Some((job, dir)))) => {
+                let j = job.clone();
+                let stop = f.stop.clone();
+                #[cfg(test)]
+                let delay = f.delay;
+                let h = std::thread::Builder::new()
+                    .name("xone-freeze".into())
+                    .spawn(move || {
+                        #[cfg(test)]
+                        if let Some(d) = delay {
+                            std::thread::sleep(d);
+                        }
+                        build_frozen(&dir, &j, &stop)
+                    })
+                    .map_err(|e| CoreError::Minimal(format!("freeze thread: {e}")))?;
+                f.running = Some((job, h));
+            }
+            Some(Err(e)) => failed = failed.or(Some(e)),
+            Some(Ok(None)) | None => {}
+        }
+        failed.map_or(Ok(done), |e| Err(CoreError::Minimal(e.to_string())))
+    }
+
+    /// The state of the freezer (tests): the chunk of the running build and of the finished one that waits
+    /// for the store lock, the skipped chunks, and the stop flag `Drop` sets.
+    #[cfg(test)]
+    pub(crate) fn freeze_state(&self) -> FreezeState {
+        let f = self.freezing.lock().unwrap_or_else(PoisonError::into_inner);
+        FreezeState {
+            running: f.running.as_ref().map(|(j, _)| (j.segment, j.chunk)),
+            built: f.built.as_ref().map(|(j, _)| (j.segment, j.chunk)),
+            skip: f.skip.clone(),
+            joining: f.joining,
+            stop: f.stop.clone(),
+        }
+    }
+
+    /// Makes each build that starts after this call wait `delay` before it reads its chunk (tests): a build
+    /// that is still running when the test looks.
+    #[cfg(test)]
+    pub(crate) fn delay_freeze_builds(&self, delay: Duration) {
+        self.freezing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .delay = Some(delay);
+    }
+
+    /// A freeze round up to `floor` that waits for no lock, as one after an import (tests): the lock that
+    /// was busy, if one was. A chain that has no committed block (every test chain here) has no floor.
+    #[cfg(test)]
+    pub(crate) fn freeze_round(&self, floor: u64) -> Option<&'static str> {
+        let mut t = Tidy::new(false);
+        let _ = self.freeze_to(floor, &mut t);
+        t.busy
+    }
+
+    /// [`Self::freeze_history`] up to `floor` (tests).
+    #[cfg(test)]
+    pub(crate) fn freeze_history_to(&self, floor: u64) -> Result<usize, CoreError> {
+        self.freeze_to(floor, &mut Tidy::new(true))
+    }
+
+    /// Waits for the running build and keeps it for the next round, as a round that finds it finished would
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn finish_freeze_build(&self) {
+        let mut f = self.freezing.lock().unwrap_or_else(PoisonError::into_inner);
+        f.collect(true);
     }
 
     /// Builds every index row a catch-up left out: the end of `xone bench sync`; a node does it
@@ -3754,24 +4595,117 @@ impl Core {
             .map_err(|e: StoreError| CoreError::Minimal(e.to_string()))
     }
 
-    fn prune(&self) -> Result<(), CoreError> {
-        self.release_state_view();
-        self.prune_history(self.prune_slack)
+    /// The prune and freeze after an import (one block, the end of a run, an engine head): the
+    /// state view out of the window is dropped, history below the floors deleted (one bounded
+    /// slice), closed chunks frozen (built off the store lock, [`Self::freeze_off_lock`]). It waits
+    /// for no lock: when one it needs is busy (another store writer, a store read, the view lock)
+    /// the rest of the round is left to the next import, which does what this one did not (both go
+    /// up to a floor). A slow lock holder then delays neither the import nor the vote or block that
+    /// follows it. A round over [`SLOW_TIDY`] logs the time of each sub-step; a long run of skipped
+    /// rounds is logged too.
+    /// Returns the lock that ended the round early, if one did.
+    pub(crate) fn prune_and_freeze(&self) -> Option<&'static str> {
+        let t0 = Instant::now();
+        let mut t = Tidy::new(false);
+        let at = Instant::now();
+        let released = self.release_state_view(false);
+        t.part("state view", at);
+        if !released {
+            t.busy = Some("state view");
+        } else {
+            after_commit("prune", self.prune_history_with(self.prune_slack, &mut t));
+        }
+        if t.busy.is_none() {
+            after_commit("freeze", self.freeze_with(&mut t));
+        }
+        let took = t0.elapsed();
+        if took > SLOW_TIDY {
+            tracing::warn!(
+                "chain: prune and freeze after the import took {} ms: {}",
+                took.as_millis(),
+                t.parts()
+            );
+        }
+        match t.busy {
+            None => self.tidy_skips.store(0, Ordering::Relaxed),
+            Some(busy) => {
+                let n = self.tidy_skips.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::debug!("chain: prune and freeze left to the next import: {busy} busy");
+                if n >= 64 && n.is_power_of_two() {
+                    tracing::warn!(
+                        "chain: prune and freeze left to the next import {n} times in a row, last: {busy} busy"
+                    );
+                }
+            }
+        }
+        t.busy
+    }
+
+    /// `f` under the store write lock (`with_store_mut`), timed into `t` as the lock wait
+    /// (`<what> lock`) and the work (`what`). A round that does not wait gets `None` and
+    /// notes `what` in `t.busy` when a lock is busy.
+    fn tidy_store_mut<R>(
+        &self,
+        t: &mut Tidy,
+        what: &'static str,
+        f: impl FnOnce(&mut NodeStore) -> R,
+    ) -> Option<R> {
+        let at = Instant::now();
+        let run = |s: &mut NodeStore| {
+            let locked = at.elapsed();
+            let w = Instant::now();
+            (f(s), locked, w.elapsed())
+        };
+        let r = if t.wait {
+            Some(self.chain.with_store_mut(run))
+        } else {
+            self.chain.try_with_store_mut(run)
+        };
+        let Some((r, locked, work)) = r else {
+            t.part(what, at);
+            t.busy = Some(what);
+            return None;
+        };
+        t.parts.push((format!("{what} lock"), locked));
+        t.parts.push((what.to_string(), work));
+        Some(r)
     }
 
     /// Delete bodies and receipts below the operator and consensus floors.
     /// `slack` 0 applies the floors immediately (used by `xone db prune`).
     pub fn prune_history(&self, slack: u64) -> Result<(), CoreError> {
+        self.prune_history_with(slack, &mut Tidy::new(true))
+    }
+
+    /// [`Self::prune_history`]; a round of `t` that does not wait ends at the first busy lock.
+    fn prune_history_with(&self, slack: u64, t: &mut Tidy) -> Result<(), CoreError> {
         let committed = self.chain.committed().map(|l| l.number);
         let every = self.ckpt_every.load(Ordering::Relaxed);
         // between imports a prune call is bounded; `xone db prune` (slack 0) is not
-        self.chain.with_store_mut(|s| {
-            s.set_prune_budget((slack != 0).then_some((PRUNE_STEP_ROWS, PRUNE_STEP_TIME)))
-        });
+        let budget = (slack != 0).then_some((PRUNE_STEP_ROWS, PRUNE_STEP_TIME));
+        if self
+            .tidy_store_mut(t, "prune budget", |s| s.set_prune_budget(budget))
+            .is_none()
+        {
+            return Ok(());
+        }
         let windows = minimal::HistoryWindows {
             bodies: self.body_history,
             receipts: self.receipt_history,
             logs: self.log_history,
+        };
+        let head = |t: &mut Tidy| {
+            let at = Instant::now();
+            let head = if t.wait {
+                Some(self.chain.head().0)
+            } else {
+                self.chain.try_with_store(|s| s.head().0)
+            };
+            t.part("head read", at);
+            if head.is_none() {
+                t.busy = Some("head read");
+            }
+            head
         };
         // `--history.pre-merge=drop` (Ethereum networks): bodies and receipts below the
         // merge block go, headers stay; capped at the committed block and at the extension hold.
@@ -3784,135 +4718,243 @@ impl Core {
             // The ommer rules read the bodies of the seven blocks below a new block (geth
             // `VerifyUncles`): keep them, or a block with an uncle is refused as a dangling uncle
             // when the node imports pre-Merge blocks with the drop on.
-            let ommer_window = self
-                .chain
-                .head()
-                .0
-                .saturating_sub(xone_consensus::verify::OMMER_ANCESTORS as u64);
+            let Some(head) = head(t) else { return Ok(()) };
+            let ommer_window = head.saturating_sub(xone_consensus::verify::OMMER_ANCESTORS as u64);
             let cap = Some(cap.map_or(ommer_window, |c| c.min(ommer_window)));
-            let kept = self
-                .chain
-                .with_store_mut(|s| minimal::prune_below(s, cap, self.pre_merge_floor))
-                .map_err(|e| CoreError::Minimal(e.to_string()))?;
+            let Some(kept) = self.tidy_store_mut(t, "pre-merge prune", |s| {
+                minimal::prune_below(s, cap, self.pre_merge_floor)
+            }) else {
+                return Ok(());
+            };
+            let kept = kept.map_err(|e| CoreError::Minimal(e.to_string()))?;
             if let Some(k) = kept {
+                let at = Instant::now();
                 self.hist
                     .write()
                     .prune(k.headers_from, k.bodies_from, k.receipts_from, 0);
+                t.part("pre-merge history", at);
             }
         }
         if self.tx_history != 0 {
-            let head = self.chain.head().0;
+            let Some(head) = head(t) else { return Ok(()) };
             let cap = committed.unwrap_or(head).min(head);
             let tx_floor = head
                 .saturating_add(1)
                 .saturating_sub(self.tx_history)
                 .min(cap);
             if tx_floor > 0 {
-                self.chain
-                    .with_store_mut(|s| s.prune_tx_lookup_below(tx_floor, 1024))
-                    .map_err(|e| CoreError::Minimal(e.to_string()))?;
+                let Some(r) = self.tidy_store_mut(t, "tx lookup prune", |s| {
+                    s.prune_tx_lookup_below(tx_floor, 1024)
+                }) else {
+                    return Ok(());
+                };
+                r.map_err(|e| CoreError::Minimal(e.to_string()))?;
             }
         }
         let wanted = self.minimal || windows.bodies != 0 || windows.receipts != 0;
         if !wanted {
             return Ok(());
         }
-        let kept = self
-            .chain
-            .with_store_mut(|s| {
-                let head = s.head().0;
-                let restart = (every != 0).then(|| {
-                    if self.spec.ethereum_rules {
-                        store::latest_ckpt_number(&self.dir, head).unwrap_or(0)
-                    } else {
-                        head - head % every
-                    }
-                });
-                minimal::prune_history(
-                    &self.spec,
-                    s,
-                    committed,
-                    restart,
-                    slack,
-                    windows,
-                    self.minimal,
-                    self.exex.prune_limit(),
-                )
-            })
-            .map_err(|e| CoreError::Minimal(e.to_string()))?;
+        let Some((head, kept)) = self.tidy_store_mut(t, "history prune", |s| {
+            let head = s.head().0;
+            let restart = (every != 0).then(|| {
+                if self.spec.ethereum_rules {
+                    store::latest_ckpt_number(&self.dir, head).unwrap_or(0)
+                } else {
+                    head - head % every
+                }
+            });
+            let kept = minimal::prune_history(
+                &self.spec,
+                s,
+                committed,
+                restart,
+                slack,
+                windows,
+                self.minimal,
+                self.exex.prune_limit(),
+            );
+            (head, kept)
+        }) else {
+            return Ok(());
+        };
+        let kept = kept.map_err(|e| CoreError::Minimal(e.to_string()))?;
         if let Some(k) = kept {
-            let (head, _) = self.chain.head();
             // Ethereum networks have no XDPoS epoch, so no gap snapshots
             let gaps_from = if self.spec.ethereum_rules {
                 0
             } else {
+                // the head the store was pruned at
                 Retention::derive(&self.spec, head)
                     .map_err(|e| CoreError::Minimal(e.to_string()))?
                     .floor(Class::GapSnapshot)
             };
+            let at = Instant::now();
             self.hist
                 .write()
                 .prune(k.headers_from, k.bodies_from, k.receipts_from, gaps_from);
+            t.part("history tip prune", at);
         }
+        let at = Instant::now();
         let _ = crate::autocompact::note_work(&self.dir);
+        t.part("compact note", at);
         Ok(())
     }
 }
 
-#[cfg(test)]
-mod export_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::*;
+/// The freeze of one closed chunk off the store lock: an import picks the chunk under a try-lock, a
+/// thread builds and verifies its v2 file, and a later import publishes it under a try-lock.
+#[derive(Default)]
+struct Freezer {
+    /// The build running now (at most one).
+    running: Option<(FreezeJob, std::thread::JoinHandle<Result<Frozen, SegError>>)>,
+    /// A finished build that waits for the store lock.
+    built: Option<(FreezeJob, Result<Frozen, SegError>)>,
+    /// Chunks whose freeze failed: not picked again until a restart.
+    skip: Vec<(Segment, u64)>,
+    /// The waiting freezes in progress: each one joins the build it took out of `running` and then freezes
+    /// inline under the store lock. No build starts until they are done, so two writers never share one
+    /// tmp file.
+    joining: usize,
+    /// Set on close: the running build stops at its next frame.
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The wait of each new build before it reads its chunk (tests).
+    #[cfg(test)]
+    delay: Option<Duration>,
+}
 
-    /// `logIndex` counts in the block across receipts of 2, 0 and 3 logs.
-    #[test]
-    fn exported_log_index_counts_in_the_block() {
-        use xone_consensus::verify::Receipt;
-        let log = |n: u8| {
-            alloy_primitives::Log::new_unchecked(Address::repeat_byte(n), vec![], Bytes::new())
-        };
-        let rc = |logs: Vec<alloy_primitives::Log>| {
-            Bytes::from(
-                Receipt {
-                    tx_type: 0,
-                    post_state_or_status: Bytes::from_static(&[1]),
-                    cumulative_gas_used: 21_000,
-                    logs,
-                    frame: None,
-                }
-                .encode_consensus(),
-            )
-        };
-        let s = Stored {
-            hash: B256::ZERO,
-            header: Header::default(),
-            miner: Address::ZERO,
-            signs: vec![],
-            body: Body::default(),
-            receipts: vec![
-                rc(vec![log(1), log(2)]),
-                rc(vec![]),
-                rc(vec![log(3), log(4), log(5)]),
-            ],
-        };
-        let out = export_block(&s);
-        let logs = out.logs.as_array().unwrap();
-        let idx: Vec<u64> = logs
+/// One waiting freeze in [`Freezer::joining`]: it is counted from the join of the build to the end of its
+/// round under the store lock, and also on an error or a panic.
+struct Joining<'a>(&'a Mutex<Freezer>);
+
+impl Drop for Joining<'_> {
+    fn drop(&mut self) {
+        let mut f = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        f.joining = f.joining.saturating_sub(1);
+    }
+}
+
+impl Freezer {
+    /// Moves a finished build to `built`; with `wait` it waits for the running one.
+    fn collect(&mut self, wait: bool) {
+        if !self
+            .running
+            .as_ref()
+            .is_some_and(|(_, h)| wait || h.is_finished())
+        {
+            return;
+        }
+        if let Some((job, h)) = self.running.take() {
+            self.built = Some((job, joined(h.join())));
+        }
+    }
+}
+
+/// What [`Core::freeze_state`] reports.
+#[cfg(test)]
+pub(crate) struct FreezeState {
+    pub(crate) running: Option<(Segment, u64)>,
+    pub(crate) built: Option<(Segment, u64)>,
+    pub(crate) skip: Vec<(Segment, u64)>,
+    pub(crate) joining: usize,
+    pub(crate) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The result of a build thread that was joined. A build that panicked is an interrupted build, not damage
+/// of the disk: the store goes on and the chunk is not picked again until a restart.
+fn joined(r: std::thread::Result<Result<Frozen, SegError>>) -> Result<Frozen, SegError> {
+    r.unwrap_or_else(|_| {
+        Err(SegError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "the freeze build panicked",
+        )))
+    })
+}
+
+/// The sub-steps of one prune and freeze ([`Core::prune_and_freeze`]): each one's time, for the
+/// line of a slow round. `wait` false: a busy lock is not waited for, it ends the round and is
+/// noted in `busy`.
+struct Tidy {
+    wait: bool,
+    parts: Vec<(String, Duration)>,
+    busy: Option<&'static str>,
+}
+
+impl Tidy {
+    fn new(wait: bool) -> Self {
+        Self {
+            wait,
+            parts: Vec::new(),
+            busy: None,
+        }
+    }
+
+    fn part(&mut self, what: &'static str, since: Instant) {
+        self.parts.push((what.to_string(), since.elapsed()));
+    }
+
+    /// `state view 0 ms, prune budget lock 0 ms, ...`, and the lock that ended the round.
+    fn parts(&self) -> String {
+        let mut line = self
+            .parts
             .iter()
-            .map(|l| l["logIndex"].as_u64().unwrap())
-            .collect();
-        let tx: Vec<u64> = logs
-            .iter()
-            .map(|l| l["transactionIndex"].as_u64().unwrap())
-            .collect();
-        assert_eq!(idx, vec![0, 1, 2, 3, 4]);
-        assert_eq!(tx, vec![0, 0, 2, 2, 2]);
+            .map(|(what, d)| format!("{what} {} ms", d.as_millis()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(b) = self.busy {
+            line.push_str(&format!("; {b} busy, left to the next import"));
+        }
+        line
     }
 }
 
 #[cfg(test)]
 mod group_commit_tests {
     use super::*;
+
+    #[test]
+    fn evicted_pending_bytecode_survives_store_reopen() {
+        let net = xone_chainspec::Network::Apothem;
+        let dir =
+            std::env::temp_dir().join(format!("xone-pending-bytecode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let genesis = net.genesis().unwrap();
+        let open = || Core::open(net.spec(), &genesis, &dir, 0).unwrap();
+        let core = open();
+        let code = Bytes::from_static(&[0x60, 0x2a, 0x00]);
+        let code_hash = alloy_primitives::keccak256(&code);
+        for n in 1..=17 {
+            let hash = B256::repeat_byte(18 - n);
+            *core.hist.pending() = Some(Pending {
+                hash,
+                reward: None,
+                snap: None,
+                signs: vec![],
+                codes: if n == 1 {
+                    BTreeMap::from([(code_hash, code.clone())])
+                } else {
+                    BTreeMap::new()
+                },
+                wide: vec![],
+                receipts: vec![],
+                requests: [0; 2],
+                touched: vec![],
+            });
+            core.hist.stash_engine_pending(hash, &core.chain).unwrap();
+        }
+        assert!(!core
+            .hist
+            .engine_pending
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|record| record.hash == B256::repeat_byte(17)));
+        drop(core);
+        let reopened = open();
+        assert_eq!(reopened.chain.with_store(|s| s.code(code_hash)), Some(code));
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// the cache keeps the newest lists and drops the oldest at its cap.
     #[test]
@@ -3930,6 +4972,18 @@ mod group_commit_tests {
         assert!(c.get(&h(3)).is_some());
     }
 
+    /// the gas-counter cache takes its own value type and bounds the same way.
+    #[test]
+    fn gas_dims_are_kept_per_block_and_bounded() {
+        let mut c: BalCache<(u64, u64)> = BalCache::default();
+        let h = |n: u8| B256::repeat_byte(n);
+        for n in 1..=3u8 {
+            c.put(h(n), (u64::from(n), 2 * u64::from(n)), 2);
+        }
+        assert_eq!(c.get(&h(1)), None);
+        assert_eq!(c.get(&h(3)), Some((3, 6)));
+    }
+
     #[test]
     fn ethereum_chains_group_ten_seconds_and_xdc_keeps_one() {
         let hoodi = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
@@ -3940,8 +4994,8 @@ mod group_commit_tests {
         assert_eq!(group_commit_period(&xdc), GROUP_COMMIT);
     }
 
-    #[test]
-    fn intact_ethereum_disk_state_reopens_without_checkpoint_file() {
+    /// A disk-state Hoodi-shaped datadir at block 300 (headers 45..=300, records of the last two).
+    fn eth_disk_datadir(dir: &std::path::Path) -> Header {
         use alloy_primitives::{b256, B64};
         use xone_consensus::verify::Body;
         use xone_primitives::BlockNonce;
@@ -3950,10 +5004,6 @@ mod group_commit_tests {
             store::{Install, Record, StateRows},
         };
         let hoodi = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
-        let genesis = xone_chainspec::EthereumNetwork::Hoodi.genesis().unwrap();
-        let dir = std::env::temp_dir().join(format!("xone-eth-reopen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let empty_root = b256!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
         let empty_ommers =
             b256!("1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347");
@@ -3980,7 +5030,7 @@ mod group_commit_tests {
                 excess_blob_gas: Some(0),
                 parent_beacon_root: Some(B256::ZERO),
                 requests_hash: Some(empty_requests),
-                ethereum_layout: true,
+                layout: xone_primitives::HeaderLayout::Ethereum,
                 ..Header::default()
             };
             prev = h.hash();
@@ -4007,9 +5057,9 @@ mod group_commit_tests {
             retention: 256,
             rows_in_tables: false,
         };
-        let mut s = store::open(&dir, 256, None, true).unwrap();
+        let mut s = store::open(dir, 256, None, true).unwrap();
         crate::snapshot::install(
-            &dir,
+            dir,
             &mut s,
             300,
             pivot_hdr.hash(),
@@ -4020,6 +5070,18 @@ mod group_commit_tests {
         .unwrap();
         drop(s);
 
+        pivot_hdr
+    }
+
+    #[test]
+    fn intact_ethereum_disk_state_reopens_without_checkpoint_file() {
+        let hoodi = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
+        let genesis = xone_chainspec::EthereumNetwork::Hoodi.genesis().unwrap();
+        let dir = std::env::temp_dir().join(format!("xone-eth-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pivot_hdr = eth_disk_datadir(&dir);
+
         // Simulate a checkpoint stranded below `l.first` (e.g. removed / stale): intact disk state
         // still reopens cleanly at block 300.
         let _ = std::fs::remove_dir_all(dir.join("state"));
@@ -4028,5 +5090,629 @@ mod group_commit_tests {
         assert_eq!(reopened.head(), (300, pivot_hdr.hash()));
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kill between a gap block's commit and its `ConsensusSnapshot` row leaves the
+    /// block with no pool. The disk reopen must say so (the caller then replays), not skip it.
+    #[test]
+    fn disk_tail_without_the_gap_row_is_inconsistent() {
+        gap_tail(300, 1, 299, "fixed");
+    }
+
+    /// As a property: for any epoch, gap offset and reopen start, a disk tail with no pool
+    /// row refuses its first gap block (and loads when it holds none), and a tail with every row
+    /// carries exactly the pools of its gap blocks.
+    #[test]
+    fn prop_a_disk_tail_refuses_a_missing_gap_row_whatever_the_epoch() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for seed in 0..12 {
+            let epoch = 50 + below(251);
+            let gap = 1 + below(epoch.min(40));
+            // pin one case so that a gap block lies in the tail
+            let from = if seed % 3 == 0 {
+                (epoch - gap).max(46)
+            } else {
+                46 + below(255)
+            };
+            gap_tail(epoch, gap, from.min(300), &format!("prop{seed}"));
+        }
+    }
+
+    fn gap_tail(epoch: u64, gap: u64, from: u64, tag: &str) {
+        use crate::services::hist::{gap_row, HistInner, Stored};
+        use gap_snapshot::SnapshotV2;
+        use xone_chainspec::V2;
+        let mut spec = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
+        spec.xdpos.epoch = epoch;
+        spec.xdpos.gap = gap;
+        spec.xdpos.v2 = Some(V2 {
+            switch_block: 0,
+            switch_epoch: 0,
+            configs: Default::default(),
+            bal_seal_block: None,
+        });
+        let hist_over = |spec: ChainSpec, h: Header| HistInner {
+            spec,
+            base: h.number,
+            blocks: [Stored {
+                hash: h.hash(),
+                header: h,
+                miner: Address::ZERO,
+                signs: vec![],
+                body: Body::default(),
+                receipts: vec![],
+            }]
+            .into(),
+            window: 1000,
+            src: None,
+            codes: Default::default(),
+            wide: Default::default(),
+            wide_undo: Default::default(),
+            undo_from: None,
+            snaps: Default::default(),
+            gaps: Default::default(),
+            switches: vec![],
+            td: U256::ZERO,
+            code_cache: Default::default(),
+            fork: None,
+            subnet_snaps: Default::default(),
+            pq: Default::default(),
+        };
+        let dir = std::env::temp_dir().join(format!("xone-gap-row-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        eth_disk_datadir(&dir);
+        let mut s = store::open(&dir, 256, None, true).unwrap();
+        let loaded = store::load(&s).unwrap().unwrap();
+        fn headers(s: &store::NodeStore) -> impl Fn(u64) -> Result<Header, CoreError> + '_ {
+            |n| {
+                s.canonical_header(n)
+                    .unwrap()
+                    .ok_or_else(|| CoreError::Inconsistent(format!("no header {n}")))
+            }
+        }
+        // the gap blocks of the tail (the V2 switch is block 0)
+        let gaps: Vec<u64> = (from..=loaded.number)
+            .filter(|n| n % epoch == epoch - gap)
+            .collect();
+        let what = format!("epoch {epoch} gap {gap} from {from}");
+        let mut inner = hist_over(spec.clone(), headers(&s)(from - 1).unwrap());
+        let res = append_disk_tail(&mut inner, &s, &loaded, from, &spec, &headers(&s));
+        match gaps.first() {
+            Some(g) => assert!(
+                matches!(res, Err(CoreError::Inconsistent(m)) if m.contains(&format!("no gap pool row of block {g}"))),
+                "{what}: a missing row is not refused"
+            ),
+            None => res.unwrap_or_else(|e| panic!("{what}: {e:?}")),
+        }
+
+        // with the rows the tail rebuilds and carries the pools
+        let pools: Vec<_> = gaps
+            .iter()
+            .map(|&n| {
+                let pool = SnapshotV2 {
+                    number: n,
+                    candidates: vec![Address::repeat_byte(7)],
+                };
+                s.put_consensus(T::ConsensusSnapshot, n, &gap_row(&pool))
+                    .unwrap();
+                (n, pool)
+            })
+            .collect();
+        let mut inner = hist_over(spec.clone(), headers(&s)(from - 1).unwrap());
+        append_disk_tail(&mut inner, &s, &loaded, from, &spec, &headers(&s)).unwrap();
+        for (n, pool) in &pools {
+            assert_eq!(inner.gaps.get(n), Some(pool), "{what}: pool of {n}");
+        }
+        assert_eq!(inner.gaps.len(), pools.len(), "{what}");
+        assert_eq!(inner.tip_number(), loaded.number, "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod signs_of_records_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use xone_consensus::verify::Receipt;
+
+    /// Only a sign transaction costs a sender recovery: a stored non-sign transaction with a
+    /// signature that cannot recover no longer fails the read, and the sign transaction keeps
+    /// its recovered sender.
+    #[test]
+    fn only_sign_transactions_are_recovered() {
+        use secp256k1::{PublicKey, SecretKey};
+        let k = SecretKey::from_secret_bytes([7u8; 32]).unwrap();
+        let sender = {
+            let p = PublicKey::from_secret_key(&k).serialize_uncompressed();
+            Address::from_slice(&alloy_primitives::keccak256(&p[1..])[12..])
+        };
+        let signed = B256::repeat_byte(0x5a);
+        let mut data = xone_consensus::chain::SIGN_METHOD.to_vec();
+        data.extend([0u8; 32]);
+        data.extend(signed.0);
+        let data = Bytes::from(data);
+        let sign = crate::build_bench::sign(
+            &k,
+            50,
+            0,
+            None,
+            1,
+            100_000,
+            Some(xone_consensus::chain::BLOCK_SIGNERS),
+            &data,
+        );
+        let mut other = crate::build_bench::sign(
+            &k,
+            50,
+            1,
+            None,
+            1,
+            100_000,
+            Some(Address::repeat_byte(9)),
+            &Bytes::new(),
+        );
+        // s above N/2: the signature check refuses it
+        let n = other.len();
+        other[n - 32..].fill(0xff);
+        assert!(xone_executor::tx::decode(&other, 50).is_err());
+        let rc = Bytes::from(
+            Receipt {
+                tx_type: 0,
+                post_state_or_status: Bytes::from_static(&[1]),
+                cumulative_gas_used: 21_000,
+                logs: vec![],
+                frame: None,
+            }
+            .encode_consensus(),
+        );
+        let body = Body {
+            transactions: vec![other.into(), sign.into()],
+            ..Body::default()
+        };
+        let out = signs_of_records(50, &body, &[rc.clone(), rc]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].sender, out[0].signed, out[0].ok),
+            (sender, signed, true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod epoch_lookup_tests {
+    use super::*;
+    use crate::services::hist::{lookup_in, switch_row, EpochLookup, Switch};
+
+    /// The seek-based lookup answers as the scan of every switch does, for each epoch of the table, the
+    /// window, the gaps between and the three error cases.
+    #[test]
+    fn epoch_lookup_matches_the_full_scan() {
+        let net = xone_chainspec::Network::Apothem;
+        let dir = std::env::temp_dir().join(format!("xone-epoch-lookup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Core::open_opts(
+            net.spec(),
+            &net.genesis().unwrap(),
+            &dir,
+            0,
+            Opts::default(),
+        )
+        .unwrap();
+        // epochs 10..=40 below the window, epoch 25 absent; epochs 41..=45 in the window
+        let sw = |k: u64| Switch {
+            number: k * 1000,
+            hash: B256::repeat_byte(k as u8),
+            round: k * 900,
+            epoch: k,
+        };
+        for k in (10..=40).filter(|k| *k != 25) {
+            core.chain
+                .with_store_mut(|s| {
+                    s.put_consensus(T::ConsensusEpoch, k * 1000, &switch_row(&sw(k)))
+                })
+                .unwrap();
+        }
+        core.hist.write().switches = (41..=45).map(sw).collect();
+        let h = core.hist.read();
+        let all = h.all_switches();
+        assert_eq!(all.len(), 35);
+        for epoch in 0..=50 {
+            let got = h.epoch_lookup(epoch);
+            assert_eq!(got, lookup_in(&all, epoch), "epoch {epoch}");
+        }
+        assert!(matches!(h.epoch_lookup(9), EpochLookup::Pruned));
+        assert!(matches!(h.epoch_lookup(25), EpochLookup::Missing));
+        assert!(matches!(h.epoch_lookup(46), EpochLookup::Above(45)));
+        assert_eq!(h.epoch_lookup(40), EpochLookup::Found(sw(40), Some(41_000)));
+        assert_eq!(h.epoch_lookup(45), EpochLookup::Found(sw(45), None));
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod engine_lock_tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Runs the store-before-history lock schedule on `call`, an engine call on an unknown hash that reaches the
+    /// store. Steps are ordered by channels. Only "a writer is queued" cannot be observed, so
+    /// those two steps wait a short time. The calling thread holds nothing while it waits.
+    fn no_deadlock(call: fn(&Core)) {
+        let net = xone_chainspec::Network::Apothem;
+        let dir = std::env::temp_dir().join(format!(
+            "xone-engine-lock-{}-{:p}",
+            std::process::id(),
+            &call
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(Core::open(net.spec(), &net.genesis().unwrap(), &dir, 0).unwrap());
+        let queued = || std::thread::sleep(Duration::from_millis(100));
+        let (done_tx, done_rx) = channel();
+        let (in_store_tx, in_store_rx) = channel::<()>();
+        let (release_tx, release_rx) = channel::<()>();
+        let spawn = |who: &'static str, f: Box<dyn FnOnce(&Core) + Send>| {
+            let (c, t): (_, Sender<&str>) = (core.clone(), done_tx.clone());
+            std::thread::spawn(move || {
+                f(&c);
+                let _ = t.send(who);
+            });
+        };
+        // the state reader: store read lock, then the history once released
+        spawn(
+            "reader",
+            Box::new(move |c| {
+                c.chain.with_store(|_| {
+                    in_store_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    drop(c.hist.read());
+                })
+            }),
+        );
+        in_store_rx.recv().unwrap();
+        // the commit thread: waits for the store write lock
+        spawn("commit", Box::new(|c| c.chain.with_store_mut(|_| ())));
+        queued();
+        // the engine call: takes the history read guard first, then reaches the store
+        spawn("engine", Box::new(call));
+        queued();
+        // the import thread: waits for the history write lock
+        spawn("import", Box::new(|c| drop(c.hist.write())));
+        queued();
+        release_tx.send(()).unwrap();
+        drop(done_tx);
+        for n in 0..4 {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("lock-order deadlock after {n} finished"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // the debug rank check fires on the wrong order (history guard, then the store), and passes on the right one
+    #[test]
+    #[cfg(debug_assertions)]
+    fn history_guard_then_store_trips_the_rank_check() {
+        let net = xone_chainspec::Network::Apothem;
+        let dir = std::env::temp_dir().join(format!("xone-rank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Core::open(net.spec(), &net.genesis().unwrap(), &dir, 0).unwrap();
+        // store, then history: allowed
+        core.chain.with_store(|_| drop(core.hist.read()));
+        let wrong = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _h = core.hist.read();
+            core.chain.with_store(|_| ());
+        }));
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            wrong.is_err(),
+            "history then store must trip the rank check"
+        );
+        // the guard dropped while unwinding: the thread is clean again
+        core.chain.with_store(|_| ());
+    }
+
+    fn unknown() -> B256 {
+        B256::repeat_byte(7)
+    }
+
+    // the call drops the history guard before the store read; run the schedule 5 times
+    #[test]
+    fn engine_header_drops_history_before_store() {
+        for _ in 0..5 {
+            no_deadlock(|c| assert!(c.engine_header(unknown()).is_none()));
+        }
+    }
+
+    #[test]
+    fn engine_has_block_drops_history_before_store() {
+        for _ in 0..5 {
+            no_deadlock(|c| assert!(!c.engine_has_block(unknown())));
+        }
+    }
+
+    #[test]
+    fn engine_is_executed_drops_history_before_store() {
+        for _ in 0..5 {
+            no_deadlock(|c| assert!(!c.engine_is_executed(unknown())));
+        }
+    }
+
+    /// `import` of a subnet gap block whose snapshot cannot be recorded (here: its parent snapshot is
+    /// missing) rewinds the store. The history write guard must be gone before that store call.
+    fn subnet_gap_fails(c: &Core) {
+        let gap = {
+            let mut h = c.hist.write();
+            h.spec.xdpos.subnet = true;
+            let switch = h.spec.xdpos.v2.as_ref().map_or(0, |v| v.switch_block);
+            let epoch = h.spec.xdpos.epoch;
+            (switch + 1..=switch + epoch)
+                .find(|n| h.is_gap_block(*n))
+                .expect("a gap block above the V2 switch")
+        };
+        assert!(c.record_subnet_gap_or_rewind(gap, unknown()).is_err());
+    }
+
+    #[test]
+    fn subnet_gap_rewind_drops_history_before_store() {
+        for _ in 0..5 {
+            no_deadlock(subnet_gap_fails);
+        }
+    }
+
+    /// The start backfill of PQ keys reads the gap block state through the store: no history
+    /// guard may be held then. The history is rigged so that gap block 16 of tip 22 has no keys.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_backfill_misses(c: &Core) {
+        {
+            let mut h = c.hist.write();
+            // the backfill reads keys only for a hybrid epoch: both PQ rows at 0
+            h.spec.set_pq_devnet(true);
+            h.spec.xdpos.epoch = 10;
+            h.spec.xdpos.gap = 4;
+            if let Some(v2) = h.spec.xdpos.v2.as_mut() {
+                v2.switch_block = 0;
+            }
+            for _ in 0..22 {
+                let header = Header {
+                    number: h.tip_number() + 1,
+                    parent_hash: h.tip().hash,
+                    ..Header::default()
+                };
+                h.blocks.push_back(crate::services::hist::Stored {
+                    hash: header.hash(),
+                    header,
+                    miner: Address::ZERO,
+                    signs: vec![],
+                    body: Default::default(),
+                    receipts: vec![],
+                });
+            }
+            let hash = h.hash_at(20).unwrap();
+            h.switches.push(crate::services::hist::Switch {
+                number: 20,
+                hash,
+                round: 0,
+                epoch: 1,
+            });
+            h.gaps.insert(
+                16,
+                xone_consensus::v2::gap_snapshot::SnapshotV2 {
+                    number: 16,
+                    candidates: vec![Address::repeat_byte(5)],
+                },
+            );
+        }
+        let notes = c.pq_backfill();
+        assert!(notes.iter().any(|n| n.contains("no state")), "{notes:?}");
+    }
+
+    #[test]
+    #[cfg(feature = "pq-devnet")]
+    fn pq_backfill_drops_history_before_store() {
+        for _ in 0..5 {
+            no_deadlock(pq_backfill_misses);
+        }
+    }
+
+    static BODY_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    thread_local! {
+        static FIRST_READ: std::cell::RefCell<Option<(Sender<()>, std::sync::mpsc::Receiver<()>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Park the first history read on this thread. The body schedule uses it so the
+    /// history writer is queued while that read is still held.
+    pub(super) fn park_first_read() {
+        let parked = FIRST_READ.with(|slot| slot.borrow_mut().take());
+        if let Some((hit, go)) = parked {
+            let _ = hit.send(());
+            let _ = go.recv();
+        }
+    }
+
+    fn thread_id() -> String {
+        std::fs::read_link("/proc/thread-self")
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "0".into())
+    }
+
+    /// A queued writer is visible as a futex wait. A short pause confirms it stayed queued.
+    fn wait_until_queued(id: &str, who: &str) {
+        let start = std::time::Instant::now();
+        loop {
+            let wchan =
+                std::fs::read_to_string(format!("/proc/self/task/{id}/wchan")).unwrap_or_default();
+            if wchan.contains("futex") {
+                std::thread::sleep(Duration::from_millis(2));
+                let again = std::fs::read_to_string(format!("/proc/self/task/{id}/wchan"))
+                    .unwrap_or_default();
+                if again.contains("futex") {
+                    return;
+                }
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                panic!("{who} did not queue on the lock");
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// `engine_body` of a block in the window reads the history twice. The first guard must
+    /// be gone before the second read, or a queued history writer deadlocks it.
+    /// The store schedule does not cover this: an in-memory body never takes the store.
+    fn no_deadlock_body() {
+        let net = xone_chainspec::Network::Apothem;
+        let n = BODY_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("xone-engine-body-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(Core::open(net.spec(), &net.genesis().unwrap(), &dir, 0).unwrap());
+        assert!(
+            core.hist.read().by_hash(core.genesis).is_some(),
+            "genesis is not in the history window"
+        );
+        let (done_tx, done_rx) = channel();
+        let (hold_tx, hold_rx) = channel::<()>();
+        let (take_tx, take_rx) = channel::<()>();
+        let (hit_tx, hit_rx) = channel::<()>();
+        let (go_tx, go_rx) = channel::<()>();
+        let (store_tid_tx, store_tid_rx) = channel::<String>();
+        let (hist_tid_tx, hist_tid_rx) = channel::<String>();
+        let (reader_tid_tx, reader_tid_rx) = channel::<String>();
+
+        let reader = core.clone();
+        let reader_done = done_tx.clone();
+        std::thread::spawn(move || {
+            reader.chain.with_store(|_| {
+                let _ = hold_tx.send(());
+                let _ = take_rx.recv();
+                let _ = reader_tid_tx.send(thread_id());
+                drop(reader.hist.read());
+            });
+            drop(reader);
+            let _ = reader_done.send("reader");
+        });
+        hold_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let store = core.clone();
+        let store_done = done_tx.clone();
+        std::thread::spawn(move || {
+            let _ = store_tid_tx.send(thread_id());
+            store.chain.with_store_mut(|_| ());
+            drop(store);
+            let _ = store_done.send("commit");
+        });
+        let store_tid = store_tid_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_until_queued(&store_tid, "store writer");
+
+        let engine = core.clone();
+        let engine_done = done_tx.clone();
+        let genesis = core.genesis;
+        std::thread::spawn(move || {
+            FIRST_READ.with(|slot| *slot.borrow_mut() = Some((hit_tx, go_rx)));
+            assert!(engine.engine_body(genesis).is_some());
+            drop(engine);
+            let _ = engine_done.send("engine");
+        });
+        hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let hist = core.clone();
+        let hist_done = done_tx.clone();
+        std::thread::spawn(move || {
+            let _ = hist_tid_tx.send(thread_id());
+            drop(hist.hist.write());
+            drop(hist);
+            let _ = hist_done.send("import");
+        });
+        let hist_tid = hist_tid_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_until_queued(&hist_tid, "history writer");
+
+        let _ = take_tx.send(());
+        let reader_tid = reader_tid_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_until_queued(&reader_tid, "second reader");
+        let _ = go_tx.send(());
+        drop(done_tx);
+        for n in 0..4 {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("lock-order deadlock after {n} finished"));
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn engine_body_drops_history_before_the_second_read() {
+        for _ in 0..5 {
+            no_deadlock_body();
+        }
+    }
+}
+
+#[cfg(test)]
+mod freezer_tests {
+    use super::*;
+
+    /// A build thread that panicked is an interrupted build: the store reads that kind as a failure that is not
+    /// damage, so a panic does not stop the node with a disk-failure cause.
+    #[test]
+    fn a_build_that_panicked_is_an_interrupted_build() {
+        let t = std::thread::spawn(|| -> Result<Frozen, SegError> { panic!("build") });
+        let Err(SegError::Io(e)) = joined(t.join()) else {
+            panic!("a panicked build returned a result");
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+    }
+}
+
+#[cfg(test)]
+mod warm_code_order {
+    use super::warm_saved_codes;
+    use alloy_primitives::{keccak256, Bytes, B256};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_written_list_restores_the_newest_codes_into_a_smaller_cache() {
+        let code = |b: u8| Bytes::from(vec![b; 4]);
+        let hash = |b: u8| keccak256(code(b));
+        // newest first, the order `hot_hashes` writes
+        let codes = vec![hash(3), hash(2), hash(1)];
+        let keys = crate::warm_keys::HotKeys {
+            head_hash: B256::repeat_byte(9),
+            head_number: 1,
+            codes: codes.clone(),
+            ..Default::default()
+        };
+        let got = crate::warm_keys::HotKeys::decode(&keys.encode()).unwrap();
+        assert_eq!(got.codes, codes);
+        let cache = xone_executor::code_cache::CodeCache::new(8);
+        let n = warm_saved_codes(
+            &cache,
+            &got.codes,
+            Instant::now() + Duration::from_secs(5),
+            |h| [1u8, 2, 3].into_iter().find(|b| hash(*b) == h).map(code),
+        );
+        assert_eq!(n, 3);
+        assert!(cache.get(&hash(3)).is_some(), "the newest code was dropped");
+        assert!(cache.get(&hash(2)).is_some(), "the middle code was dropped");
+        assert!(
+            cache.get(&hash(1)).is_none(),
+            "the oldest code was kept: {:?}",
+            cache.hot_hashes(3)
+        );
     }
 }

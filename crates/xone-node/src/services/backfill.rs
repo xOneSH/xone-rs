@@ -124,7 +124,8 @@ async fn run(
     receipts_from: Option<u64>,
     stop: &mut watch::Receiver<bool>,
 ) {
-    let mut known: HashMap<PeerId, Peer> = HashMap::new();
+    // peers connected before `start` subscribed sent their `Connected` event to no one
+    let mut known = connected(&peers);
     let mut next_id = ID_BASE;
     let mut last_err = Instant::now() - Duration::from_secs(60);
     loop {
@@ -185,6 +186,23 @@ enum Step {
     Done,
     Wait,
     Err(String),
+}
+
+/// The peers connected now, none set aside.
+fn connected(peers: &Peers) -> HashMap<PeerId, Peer> {
+    peers
+        .snapshot()
+        .into_iter()
+        .map(|p| {
+            (
+                p.id,
+                Peer {
+                    version: p.eth_version,
+                    aside: None,
+                },
+            )
+        })
+        .collect()
 }
 
 fn note(known: &mut HashMap<PeerId, Peer>, ev: Event) {
@@ -446,7 +464,8 @@ async fn epoch_run(
     mut events: mpsc::Receiver<Event>,
     stop: &mut watch::Receiver<bool>,
 ) {
-    let mut known: HashMap<PeerId, Peer> = HashMap::new();
+    // peers connected before `start` subscribed sent their `Connected` event to no one
+    let mut known = connected(&peers);
     let mut next_id = ID_BASE + (1 << 30);
     let mut anchor = None;
     let mut last_err = Instant::now() - Duration::from_secs(60);
@@ -799,7 +818,7 @@ async fn wait_msg<T>(
             ev = events.recv() => {
                 let Some(ev) = ev else { return Err("peer event stream closed".into()); };
                 match ev {
-                    Event::Message { peer: p, msg } if p == *peer => {
+                    Event::Message { peer: p, msg, .. } if p == *peer => {
                         if msg_id(&msg) == id {
                             if let Some(v) = take(&msg) {
                                 return Ok(v);
@@ -879,6 +898,7 @@ mod peer_pick_tests {
                 id,
                 headers: hs.clone(),
             },
+            held: Default::default(),
         };
         let take = |m: &Message| match m {
             Message::BlockHeaders { headers, .. } => Some(headers.clone()),
@@ -919,7 +939,7 @@ mod tests {
             std::sync::Arc::new(Core::open_opts(spec, g, &dir.join("xone"), 0, opts).unwrap());
         let peers = Peers::new(
             xone_net::peers::Config::new("backfill", core.spec.chain_id, core.genesis),
-            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+            secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap(),
         )
         .0;
         let rt = tokio::runtime::Builder::new_current_thread()

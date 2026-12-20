@@ -106,7 +106,7 @@ pub fn download_kind(
     checksum: Option<&Checksum>,
     no_length_max: u64,
 ) -> Result<u64, String> {
-    download_with(url, dest, checksum, u64::MAX, no_length_max, false)
+    download_with(url, dest, checksum, u64::MAX, no_length_max)
 }
 
 /// [`download`] for a file of at most `max` bytes, declared length or not. Either way the body
@@ -118,14 +118,7 @@ pub fn download_max(
     checksum: Option<&Checksum>,
     max: u64,
 ) -> Result<u64, String> {
-    download_with(url, dest, checksum, max, max, false)
-}
-
-/// [`download_max`] with no checksum for a body the caller validates itself (a bencoded tracker
-/// reply): a reply ended only by the server closing is accepted, since a cut body fails the
-/// caller's own parse.
-pub fn download_self_checked(url: &str, dest: &Path, max: u64) -> Result<u64, String> {
-    download_with(url, dest, None, max, max, true)
+    download_with(url, dest, checksum, max, max)
 }
 
 fn download_with(
@@ -134,7 +127,6 @@ fn download_with(
     checksum: Option<&Checksum>,
     max: u64,
     no_length_max: u64,
-    self_checked: bool,
 ) -> Result<u64, String> {
     let t = parse_target(url, ["https", "http"], "/").map_err(|e| format!("--in: {e}"))?;
     if !t.tls && !allow_plaintext(&t) {
@@ -155,7 +147,7 @@ fn download_with(
             ));
         }
     }
-    if total.is_none() && checksum.is_none() && !self_checked {
+    if total.is_none() && checksum.is_none() {
         // a bare close is all that ended the body: a cut reply would pass as complete
         let _ = fs::remove_file(dest);
         return Err(format!(
@@ -479,6 +471,25 @@ fn content_total(headers: &[(String, String)], status: u16, already: u64) -> Opt
     None
 }
 
+/// Status and body of a whole HTTP/1.1 reply already in memory (`Connection: close`), a chunked
+/// body decoded. A transfer or content coding other than chunked or identity is an error.
+pub(crate) fn reply_body(buf: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let mut r = buf;
+    let (status, headers, mut rest) = read_headers(&mut r)?;
+    rest.extend_from_slice(r);
+    if !chunked(&headers)? {
+        return Ok((status, rest));
+    }
+    let mut body = Vec::new();
+    Chunked {
+        r: BufReader::new(&*rest),
+        left: 0,
+    }
+    .read_to_end(&mut body)
+    .map_err(|e| format!("response: {e}"))?;
+    Ok((status, body))
+}
+
 /// Status, headers and the body bytes read with them.
 type Head = (u16, Vec<(String, String)>, Vec<u8>);
 
@@ -570,6 +581,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_reply_body_in_memory_is_kept_whole() {
+        let body = vec![b'x'; 4000];
+        let mut plain = b"HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\n".to_vec();
+        plain.extend_from_slice(&body);
+        assert_eq!(reply_body(&plain).unwrap(), (200, body.clone()));
+        let mut ch = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        ch.extend_from_slice(b"fa0\r\n");
+        ch.extend_from_slice(&body);
+        ch.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(reply_body(&ch).unwrap(), (200, body));
+    }
+
+    #[test]
     fn a_reply_without_a_length_needs_a_checksum() {
         let dir = tmp();
         let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
@@ -580,10 +604,6 @@ mod tests {
         assert!(!dest.exists());
         let url = serve_raw(head.into(), b"abcd".to_vec());
         assert_eq!(download(&url, &dest, Some(&sum_of(b"abcd"))).unwrap(), 4);
-        // a body the caller parses itself (a tracker reply) may end with the close
-        let _ = fs::remove_file(&dest);
-        let url = serve_raw(head.into(), b"abcd".to_vec());
-        assert_eq!(download_self_checked(&url, &dest, 1 << 20).unwrap(), 4);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -674,13 +694,15 @@ mod tests {
     }
 
     fn tmp() -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "xone-fetch-{}-{}",
+            "xone-fetch-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(&p).unwrap();
         p
@@ -896,5 +918,58 @@ mod tests {
         assert_eq!(c.0[0], 0xaa);
         assert!(Checksum::parse("sha256:zz").is_err());
         assert!(Checksum::parse("md5:ab").is_err());
+    }
+
+    proptest::proptest! {
+        /// Property: for any declared length, start, maximum and no-length
+        /// maximum the body limit never exceeds the declared remainder, the maximum, or the
+        /// no-length maximum when nothing is declared.
+        #[test]
+        fn prop_body_limit_never_exceeds_a_declared_or_kind_cap(
+            total in proptest::option::of(proptest::prelude::any::<u64>()),
+            start in proptest::prelude::any::<u64>(),
+            max in proptest::prelude::any::<u64>(),
+            nl in proptest::prelude::any::<u64>(),
+        ) {
+            let l = body_limit(total, start, max, nl);
+            proptest::prop_assert!(l <= max.saturating_sub(start));
+            match total {
+                Some(t) => proptest::prop_assert!(l <= t.saturating_sub(start)),
+                None => proptest::prop_assert!(l <= nl.saturating_sub(start)),
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+        /// Property over a loopback server: a generated declared length, real
+        /// byte count and maximum. A file is kept only when it holds exactly the declared (or,
+        /// with none declared, the real) bytes and is within the maximum; nothing larger lands.
+        #[test]
+        fn prop_download_never_keeps_more_than_the_declared_length_or_the_maximum(
+            declared in proptest::option::of(0usize..3000),
+            real in 0usize..3000,
+            max in 1u64..3000,
+        ) {
+            let dir = tmp();
+            let head = match declared {
+                Some(d) => format!("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n"),
+                None => "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_owned(),
+            };
+            let url = serve_raw(head, vec![b'x'; real]);
+            let dest = dir.join("f");
+            let r = download_max(&url, &dest, None, max);
+            if let Ok(n) = r {
+                proptest::prop_assert!(n <= max);
+                proptest::prop_assert!(declared.is_none_or(|d| n == d as u64));
+                proptest::prop_assert_eq!(fs::metadata(&dest).unwrap().len(), n);
+            }
+            // an over-long body or one above the maximum is refused and leaves no file
+            if real as u64 > max || declared.is_some_and(|d| real > d) {
+                proptest::prop_assert!(r.is_err());
+                proptest::prop_assert!(!dest.exists());
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

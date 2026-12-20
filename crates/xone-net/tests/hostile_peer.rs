@@ -45,7 +45,7 @@ fn rss_mb(pid: u32) -> u64 {
 }
 
 fn key(seed: u8) -> SecretKey {
-    SecretKey::from_slice(&[seed; 32]).unwrap()
+    SecretKey::from_secret_bytes([seed; 32]).unwrap()
 }
 
 fn hello() -> LocalHello {
@@ -86,7 +86,7 @@ fn start_with(extra: &[&str]) -> Option<Victim> {
         if let Ok(hex) = std::fs::read_to_string(dir.join("nodekey")) {
             if let Ok(b) = alloy_primitives::hex::decode(hex.trim()) {
                 if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                    break SecretKey::from_slice(&b).unwrap();
+                    break SecretKey::from_secret_bytes(b.try_into().unwrap()).unwrap();
                 }
             }
         }

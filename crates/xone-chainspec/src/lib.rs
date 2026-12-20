@@ -1,7 +1,7 @@
 //! XDC chain specifications and genesis handling.
 //!
 //! The fork table is `generated/forks.json`, written by `conformance/exporter`
-//! from geth-XDC at the SHA recorded in `genesis/PIN`; nothing in it is typed
+//! from geth-XDC at the SHA recorded in `conformance/PIN`; nothing in it is typed
 //! by hand. The genesis JSON files are byte-exact copies from that pin.
 
 pub mod dao;
@@ -14,7 +14,12 @@ mod genesis;
 mod historical_balance;
 mod nethermind;
 mod networks;
+mod pq_policy;
 mod required;
+mod reward_check;
+
+#[cfg(all(feature = "pq-devnet", feature = "pq-profiles-lab"))]
+compile_error!("the `pq-devnet` and `pq-profiles-lab` features must not be on together");
 
 use std::collections::BTreeMap;
 
@@ -23,19 +28,27 @@ use alloy_primitives::{Address, B256, U256};
 pub use denylist::{default_denylist_block, is_denylisted, DENYLIST};
 pub use eip7910::{BlobSchedule, Eip7910};
 pub use ethereum::{
-    merge_block, official_deposit_contract, official_ttd, EthereumNetwork, MAINNET_MERGE_BLOCK,
+    apply_time_overrides, merge_block, official_deposit_contract, official_ttd, EthereumNetwork,
+    TimeChange, MAINNET_MERGE_BLOCK, OVERRIDE_FORKS,
 };
 pub use forkid::{ForkId, ForkIdError, ForkSchedule};
 pub use genesis::{Genesis, GenesisAccount};
 pub use historical_balance::{historical_balance, HISTORICAL_BALANCE_LAST_BLOCK};
 pub use nethermind::{is_nethermind_subnet, load_nethermind_subnet};
 pub use networks::{
-    apothem, devnet, devnet551, load, load_custom, load_named, mainnet, net2040, smc_addresses,
-    Network, APOTHEM_COINBASE_OWNER_PER_TX, FORKS_JSON,
+    apothem, devnet, devnet551, load, load_custom, load_named, mainnet, net2040, qnet,
+    smc_addresses, v2_total_difficulty, Network, PqEquivocationPenalty, PqEquivocationPolicy,
+    PqMigrationStage, APOTHEM_COINBASE_OWNER_PER_TX, FORKS_JSON, QNET_CHAIN_ID, V2_SWITCH_TD,
+};
+pub use pq_policy::{
+    PolicyAccounts, PolicyActivation, PolicyAggregate, PolicyConsensus, PolicyContext, PolicyError,
+    PolicyMode, PolicyPair, PqPolicy, NIST_CATEGORIES, PQ_POLICY_DOMAIN, PQ_POLICY_KEY,
+    PQ_POLICY_VERSION,
 };
 pub use required::{
     check_required, merge_required_blocks, parse_required_blocks, RequiredBlockMismatch,
 };
+pub use reward_check::{reward_schedule_gaps, Gap, GapKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -61,9 +74,402 @@ pub enum Error {
 pub const WIDE_BALANCE_FIX_KEY: &str = "wideBalanceFixBlock";
 /// Custom genesis `config` key of [`ChainSpec::coinbase_owner_per_tx`] (not a geth-XDC row).
 pub const COINBASE_OWNER_PER_TX_KEY: &str = "coinbaseOwnerPerTxBlock";
+/// Custom genesis `config` key of [`ChainSpec::eip7997_factory`] (not a geth-XDC row).
+pub const EIP7997_FACTORY_KEY: &str = "eip7997FactoryBlock";
+/// Whether this crate was built with `pq-devnet`, the feature that lets a genesis schedule the PQ rows.
+/// Cargo unifies features per build, so a dependent crate may lack the feature while this one has it.
+pub const PQ_DEVNET_BUILD: bool = cfg!(feature = "pq-devnet");
+/// Custom genesis `config` key of the legacy PQ devnet switch (not a geth-XDC row): `true` sets
+/// [`ChainSpec::pq_block`] and [`ChainSpec::pq_consensus_block`] to block 0, `false` leaves both never.
+pub const PQ_DEVNET_KEY: &str = "pqDevnet";
+/// Custom genesis `config` key of [`ChainSpec::pq_block`] (not a geth-XDC row).
+pub const PQ_BLOCK_KEY: &str = "pqBlock";
+/// Custom genesis `config` key of [`ChainSpec::pq_consensus_block`] (not a geth-XDC row).
+pub const PQ_CONSENSUS_BLOCK_KEY: &str = "pqConsensusBlock";
+/// Custom genesis `config` key of [`ChainSpec::pq_tx_block`] (not a geth-XDC row).
+pub const PQ_TX_BLOCK_KEY: &str = "pqTxBlock";
+/// Custom genesis `config` key of [`ChainSpec::pq_fixed_verify_block`] (not a geth-XDC row).
+pub const PQ_FIXED_VERIFY_BLOCK_KEY: &str = "pqFixedVerifyBlock";
+/// Custom genesis `config` key of [`ChainSpec::pq_verify_block`]: devnet-only generic `PQ_VERIFY` at 0x0101.
+pub const PQ_VERIFY_BLOCK_KEY: &str = "pqVerifyBlock";
+/// Custom genesis `config` key of [`ChainSpec::pq_v05_stage1_block`]: devnet-only v0.5 Stage 1 (registration open).
+pub const PQ_V05_STAGE1_BLOCK_KEY: &str = "pqV05Stage1Block";
+/// Custom genesis `config` key of [`ChainSpec::pq_v05_stage2_block`]: devnet-only v0.5 Stage 2 (hybrid consensus).
+pub const PQ_V05_STAGE2_BLOCK_KEY: &str = "pqV05Stage2Block";
+/// Custom genesis `config` key of [`ChainSpec::pq_v05_stage3_block`]: devnet-only v0.5 Stage 3 (ECDSA freeze).
+pub const PQ_V05_STAGE3_BLOCK_KEY: &str = "pqV05Stage3Block";
+/// Custom genesis `config` key of [`ChainSpec::pq_v05_stage4_block`]: devnet-only v0.5 Stage 4 (pure PQ).
+pub const PQ_V05_STAGE4_BLOCK_KEY: &str = "pqV05Stage4Block";
+/// Custom genesis `config` key of [`ChainSpec::pq_registry_upgrade_block`]: scheduled fork block
+/// that upgrades the standalone `PQRegistry` (`0x009b`) runtime bytecode in place.
+pub const PQ_REGISTRY_UPGRADE_BLOCK_KEY: &str = "pqRegistryUpgradeBlock";
+/// Scheduled QNet (chain 5051) fork block upgrading `0x009b` `PQRegistry` bytecode in place while
+/// preserving live block 0 (`0xe643d6e6...`) and all existing chain state.
+pub const QNET_PQ_REGISTRY_UPGRADE_BLOCK: u64 = 46_500;
+/// Custom genesis `config` key of [`ChainSpec::pq_registry_v2_upgrade_block`]: scheduled fork block
+/// upgrading `0x009b` `PQRegistry` in place to the v2 runtime (`voterNonces` in slot 13 +
+/// rejecting registered voters as onboard owners) while preserving slots 0..12.
+pub const PQ_REGISTRY_V2_UPGRADE_BLOCK_KEY: &str = "pqRegistryV2UpgradeBlock";
+/// Scheduled QNet (chain 5051) fork block upgrading `0x009b` `PQRegistry` from the 18,938-byte v1
+/// runtime (installed at block 46,500) to the 19,102-byte v2 runtime (`voterNonces` slot 13).
+pub const QNET_PQ_REGISTRY_V2_UPGRADE_BLOCK: u64 = 57780;
+/// Custom genesis `config` key of [`ChainSpec::pq_verify_extended_block`]: scheduled fork block
+/// exposing all remaining Rust `pq_scheme` algorithms (`0x0009..=0x0015`) on `0x0101` `PQ_VERIFY`
+/// and raising the `0x0101` input cap from 24 KiB to 64 KiB.
+pub const PQ_VERIFY_EXTENDED_BLOCK_KEY: &str = "pqVerifyExtendedBlock";
+/// Scheduled QNet (chain 5051) fork block activating extended `0x0101` `PQ_VERIFY` (`0x0009..=0x0015`
+/// and 64 KiB input cap) while keeping historical blocks `0..55000` bit-exact.
+pub const QNET_PQ_VERIFY_EXTENDED_BLOCK: u64 = 55_000;
+/// Custom genesis `config` key of [`ChainSpec::pq_v05_equivocation_policy`]: devnet-only v0.5
+/// PQ equivocation penalty and `PQRegistry` key retirement policy (object; absent = disabled).
+pub const PQ_V05_EQUIVOCATION_POLICY_KEY: &str = "pqV05EquivocationPolicy";
+/// Custom genesis `config` key of [`ChainSpec::pq_backup_switch_block`] (not a geth-XDC row).
+pub const PQ_BACKUP_SWITCH_BLOCK_KEY: &str = "pqBackupSwitchBlock";
+/// Custom genesis `config` key of [`PqReadiness::block`] (not a geth-XDC row).
+pub const PQ_READINESS_BLOCK_KEY: &str = "pqReadinessBlock";
+/// Custom genesis `config` key of the optional minimum rule of [`ChainSpec::pq_readiness`]: an object
+/// with `minRegistered`, `floor` and `lastStartBlock`, each optional (not a geth-XDC row).
+pub const PQ_READINESS_RULE_KEY: &str = "pqReadinessRule";
+/// Custom genesis `config` key of [`ChainSpec::pq_strict_block`] (not a geth-XDC row).
+pub const PQ_STRICT_BLOCK_KEY: &str = "pqStrictBlock";
+/// Custom genesis `config` key of the post-quantum signature profile row, read only in a build with
+/// the `pq-profiles-lab` feature (not a geth-XDC row). A build without the feature refuses a genesis
+/// that carries it, so a chain cannot start under a profile its nodes cannot read.
+pub const PQ_PROFILE_KEY: &str = "xonePqProfileLab";
+/// Custom genesis `config` key of [`ChainSpec::restricted_ecrecover`] (not a geth-XDC row).
+pub const RESTRICTED_ECRECOVER_KEY: &str = "restrictedEcrecoverBlock";
+/// Custom genesis `config` key of [`ChainSpec::set_self_delegate`] (not a geth-XDC row).
+pub const SET_SELF_DELEGATE_KEY: &str = "setSelfDelegateBlock";
+/// Custom genesis `config` key of [`ChainSpec::receipt_gas_fix`] (not a geth-XDC row).
+pub const RECEIPT_GAS_FIX_KEY: &str = "receiptGasFixBlock";
+/// Custom genesis `config` key of [`ChainSpec::frame_fee_burn`] (not a geth-XDC row): `"coinbase"`
+/// (the default) or `"burn"`. Only on an XDC genesis that sets `bogotaTime`.
+pub const XDC_FRAME_FEE_RULE_KEY: &str = "xdcFrameFeeRule";
+/// Custom genesis `config` key of [`ChainSpec::eip8151_base_2800_time`] (devnet only, not a geth
+/// row): the timestamp from which the EIP-8151 ECRECOVER base is 2,800 (ethereum/EIPs#12854). Needs
+/// `bogotaTime`; refused on public Ethereum networks and on XDC.
+pub const EIP8151_BASE_2800_TIME_KEY: &str = "eip8151Base2800Time";
+/// Custom genesis `config` key of [`ChainSpec::eip8131_time`] (devnet only, not a geth row): the
+/// timestamp from which EIP-8131 applies. Needs `amsterdamTime`; refused on public Ethereum networks and
+/// on XDC.
+pub const EIP8131_TIME_KEY: &str = "eip8131Time";
+/// Custom genesis `config` key of [`ChainSpec::eip3298_time`] (devnet only, not a geth row): the
+/// timestamp from which EIP-3298 applies. Needs `amsterdamTime`; refused on public Ethereum networks and
+/// on XDC.
+pub const EIP3298_TIME_KEY: &str = "eip3298Time";
+/// Custom genesis `config` key of [`ChainSpec::eip7709_time`] (devnet only, not a geth row): the
+/// timestamp from which EIP-7709 applies. Needs `pragueTime`; refused on public Ethereum networks and on
+/// XDC.
+pub const EIP7709_TIME_KEY: &str = "eip7709Time";
+/// Custom genesis `config` key of [`ChainSpec::eip8116_time`] (devnet only): the
+/// timestamp from which EIP-8116 applies. Needs `amsterdamTime`; refused on public Ethereum networks
+/// and on XDC.
+pub const EIP8116_TIME_KEY: &str = "eip8116Time";
+/// Custom genesis `config` key of [`ChainSpec::lean_sphincs_160`] (not a geth-XDC row): `"144"` (the
+/// default, hegota-devnet-0's set) or `"160"` (the 160-bit set of ethereum/lean-sphincs `b8baf1bf`,
+/// for a next devnet). Only on a genesis that sets `bogotaTime`; never on chain ids 50 and 51.
+pub const LEAN_SPHINCS_SET_KEY: &str = "xoneLeanSphincsSet";
+
+/// The signature pair of a profile: an ECDSA signature then one post-quantum signature.
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub enum PqPair {
+    /// leanXMSS, 144-bit profile: 36-byte key, 1,894-byte signature, a leaf range per key.
+    #[serde(rename = "ecdsa+leanxmss")]
+    EcdsaLeanXmss,
+    /// leanXMSS, 160-bit profile (leanEthereum/leanVM#1182): 40-byte key, 2,264-byte signature, a leaf range per key.
+    #[serde(rename = "ecdsa+leanxmss160")]
+    EcdsaLeanXmss160,
+    /// ML-DSA-65: 1,952-byte key, 3,309-byte signature, no leaf.
+    #[serde(rename = "ecdsa+mldsa65")]
+    EcdsaMlDsa65,
+    /// Falcon-512 (round 3, scheme row 0x0009): 897-byte key, 666-byte padded signature, no leaf.
+    #[serde(rename = "ecdsa+falcon512")]
+    EcdsaFalcon512,
+    /// Falcon-1024 (round 3, scheme row 0x000a): 1,793-byte key, 1,280-byte padded signature, no leaf.
+    #[serde(rename = "ecdsa+falcon1024")]
+    EcdsaFalcon1024,
+}
+
+#[cfg(feature = "pq-profiles-lab")]
+impl PqPair {
+    /// `(public key bytes, signature bytes)` of the post-quantum half. This crate holds no library, so
+    /// the values are literals: `tests/pq_profile.rs` pins them (`pair_sizes_are_pinned`), and
+    /// `xone-pq-profile` checks the same numbers against the library constants on its own pair type.
+    pub const fn sizes(self) -> (usize, usize) {
+        match self {
+            Self::EcdsaLeanXmss => (36, 1_894),
+            Self::EcdsaLeanXmss160 => (40, 2_264),
+            Self::EcdsaMlDsa65 => (1_952, 3_309),
+            Self::EcdsaFalcon512 => (897, 666),
+            Self::EcdsaFalcon1024 => (1_793, 1_280),
+        }
+    }
+
+    /// Whether a key of the pair has a leaf range.
+    pub const fn stateful(self) -> bool {
+        matches!(self, Self::EcdsaLeanXmss | Self::EcdsaLeanXmss160)
+    }
+}
+
+/// What a timeout signs. A parameter of the profile, never fixed in code.
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub enum TimeoutForm {
+    #[serde(rename = "withGap")]
+    WithGap,
+    #[serde(rename = "roundOnly")]
+    RoundOnly,
+}
+
+/// How a leanXMSS leaf follows from the message. `CarriedCounter` has no specification yet, so a
+/// genesis that names it is refused at load.
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum LeafRule {
+    /// `leaf = 1 + stride * (round - origin_round) + slot`; `stride` is 3 or 4.
+    Fixed {
+        origin_round: u64,
+        stride: u8,
+    },
+    CarriedCounter,
+}
+
+/// Which committee a switch-round message is checked against.
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub enum SwitchCommittee {
+    #[serde(rename = "headView")]
+    HeadView,
+    #[serde(rename = "fromRound")]
+    FromRound,
+}
+
+/// How the signer list of a certificate is checked. `ExactOrder` has no specification yet, so a
+/// genesis that names it is refused at load.
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub enum RosterCheck {
+    #[serde(rename = "setOnly")]
+    SetOnly,
+    #[serde(rename = "exactOrder")]
+    ExactOrder,
+}
+
+/// What a verifier does with a message whose inputs it does not have yet.
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub enum MissingInputs {
+    /// Not counted, not refused: the message stays pending.
+    #[serde(rename = "pendingNotCounted")]
+    PendingNotCounted,
+}
+
+/// One masternode of the genesis key table.
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PqKeyRow {
+    pub address: Address,
+    pub public_key: alloy_primitives::Bytes,
+    /// First and last leaf this key may sign: present for leanXMSS, absent for ML-DSA-65.
+    #[serde(default)]
+    pub leaves: Option<(u32, u32)>,
+    /// Leaf-0 proof of possession of `public_key` for `address` (`xone_pq_profile::pop`). Optional
+    /// in the file, required at load: a row without a valid one is refused.
+    #[serde(default)]
+    pub pop: Option<alloy_primitives::Bytes>,
+}
+
+/// The post-quantum signature profile of a chain, from genesis. Every field is required and none
+/// has a default. This crate checks shape only (lengths, ranges, the key-set digest); it does not
+/// decode a key, and nothing reads the profile yet.
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PqProfile {
+    pub profile_id: u32,
+    pub fork_id: u32,
+    pub pair: PqPair,
+    pub timeout_form: TimeoutForm,
+    pub leaf_rule: LeafRule,
+    pub switch_committee: SwitchCommittee,
+    #[serde(rename = "rosterCheck")]
+    pub roster: RosterCheck,
+    pub missing_inputs: MissingInputs,
+    pub keyset_version: u32,
+    /// keccak256 over [`PqProfile::keys`] in file order, per row `address || u16 pk_len || pk ||
+    /// u32 first_leaf || u32 last_leaf || u16 pop_len || pop` (big-endian; both leaves 0 when the row
+    /// has none, `pop_len` 0 when it has no proof).
+    pub keyset_hash: B256,
+    pub keys: Vec<PqKeyRow>,
+    /// The key sets that follow [`PqProfile::keys`] (`docs/pq/proposals/leanxmss-key-rotation.md`
+    /// option A): each is valid from its `from_epoch` until the next one. Empty (the default) keeps the
+    /// genesis key set for the whole chain. Checked at load: versions count up by one, epochs go up,
+    /// the same addresses, only new keys, a proof of possession per row and, for leanXMSS, the range
+    /// rules of section 3.3.
+    #[serde(default)]
+    pub next_keysets: Vec<PqKeyset>,
+}
+
+/// A key set of the profile that takes over at an epoch switch ([`PqProfile::next_keysets`]).
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PqKeyset {
+    pub keyset_version: u32,
+    /// The first epoch (as `profile::epoch_number` counts it from the round) this key set signs.
+    pub from_epoch: u64,
+    /// [`PqProfile::compute_keyset_hash`] of [`Self::keys`].
+    pub keyset_hash: B256,
+    /// The `originRound` of the fixed leaf rule for this key set: the leaf count restarts here, so a
+    /// new key covers leaves `0..=n` for its own run only (leaf 0 is its proof of possession) and its
+    /// build cost does not grow with the age of the chain. Absent: the profile's origin, the count goes
+    /// on. At or before the first round of `from_epoch` (checked at load).
+    #[serde(default)]
+    pub origin_round: Option<u64>,
+    pub keys: Vec<PqKeyRow>,
+}
+
+/// The key set in force for one epoch: its version, hash and rows.
+#[cfg(feature = "pq-profiles-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeysetRef<'a> {
+    pub keyset_version: u32,
+    /// The first epoch of the key set; 0 for the genesis set.
+    pub from_epoch: u64,
+    /// The profile's leaf rule with this key set's origin ([`PqKeyset::origin_round`]).
+    pub leaf_rule: LeafRule,
+    pub keyset_hash: B256,
+    pub keys: &'a [PqKeyRow],
+}
+
+#[cfg(feature = "pq-profiles-lab")]
+impl PqProfile {
+    /// The first 4 bytes of keccak256 over every field of the row that changes what a signature
+    /// means or which keys sign: ids, pair, the four rule choices, the keyset version and hash (which
+    /// commits the keys). Peers compare it in the RLPx Hello (`xprof` capability), so two nodes
+    /// with different rows refuse each other before any consensus message.
+    pub fn tag(&self) -> u32 {
+        let mut b = Vec::with_capacity(64);
+        b.extend_from_slice(&self.profile_id.to_be_bytes());
+        b.extend_from_slice(&self.fork_id.to_be_bytes());
+        b.push(match self.pair {
+            PqPair::EcdsaLeanXmss => 0,
+            PqPair::EcdsaMlDsa65 => 1,
+            PqPair::EcdsaFalcon512 => 2,
+            PqPair::EcdsaFalcon1024 => 3,
+            PqPair::EcdsaLeanXmss160 => 4,
+        });
+        b.push(match self.timeout_form {
+            TimeoutForm::WithGap => 0,
+            TimeoutForm::RoundOnly => 1,
+        });
+        match self.leaf_rule {
+            LeafRule::Fixed {
+                origin_round,
+                stride,
+            } => {
+                b.push(0);
+                b.extend_from_slice(&origin_round.to_be_bytes());
+                b.push(stride);
+            }
+            LeafRule::CarriedCounter => b.push(1),
+        }
+        b.push(match self.switch_committee {
+            SwitchCommittee::HeadView => 0,
+            SwitchCommittee::FromRound => 1,
+        });
+        b.push(match self.roster {
+            RosterCheck::SetOnly => 0,
+            RosterCheck::ExactOrder => 1,
+        });
+        b.push(match self.missing_inputs {
+            MissingInputs::PendingNotCounted => 0,
+        });
+        b.extend_from_slice(&self.keyset_version.to_be_bytes());
+        b.extend_from_slice(self.keyset_hash.as_slice());
+        // only when there are any, so the tag of a row without rotation is unchanged
+        for k in &self.next_keysets {
+            b.extend_from_slice(&k.keyset_version.to_be_bytes());
+            b.extend_from_slice(&k.from_epoch.to_be_bytes());
+            b.extend_from_slice(&k.origin_round.unwrap_or(u64::MAX).to_be_bytes());
+            b.extend_from_slice(k.keyset_hash.as_slice());
+        }
+        let h = alloy_primitives::keccak256(&b);
+        u32::from_be_bytes([h[0], h[1], h[2], h[3]])
+    }
+
+    /// The key set in force in `epoch`: the last of [`Self::next_keysets`] whose `from_epoch` is at
+    /// or below it, else the genesis set.
+    pub fn keyset_at(&self, epoch: u64) -> KeysetRef<'_> {
+        self.keysets()
+            .filter(|k| k.from_epoch <= epoch)
+            .last()
+            .unwrap_or_else(|| self.genesis_keyset())
+    }
+
+    fn genesis_keyset(&self) -> KeysetRef<'_> {
+        KeysetRef {
+            keyset_version: self.keyset_version,
+            from_epoch: 0,
+            leaf_rule: self.leaf_rule,
+            keyset_hash: self.keyset_hash,
+            keys: &self.keys,
+        }
+    }
+
+    /// Every key set in order: the genesis set, then [`Self::next_keysets`].
+    pub fn keysets(&self) -> impl Iterator<Item = KeysetRef<'_>> {
+        std::iter::once(self.genesis_keyset()).chain(self.next_keysets.iter().map(|k| KeysetRef {
+            keyset_version: k.keyset_version,
+            from_epoch: k.from_epoch,
+            leaf_rule: match (self.leaf_rule, k.origin_round) {
+                (LeafRule::Fixed { stride, .. }, Some(origin_round)) => LeafRule::Fixed {
+                    origin_round,
+                    stride,
+                },
+                (rule, _) => rule,
+            },
+            keyset_hash: k.keyset_hash,
+            keys: &k.keys,
+        }))
+    }
+
+    /// The digest [`PqProfile::keyset_hash`] must equal.
+    pub fn compute_keyset_hash(keys: &[PqKeyRow]) -> B256 {
+        let mut buf = Vec::new();
+        for k in keys {
+            buf.extend_from_slice(k.address.as_slice());
+            // a key longer than u16 is refused at load; the cast cannot truncate a valid row
+            buf.extend_from_slice(
+                &u16::try_from(k.public_key.len())
+                    .unwrap_or(u16::MAX)
+                    .to_be_bytes(),
+            );
+            buf.extend_from_slice(&k.public_key);
+            let (lo, hi) = k.leaves.unwrap_or((0, 0));
+            buf.extend_from_slice(&lo.to_be_bytes());
+            buf.extend_from_slice(&hi.to_be_bytes());
+            let pop = k.pop.as_ref().map_or(&[][..], |b| b.as_ref());
+            buf.extend_from_slice(&u16::try_from(pop.len()).unwrap_or(u16::MAX).to_be_bytes());
+            buf.extend_from_slice(pop);
+        }
+        alloy_primitives::keccak256(&buf)
+    }
+}
 
 /// geth uses this block number for forks that are declared but not scheduled.
 pub const UNSCHEDULED_BLOCK: u64 = 99_999_999_999;
+
+/// Mainnet tokenomics, the default of generated private chains.
+pub mod tokenomics;
 
 /// Activation of a fork by block number.
 ///
@@ -78,6 +484,42 @@ pub enum ForkBlock {
     Unscheduled,
     /// Absent from the chain config (geth `nil`); never active.
     Never,
+}
+
+/// The PQ readiness gate of XDPoS 2.0 (`docs/pq/apothem-activation.md` section 3): from
+/// the epoch switch at or after `block`, a candidate without an active vote key is left out of the
+/// next masternode set, unless fewer than [`Self::required`] candidates are registered, in which
+/// case the switch keeps today's set and the check repeats at the next switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PqReadiness {
+    /// The first epoch-switch block of the gate: a multiple of the epoch, at or after `pqConsensusBlock`.
+    pub block: u64,
+    /// Registered candidates needed. `None`: `ceil(2/3 x the masternode count of the previous epoch)`.
+    pub min_registered: Option<u64>,
+    /// No start with fewer registered candidates than this, whatever the other values say.
+    pub floor: u64,
+    /// `H_max`: from this epoch-switch block only the floor applies, so that a minority of
+    /// operators cannot defer the gate for ever. A multiple of the epoch, at or after `block`.
+    pub last_start_block: Option<u64>,
+}
+
+impl PqReadiness {
+    /// The floor when the rule does not set one (option A of section 3.1: `max(4, ceil(2/3 x n))`).
+    pub const DEFAULT_FLOOR: u64 = 4;
+
+    /// Registered candidates needed at the epoch switch `switch`, given the masternode count of
+    /// the previous epoch.
+    pub fn required(&self, prev_count: usize, switch: u64) -> usize {
+        let n = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        let floor = n(self.floor);
+        if self.last_start_block.is_some_and(|h| switch >= h) {
+            return floor;
+        }
+        let want = self
+            .min_registered
+            .map_or_else(|| prev_count.saturating_mul(2).div_ceil(3), n);
+        floor.max(want)
+    }
 }
 
 impl Error {
@@ -171,6 +613,157 @@ macro_rules! chain_spec {
             /// reference geth-XDC release. Never on the other built-in networks; a custom
             /// genesis may set it.
             pub coinbase_owner_per_tx: ForkBlock,
+            /// xOne-only row ([`EIP7997_FACTORY_KEY`]): the first block of the EIP-7997 factory install
+            /// (geth-XDC `ApplyEIP7997HardFork`, XDPoSChain #3054). `None` follows `amsterdam`, as
+            /// geth-XDC does; a custom genesis may move it, or set null for a devnet recorded before
+            /// geth-XDC took the install.
+            pub eip7997_factory: Option<ForkBlock>,
+            /// xOne-only devnet row ([`PQ_BLOCK_KEY`]): the PQ verify precompiles
+            /// (`PrecompileRow::pq_devnet`) from this block, only in a build with the default-off
+            /// `pq-devnet` feature. Never on every built-in network; only a custom genesis on
+            /// another chain id may set it.
+            pub pq_block: ForkBlock,
+            /// xOne-only devnet row ([`PQ_CONSENSUS_BLOCK_KEY`]): the hybrid consensus scheme
+            /// for every epoch whose switch block is at or after this block
+            /// ([`ChainSpec::is_pq_consensus_gap`]), only in a `pq-devnet` build. Never on every
+            /// built-in network.
+            pub pq_consensus_block: ForkBlock,
+            /// xOne-only devnet row ([`PQ_TX_BLOCK_KEY`]): the PQ transaction rules
+            /// (`XdcRules::pq_tx`) from this block, only in a `pq-devnet` build. Must be after
+            /// [`ChainSpec::pq_block`]; allowed beside the legacy `pqDevnet` switch. Never on every
+            /// built-in network.
+            pub pq_tx_block: ForkBlock,
+            /// xOne-only devnet row ([`PQ_FIXED_VERIFY_BLOCK_KEY`]): from this block the fixed-layout verify
+            /// precompiles at 0x0026 (ML-DSA-87, EIP-8051) and 0x0101 (ML-DSA-44, BEP-736) exist
+            /// (`PrecompileRow::pq_fixed_verify`) and the type `0x50` verify of ML-DSA-87 and ML-DSA-44
+            /// costs the measured `PqSchemeInfo::fixed_verify_gas` (`XdcRules::pq_fixed_verify`), only in a
+            /// `pq-devnet` build. Needs [`ChainSpec::pq_tx_block`] and is at or after it. Before it, and
+            /// when it is never, the placeholder gas and no such precompile. Never on every built-in
+            /// network.
+            pub pq_fixed_verify_block: ForkBlock,
+            /// Devnet-only row ([`PQ_VERIFY_BLOCK_KEY`]): from this block the generic `PQ_VERIFY`
+            /// precompile at 0x0101 (`PrecompileRow::pq_verify`) is active in a `pq-devnet` build.
+            /// Never on every built-in network.
+            pub pq_verify_block: ForkBlock,
+            /// Devnet-only v0.5 migration Stage 1 ([`PQ_V05_STAGE1_BLOCK_KEY`]): from this block
+            /// PQ registration is open and ECDSA stays active. Never on every built-in network.
+            pub pq_v05_stage1_block: ForkBlock,
+            /// Devnet-only v0.5 migration Stage 2 ([`PQ_V05_STAGE2_BLOCK_KEY`]): from this block
+            /// consensus is hybrid (PQ and ECDSA). At or after Stage 1. Never on every built-in network.
+            pub pq_v05_stage2_block: ForkBlock,
+            /// Devnet-only v0.5 migration Stage 3 ([`PQ_V05_STAGE3_BLOCK_KEY`]): from this block
+            /// ECDSA is frozen and only PQ authorization remains. At or after Stage 2, and
+            /// [`ChainSpec::pq_verify_block`] must be active at or before it. Never on every built-in network.
+            pub pq_v05_stage3_block: ForkBlock,
+            /// Devnet-only v0.5 migration Stage 4 ([`PQ_V05_STAGE4_BLOCK_KEY`]): from this block
+            /// consensus verification is pure PQ (a PQ signature is required, ECDSA is no longer
+            /// required). At or after Stage 3. Never on every built-in network.
+            pub pq_v05_stage4_block: ForkBlock,
+            /// Scheduled fork block ([`PQ_REGISTRY_UPGRADE_BLOCK_KEY`]) that upgrades standalone
+            /// `PQRegistry` (`0x009b`) runtime bytecode in place while preserving existing storage
+            /// and chain history.
+            pub pq_registry_upgrade_block: ForkBlock,
+            /// Scheduled fork block ([`PQ_REGISTRY_V2_UPGRADE_BLOCK_KEY`]) upgrading standalone
+            /// `PQRegistry` (`0x009b`) in place to the v2 runtime (`voterNonces` in slot 13 +
+            /// voter-as-owner guard) while preserving existing storage and chain history.
+            pub pq_registry_v2_upgrade_block: ForkBlock,
+            /// Scheduled fork block ([`PQ_VERIFY_EXTENDED_BLOCK_KEY`]) exposing Falcon-512/1024
+            /// (`0x0009`-`0x000a`) and all 11 remaining FIPS 205 SLH-DSA sets (`0x000b..=0x0015`)
+            /// on `0x0101` `PQ_VERIFY` and raising the input cap from 24 KiB to 64 KiB.
+            pub pq_verify_extended_block: ForkBlock,
+            /// `deadline1Block` of the standalone `PQRegistry` (`0x…009b`) genesis slot 0, bits
+            /// 192..255. An epoch switch after this block leaves pool members without a valid PQ
+            /// vote key out of the next masternode set. 0 disables it. Always 0 outside a
+            /// `pq-devnet` build and on a genesis without a migration stage.
+            pub pq_v05_deadline1_block: u64,
+            /// xOne-only devnet row ([`PQ_BACKUP_SWITCH_BLOCK_KEY`]): the consensus kill switch of
+            /// the SLH-DSA backup (`docs/pq/proposals/validators-qc-tc.md` section 3.7). From the epoch whose switch
+            /// block is at or after this block, votes and timeouts count only with the SLH-DSA-SHA2-128s
+            /// backup key whose commitment the role-key registry holds
+            /// ([`ChainSpec::is_pq_backup_epoch`]), only in a `pq-devnet` build. A multiple of the epoch
+            /// after [`ChainSpec::pq_consensus_block`]. Never on every built-in network.
+            pub pq_backup_switch_block: ForkBlock,
+            /// xOne-only devnet rule ([`PQ_READINESS_BLOCK_KEY`], [`PQ_READINESS_RULE_KEY`]): the PQ
+            /// readiness gate of the epoch switch, only in a `pq-devnet` build. `None` on
+            /// every built-in network.
+            pub pq_readiness: Option<PqReadiness>,
+            /// xOne-only devnet row ([`PQ_STRICT_BLOCK_KEY`]): from the epoch whose switch block is
+            /// at or after this block, a masternode with no registered PQ key of a role counts
+            /// like a revoked one: its classical-only vote, timeout or seal is refused. Before it
+            /// (and without the row) such a masternode still signs classically, the fallback the
+            /// white paper rules out after the fork ("no classical-only fallback"). A multiple of
+            /// the epoch, at or after [`ChainSpec::pq_consensus_block`], only in a `pq-devnet`
+            /// build. Never on every built-in network.
+            pub pq_strict_block: ForkBlock,
+            /// xOne-only devnet row ([`RESTRICTED_ECRECOVER_KEY`]): EIP-8151 restricted ECRECOVER
+            /// under XDC rules from this block (`XdcRules::restricted_ecrecover`), priced with the
+            /// EIP-2929 cold access. At or after `pragueBlock`; refused on chain ids 50 and 51 and on
+            /// an Ethereum genesis. Never on every built-in network.
+            pub restricted_ecrecover: ForkBlock,
+            /// xOne-only devnet row ([`SET_SELF_DELEGATE_KEY`]): EIP-7851 `SETSELFDELEGATE` and
+            /// the retired-key `0xef0101` delegation under XDC rules from this block
+            /// (`XdcRules::set_self_delegate`). At or after `pragueBlock`; refused on chain ids 50
+            /// and 51 and on an Ethereum genesis. Never on every built-in network.
+            pub set_self_delegate: ForkBlock,
+            /// xOne-only row ([`RECEIPT_GAS_FIX_KEY`]): from this block the receipt of a special
+            /// transaction carries the receipt total, so `cumulativeGasUsed` never goes down in an
+            /// Amsterdam block. Below it the receipt carries the EIP-8037 block gas
+            /// `max(execution, state)`, as QNet 5051 history has. Never on every built-in network.
+            pub receipt_gas_fix: ForkBlock,
+            /// The fee rule of an EIP-8141 frame transaction ([`XDC_FRAME_FEE_RULE_KEY`]). `true`:
+            /// Ethereum's, the base fee is burned and the priority fee goes to the coinbase (always so
+            /// under Ethereum rules). `false`, the XDC default: the whole fee goes where XDC sends the
+            /// fee of every other transaction (the coinbase owner from `TIPTRC21Fee`). Read only on an
+            /// XDC genesis with `bogotaTime`; no built-in network has frame transactions.
+            pub frame_fee_burn: bool,
+            /// The leanSPHINCS parameter set behind the EIP-8141 leanSPHINCS verifier
+            /// ([`LEAN_SPHINCS_SET_KEY`]): `false` is the 144-bit set of hegota-devnet-0, `true` the
+            /// 160-bit set (OPEN upstream: EIP-8141 has not pinned it). `false` on every built-in
+            /// network.
+            pub lean_sphincs_160: bool,
+            /// Devnet row ([`EIP8151_BASE_2800_TIME_KEY`]): from this timestamp the EIP-8151 ECRECOVER
+            /// charges a base of 2,800 instead of 3,000 (`XdcRules::eip8151_base_2800` in xone-evm), as
+            /// the EIP text has it since ethereum/EIPs#12854. Bogota alone keeps 3,000, the price
+            /// `hegota-devnet-0` runs. At or after `bogotaTime`; refused on Ethereum mainnet, Sepolia,
+            /// Holesky and Hoodi and on every XDC genesis. `None` on every built-in network.
+            pub eip8151_base_2800_time: Option<u64>,
+            /// Devnet row ([`EIP8131_TIME_KEY`]): EIP-8131 (unified transaction content floor) from
+            /// this timestamp, under Ethereum rules with Amsterdam active (`XdcRules::eip8131` in
+            /// xone-evm). At or after `amsterdamTime`; refused on Ethereum mainnet, Sepolia, Holesky and
+            /// Hoodi and on every XDC genesis. `None` on every built-in network.
+            pub eip8131_time: Option<u64>,
+            /// Devnet row ([`EIP3298_TIME_KEY`]): EIP-3298 (remove the storage-clear refund and the
+            /// refund cap) from this timestamp, under Ethereum rules with Amsterdam active
+            /// (`XdcRules::eip3298` in xone-evm). At or after `amsterdamTime`; refused on Ethereum
+            /// mainnet, Sepolia, Holesky and Hoodi and on every XDC genesis. `None` on every
+            /// built-in network.
+            pub eip3298_time: Option<u64>,
+            /// Devnet row ([`EIP7709_TIME_KEY`]): EIP-7709 (BLOCKHASH reads the EIP-2935 history contract
+            /// storage at SLOAD prices) from this timestamp, under Ethereum rules with Prague active
+            /// (`XdcRules::eip7709` in xone-evm). At or after `pragueTime`; refused on Ethereum mainnet,
+            /// Sepolia, Holesky and Hoodi and on every XDC genesis. `None` on every built-in network.
+            pub eip7709_time: Option<u64>,
+            /// Devnet row ([`EIP8116_TIME_KEY`]): EIP-8116 (the receipt's gas field is the
+            /// transaction's own gas, and JSON-RPC `logIndex` is the index in that receipt) from
+            /// this timestamp, under Ethereum rules with Amsterdam active. At or after
+            /// `amsterdamTime`; refused on Ethereum mainnet, Sepolia, Holesky and Hoodi and on every
+            /// XDC genesis. `None` on every built-in network.
+            pub eip8116_time: Option<u64>,
+            /// Lab row ([`PQ_PROFILE_KEY`]): the post-quantum signature profile of a custom chain,
+            /// from genesis. Only in a build with the `pq-profiles-lab` feature. `None` on every
+            /// built-in network; no consensus code reads it yet.
+            #[cfg(feature = "pq-profiles-lab")]
+            pub pq_profile: Option<PqProfile>,
+            /// Chain PQ policy row ([`PQ_POLICY_KEY`]): the account scheme ids of type `0x50`, the
+            /// consensus pair, the minimum NIST category and the activation heights, checked at load
+            /// against this build's scheme table. Only in a build with `pq-devnet` or
+            /// `pq-profiles-lab`; `None` on every built-in network.
+            pub pq_policy: Option<PqPolicy>,
+            /// Devnet-only v0.5 PQ equivocation policy ([`PQ_V05_EQUIVOCATION_POLICY_KEY`]):
+            /// penalty mode, `PQRegistry` key retirement toggle and activation block for verified
+            /// PQ vote/seal equivocation evidence. Disabled on every built-in network, outside a
+            /// `pq-devnet` build and on Ethereum rules.
+            pub pq_v05_equivocation_policy: PqEquivocationPolicy,
         }
 
         impl ChainSpec {
@@ -193,6 +786,126 @@ macro_rules! chain_spec {
         }
     }
 
+    /// The post-quantum signature profile row of the genesis, if the chain has one.
+    #[cfg(feature = "pq-profiles-lab")]
+    pub fn pq_profile(&self) -> Option<&PqProfile> {
+        self.pq_profile.as_ref()
+    }
+
+    /// The chain PQ policy row of the genesis, if the chain has one.
+    pub fn pq_policy(&self) -> Option<&PqPolicy> {
+        self.pq_policy.as_ref()
+    }
+
+    /// The PQ scheme id of the hybrid consensus half (`pq-devnet` votes, timeouts, QCs and seals):
+    /// the policy row's consensus pair ([`PolicyPair::scheme_id`]), ML-DSA-65 (`0x0002`) without a
+    /// row. Only a custom genesis carries a row, so every built-in network stays ML-DSA-65.
+    pub fn pq_consensus_id(&self) -> u16 {
+        self.pq_policy
+            .as_ref()
+            .map_or(0x0002, |p| p.consensus.pair.scheme_id())
+    }
+
+    /// [`PqProfile::tag`] of the chain's profile row; `None` without a row (and in a build without
+    /// `pq-profiles-lab`, which refuses a genesis that has one).
+    pub fn pq_profile_tag(&self) -> Option<u32> {
+        #[cfg(feature = "pq-profiles-lab")]
+        {
+            self.pq_profile.as_ref().map(PqProfile::tag)
+        }
+        #[cfg(not(feature = "pq-profiles-lab"))]
+        {
+            None
+        }
+    }
+
+    /// Whether either PQ row is scheduled: the chain has the role-key registry,
+    /// the PQ size limits and the hybrid key machinery. False on every built-in network.
+    pub fn pq_devnet(&self) -> bool {
+        matches!(self.pq_block, ForkBlock::At(_)) || matches!(self.pq_consensus_block, ForkBlock::At(_))
+    }
+
+    /// The legacy `pqDevnet` switch: `true` puts both PQ rows at block 0, `false` leaves both never.
+    pub fn set_pq_devnet(&mut self, on: bool) {
+        let row = if on { ForkBlock::At(0) } else { ForkBlock::Never };
+        (self.pq_block, self.pq_consensus_block) = (row, row);
+    }
+
+    /// Whether the epoch with switch block `switch_block` refuses classical-only signatures from
+    /// masternodes with no registered PQ key ([`Self::pq_strict_block`]).
+    pub fn is_pq_strict_switch(&self, switch_block: u64) -> bool {
+        self.pq_strict_block.is_active(switch_block)
+    }
+
+    /// Whether the epoch whose pool gap block `gap` fixes is hybrid: its switch block is at or after
+    /// [`Self::pq_consensus_block`]. That row is a multiple of the epoch (or 0), and an epoch switch
+    /// block `s` has its gap block at `s - s % epoch - gap`, so the gap block alone decides it and
+    /// the scheme never changes inside an epoch.
+    pub fn is_pq_consensus_gap(&self, gap: u64) -> bool {
+        let switch = gap.saturating_add(self.xdpos.gap);
+        self.pq_consensus_block.is_active(switch) || self.pq_v05_stage2_block.is_active(switch)
+    }
+
+    /// Whether the epoch whose pool gap block `gap` fixes is in v0.5 Stage 4 (pure PQ): its
+    /// switch block is at or after [`Self::pq_v05_stage4_block`]. Always `false` outside a
+    /// `pq-devnet` build.
+    pub fn is_pq_v05_pure_pq_gap(&self, gap: u64) -> bool {
+        cfg!(feature = "pq-devnet")
+            && !self.ethereum_rules
+            && self
+                .pq_v05_stage4_block
+                .is_active(gap.saturating_add(self.xdpos.gap))
+    }
+
+    /// Whether `number` is after the v0.5 `deadline1Block` read from the genesis registry
+    /// ([`Self::pq_v05_deadline1_block`]), with `deadline1Block > 0`. From the epoch switch after
+    /// it, pool members without a valid PQ vote key are left out of the next masternode set.
+    pub fn is_after_pq_v05_deadline1(&self, number: u64) -> bool {
+        self.pq_v05_deadline1_block > 0 && number > self.pq_v05_deadline1_block
+    }
+
+    /// Whether votes and timeouts of the epoch window that starts at `window_start` (a multiple of
+    /// the epoch: `pq_registry::epoch_index` times the epoch) count with the backup family:
+    /// [`Self::pq_backup_switch_block`] is a multiple of the epoch, so one epoch never mixes families.
+    pub fn is_pq_backup_epoch(&self, window_start: u64) -> bool {
+        self.pq_backup_switch_block.is_active(window_start)
+    }
+
+    /// The readiness gate of the epoch whose pool gap block `gap` fixes: its switch block (as in
+    /// [`Self::is_pq_consensus_gap`]) is at or after [`PqReadiness::block`].
+    pub fn pq_readiness_at_gap(&self, gap: u64) -> Option<&PqReadiness> {
+        let switch = gap.saturating_add(self.xdpos.gap);
+        self.pq_readiness.as_ref().filter(|r| switch >= r.block)
+    }
+
+    /// The rules of explicit PQ rows: `pqBlock <= pqConsensusBlock` (never counts as infinite),
+    /// and `pqConsensusBlock` a multiple of the epoch above the V2 switch block.
+    pub fn check_pq_rows(&self) -> Result<(), Error> {
+        let order = |f: ForkBlock| match f {
+            ForkBlock::At(n) => n,
+            _ => u64::MAX,
+        };
+        if order(self.pq_block) > order(self.pq_consensus_block) {
+            return Err(Error::InvalidValue {
+                field: PQ_BLOCK_KEY,
+                value: format!("{:?} is after {PQ_CONSENSUS_BLOCK_KEY} {:?}", self.pq_block, self.pq_consensus_block),
+            });
+        }
+        if let ForkBlock::At(c) = self.pq_consensus_block {
+            let switch = self.xdpos.v2.as_ref().map(|v| v.switch_block);
+            if !switch.is_some_and(|s| c > s) || self.xdpos.epoch == 0 || c % self.xdpos.epoch != 0 {
+                return Err(Error::InvalidValue {
+                    field: PQ_CONSENSUS_BLOCK_KEY,
+                    value: format!(
+                        "{c} (must be a multiple of the epoch {} above the V2 switch block {switch:?})",
+                        self.xdpos.epoch
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
             /// The key of every fork row, in declaration order.
             pub const FORK_KEYS: &'static [&'static str] = &[$($key),*];
 
@@ -213,12 +926,43 @@ macro_rules! chain_spec {
                     genesis_hash: genesis.0,
                     genesis_state_root: genesis.1,
                     ethereum_rules: false,
+                    eip8151_base_2800_time: None,
                     eip7910: None,
                     fork_schedule: ForkSchedule::default(),
                     trc21_issuer: None,
                     zero_nonce_storage_accounts: Vec::new(),
                     wide_balance_fix: ForkBlock::Never,
                     coinbase_owner_per_tx: ForkBlock::Never,
+                    eip7997_factory: None,
+                    pq_block: ForkBlock::Never,
+                    pq_consensus_block: ForkBlock::Never,
+                    pq_tx_block: ForkBlock::Never,
+                    pq_fixed_verify_block: ForkBlock::Never,
+                    pq_verify_block: ForkBlock::Never,
+                    pq_v05_stage1_block: ForkBlock::Never,
+                    pq_v05_stage2_block: ForkBlock::Never,
+                    pq_v05_stage3_block: ForkBlock::Never,
+                    pq_v05_stage4_block: ForkBlock::Never,
+                    pq_registry_upgrade_block: ForkBlock::Never,
+                    pq_registry_v2_upgrade_block: ForkBlock::Never,
+                    pq_verify_extended_block: ForkBlock::Never,
+                    pq_v05_deadline1_block: 0,
+                    pq_backup_switch_block: ForkBlock::Never,
+                    pq_readiness: None,
+                    pq_strict_block: ForkBlock::Never,
+                    restricted_ecrecover: ForkBlock::Never,
+                    set_self_delegate: ForkBlock::Never,
+                    receipt_gas_fix: ForkBlock::Never,
+                    frame_fee_burn: false,
+                    lean_sphincs_160: false,
+                    eip8131_time: None,
+                    eip3298_time: None,
+                    eip7709_time: None,
+                    eip8116_time: None,
+                    #[cfg(feature = "pq-profiles-lab")]
+                    pq_profile: None,
+                    pq_policy: None,
+                    pq_v05_equivocation_policy: PqEquivocationPolicy::DISABLED,
                 })
             }
 
@@ -314,12 +1058,12 @@ effective!(
     tip_xdcx_receiver_disable = "tipXDCXReceiverDisable",
 );
 
-/// Rules that geth derives from the table but not from one row. All are pure
-/// functions of the table; see `spec/chainspec/non-parameter-switches.md`.
 /// The quiet window that mainnet and Apothem were qualified with (ADR-010 section 8: mainnet now
 /// `2 * 60 * 1.0`), and the window of a chain without a V2 section.
 pub const QUIET_WINDOW_QUALIFIED: u64 = 120;
 
+/// Rules that geth derives from the table but not from one row. All are pure
+/// functions of the table; see `spec/chainspec/non-parameter-switches.md`.
 impl ChainSpec {
     /// ADR-010 section 8: the signer's quiet window in seconds of connected time, a parameter of the
     /// network. `W = 2 * TimeoutPeriod * Base^MaxExponent` of the newest V2 config (the one every
@@ -365,8 +1109,6 @@ impl ChainSpec {
         self.istanbul.is_active(n) || self.effective.tip_xdcx_cancellation_fee.is_active(n)
     }
 
-    /// geth `IsPetersburg`: `TIPXDCXCancellationFee`, the Petersburg row, or
-    /// Constantinople when the Petersburg row is `nil`.
     /// The DAO fork of an Ethereum chain (geth `DAOForkBlock`, `DAOForkSupport`): its block and
     /// whether the chain supports it. `None` under XDC rules or without `daoForkBlock`.
     pub fn dao_fork(&self) -> Option<(u64, bool)> {
@@ -380,6 +1122,8 @@ impl ChainSpec {
             .map(|(b, _)| (*b, e.dao_fork_support))
     }
 
+    /// geth `IsPetersburg`: `TIPXDCXCancellationFee`, the Petersburg row, or
+    /// Constantinople when the Petersburg row is `nil`.
     pub fn is_petersburg(&self, n: u64) -> bool {
         self.effective.tip_xdcx_cancellation_fee.is_active(n)
             || self.petersburg.is_active(n)
@@ -396,11 +1140,6 @@ impl ChainSpec {
     /// geth `IsEIP1559`: the `eip1559` row alone. There is no London fallback.
     pub fn is_eip1559(&self, n: u64) -> bool {
         self.eip1559.is_active(n)
-    }
-
-    /// geth `Rules.IsEIP2929` on XDC: Eip1559Block, not Berlin.
-    pub fn is_eip2929(&self, n: u64) -> bool {
-        self.is_eip1559(n)
     }
 
     /// geth `Rules.IsEIP3860` on XDC: Eip1559Block, not Shanghai.
@@ -455,6 +1194,29 @@ impl ChainSpec {
         self.amsterdam.is_active(n) || self.time_fork("amsterdam").is_some_and(|t| time >= t)
     }
 
+    /// The EIP-7997 factory install runs at this block: from Amsterdam unless
+    /// [`ChainSpec::eip7997_factory`] moves it.
+    pub fn is_eip7997_install_at(&self, n: u64) -> bool {
+        self.eip7997_factory.unwrap_or(self.amsterdam).is_active(n)
+    }
+
+    /// True on the exact scheduled fork block that upgrades `0x009b` `PQRegistry` v1 runtime code.
+    pub fn is_pq_registry_upgrade_block(&self, n: u64) -> bool {
+        self.pq_registry_upgrade_block == ForkBlock::At(n)
+    }
+
+    /// True on the exact scheduled fork block that upgrades `0x009b` `PQRegistry` v2 runtime code.
+    pub fn is_pq_registry_v2_upgrade_block(&self, n: u64) -> bool {
+        self.pq_registry_v2_upgrade_block == ForkBlock::At(n)
+    }
+
+    /// EIP-8116 is on at `time`: an Ethereum-rules chain whose [`Self::eip8116_time`] has passed.
+    /// A genesis file accepts the row only when `amsterdamTime` is set and not later. Never on a
+    /// built-in network.
+    pub fn is_eip8116_at(&self, time: u64) -> bool {
+        self.ethereum_rules && self.eip8116_time.is_some_and(|t| time >= t)
+    }
+
     /// Bogota (frame transactions, EIP-8141 and friends) is on at this timestamp under a Hive `bogotaTime`.
     pub fn is_bogota_at(&self, _n: u64, time: u64) -> bool {
         self.time_fork("bogota").is_some_and(|t| time >= t)
@@ -494,19 +1256,16 @@ pub struct XdposConfig {
 }
 
 impl XdposConfig {
+    /// geth `IsV2`: true when V2 is configured and `number` is above the switch block. The switch
+    /// block itself is still V1.
+    pub fn is_v2(&self, number: u64) -> bool {
+        self.v2.as_ref().is_some_and(|v| number > v.switch_block)
+    }
+
     /// Official subnet epoch switch (`block % Epoch == 0`). Always false when this is
     /// not a subnet, so mainnet and Apothem stay on the V2-round path.
     pub fn is_subnet_epoch_switch(&self, number: u64) -> bool {
         self.subnet && self.epoch != 0 && number.is_multiple_of(self.epoch)
-    }
-
-    /// Official epoch index (`number / Epoch`). `None` when this is not a subnet.
-    pub fn subnet_epoch_of(&self, number: u64) -> Option<u64> {
-        if self.subnet && self.epoch != 0 {
-            Some(number / self.epoch)
-        } else {
-            None
-        }
     }
 
     /// The XDPoS parameters every consensus path divides by or compares with: `epoch > 0`,
@@ -604,6 +1363,20 @@ pub struct ExpTimeoutConfig {
 mod tests {
     use super::*;
 
+    /// The switch block is V1; the next block is V2; no V2 config is never V2.
+    #[test]
+    fn is_v2_is_false_at_the_switch_block_and_true_one_above() {
+        for n in Network::ALL {
+            let mut x = n.spec().xdpos;
+            let sb = x.v2.as_ref().expect("XDC networks have V2").switch_block;
+            assert!(!x.is_v2(sb.saturating_sub(1)), "{}", n.name());
+            assert!(!x.is_v2(sb), "{}", n.name());
+            assert!(x.is_v2(sb + 1), "{}", n.name());
+            x.v2 = None;
+            assert!(!x.is_v2(sb + 1), "{}", n.name());
+        }
+    }
+
     /// A known wide account is outside the genesis alloc (genesis accounts are found there) and
     /// hashes to the key its snap/1 row carries.
     #[test]
@@ -687,6 +1460,45 @@ mod tests {
         assert_eq!(cap(27_400_499), 25);
         assert_eq!(cap(27_400_500), 108);
         assert_eq!(cap(27_400_501), 108);
+    }
+
+    /// QNet (5051), the canonical reset config: epoch 900, gap 450, V2 switch at block 900. The round-0
+    /// V2 config pays no tier reward (flat 5,000 XDC until block 2700); from round 1800 (block 2700) the
+    /// Apothem tiered config applies. Every field is pinned, so a changed fork table fails here.
+    #[test]
+    fn qnet_keeps_the_round_0_config_at_every_round() {
+        let v2 = qnet().xdpos.v2.unwrap();
+        let base = V2Config {
+            mine_period: 2,
+            timeout_sync_threshold: 3,
+            timeout_period: 10,
+            cert_threshold: 0.667,
+            max_masternodes: 108,
+            exp_timeout: ExpTimeoutConfig {
+                base: 1.0,
+                max_exponent: 0,
+            },
+            ..V2Config::default()
+        };
+        assert_eq!(v2.switch_block, 900);
+        assert_eq!(v2.configs.keys().copied().collect::<Vec<_>>(), [0, 1800]);
+        for r in [0, 1, 1799] {
+            assert_eq!(v2.config_at_round(r), Some(&base), "round {r}");
+        }
+        let tiered = V2Config {
+            max_protector_nodes: 432,
+            max_observer_nodes: 99999,
+            masternode_reward: 63.4196,
+            protector_reward: 50.7357,
+            observer_reward: 25.3678,
+            minimum_miner_block_per_epoch: 5,
+            limit_penalty_epoch: 5,
+            minimum_signing_tx: 30,
+            ..base.clone()
+        };
+        for r in [1800, 1801, 9900, 50_000, u64::MAX] {
+            assert_eq!(v2.config_at_round(r), Some(&tiered), "round {r}");
+        }
     }
 
     /// One line per fork so any value change shows up as a diff of
@@ -792,7 +1604,7 @@ mod tests {
             serde_json::from_str(include_str!("../generated/forks.json")).unwrap();
         assert_eq!(
             table["pin"].as_str().unwrap(),
-            include_str!("../genesis/PIN").trim()
+            include_str!("../../../conformance/PIN").trim()
         );
         for net in Network::ALL {
             let spec = net.try_spec().unwrap();
@@ -975,12 +1787,6 @@ mod tests {
             assert!(at(s.london) < b, "{}", net.name());
             assert_eq!(
                 edge(|n| s.is_eip1559(n), b),
-                (false, true, true),
-                "{}",
-                net.name()
-            );
-            assert_eq!(
-                edge(|n| s.is_eip2929(n), b),
                 (false, true, true),
                 "{}",
                 net.name()

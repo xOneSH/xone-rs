@@ -15,14 +15,6 @@ use xone_state::StateRead;
 /// Reorgs deeper than this many blocks are not reinjected (geth `legacypool.go:1747`).
 pub const MAX_REORG_DEPTH: u64 = 64;
 
-/// The block delta of a head change, from the common ancestor (geth `reset`, `legacypool.go:1773-1810`).
-pub struct Branch {
-    /// Blocks between the old head and the new head, `|old - new|` as geth counts it.
-    pub depth: u64,
-    pub discarded: Vec<Arc<super::PoolTx>>,
-    pub included: BTreeSet<B256>,
-}
-
 /// What [`Pool::reset_touched`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetKind {
@@ -30,15 +22,6 @@ pub enum ResetKind {
     Incremental,
     /// The change was not describable by a touched set: every sender was revalidated.
     Full,
-}
-
-/// What [`Pool::reset_reorg`] did with the discarded transactions.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Reorged {
-    /// One admission result per discarded transaction that the new branch does not include.
-    Reinjected(Vec<Result<(), Error>>),
-    /// The reorg is deeper than [`MAX_REORG_DEPTH`]: the pool followed the head and nothing was reinjected.
-    TooDeep { depth: u64 },
 }
 
 impl Pool {
@@ -116,9 +99,10 @@ impl Pool {
         raws: &[&[u8]],
     ) -> Vec<Result<(), Error>> {
         let chain = self.spec.chain_id;
+        let profile = self.frame_profile();
         let decoded: Vec<_> = raws
             .iter()
-            .map(|r| super::PoolTx::decode(r, chain))
+            .map(|r| super::PoolTx::decode_in(r, chain, profile))
             .collect();
         self.add_decoded(state, now, decoded)
     }
@@ -128,6 +112,32 @@ impl Pool {
     /// whatever lock guards the pool, so a large gossip batch does not hold it for the recoveries.
     /// One result per input, in order; a decode error is returned as it is.
     pub fn add_decoded<S: StateRead>(
+        &mut self,
+        state: &S,
+        now: u64,
+        decoded: Vec<Result<Arc<super::PoolTx>, Error>>,
+    ) -> Vec<Result<(), Error>> {
+        self.add_decoded_from(state, now, decoded, super::pq::Origin::Local)
+    }
+
+    /// [`Self::add_decoded`] for a batch from `origin`: its type `0x50` transactions spend that
+    /// origin's PQ verify budget ([`super::pq::VerifyBudget`]).
+    pub fn add_decoded_from<S: StateRead>(
+        &mut self,
+        state: &S,
+        now: u64,
+        decoded: Vec<Result<Arc<super::PoolTx>, Error>>,
+        origin: super::pq::Origin,
+    ) -> Vec<Result<(), Error>> {
+        self.origin = origin;
+        let out = self.add_decoded_inner(state, now, decoded);
+        self.origin = super::pq::Origin::Local;
+        // a verdict for a transaction this batch did not reach is of no use to the next one
+        self.pq_verdicts.clear();
+        out
+    }
+
+    fn add_decoded_inner<S: StateRead>(
         &mut self,
         state: &S,
         now: u64,
@@ -159,6 +169,16 @@ impl Pool {
             return Err(Error::AlreadyKnown);
         }
         validate::with_state(self, state, tx)?;
+        let admitted = self.admit_checked(state, tx);
+        match &admitted {
+            Ok(_) => self.pq_note_admitted(tx),
+            Err(_) => self.pq_charge_refusal(tx),
+        }
+        admitted
+    }
+
+    /// The rest of [`Pool::add_one`], after the state checks (including a PQ verify) have passed.
+    fn admit_checked<S: StateRead>(&mut self, state: &S, tx: &Tx) -> Result<bool, Error> {
         let from = tx.from();
         if let Some(r) = self.try_special_fast_path(state, from, tx) {
             return r;
@@ -196,14 +216,6 @@ impl Pool {
                 self.changes_since_reorg += dropped;
             }
         }
-        if tx
-            .tx
-            .frame
-            .as_deref()
-            .is_some_and(|f| !f.nonce_keys.is_empty())
-        {
-            return self.add_keyed(tx);
-        }
         // Replace an executable transaction.
         if let Some(list) = self
             .pending
@@ -231,53 +243,9 @@ impl Pool {
         self.enqueue_tx(state, tx, true)
     }
 
-    /// EIP-8141: a frame transaction with keyed nonces goes straight to `keyed`; admission
-    /// checked its nonce slots and that the sender holds no other frame transaction, so an
-    /// entry already there is a same-nonce replacement and needs the price bump.
-    fn add_keyed(&mut self, tx: &Tx) -> Result<bool, Error> {
-        let from = tx.from();
-        let old = self.keyed.get(&from).cloned();
-        if let Some(o) = &old {
-            let pct = alloy_primitives::U256::from(100u64.saturating_add(self.cfg.price_bump));
-            let thr = |v: u128| {
-                alloy_primitives::U256::from(v).saturating_mul(pct)
-                    / alloy_primitives::U256::from(100u64)
-            };
-            if o.fee_cap() >= tx.fee_cap()
-                || o.tip_cap() >= tx.tip_cap()
-                || alloy_primitives::U256::from(tx.fee_cap()) < thr(o.fee_cap())
-                || alloy_primitives::U256::from(tx.tip_cap()) < thr(o.tip_cap())
-            {
-                return Err(Error::ReplaceUnderpriced);
-            }
-            self.all.remove(&o.hash);
-            self.priced.removed(1, &self.all);
-            self.replaced.note(o.hash, tx.hash);
-            self.emit(super::lifecycle::Event::Replaced {
-                old: o.hash,
-                new: tx.hash,
-            });
-        }
-        self.keyed.insert(from, tx.clone());
-        self.all.add(tx);
-        self.priced.put(tx);
-        self.queue_tx_event(tx);
-        self.emit(super::lifecycle::Event::Pending(tx.hash));
-        Ok(old.is_some())
-    }
-
     /// `isGapped`, `legacypool.go:1132-1156`: whether the transaction cannot execute even after the
     /// queued ones of its account are promoted.
     fn is_gapped<S: StateRead>(&mut self, state: &S, from: Address, tx: &Tx) -> bool {
-        // a keyed frame transaction does not use the account nonce
-        if tx
-            .tx
-            .frame
-            .as_deref()
-            .is_some_and(|f| !f.nonce_keys.is_empty())
-        {
-            return false;
-        }
         let next = self.nonces.get(state, from);
         if tx.tx.nonce <= next {
             return false;
@@ -326,10 +294,6 @@ impl Pool {
         if out_of_band {
             self.priced.removed(1, &self.all);
         }
-        if self.keyed.get(&addr).is_some_and(|t| t.hash == hash) {
-            self.keyed.remove(&addr);
-            return 1;
-        }
         if let Some(p) = self.pending.get_mut(&addr) {
             let (removed, invalids) = p.remove(&tx);
             if removed {
@@ -348,7 +312,7 @@ impl Pool {
         0
     }
 
-    /// `reset` plus `runReorg` for a new head, `legacypool.go:1543-1733`, `:1736-1830` (reinjection: [`Pool::reset_reorg`]). `state` is the state of the new head.
+    /// `reset` plus `runReorg` for a new head, `legacypool.go:1543-1733`, `:1736-1830` (the node reinjects through `PoolShared::reset`). `state` is the state of the new head.
     pub fn reset<S: StateRead>(
         &mut self,
         state: &S,
@@ -364,6 +328,8 @@ impl Pool {
         self.forward_events(state);
         self.sweep_gas_cap(state, old);
         self.sweep_underpriced(state, old.0);
+        self.sweep_hybrid(state, None);
+        self.sweep_retired(state, None);
         let all = self.queue.addresses();
         let promoted = self.promote_executables(state, &all);
         self.demote_unexecutables(state);
@@ -410,6 +376,52 @@ impl Pool {
         self.priced.removed(drop.len(), &self.all);
     }
 
+    /// PQ transaction type (F2): once its registration is in the chain, a sender's held classical transactions
+    /// are dropped, pending and queued ([`validate::refused_as_hybrid`]); the next block would
+    /// refuse them. `senders` limits the sweep to the accounts a block touched (a registration
+    /// touches its sender); `None` checks every held transaction.
+    fn sweep_hybrid<S: StateRead>(&mut self, state: &S, senders: Option<&BTreeSet<Address>>) {
+        if !xone_evm::spec::pq_tx_at(&self.spec, self.head.number.saturating_add(1)) {
+            return;
+        }
+        let drop: Vec<B256> = self
+            .all
+            .values()
+            .filter(|t| senders.is_none_or(|s| s.contains(&t.from())))
+            .filter(|t| validate::refused_as_hybrid(self, state, t))
+            .map(|t| t.hash)
+            .collect();
+        for h in &drop {
+            self.remove_tx(state, *h, false);
+            self.emit(super::lifecycle::Event::Evicted(*h));
+        }
+        self.priced.removed(drop.len(), &self.all);
+    }
+
+    /// EIP-7851: once a sender's key is retired (`0xef0101` in the chain), its held transactions
+    /// are dropped, pending and queued ([`validate::refused_as_retired`]); the next block would
+    /// refuse them. `senders` limits the sweep to the accounts a block touched (the write of an
+    /// indicator touches its account); `None` checks every held transaction.
+    fn sweep_retired<S: StateRead>(&mut self, state: &S, senders: Option<&BTreeSet<Address>>) {
+        if self.code_reader.is_none()
+            || !self.retired_key_rule_on(self.head.number.saturating_add(1))
+        {
+            return;
+        }
+        let drop: Vec<B256> = self
+            .all
+            .values()
+            .filter(|t| senders.is_none_or(|s| s.contains(&t.from())))
+            .filter(|t| validate::refused_as_retired(self, state, t))
+            .map(|t| t.hash)
+            .collect();
+        for h in &drop {
+            self.remove_tx(state, *h, false);
+            self.emit(super::lifecycle::Event::Evicted(*h));
+        }
+        self.priced.removed(drop.len(), &self.all);
+    }
+
     /// XDPoSChain `runReorg` (`raisedGasPriceFloor`, `sweepUnderpriced`, `legacypool.go:1351-1359`,
     /// `:1723-1757`, XinFinOrg/XDPoSChain#2532): when the head moves from `old` across a gas tier that
     /// raises the floor of the pending block, every held transaction priced below the new floor is dropped,
@@ -427,7 +439,7 @@ impl Pool {
         let drop: Vec<B256> = self
             .all
             .values()
-            .filter(|t| !t.is_unpriced() && t.fee_cap() < floor)
+            .filter(|t| !t.is_unpriced() && t.per_gas_fee_cap() < floor)
             .map(|t| t.hash)
             .collect();
         for h in &drop {
@@ -488,6 +500,8 @@ impl Pool {
             self.nonces.forget(*a);
         }
         self.forward_events(state);
+        self.sweep_hybrid(state, Some(touched));
+        self.sweep_retired(state, Some(touched));
         let promoted = self.promote_executables(state, &accounts);
         self.demote_accounts(state, accounts.clone());
         self.revalidate_frames(state);
@@ -501,42 +515,6 @@ impl Pool {
         self.flush_events(promoted);
         self.changes_since_reorg = 0;
         Ok(ResetKind::Incremental)
-    }
-
-    /// [`Pool::reset`] for a head that is not a child of the old head. `branch.discarded` are the transactions of
-    /// the blocks the old branch lost, `branch.included` the hashes of those of the new branch (geth `reset`,
-    /// `legacypool.go:1736-1816`: `TxDifference(discarded, included)`); those not included come back through
-    /// normal admission on the new head state (`:1868-1871`, `addTxsLocked`), so nonce, balance, fee and
-    /// bounds are checked again and a repeated call refuses them as already known. Deeper than
-    /// [`MAX_REORG_DEPTH`] blocks (`:1747`, `depth > 64`) the pool is reset without reinjection.
-    pub fn reset_reorg<S: StateRead>(
-        &mut self,
-        state: &S,
-        now: u64,
-        number: u64,
-        gas_limit: u64,
-        branch: &Branch,
-    ) -> Result<Reorged, Error> {
-        self.reset(state, now, number, gas_limit)?;
-        if branch.depth > MAX_REORG_DEPTH {
-            return Ok(Reorged::TooDeep {
-                depth: branch.depth,
-            });
-        }
-        for h in &branch.included {
-            self.emit(super::lifecycle::Event::Mined(*h));
-        }
-        let lost: Vec<_> = branch
-            .discarded
-            .iter()
-            .filter(|t| !branch.included.contains(&t.hash))
-            .cloned()
-            .collect();
-        let out = self.add_batch(state, now, &lost);
-        for t in &lost {
-            self.emit(super::lifecycle::Event::Reinjected(t.hash));
-        }
-        Ok(Reorged::Reinjected(out))
     }
 
     /// `demoteUnexecutables`, `legacypool.go:2043-2109` (the full walk).
@@ -572,6 +550,11 @@ impl Pool {
             let empty = list.is_empty();
             for t in olds.iter().chain(drops.iter()) {
                 self.all.remove(&t.hash);
+            }
+            // a used nonce: the chain included it, or another transaction took its place
+            // (the RPC finds no location then and adds no block hash)
+            for t in &olds {
+                self.emit(super::lifecycle::Event::Mined(t.hash));
             }
             let mut gone = olds.len() + drops.len();
             for t in invalids.iter().chain(gapped.iter()) {
@@ -674,10 +657,7 @@ impl Pool {
             let mut txs = l.flatten();
             for (i, t) in txs.iter().enumerate() {
                 let low = min_tip.is_some_and(|m| {
-                    !t.is_unpriced()
-                        && t.fee_cap()
-                            .checked_sub(base_fee)
-                            .is_none_or(|room| room.min(t.tip_cap()) < m)
+                    !t.is_unpriced() && t.effective_tip(base_fee).is_none_or(|tip| tip < m)
                 });
                 if low || gas_cap.is_some_and(|c| t.tx.gas > c) {
                     txs.truncate(i);
@@ -686,16 +666,6 @@ impl Pool {
             }
             if !txs.is_empty() {
                 out.insert(*a, txs);
-            }
-        }
-        for (a, t) in &self.keyed {
-            let low = min_tip.is_some_and(|m| {
-                t.fee_cap()
-                    .checked_sub(base_fee)
-                    .is_none_or(|room| room.min(t.tip_cap()) < m)
-            });
-            if !low && gas_cap.is_none_or(|c| t.tx.gas <= c) {
-                out.entry(*a).or_insert_with(Vec::new).push(t.clone());
             }
         }
         out
@@ -710,15 +680,7 @@ mod tests {
     use xone_chainspec::Network;
     use xone_state::Account;
 
-    struct St(Account);
-    impl StateRead for St {
-        fn account(&self, _: Address) -> Option<Account> {
-            Some(self.0.clone())
-        }
-        fn storage(&self, _: Address, _: B256) -> U256 {
-            U256::ZERO
-        }
-    }
+    use xone_state::testkit::MemState as St;
 
     fn tx(from: Address, nonce: u64, to: Address, value: u64) -> Tx {
         Arc::new(PoolTx {
@@ -739,13 +701,15 @@ mod tests {
                 blob_fee_cap: None,
                 blob_hashes: vec![],
                 authorizations: vec![],
+                authorities: vec![],
                 frame: None,
             },
+            pq: None,
         })
     }
 
     fn acct(balance: U256) -> St {
-        St(Account {
+        St::every(Account {
             balance: balance.into(),
             ..Account::default()
         })

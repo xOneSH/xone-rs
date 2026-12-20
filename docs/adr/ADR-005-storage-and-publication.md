@@ -23,7 +23,7 @@ No primary source for ext4 or xfs ordering guarantees was gathered. Section 3 th
 |---|---|---|
 | MDBX env `datadir/chain.mdbx` | state, changesets, canonical index, segment index, consensus tables, `Meta` | The head and the generation |
 | Static files `datadir/static/{headers,bodies,receipts}/` | one frame per block per segment | None. Valid only up to the committed manifest |
-| Journal `datadir/journal/intent` | the block being imported, or the unwind target | None. An input log, never a state log |
+| Legacy journal `datadir/journal/intent` | nothing: no longer written | None. Older nodes wrote it as an input log, never a state log. Start-up deletes a leftover |
 | Safety record | highest voted rounds | Out of scope. Separate store. Interface in section 11 |
 
 MDBX tables (names are the contract; consensus tables are owned by the consensus items and named provisionally):
@@ -94,23 +94,23 @@ Why:
 2. `NoMetaSync` keeps atomicity, consistency and isolation but "a system crash may undo the last committed transaction" [M 1365-1379; `flags.rs:15-27`]. A commit that returned would not be durable. Rejected.
 3. `SafeNoSync` also rolls back to the last steady commit after a crash [M 1395-1430]. `UtterlyNoSync` can corrupt the database if disk write order is not preserved, and the header says "please do not use other modes until you have studied all the details" [M 1359-1361, 1450-1480; `flags.rs:76-103`]. Rejected.
 4. The reth checkout shows what a weak mode does to a cross-store design. Its comment says that after power loss MDBX "discards all weak commits and rolls back to the last steady one, while static files ... sync on every commit and stay ahead", and the rollback can land below data that pruning already deleted, "which startup healing cannot repair" [R storage/db/src/implementation/mdbx/mod.rs:57-65]. reth bounds this with a 60-second sync period (`NON_DURABLE_SYNC_PERIOD`) for the weak modes (mod.rs:463-465); its default is `Durable` (mod.rs:158). xOne avoids the class by using `Durable`.
-5. Cost: about 8 fsync calls per block (journal 2, segments 3, directory 1, MDBX 2). At a 2 s block time this is acceptable on a follower or producer [D, not measured]. Bulk replay needs batching (open question 6).
+5. Cost: about 5 fsync calls per block (segments 3, directory 1, MDBX 1 or 2). At a 2 s block time this is acceptable on a follower or producer [D, not measured]. Bulk replay needs batching (open question 6). An earlier version also wrote a journal file (2 more fsyncs, a rename and a full copy of the block per block); nothing read it, so it was removed.
 
 Consequence: "MDBX ahead of segments" cannot happen with honest fsync (section 7). Under F2 only "segments ahead of MDBX" occurs.
 
 ## 5. Commit order per block
 
-Order: journal, execute, stage segments, fsync segments, fsync directory, MDBX transaction with generation and manifest, commit, publish. The kill point IDs are used by `tests/fault/PLAN.md`.
+Order: execute, stage segments, fsync segments, fsync directory, MDBX transaction with generation and manifest, commit, publish. The kill point IDs are used by `tests/fault/PLAN.md`. (S1, the intent journal, is removed. The S and K numbers keep their old values.)
 
 | Step | Action | Kill points (after the action unless stated) |
 |---|---|---|
-| S1 journal | Write `journal/intent.tmp` (6.4), fsync it, rename to `intent`, fsync `journal/` | K01 before write; K02 written unsynced; K03 fsynced, not renamed; K04 renamed, dir not synced |
+| S1 | Removed. The intent journal was never read | none |
 | S2 execute | Execute the block into an open MDBX write transaction. No durable effect | K05 mid-execution |
 | S3 stage | For each segment in order headers, bodies, receipts: verify `file_len == len` of the committed manifest (else fail-stop, section 9), append the frame. If the frame crosses `BLOCKS_PER_FILE`, create the next chunk file with its header | K06 headers frame written; K07 bodies; K08 receipts; K09 new chunk file created, dir not synced |
 | S4 sync | `fsync` each segment file. Then `fsync` each segment directory | K10 headers fsynced; K11 bodies; K12 receipts; K13 directories fsynced |
 | S5 txn | In the MDBX write transaction also write `SegIdx`, canonical index, `Meta[gen] = g+1`, `Meta[manifest]` with entries `len` = new end offsets and `tail_digest` = keccak256 of the new frames | K14 transaction complete, before commit |
 | S6 commit | MDBX commit under `Durable` | K15 error injected inside commit (loop-device gate only); K16 commit returned |
-| S7 publish | Swap the in-memory visible lengths and head; delete `journal/intent`; fsync `journal/` | K17 after swap; K18 journal unlinked, dir not synced; K19 dir synced |
+| S7 publish | Swap the in-memory visible lengths and head | K17 after swap |
 
 Rules:
 
@@ -118,9 +118,9 @@ Rules:
 - **Durable publication marker** [D]: it is the `Meta[manifest]` record committed at S6, magic `XMF1`, whose `generation` equals `Meta[gen]`. There is no second marker. A second marker would need its own cross-store ordering. The head is served only after S6 returns.
 
 - **Pipelined import:** the import thread may execute block N+1 on a snapshot of the published head plus N's uncommitted diff, while a single commit thread runs S1–S7 for N. The hand-off holds at most one block. A head is still published only after its MDBX commit (S6) returns; a commit failure stops the import. The commit share of a live node is not invented here and remains to be measured.
-- **Idempotent publication**: S7 reads nothing new. After a restart, section 7 rebuilds the visible lengths and head from `Meta[manifest]`, then deletes any `journal/intent` whose generation is `<=` the committed one. Running S7 twice, or after a crash at K17-K19, gives the same state.
-- Journal replay: if `journal/intent` has generation `g+1` where `g` is the committed generation, the importer may re-execute the stored block through the normal import path. The journal's effects are never applied directly.
-- The journal is deleted last so that a crash after S6 and before S7 leaves a journal with generation `<= g`, which is deleted without replay.
+- **Idempotent publication**: S7 reads nothing new. After a restart, section 7 rebuilds the visible lengths and head from `Meta[manifest]`, then deletes any `journal/intent` an older node left. Running S7 twice, or after a crash at K17, gives the same state.
+- No journal replay: a block that was not committed is re-imported from the network or the caller.
+
 
 ## 6. Formats
 
@@ -157,9 +157,9 @@ off  len  field
 
 `Meta[gen]` is the generation as u64 LE (8 bytes). It repeats the manifest's generation on purpose: a difference means the MDBX file itself is damaged (decision D6).
 
-### 6.4 Journal `journal/intent`
+### 6.4 Journal `journal/intent` (removed)
 
-`"XJN1" | kind u8 (1 commit, 2 unwind) | generation u64 | block_number u64 | block_hash 32 | payload_len u32 | payload | crc32c u32`. For `commit` the payload is the block RLP. For `unwind` the payload is empty and `block_number` is the target.
+Older nodes wrote `"XJN1" | kind u8 | generation u64 | block_number u64 | block_hash 32 | payload_len u32 | payload | crc32c u32` here. Nothing read it. Current nodes do not write it and delete a leftover at start-up.
 
 ### 6.5 Frozen chunk (zstd)
 
@@ -205,10 +205,10 @@ Combinations the issue lists:
 | Combination | Rows | Result |
 |---|---|---|
 | MDBX ahead of segments, any form | D8, D9, D10 | Refuse. With honest fsync this needs N1 or N2. Recovery is an operator action: restore the datadir or resync. The node does not lower MDBX to the segment head, because that would need headers and bodies that are gone [D, open question 4] |
-| Segments ahead of MDBX | D12, D13, D14 | Truncate (quarantine when far ahead). The block is re-imported from the journal or the network |
+| Segments ahead of MDBX | D12, D13, D14 | Truncate (quarantine when far ahead). The block is re-imported from the network or the caller |
 | Torn segment tail | D12 (or D13 with a torn part after whole frames) | Truncate |
 | Missing manifest | D2, D3 | Refuse |
-| Crash after commit before publication (K16-K19) | D11 | `Ready`; publication is redone |
+| Crash after commit before publication (K16-K17) | D11 | `Ready`; publication is redone |
 | Crash inside unwind after commit, before segment truncation (U3-U4) | D13 | Truncate to the new `len` |
 
 Truncate applies `ftruncate`, then `fsync` of the file, then `fsync` of its directory. The repair is idempotent: a crash during repair repeats the same rows.
@@ -229,11 +229,11 @@ Reth comparison (why the table looks like this):
 
 | Step | Action | Kill points |
 |---|---|---|
-| U1 | Journal `unwind` with target `n` (as S1) | U1a written; U1b renamed |
+| U1 | Removed (the intent journal) | none |
 | U2 | Read-only: read `SegIdx[seg, n+1].start` for each segment (the new `len`), read frame `n`, verify its CRC, compute `tail_digest` | none (no writes) |
 | U3 | One MDBX write transaction: for blocks `head` down to `n+1`, restore prior records from `AccountChangeSets` and `StorageChangeSets`, delete those changeset keys, delete keys above `n` in `CanonicalHeaders`, `HeaderNumbers`, `SegIdx` and every block-keyed consensus table, write `Meta[gen] = g+1` and the manifest with the new `len`, `tail_digest`, `head_number`, `head_hash`. Commit | U3a before commit; U3b commit returned |
 | U4 | `ftruncate` each segment to the new `len`, `fsync` file, `fsync` directory | U4a after first truncate; U4b after all |
-| U5 | Delete journal, fsync `journal/` | U5a; U5b |
+| U5 | Removed (the intent journal) | none |
 
 Receipts are in a segment, so their unwind is the manifest `len`; readers stop seeing them at U3b. A crash at U3b..U4b leaves segments longer than the manifest: row D13, repaired by truncation. The next `commit_block` after an unwind starts from a truncated file (S3 checks `file_len == len`).
 
@@ -247,7 +247,7 @@ State is `Durability` (`xone-db`): `Durable` or `Degraded(Reconciling | NoSpace 
 
 | Event | Action |
 |---|---|
-| ENOSPC from `write`, `ftruncate`, create or MDBX write before any sync of this attempt | Abort the MDBX transaction, truncate segments to the committed `len`, remove an orphan chunk file, keep the journal, set `Degraded(NoSpace)`, log one alarm line `xone-db: degraded cause=no_space`. Reads continue. Retry when free space is above a reserve [D, value open]. If cleanup itself fails: fail-stop |
+| ENOSPC from `write`, `ftruncate`, create or MDBX write before any sync of this attempt | Abort the MDBX transaction, truncate segments to the committed `len`, remove an orphan chunk file, set `Degraded(NoSpace)`, log one alarm line `xone-db: degraded cause=no_space`. Reads continue. Retry when free space is above a reserve [D, value open]. If cleanup itself fails: fail-stop |
 | `fsync`, `fdatasync` or MDBX commit returns any error (including ENOSPC and EIO) | Fail-stop: set `Degraded(FsyncFailed or Io)`, write `datadir/FSYNC_FAILED` containing the boot id (best effort), log one alarm line, exit non-zero. No retry in process |
 | EIO on write | Same as the line above |
 | EIO on read | Typed error to the caller; the block is not served. A start-up read error is a refusal |
@@ -279,7 +279,7 @@ The reth hazard (MDBX rolling back below pruned data) cannot occur: the commit o
 
 ## 12. Format version, migration, downgrade
 
-- Three version fields: manifest (u16 at offset 4), segment header (u16 at offset 4), journal magic (`XJN1`). The manifest version is the datadir version; segment headers must match it.
+- Two version fields: manifest (u16 at offset 4) and segment header (u16 at offset 4). The manifest version is the datadir version; segment headers must match it. The retired journal magic (`XJN1`) is no longer read or written.
 - Version 1 is the only version. The binary refuses any other with `FormatVersion(found)` (D5).
 - **Older datadir (future)**: refuse with a migration-required error; `xone db migrate` runs offline as expand-and-contract: write new structures next to old, verify, switch by one MDBX commit that writes the new manifest, then remove old structures. It is resumable because the manifest is written last.
 - **Newer datadir (downgrade)**: always refuse. No in-place downgrade exists. The way back is a backup taken before migration (both stores copied together while the node is stopped).
@@ -302,7 +302,7 @@ The reth hazard (MDBX rolling back below pruned data) cannot occur: the commit o
 
 ## 14. What Gate B must prove
 
-1. A kill test at every ID in sections 5, 8 and 10 (K01-K19, U1a-U5b, PR1-PR5): restart reaches one consistent head or a typed refusal. No visible partial file.
+1. A kill test at every ID in sections 5, 8 and 10 (K05-K17, U3a-U4b, PR1-PR5): restart reaches one consistent head or a typed refusal. No visible partial file.
 2. The fault matrix of `tests/fault/PLAN.md` (F1-F8 at each boundary) on two filesystems.
 3. `reconcile` agrees with the real scanner on every row D1-D14, using the same fixtures.
 4. The unwind property with `0x89` and `0x90` blocks forced, across state, receipts and consensus tables.
@@ -316,10 +316,13 @@ What the code does where this ADR left a choice. None changes the commit order, 
 
 - **Crate**: `libmdbx` 0.6.6 with `mdbx-sys` 13.11.0 (libmdbx C 0.13.11), pinned `=0.6.6`. `reth-libmdbx` is not on crates.io. `SyncMode::Durable`, WRITEMAP on (`Database<WriteMap>`). The crate and its build dependency `bindgen` (needs libclang) are the only `unsafe`/FFI additions; `docs/assurance/unsafe-ffi-audit-2026-11-11.md` lists them. Our crates keep `forbid(unsafe_code)`.
 - **Where the code lives**: the `Store` trait is in `xone-sync` (rank 6), above `xone-db` (rank 5), so `MdbxStore` is `xone_sync::mdbx`; the environment, the tables, the segment writer and scanner and the fault disk are `xone_db::{mdbx, segments, fault}`.
-- **Tables** (`xone_db::mdbx::T`): `Meta`, `CanonicalHeaders`, `HeaderNumbers`, `SegIdx`, `PlainAccountState`, `PlainStorageState`, `Bytecodes`, `HashedAccounts`, `HashedStorages`, `Preimages`, `AccountChangeSets`, `StorageChangeSets`, `BlockDiffs`, `Aux`, `SideBlocks`, `Stateless`, `ConsensusEpoch`, `ConsensusSnapshot`, `Stages`, `StagedHeaders`, `StagedBodies`, `TxLookup`. Added to section 1: `TxLookup` (transaction hash to `block u64 BE || index u32 BE`, written in each block's commit transaction, deleted with the block by an unwind; `Meta[history]` marks a datadir whose every block wrote it), the node's rows in `ConsensusEpoch` (a V2 epoch switch: hash, round, epoch) and `ConsensusSnapshot` (a V2 gap pool: the candidates), both block-keyed, `BlockDiffs` (the new values of each block inside the retained window, kept so that an unwind with `Unwound::Keep` and a reorg can re-adopt a block), `Aux` (`Record::aux`, kept for every canonical block: executors restore their context from it), the hashed tables and `Preimages` (snap serves and heals by hashed key). The committed V2 block is `Meta[committed]`. The safety record is `MdbxSafety` in its own environment (`safety.mdbx`, ADR-010).
+- **Tables** (`xone_db::mdbx::T`): `Meta`, `CanonicalHeaders`, `HeaderNumbers`, `SegIdx`, `PlainAccountState`, `PlainStorageState`, `Bytecodes`, `HashedAccounts`, `HashedStorages`, `Preimages`, `AccountChangeSets`, `StorageChangeSets`, `BlockDiffs`, `Aux`, `SideBlocks`, `Stateless`, `ConsensusEpoch`, `ConsensusSnapshot`, `Stages`, `StagedHeaders`, `StagedBodies`, `TxLookup`. Added to section 1: `TxLookup` (transaction hash to `block u64 BE || index u32 BE`, written in each block's commit transaction, deleted with the block by an unwind; `Meta[history]` marks a datadir whose every block wrote it), the node's rows in `ConsensusEpoch` (a V2 epoch switch: hash, round, epoch) and `ConsensusSnapshot` (a V2 gap pool: the candidates), both block-keyed, `BlockDiffs` (the new values of each block inside the retained window, kept so that an unwind with `Unwound::Keep` and a reorg can re-adopt a block), `Aux` (`Record::aux`, kept for every canonical block: executors restore their context from it), the hashed tables and `Preimages` (snap serves and heals by hashed key). The committed V2 block is `Meta[committed]`. The safety record is the file `safety.rec` (`FileSafety` in xone-node, ADR-010).
 - **Chunk files** are named by the chunk-aligned first block (`block / BLOCKS_PER_FILE * BLOCKS_PER_FILE`); the segment header repeats it. The first file of a datadir that starts at an anchor holds its first frame at offset 20. Unwind computes the new `len` as `SegIdx[n].start + frame length` (equal to `SegIdx[n+1].start` inside a chunk, and correct across a chunk boundary).
 - **State reads** come from an in-memory `StateProvider` rebuilt from the tables at start-up (after `repair`) and checked against the head's state root. The tables are written in the commit transaction from the diff, not from the model. ponytail: the flat state and the trie are memory-resident until the trie has tables.
-- **Journal**: written and deleted as in sections 5 and 8; start-up deletes it whatever its generation and never replays it (the block is re-imported from the network or the caller).
+- **Journal**: removed. No code reads or writes `journal/intent`; start-up deletes a leftover of an older node, whatever its generation.
+- **`--sync.commit-per-run`** is deprecated and does nothing (a warning names it). It only skipped journal writes; kill points KR1, KR2 are gone.
+- **Catch-up batches** (`--sync.batch-blocks N`, off by default): with group commit (a node that does not sign), up to N blocks that are 60 s or more behind the clock share one MDBX write transaction (also bounded at 512 MiB of rows). Each block still runs S2 to S7 in order: its segment frames are staged, its rows are built in a write transaction, and it is published (head, manifest in memory, visible lengths). The write transaction's commit puts the rows in an in-memory overlay of the environment (`xone_db::mdbx::Env::begin_batch`) instead of MDBX; every later read and write transaction of the environment, on any thread, reads the overlay over the tables at the snapshot it began with. At N blocks, at the steady point, before a tip block, an unwind, a snapshot install, a repair and `set_durable`, the overlay is written in one MDBX transaction, each table's rows in key order (KB1 before, KB2 after). The cross-store order holds per batch: the segment bytes of every block are written before the MDBX commit that names them, and a steady point syncs them before MDBX. A kill -9 now loses the open batch (before, a deferred block survived a process crash in the page cache): the restart finds `Meta[manifest]` at the last flushed block, cuts the extra frames (row D13) and the blocks are executed again. Head publication stays per block in the process; what survives a crash moves per batch. A node that signs and a tip block keep one transaction per block. Reads that look at MDBX outside the environment (`xone db`, another process) see the last flushed batch; `entries` and the page statistics count MDBX only.
+- **Measured 2026-12-07, catch-up batches.** Apothem blocks 1..1800, disk state, five interleaved runs, median (min-max), `taskset -c 2,3 nice -n19`, fresh datadir: N=0 wall 0.75 s (0.74-0.78), commit 272 ms (270-312), 81834 bytes written/block; N=16 wall 0.69 s (0.66-0.73), commit 189 ms (184-203), 17424 bytes; N=64 wall 0.65 s (0.63-0.67), commit 161 ms (158-164), 7088 bytes; N=256 wall 0.66 s (0.64-0.69), commit 156 ms (153-170), 2922 bytes. Every run ended on head `0x685acf03b31dba899ad2d748bfb42544da6f68dd570dac3453f548a14e4c5d35`. The smallest N at 90 percent of the best wall-time gain is 64 (commit down 111 ms, wall down 0.10 s). Hoodi blocks 1..1000, min of 5 on a shared host under load (`docs/perf/hoodi-bench-runs-2026-12-07.md`): per-block wall 30.81 s, commit 19272 ms, 9623306 bytes/block; N=16 wall 27.26 s, commit 15516 ms, 4346905 bytes; N=64 wall 26.25 s, commit 15034 ms, 1895117 bytes; N=256 wall 23.70 s, commit 11909 ms, 727265 bytes. Every Hoodi run ended on head `0x7aeffcdbbbc5244aa0448ca1ad5ee8b3dbbf6beb61e4df3a7eabf6c0802311f1`. On Hoodi the commit split stays above the exec split (exec min about 10490 ms, commit min 11909 ms at N=256), so the wall drop is 30.81 s to 23.70 s, not about twice. The default stays off. Apothem experiment row: `apothem-1..1800 disk N=0/16/64/256 median wall_s 0.75/0.69/0.65/0.66 commit_ms 272/189/161/156 bytes/block 81834/17424/7088/2922 head 0x685acf03b31dba899ad2d748bfb42544da6f68dd570dac3453f548a14e4c5d35 keep N=64`.
 - **First commit of a datadir** (`init_anchor`) goes through the same steps. A kill before it returns that left segment files is row D2 (refuse, `OrphanSegments`): the datadir holds nothing and an operator removes it.
 - **Failure policy**: ENOSPC on a write or truncate with a clean cleanup is `Degraded(NoSpace)` and the next write retries; every failed sync or MDBX commit, EIO, a failed cleanup and any failure after the commit returned is fail-stop with `FSYNC_FAILED` holding the boot id. `Reconciling` holds from open until `repair` (or the anchor commit) finishes.
 - **Format version**: a segment header of another version is reported to `reconcile` as `ManifestState::Invalid(Version(v))`, so it refuses as `FormatVersion(v)` with no file change.

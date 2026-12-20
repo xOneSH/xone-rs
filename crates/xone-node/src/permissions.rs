@@ -148,11 +148,11 @@ impl AccountAllowlist {
                     .collect(),
             ),
         );
-        let tmp = self.path.with_extension("toml.tmp");
         let wrote = toml::to_string(&table)
             .map_err(|e| e.to_string())
-            .and_then(|s| std::fs::write(&tmp, s).map_err(|e| e.to_string()))
-            .and_then(|()| std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string()));
+            .and_then(|s| {
+                crate::fsutil::write_durable(&self.path, s.as_bytes()).map_err(|e| e.to_string())
+            });
         if wrote.is_err() {
             *g = prev;
             return Err(PermError::PersistFail);

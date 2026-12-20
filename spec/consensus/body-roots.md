@@ -17,6 +17,8 @@ Every commitment in the header is recomputed from the body or the receipts. No h
 
 A receipt is the list `[postStateOrStatus, cumulativeGasUsed, bloom, logs]`, and a typed receipt is its type byte (1 to 4) followed by that list. `postStateOrStatus` is a byte string: `0x01` for success, the empty string for failure, the 32-byte state root before Byzantium. A log is `[address, topics, data]`. XDC adds no receipt field: the 0x89 signing transaction gets an ordinary receipt (status, cumulative gas, a log with only the contract address), and the fields `from`, `contractAddress`, `effectiveGasPrice` and the like are not part of the encoding. The decoder refuses what the encoder would not write (trailing bytes, an unsupported type).
 
+`cumulativeGasUsed` in an Amsterdam block (EIP-8037) is the receipt total, the sum of each receipt's gas, while the header `gasUsed` is the block gas `max(execution sum, state sum)`. The two differ after a transaction that pays state gas. The 0x89 signing receipt carries the block gas below the `receiptGasFixBlock` genesis row (absent or null: never), which is what QNet 5051 history has: in block 65,656 it goes down from 125,977 to 97,920 (`receiptsRoot` `0x5933fa41…`). From the row it carries the receipt total, so `cumulativeGasUsed` never goes down (`0xdfd6a393…` for the same block). The header `gasUsed` is the block gas under both rules. An RPC `gasUsed` derived from two cumulative values reads a step down as 0 below the row and as an error from it. Tests: `crates/xone-executor/tests/receipt_gas_fix.rs`.
+
 The trie key of item `i` is `rlp(i)`; the root is the ordered trie over the encoded items (`ordered_trie_root_encoded` of `alloy-trie`), as geth's `DeriveSha`.
 
 ## Source

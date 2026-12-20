@@ -58,13 +58,17 @@ ok "launcher: exact argument boundaries, no globbing, quoted EXTRA_ARGS refused,
 P=$(mktemp -d); trap 'rm -rf "$R" "$D" "$P"' EXIT
 n=xone-9.9.9-linux-x86_64-musl; mkdir -p "$P/dist" "$P/t/$n"
 install -m755 /bin/true "$P/t/$n/xone"; install -m755 ops/run-xone.sh "$P/t/$n/run-xone.sh"
-install -m644 ops/xone@.service "$P/t/$n/xone@.service"; cp -r ops/bootnodes "$P/t/$n/bootnodes"; install -m644 LICENSE "$P/t/$n/LICENSE"; install -m644 LICENSING.md "$P/t/$n/LICENSING.md"; install -m644 NOTICE "$P/t/$n/NOTICE"; install -d "$P/t/$n/licenses/xone-xdcx-precompiles"; for f in NOTICE COPYING.LESSER COPYING; do install -m644 "crates/xone-xdcx-precompiles/$f" "$P/t/$n/licenses/xone-xdcx-precompiles/$f"; done; install -d "$P/t/$n/tools"; for t in ops/tools/xone-*; do install -m755 "$t" "$P/t/$n/tools/"; done; cp -r docs/cli/completions "$P/t/$n/completions"; install -m644 docs/cli/xone.1 "$P/t/$n/xone.1"
+install -m644 ops/xone@.service "$P/t/$n/xone@.service"; cp -r ops/bootnodes "$P/t/$n/bootnodes"; install -m644 LICENSE "$P/t/$n/LICENSE"; install -m644 LICENSING.md "$P/t/$n/LICENSING.md"; install -m644 NOTICE "$P/t/$n/NOTICE"; install -d "$P/t/$n/licenses/xone-xdcx-precompiles"; for f in NOTICE COPYING.LESSER COPYING; do install -m644 "crates/xone-xdcx-precompiles/$f" "$P/t/$n/licenses/xone-xdcx-precompiles/$f"; done; install -d "$P/t/$n/tools"; for t in ops/tools/xone-*; do install -m755 "$t" "$P/t/$n/tools/"; done; install -d "$P/t/$n/completions"; for c in xone.bash _xone xone.fish; do echo "# fake $c" > "$P/t/$n/completions/$c"; done; echo ".TH xone 1" > "$P/t/$n/xone.1"
 tar -C "$P/t" -czf "$P/dist/$n.tar.gz" "$n"
 XONE_DIST="$P/dist" SOURCE_DATE_EPOCH=1700000000 ci/package.sh >"$P/out" 2>&1 || fail "package.sh: $(cat "$P/out")"
 deb=$P/dist/xone_9.9.9_amd64.deb; [ -f "$deb" ] || fail "no .deb"
 mkdir "$P/x"; dpkg-deb -x "$deb" "$P/x"
 cmp "$P/x/usr/bin/xone" "$P/t/$n/xone" || fail "packaged binary differs from the tarball binary"
 ok "deb: binary is byte-equal to the tarball binary"
+for pair in usr/share/bash-completion/completions/xone:completions/xone.bash usr/share/zsh/vendor-completions/_xone:completions/_xone usr/share/fish/vendor_completions.d/xone.fish:completions/xone.fish usr/share/man/man1/xone.1:xone.1; do
+  cmp "$P/x/${pair%%:*}" "$P/t/$n/${pair##*:}" || fail "packaged ${pair%%:*} differs from the tarball's"
+done
+ok "deb: completions and man page are byte-equal to the tarball's"
 for f in usr/lib/xone/run-xone.sh usr/lib/systemd/system/xone@.service usr/share/xone/bootnodes/apothem.txt usr/share/xone/apothem.env.example; do
   [ -f "$P/x/$f" ] || fail "deb lacks $f"
 done
@@ -372,11 +376,15 @@ ok "service: process vs readiness, bounded stop, permission errors nonzero, only
 # join bundle holds no private key, import verifies digests and genesis (needs a built xone)
 JX=""; for b in target/release/xone target/debug/xone; do [ -x "$b" ] && { JX="$PWD/$b"; break; }; done
 if [ -n "$JX" ]; then
-  JB="$D/jb"; mkdir -p "$JB"; "$JX" network init --out "$JB/net" --masternodes 2 >/dev/null
+  JB="$D/jb"; mkdir -p "$JB"; "$JX" network init --out "$JB/net" --masternodes 2 --treasury 0x7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e >/dev/null
   XONE_BIN="$JX" ops/xone-join-bundle.sh export "$JB/net" "$JB/bundle" >/dev/null
   for k in "$JB"/net/node*/validator.key "$JB"/net/node*/data/nodekey; do ! grep -rqF "$(cat "$k")" "$JB/bundle" || fail "join bundle holds a private key"; done
   gh=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["genesis_hash"])' "$JB/bundle/MANIFEST")
   XONE_BIN="$JX" ops/xone-join-bundle.sh import "$JB/bundle" "$JB/f" --expect-genesis "$gh" >/dev/null && grep -q 'mine = false' "$JB/f/config.toml" || fail "join bundle import"
+  # the file-list check must not depend on the locale's collation (en_US sorts MANIFEST after genesis.json)
+  if locale -a 2>/dev/null | grep -qix 'en_US.utf-\?8'; then
+    LC_ALL=en_US.UTF-8 XONE_BIN="$JX" ops/xone-join-bundle.sh import "$JB/bundle" "$JB/f4" --expect-genesis "$gh" >/dev/null || fail "join bundle import under en_US.UTF-8"
+  fi
   cp -r "$JB/bundle" "$JB/b2"; echo " " >> "$JB/b2/genesis.json"
   rc=0; XONE_BIN="$JX" ops/xone-join-bundle.sh import "$JB/b2" "$JB/f2" >/dev/null 2>&1 || rc=$?; [ $rc = 1 ] && [ ! -e "$JB/f2" ] || fail "altered join bundle imported"
   rc=0; XONE_BIN="$JX" ops/xone-join-bundle.sh import "$JB/bundle" "$JB/f3" --expect-genesis 0x00 >/dev/null 2>&1 || rc=$?; [ $rc = 1 ] && [ ! -e "$JB/f3" ] || fail "join bundle wrong genesis imported"

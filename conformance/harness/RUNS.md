@@ -60,6 +60,8 @@ Divergences found and fixed during this work, none a consensus-rule bug of a cra
 
 ## net2040 (chain 2040)
 
+net2040 retired 2026-12-01; vectors frozen; to regenerate, restore the archived chaindata into a local geth-XDC archive and point XONE_ARCHIVE_SSH and the port at it.
+
 Oracle: the net2040 archive on $XONE_ARCHIVE_SSH (geth-XDC `XDC/net2040-geth-archive-de6c/v1.17.10-xdc.21`, port 10071, read only, at most 4 requests per second, answers above its size limit are retried in smaller batches). Pin `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Genesis hash equal to the archive's block 0: `0x8d8ff2e9d8369b7b4af5a84eb010e2b1a358eefa9f971985435d538dda235714`. Head when the cache was started: 753,105 (0xb81d1). Fetch: `xone-replay fetch --network net2040`, cache `conformance/harness/cache/net2040.jsonl` (gitignored; 5.4 GB at block 114,000, because blocks 900-1,000, 2,000-3,000, 10,000-11,000, 13,000-14,000, 15,000-16,000, 17,000-18,000, 19,000-21,000 and the ranges 42,000-46,000 and 185,000 carry thousands of transfers each). Host: the shared build host, release build, one thread. Base: main of 11 Nov 2026 plus the net2040 slice.
 
 | date | range | mismatches | blocks executed | wall time | note |

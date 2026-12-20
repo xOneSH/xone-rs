@@ -277,7 +277,7 @@ fn erigon_block_number(v: &Value) -> Result<i64, String> {
             "pending" => Ok(-1),
             "earliest" => Ok(0),
             "safe" => Ok(-4),
-            "finalized" => Ok(-3),
+            "finalized" | "committed" => Ok(-3),
             h => match h.strip_prefix("0x") {
                 Some(x) => i64::from_str_radix(x, 16).map_err(|e| e.to_string()),
                 None => h.parse::<i64>().map_err(|e| e.to_string()),

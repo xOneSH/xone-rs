@@ -55,7 +55,8 @@ pub fn save(file: &Path, txs: &[(Bytes, u128)], cap: usize, now: u64) -> io::Res
 }
 
 /// Append one record to `file` (the local journal), writing the header with `now` first
-/// when the file is new or empty.
+/// when the file is new or empty. The record is in the page cache when this returns: a process
+/// crash keeps it; [`sync`] puts it on the device.
 pub fn append(file: &Path, raw: &[u8], now: u64) -> io::Result<()> {
     let len = u32::try_from(raw.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "transaction too large"))?;
@@ -76,8 +77,23 @@ pub fn append(file: &Path, raw: &[u8], now: u64) -> io::Result<()> {
         f.write_all(&head)?;
     }
     f.write_all(&len.to_be_bytes())?;
-    f.write_all(raw)?;
-    f.sync_data()
+    f.write_all(raw)
+}
+
+/// Put the appended records of `file` on the device.
+pub fn sync(file: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|c| c.set(c.get() + 1));
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(file)?
+        .sync_data()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Journal device syncs made on this thread (tests).
+    pub static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The transactions of a backup, in the saved order, and its write time. No file is an empty
@@ -160,6 +176,23 @@ mod tests {
         assert_eq!(load(&f).unwrap().1, vec![tx(9, 10)]);
         std::fs::write(&f, b"geth journal").unwrap();
         assert!(load(&f).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A kill at any byte of the first append's header (after the first of its two writes,
+    /// or inside one) never makes a later record unreadable.
+    #[test]
+    fn a_kill_at_any_byte_of_the_journal_header_loses_no_later_record() {
+        let d = dir("kill-header");
+        let f = path(&d);
+        append(&f, &tx(1, 10), 7).unwrap();
+        let first = std::fs::read(&f).unwrap();
+        for cut in 0..HEADER {
+            std::fs::write(&f, &first[..cut]).unwrap();
+            append(&f, &tx(2, 10), 9).unwrap();
+            append(&f, &tx(3, 10), 9).unwrap();
+            assert_eq!(load(&f).unwrap().1, vec![tx(2, 10), tx(3, 10)], "cut {cut}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

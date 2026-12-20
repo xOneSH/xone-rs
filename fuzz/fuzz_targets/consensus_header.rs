@@ -2,13 +2,14 @@
 //! chain (Apothem), with V1 and V2 contexts that carry masternode lists built from the same input. The
 //! numbers sit around the fork blocks, and the header is linked to its parent when the flag says so, so the
 //! checks past the parent link run (extra data and seal lengths, epoch switch lists, penalties, timestamps).
-//! Both headers round-trip through RLP. Nothing may panic.
+//! Both headers round-trip through RLP. An accepted header is linked to its parent and uses the
+//! matching V1/V2 context; typed refusals match the header that produced them. Nothing may panic.
 #![no_main]
 use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rlp::Decodable;
 use libfuzzer_sys::fuzz_target;
 use xone_chainspec::Network;
-use xone_consensus::verify::{Context, HeaderVerifier, V1Context, V2Context};
+use xone_consensus::verify::{Context, HeaderError, HeaderVerifier, V1Context, V2Context};
 use xone_primitives::Header;
 
 struct R<'a>(&'a [u8]);
@@ -80,6 +81,7 @@ fuzz_target!(|data: &[u8]| {
         parent_masternodes: (r.u8() & 1 == 1).then(|| r.addrs()),
         parent_epoch_switch: r.u64() % (1 << 27),
         next_validators: r.addrs(),
+        pq_keys: Default::default(),
     };
     // the XDC header (validators, validator, penalties, optional base fee) round-trips through RLP.
     // Bytes, not fields: empty XDPoS fields re-encode the same as Ethereum optional fields.
@@ -91,7 +93,35 @@ fuzz_target!(|data: &[u8]| {
     for net in [Network::Mainnet, Network::Apothem] {
         let spec = net.spec();
         let v = HeaderVerifier::new(&spec);
-        let _ = v.verify(&h, &parent, now, &Context::V1(Box::new(v1.clone())));
-        let _ = v.verify(&h, &parent, now, &Context::V2(v2.clone()));
+        for ctx in [Context::V1(Box::new(v1.clone())), Context::V2(v2.clone())] {
+            match v.verify(&h, &parent, now, &ctx) {
+                Ok(()) => {
+                    // an accepted header passed the parent link and used the matching context
+                    assert_ne!(h.number, 0);
+                    assert_eq!(parent.number.checked_add(1), Some(h.number));
+                    assert_eq!(parent.hash(), h.parent_hash);
+                    assert_eq!(v.is_v2(h.number), matches!(ctx, Context::V2(_)));
+                }
+                Err(HeaderError::Genesis) => assert_eq!(h.number, 0),
+                Err(HeaderError::UnknownAncestor(n)) => {
+                    assert_eq!(n, h.number - 1);
+                    assert!(parent.number != h.number - 1 || parent.hash() != h.parent_hash);
+                }
+                Err(HeaderError::WrongContext(n)) => {
+                    assert_eq!(n, h.number);
+                    assert_ne!(v.is_v2(h.number), matches!(ctx, Context::V2(_)));
+                }
+                Err(HeaderError::FutureBlock { time, now: clock }) => assert!(time > clock),
+                Err(HeaderError::InvalidTimestamp {
+                    time,
+                    parent: p,
+                    period,
+                }) => {
+                    assert_eq!((time, p), (h.timestamp, parent.timestamp));
+                    assert!(p.wrapping_add(period) > time);
+                }
+                Err(_) => {}
+            }
+        }
     }
 });

@@ -123,11 +123,6 @@ impl FinishedHeights {
         self.0.get(id).copied()
     }
 
-    /// Where `id` resumes after a restart: the block after its finished height.
-    pub fn resume_from(&self, id: &str) -> Option<u64> {
-        self.0.get(id).map(|h| h.saturating_add(1))
-    }
-
     /// One `id height` line per extension, sorted (the persisted form).
     pub fn encode(&self) -> String {
         self.0.iter().map(|(k, v)| format!("{k} {v}\n")).collect()
@@ -675,8 +670,8 @@ mod tests {
         assert!(f.finish("typo", 1).is_err());
         f.revert_to(85);
         assert_eq!(f.prune_limit(), Some(85));
-        assert_eq!(f.resume_from("indexer"), Some(86));
-        assert_eq!(f.resume_from("nobody"), None);
+        assert_eq!(f.get("indexer"), Some(85));
+        assert_eq!(f.get("nobody"), None);
     }
 
     #[test]

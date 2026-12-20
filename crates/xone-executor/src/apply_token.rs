@@ -22,17 +22,11 @@
 
 use crate::{overlay::Overlay, tx::Tx, Env, ExecError};
 use alloy_primitives::{address, Address, Bytes, B256, U256};
-use revm::{
-    context::{result::ExecutionResult, ContextSetters, TxEnv},
-    context_interface::JournalTr,
-    handler::Handler,
-    inspector::NoOpInspector,
-    primitives::TxKind,
-};
 use xone_chainspec::{smc_addresses, ChainSpec};
+use xone_evm::engine::{message_call, BlockEvm, TxEnd, TxError};
 use xone_evm::{
     fees::block_author,
-    handler::{build_evm_inspected, XdcHandler},
+    handler::build_evm_with_rules,
     spec::{rules_at, XdcBlock, XdcRules},
 };
 use xone_primitives::Header;
@@ -304,57 +298,30 @@ fn view_call<S: StateRead, E: Env>(
     let token_fee = trc21_issuer::capacities(&View(scratch), trc21_issuer::issuer(spec))
         .get(&to)
         .copied();
-    let mut evm = build_evm_inspected(
+    let mut evm = build_evm_with_rules(
         scratch.throwaway(),
         spec,
         head.rules.clone(),
         &head.block,
         None,
-        NoOpInspector,
     );
-    evm.ctx.cfg.disable_nonce_check = true;
-    evm.ctx.cfg.disable_eip3607 = true;
-    evm.ctx.cfg.disable_block_gas_limit = true;
-    // geth `vm.Config{NoBaseFee: true}` with zero fee fields: no fee-cap check, BASEFEE unchanged
-    evm.ctx.cfg.disable_base_fee = true;
-    evm.ctx.chain.token_fee = token_fee;
-    evm.ctx.set_tx(TxEnv {
-        tx_type: 0,
-        caller: FAKE_CALLER,
-        gas_limit: PROBE_GAS,
-        gas_price: 0,
-        gas_priority_fee: None,
-        kind: TxKind::Call(to),
-        value: U256::ZERO,
-        data,
-        nonce: 0,
-        chain_id: None,
-        ..TxEnv::default()
-    });
-    let result = XdcHandler::<Overlay<'_, S, E>, NoOpInspector>::default()
-        .run(&mut evm)
-        .map_err(|e| e.to_string())?;
+    evm.message_mode();
+    evm.chain().token_fee = token_fee;
+    evm.set_tx(message_call(FAKE_CALLER, to, PROBE_GAS, data));
+    let result = evm.run_tx().map_err(|e| match e {
+        TxError::State(e) => format!("database error: {e}"),
+        TxError::Evm(reason) => reason,
+    })?;
     // keep the call's writes, reverted or not, on the shared copy
-    let state = evm.ctx.journaled_state.finalize();
-    let balances: std::collections::BTreeMap<Address, xone_primitives::WideBalance> = state
-        .iter()
-        .map(|(a, acct)| {
-            (
-                *a,
-                crate::account_true_balance(acct, evm.ctx.journaled_state.side.get(a)),
-            )
-        })
-        .collect();
-    let db = evm.ctx.journaled_state.db_and_state_mut().0;
-    db.commit(state, |a, _| balances[a].clone(), false)
-        .map_err(|e| e.to_string())?;
+    evm.commit_tx(false).map_err(|e| e.to_string())?;
+    let db = evm.block_state();
     std::mem::swap(scratch, db);
-    let output = match result {
-        ExecutionResult::Success { output, .. } => output.into_data(),
-        ExecutionResult::Revert { output, .. } => {
+    let output = match result.end {
+        TxEnd::Success { output, .. } => output,
+        TxEnd::Revert(output) => {
             return Err(format!("execution reverted: {output}"));
         }
-        ExecutionResult::Halt { reason, .. } => {
+        TxEnd::Halt(reason) => {
             return Err(format!("execution halted: {reason:?}"));
         }
     };
@@ -421,6 +388,7 @@ mod selector_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         };
         assert!(!is_apply_tx(&spec, &t));
@@ -451,6 +419,7 @@ mod selector_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         };
         assert!(is_apply_tx(&spec, &tx(issuer, Bytes::from(data.clone()))));
@@ -475,62 +444,14 @@ mod selector_tests {
 mod block_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::{execute_simulated, run_block, trace_unsealed, Env, SimFlags, TraceKind};
+    use crate::{execute_simulated, run_block, trace_unsealed, SimFlags, TraceKind};
     use alloy_primitives::{keccak256, Bytes};
     use std::collections::BTreeMap;
-    use xone_consensus::{
-        chain::{BlockReader, HeaderView, SignTx},
-        verify::Body,
-    };
+    use xone_consensus::verify::Body;
     use xone_primitives::{Header, WideBalance};
     use xone_state::Account;
 
-    #[derive(Default)]
-    struct Mem {
-        accounts: BTreeMap<Address, Account>,
-        slots: BTreeMap<(Address, B256), U256>,
-        codes: BTreeMap<B256, Bytes>,
-    }
-
-    impl StateRead for Mem {
-        fn account(&self, a: Address) -> Option<Account> {
-            self.accounts.get(&a).cloned()
-        }
-        fn storage(&self, a: Address, k: B256) -> U256 {
-            self.slots.get(&(a, k)).copied().unwrap_or(U256::ZERO)
-        }
-        fn root_with(&self, _: &xone_state::StateDiff) -> Result<B256, xone_state::Missing> {
-            Ok(B256::ZERO)
-        }
-    }
-    impl BlockReader for Mem {
-        fn header(&self, _: B256, _: u64) -> Option<HeaderView> {
-            None
-        }
-        fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<SignTx>> {
-            None
-        }
-    }
-    impl Env for Mem {
-        fn hash_of(&self, _: u64) -> Option<B256> {
-            None
-        }
-        fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
-            vec![]
-        }
-        fn code(&self, h: B256) -> Option<Bytes> {
-            self.codes.get(&h).cloned()
-        }
-        fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn burn(&self, _: u64) -> Option<U256> {
-            None
-        }
-    }
+    use crate::test_env::MemEnv as Mem;
 
     /// A token that answers `balanceOf` from `balances_slot`, `minFee` from slot 1, and
     /// `decimals` as 18 (or reverts that selector when `decimals` is false).
@@ -639,6 +560,7 @@ mod block_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         }
     }
@@ -755,6 +677,29 @@ mod block_tests {
         let mut ok = mem;
         deploy(&mut ok, token, token_code(0, true));
         run(&spec, &ok, from, issuer, token).expect("standard layout must pass");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+        /// Any token layout and either destination: the block imports exactly when the probes
+        /// pass (balances at slot 0, and `decimals` answers for a listing). Without the
+        /// block-level probe every case imports.
+        #[test]
+        fn a_block_with_an_apply_imports_only_when_the_token_passes_the_probes(
+            slot in proptest::prop_oneof![proptest::strategy::Just(0u8), proptest::prelude::any::<u8>()],
+            decimals in proptest::prelude::any::<bool>(),
+            listing_dest in proptest::prelude::any::<bool>(),
+            who in 1u8..=0xc0,
+        ) {
+            let spec = xone_chainspec::devnet();
+            let to = if listing_dest { listing_smc(&spec) } else { issuer_smc(&spec) };
+            let from = Address::repeat_byte(who);
+            let token = Address::repeat_byte(0xee);
+            let mut mem = funded(from);
+            deploy(&mut mem, token, token_code(slot, decimals));
+            let ok = slot == 0 && (decimals || !listing_dest);
+            proptest::prop_assert_eq!(run(&spec, &mem, from, to, token).is_ok(), ok);
+        }
     }
 
     #[test]

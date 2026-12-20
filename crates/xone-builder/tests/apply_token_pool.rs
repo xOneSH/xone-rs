@@ -9,7 +9,7 @@
 mod common;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
-use common::{account, MapState};
+use common::account;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -17,6 +17,7 @@ use std::sync::{
 use xone_builder::txpool::{special::Authority, ApplyProber, Config, Error, Pool, PoolTx, Status};
 use xone_chainspec::{smc_addresses, Network};
 use xone_executor::tx::Tx;
+use xone_state::testkit::MemState;
 use xone_state::StateRead;
 
 const HEAD: u64 = 85_000_000;
@@ -69,8 +70,10 @@ fn tx(from: Address, to: Address, data: Vec<u8>) -> Arc<PoolTx> {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         },
+        pq: None,
     })
 }
 
@@ -80,10 +83,11 @@ fn apply_data(token: Address) -> Vec<u8> {
     d
 }
 
-fn rich(addrs: &[Address]) -> MapState {
-    let mut s = MapState::default();
+fn rich(addrs: &[Address]) -> MemState {
+    let mut s = MemState::default();
     for a in addrs {
-        s.0.insert(*a, account(0, U256::from(10u64).pow(U256::from(24)), &[]));
+        s.accounts
+            .insert(*a, account(0, U256::from(10u64).pow(U256::from(24)), &[]));
     }
     s
 }

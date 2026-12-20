@@ -2,8 +2,9 @@
 //! No I/O, no clock, no keys. Rule sources are cited as geth-XDC file:line in the ADR.
 
 use alloy_primitives::keccak256;
+use alloy_primitives::{Address, B256};
 use std::time::{Duration, Instant};
-use xone_db::{Address, Cause, Durability, B256};
+use xone_primitives::{Cause, Durability};
 
 /// What a signature is for. The digest of a timeout is its sig hash (round and gap).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

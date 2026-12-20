@@ -163,6 +163,22 @@ fn replay_verifies_the_anchor_a_tampered_anchor_fails_and_missing_history_stops(
         Duration::ZERO,
     );
     assert_eq!(out, Outcome::Verified);
+
+    // a verify store that cannot be opened is an I/O fault, not a bad snapshot: /readyz stays up
+    let node = std::sync::Arc::new(node);
+    std::fs::write(node.dir.join("verify"), b"not a directory").unwrap();
+    snapshot_verify::spawn(node.clone(), genesis.clone(), target).unwrap();
+    for _ in 0..200 {
+        if snapshot_verify::status().map(|s| s.0) == Some(snapshot_verify::OPEN_FAILED) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        snapshot_verify::status().map(|s| s.0),
+        Some(snapshot_verify::OPEN_FAILED)
+    );
+    assert!(!snapshot_verify::failed());
     drop(node);
     for d in [full, min, v1, v2, v3, v4] {
         let _ = std::fs::remove_dir_all(d);

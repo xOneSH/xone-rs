@@ -15,7 +15,9 @@
 //! accumulator of the pre-merge blocks only.
 
 use alloy_primitives::{hex, B256, U256};
-use alloy_rlp::{Decodable, Encodable, Header as RlpHeader};
+#[cfg(test)]
+use alloy_rlp::Encodable;
+use alloy_rlp::{Decodable, Header as RlpHeader};
 use sha2::{Digest, Sha256};
 use xone_primitives::Header;
 
@@ -36,7 +38,6 @@ pub const COMPONENT_INDEX: u16 = 0x3267;
 pub const MAX_BLOCKS: usize = 8192;
 
 pub const FILE_EXTENSION: &str = "ere";
-pub const LEGACY_EXTENSION: &str = "erae";
 pub const NOPROOFS: &str = "noproofs";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -509,6 +510,7 @@ fn slim_one(raw: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Decode a slim receipts list into consensus receipt encodings (bloom recomputed from logs).
+#[cfg(test)]
 pub fn consensus_from_slim(slim: &[u8]) -> Result<Vec<alloy_primitives::Bytes>, EraeError> {
     let mut s = slim;
     let h = RlpHeader::decode(&mut s).map_err(|_| EraeError::Malformed("slim receipts list"))?;
@@ -527,6 +529,7 @@ pub fn consensus_from_slim(slim: &[u8]) -> Result<Vec<alloy_primitives::Bytes>, 
     Ok(out)
 }
 
+#[cfg(test)]
 fn consensus_one(item: &[u8]) -> Result<Vec<u8>, String> {
     let mut s = item;
     let h = RlpHeader::decode(&mut s).map_err(|e| e.to_string())?;
@@ -645,7 +648,7 @@ mod tests {
                 difficulty: if post { U256::ZERO } else { U256::from(17 + i) },
                 gas_limit: 5000,
                 timestamp: 1_438_269_973 + i,
-                ethereum_layout: true,
+                layout: xone_primitives::HeaderLayout::Ethereum,
                 ..Header::default()
             };
             if let Some(p) = out.last() {

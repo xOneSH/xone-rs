@@ -19,10 +19,9 @@ class TroubleshootingDoc(unittest.TestCase):
             self.assertTrue(all(cells), r)
         for script in set(re.findall(r"ops/[\w./-]+\.sh", text)):
             self.assertTrue((ROOT / script).exists(), script)
-        comp = (ROOT / "docs/cli/completions/xone.bash").read_text()
         for sub in set(re.findall(r"`xone ([a-z][a-z0-9-]+)", text)):
-            key = "xone__subcmd__" + sub.replace("-", "__subcmd__")
-            self.assertIn(key, comp, f"xone {sub}: no such subcommand")
+            page = ROOT / "docs/cli/commands" / f"xone-{sub}.md"
+            self.assertTrue(page.exists(), f"xone {sub}: no such subcommand")
         self.assertNotRegex(text.lower(), r"(disable|skip|turn off)[- ](block |state )?(validation|verification)")
 
 

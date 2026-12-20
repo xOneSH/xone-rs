@@ -4,14 +4,14 @@
 use std::slice::from_ref;
 
 use alloy_primitives::B256;
-use xone_primitives::{BlockInfo, QuorumCert, Vote};
+use xone_primitives::{pq_registry::Role, BlockInfo, QuorumCert, Vote};
 
 use super::{
     rule::{verify_voting_rule, Verdict},
     Bft, Chain, Effect, Outbound, Peer, VOTE_LOOKAHEAD,
 };
 use crate::v2::{
-    cert::{min_signers, unique_signers_with, vote_digest, Scheme},
+    cert::{min_signers, unique_signers_with, vote_digest, vote_payload, Scheme},
     safety::Intent,
 };
 
@@ -99,8 +99,33 @@ pub(super) fn on_vote<S: Scheme, C: Chain>(
         return;
     };
     let digest = vote_digest(info, v.gap_number);
-    let signer = match unique_signers_with(&m.scheme, &digest, from_ref(&v.signature), &candidates)
-    {
+    let recovered = {
+        // lab only: a chain with a profile row verifies by the profile; a missing input is pending
+        #[cfg(feature = "pq-profiles-lab")]
+        let profile = match crate::v2::profile::vote_scheme(c, info, v.gap_number) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        #[cfg(feature = "pq-profiles-lab")]
+        let scheme = match profile {
+            Some(p) => super::Pick::Profile(Box::new(p)),
+            None => match m.pick(c, Role::Vote, v.gap_number, || {
+                vote_payload(info, v.gap_number)
+            }) {
+                Ok(s) => s,
+                Err(e) => return super::score(from, &e, fx),
+            },
+        };
+        #[cfg(not(feature = "pq-profiles-lab"))]
+        let scheme = match m.pick(c, Role::Vote, v.gap_number, || {
+            vote_payload(info, v.gap_number)
+        }) {
+            Ok(s) => s,
+            Err(e) => return super::score(from, &e, fx),
+        };
+        unique_signers_with(&scheme, &digest, from_ref(&v.signature), &candidates)
+    };
+    let signer = match recovered {
         Ok(s) => match s.into_iter().next() {
             Some(a) => a,
             None => return,

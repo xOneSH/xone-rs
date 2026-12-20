@@ -2,7 +2,9 @@
 
 Status: a proof document assembled from the vectors and tests that are on `main`. It states what is proved, by which file, and what is not. It adds no code and no vector.
 
-Pins. geth-XDC oracle `XDCIndia/go-ethereum` `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`spikes/wide-balance/oracle/PIN`, `conformance/PIN`). revm `=43.0.3` (`crates/xone-evm/Cargo.toml:15`, `Cargo.lock`). xOne base `main` of 2026-11-14. Spike report: `spikes/wide-balance/REPORT.md`. Spec page: `spec/evm/wide-balance.md`. ADR-002 decision 1 and 2 rest on this document.
+> Note (5 Dec 2026): the `wide-balance-spike` crate was removed. Its vectors, Go oracle and tools now live in `conformance/vectors/wide-balance/` (`run.sh` still regenerates them), the report is `docs/research/wide-balance-spike-report.md`, and the matrix is replayed on the production journal by `crates/xone-evm/tests/wide_matrix.rs`, `wide_guard.rs` and `wide_matrix_evm2.rs`. Rows below that name a spike test or a `cargo test -p wide-balance-spike` command record a past run and cannot be run again.
+
+Pins. geth-XDC oracle `XDCIndia/go-ethereum` `6fc8e8c2088b7f18264f5663036669d04fa7becf` (`conformance/vectors/wide-balance/oracle/PIN`, `conformance/PIN`). revm `=43.0.3` (`crates/xone-evm/Cargo.toml:15`, `Cargo.lock`). xOne base `main` of 2026-11-14. Spike report: `docs/research/wide-balance-spike-report.md`. Spec page: `spec/evm/wide-balance.md`. ADR-002 decision 1 and 2 rest on this document.
 
 ## 1. Claim
 
@@ -20,12 +22,12 @@ The semantics being reproduced (geth-XDC at the pin; from the wide-balance and r
 
 | Input | Path | SHA-256 | What it is |
 | --- | --- | --- | --- |
-| Matrix | `spikes/wide-balance/vectors/matrix.json` | `43dee0a83236479ee8b992209d521df5d9a83ca8589fccf35fb25d3a3e579d01` | 40 scenario instances printed by the Go oracle on the pinned `core/state` and `core/vm`: balances, `BigBalance`, storage, tx outcome, raw account RLP, state root |
-| Encoding | `spikes/wide-balance/vectors/encoding.json` | `fbeadef56ca5df83a231425ec39314b9abbd24a2a3d74455086daac37db3d2ef` | 8 boundary values: account RLP, slim RLP, one-account trie root |
+| Matrix | `conformance/vectors/wide-balance/vectors/matrix.json` | `43dee0a83236479ee8b992209d521df5d9a83ca8589fccf35fb25d3a3e579d01` | 40 scenario instances printed by the Go oracle on the pinned `core/state` and `core/vm`: balances, `BigBalance`, storage, tx outcome, raw account RLP, state root |
+| Encoding | `conformance/vectors/wide-balance/vectors/encoding.json` | `fbeadef56ca5df83a231425ec39314b9abbd24a2a3d74455086daac37db3d2ef` | 8 boundary values: account RLP, slim RLP, one-account trie root |
 | Encoding copy | `crates/xone-primitives/tests/vectors/wide_balance.json` | same as above | the byte-identical copy that `xone-primitives` reads |
-| Adjudication | `spikes/wide-balance/vectors/adjudication.json` | `e065d7e8592b65fb5281f0fcfe7ad5aaa7797d9cde4450cb1bee514a5418ef6d` | 6 historical Apothem blocks: oracle replay against the archive trace and the canonical leaf |
+| Adjudication | `conformance/vectors/wide-balance/vectors/adjudication.json` | `e065d7e8592b65fb5281f0fcfe7ad5aaa7797d9cde4450cb1bee514a5418ef6d` | 6 historical Apothem blocks: oracle replay against the archive trace and the canonical leaf |
 
-The vectors are printed by `spikes/wide-balance/oracle/run.sh` and never edited by hand (`REPORT.md`, "Reproduce"). The two encoding files have the same hash, so the primitives test and the spike test read the same oracle output.
+The vectors are printed by `conformance/vectors/wide-balance/oracle/run.sh` and never edited by hand (`REPORT.md`, "Reproduce"). The two encoding files have the same hash, so the primitives test and the spike test read the same oracle output.
 
 ## 3. Encoding: equal to geth for eight values
 
@@ -63,7 +65,7 @@ Bound: `0 <= balance <= 2^264 - 1` (33 payload bytes, 34 with the RLP prefix). g
 
 | Fact | Evidence |
 | --- | --- |
-| Two Apothem accounts are wide at block 85,227,570: `0xb6c1f9da...5233` (true balance 2.9363 x 2^256) and `0x43982416...d7c0` (2^256 + 991,649,269,999,999,999,999) | `REPORT.md` "Wide accounts found"; proofs hashed to the header `stateRoot` by `spikes/wide-balance/tools/archive.py` |
+| Two Apothem accounts are wide at block 85,227,570: `0xb6c1f9da...5233` (true balance 2.9363 x 2^256) and `0x43982416...d7c0` (2^256 + 991,649,269,999,999,999,999) | `REPORT.md` "Wide accounts found"; proofs hashed to the header `stateRoot` by `conformance/vectors/wide-balance/tools/archive.py` |
 | Maximum observed: 258 bits, `0x2fff...759c`, vector `apothem_max_observed` | `REPORT.md` "Maximum observed" |
 | net2040: none wide at the recorded head (block 730,247) | `REPORT.md` |
 | Supply argument: Apothem genesis 9.0 x 2^256, mainnet 2^95, net2040 2^250; rewards far below 2^100; so no Apothem account exceeds 9.0 x 2^256 + 2^100, below 2^260 | `REPORT.md` "Method and what it does not prove" |
@@ -111,7 +113,7 @@ Not run: `cargo test --release -p wide-balance-spike --test perf -- --ignored` (
 
 ```sh
 # vectors (writes the spike vectors and the primitives copy); needs a geth-XDC checkout at oracle/PIN
-GETH_SRC=<checkout> spikes/wide-balance/oracle/run.sh
+GETH_SRC=<checkout> conformance/vectors/wide-balance/oracle/run.sh
 cargo test --locked -p xone-primitives --test wide_balance
 cargo test --locked -p wide-balance-spike                           # option B on revm without account-ext
 cargo test --locked -p wide-balance-spike --features account-ext    # options A and B

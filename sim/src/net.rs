@@ -1,11 +1,14 @@
-//! Deterministic simulator of the V2 BFT protocol over 4 to 14 validators, driving the real step machine
+//! Deterministic simulator of the V2 BFT protocol, driving the real step machine
 //! (`xone_consensus::v2::bft::Bft`). One seed gives one run; `sim/README.md` states the fault model, the
-//! quorum, the clock and the delivery bound that the checks below rely on.
+//! quorum, the clock and the delivery bound that the checks below rely on. `run` draws 4 to 14
+//! validators from the seed; `run_with` takes a validator count (21, 73, 108, ...), a signature size and a
+//! sized network (`NetModel`: a byte budget per link and tick, and byte caps per message).
 //!
 //! Signatures are a hash stand-in (`Stand`): `signer(20) | keccak(secret(signer), digest)(32) | nonce(8)`.
 //! `recover` ignores the nonce, so one signer has any number of distinct valid signatures of one message,
-//! as with real ECDSA. Everything above the `Scheme` seam is the real code: pools, certificates, the
-//! voting rule, the safety unit, the timer, SyncInfo.
+//! as with real ECDSA. `HybridStand` is the same check with the signature padded to a hybrid size.
+//! Everything above the `Scheme` seam is the real code: pools, certificates, the voting rule, the safety
+//! unit, the timer, SyncInfo.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -14,6 +17,7 @@ use std::{
 };
 
 use alloy_primitives::{keccak256, Address, Bytes, B256};
+use alloy_rlp::Encodable;
 use xone_chainspec::{ExpTimeoutConfig, V2Config, V2};
 use xone_consensus::v2::{
     bft::{
@@ -71,6 +75,254 @@ impl Scheme for Stand {
     }
 }
 
+/// Bytes of a hybrid ML-DSA-65 signature: 65 B ECDSA + 3,309 B ML-DSA-65 (FIPS 204 Table 2), the size
+/// in `docs/pq/hybrid.md` and `docs/pq/qc-size-decision.md` (arithmetic).
+pub const HYBRID_65_BYTES: usize = 3_374;
+/// Bytes of a hybrid ML-DSA-44 signature: 65 B ECDSA + 2,420 B ML-DSA-44 (FIPS 204 Table 2; arithmetic).
+pub const HYBRID_44_BYTES: usize = 2_485;
+/// Bytes of a `Stand` signature as the honest nodes make it.
+pub const STAND_BYTES: usize = 60;
+
+/// `Stand` at a hybrid size: the signature must have exactly `bytes` bytes, and its first 52 bytes pass
+/// the `Stand` check (signer and MAC). The rest is padding, so only the size changes, not what verifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HybridStand {
+    bytes: usize,
+}
+
+impl HybridStand {
+    pub const ML_DSA_65: Self = Self {
+        bytes: HYBRID_65_BYTES,
+    };
+    pub const ML_DSA_44: Self = Self {
+        bytes: HYBRID_44_BYTES,
+    };
+
+    /// Bytes of one signature.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The signature of `signer` over `digest`, padded with zeros to the hybrid size.
+    pub fn sign(&self, signer: &Address, digest: &B256, nonce: u64) -> Bytes {
+        let mut s = sign(signer, digest, nonce).to_vec();
+        s.resize(self.bytes.max(s.len()), 0);
+        s.into()
+    }
+}
+
+impl Scheme for HybridStand {
+    fn recover(&self, digest: &B256, sig: &[u8]) -> Result<Address, Error> {
+        if sig.len() != self.bytes {
+            return Err(Error::SignatureUnrecoverable);
+        }
+        Stand.recover(digest, sig)
+    }
+}
+
+/// The signature stand-in of a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sig {
+    #[default]
+    Classical,
+    Hybrid65,
+    Hybrid44,
+}
+
+impl Sig {
+    pub const ALL: [Sig; 3] = [Sig::Classical, Sig::Hybrid65, Sig::Hybrid44];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Sig::Classical => "classical",
+            Sig::Hybrid65 => "hybrid65",
+            Sig::Hybrid44 => "hybrid44",
+        }
+    }
+
+    /// Bytes of one honest signature.
+    pub fn bytes(self) -> usize {
+        match self {
+            Sig::Classical => STAND_BYTES,
+            Sig::Hybrid65 => HYBRID_65_BYTES,
+            Sig::Hybrid44 => HYBRID_44_BYTES,
+        }
+    }
+
+    fn scheme(self) -> Signer {
+        match self {
+            Sig::Classical => Signer::Classical(Stand),
+            Sig::Hybrid65 => Signer::Hybrid(HybridStand::ML_DSA_65),
+            Sig::Hybrid44 => Signer::Hybrid(HybridStand::ML_DSA_44),
+        }
+    }
+}
+
+/// The scheme the machines of a run hold.
+#[derive(Clone, Copy)]
+enum Signer {
+    Classical(Stand),
+    Hybrid(HybridStand),
+}
+
+impl Signer {
+    /// A signature at the size of the scheme (a classical one as it is).
+    fn sign(&self, a: &Address, d: &B256, nonce: u64) -> Bytes {
+        self.pad(sign(a, d, nonce))
+    }
+
+    fn pad(&self, s: Bytes) -> Bytes {
+        match self {
+            Signer::Classical(_) => s,
+            Signer::Hybrid(h) => {
+                let mut v = s.to_vec();
+                v.resize(h.bytes.max(v.len()), 0);
+                v.into()
+            }
+        }
+    }
+}
+
+impl Scheme for Signer {
+    fn recover(&self, digest: &B256, sig: &[u8]) -> Result<Address, Error> {
+        match self {
+            Signer::Classical(s) => s.recover(digest, sig),
+            Signer::Hybrid(h) => h.recover(digest, sig),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the sized network
+
+/// The caps of `crates/xone-net/src/eth/codes.rs` today (pinned against that file by a test).
+pub const MAX_VOTE: usize = 1024;
+pub const MAX_TIMEOUT: usize = 1024;
+pub const MAX_SYNC_INFO: usize = 32 * 1024;
+pub const MAX_MESSAGE: usize = 10 * 1024 * 1024;
+/// Header bytes besides the QC: the `header_fixed` allowance of `labs/pq/src/limits.rs` (an estimate;
+/// the simulator's blocks carry no transactions).
+pub const HEADER_FIXED: usize = 3 * 1024;
+
+/// What a message is on the wire, for its cap and its drop count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wire {
+    Vote = 0,
+    Timeout = 1,
+    SyncInfo = 2,
+    Block = 3,
+}
+
+impl Wire {
+    pub const ALL: [Wire; 4] = [Wire::Vote, Wire::Timeout, Wire::SyncInfo, Wire::Block];
+}
+
+/// Which byte caps the links apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caps {
+    /// `MAX_VOTE`, `MAX_TIMEOUT`, `MAX_SYNC_INFO` and `MAX_MESSAGE` of `codes.rs` today.
+    Current,
+    /// The largest valid message of the scheme at `n` masternodes: one signature for a vote or
+    /// timeout, `n` signatures in each certificate of a SyncInfo, every integer at its widest. A block
+    /// keeps `MAX_MESSAGE`. This is a model of the rule in `docs/pq/qc-size-decision.md`, not a value
+    /// for the shipping caps.
+    Parametric,
+}
+
+impl Caps {
+    pub fn name(self) -> &'static str {
+        match self {
+            Caps::Current => "current",
+            Caps::Parametric => "parametric",
+        }
+    }
+
+    /// The cap of each `Wire` kind, in bytes of the RLP body.
+    pub fn table(self, sig: Sig, n: usize) -> [usize; 4] {
+        match self {
+            Caps::Current => [MAX_VOTE, MAX_TIMEOUT, MAX_SYNC_INFO, MAX_MESSAGE],
+            Caps::Parametric => {
+                let s = Bytes::from(vec![0xffu8; sig.bytes()]);
+                let info = BlockInfo {
+                    hash: B256::repeat_byte(0xff),
+                    round: u64::MAX,
+                    number: u64::MAX,
+                };
+                let vote = Vote {
+                    proposed_block_info: info.clone(),
+                    signature: s.clone(),
+                    gap_number: u64::MAX,
+                };
+                let timeout = Timeout {
+                    round: u64::MAX,
+                    signature: s.clone(),
+                    gap_number: u64::MAX,
+                };
+                let sync = SyncInfo {
+                    highest_quorum_cert: QuorumCert {
+                        proposed_block_info: info,
+                        signatures: vec![s.clone(); n],
+                        gap_number: u64::MAX,
+                    },
+                    highest_timeout_cert: TimeoutCert {
+                        round: u64::MAX,
+                        signatures: vec![s; n],
+                        gap_number: u64::MAX,
+                    },
+                };
+                [vote.length(), timeout.length(), sync.length(), MAX_MESSAGE]
+            }
+        }
+    }
+}
+
+/// A sized network: each directed link sends at most `link_bytes_per_tick` bytes a tick, in order, and
+/// drops a message over its cap. Both are parameters of the run, not measured links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetModel {
+    pub link_bytes_per_tick: u64,
+    pub caps: Caps,
+}
+
+/// The byte budget of every directed link.
+#[derive(Debug)]
+pub struct Links {
+    budget: u128,
+    /// The byte position (tick * budget) at which each link is free.
+    free: HashMap<(usize, usize), u128>,
+}
+
+impl Links {
+    pub fn new(link_bytes_per_tick: u64) -> Self {
+        Self {
+            budget: u128::from(link_bytes_per_tick.max(1)),
+            free: HashMap::new(),
+        }
+    }
+
+    /// Queue `bytes` on the link `from -> to` at tick `t`, after what the link already carries. Returns the
+    /// ticks after `t` at which the last byte has left: 0 when it fits in what is left of tick `t`.
+    pub fn queue(&mut self, from: usize, to: usize, t: u64, bytes: usize) -> u64 {
+        let now = u128::from(t) * self.budget;
+        let free = self.free.entry((from, to)).or_insert(0);
+        let end = (*free).max(now) + bytes as u128;
+        *free = end;
+        u64::try_from(end.saturating_sub(1).max(now) / self.budget).map_or(u64::MAX, |e| e - t)
+    }
+}
+
+/// The wire kind and RLP body bytes of a message. A block is the header allowance plus its QC.
+fn wire(msg: &Msg) -> (Wire, usize) {
+    match msg {
+        Msg::Vote(v) => (Wire::Vote, v.length()),
+        Msg::Timeout(t) => (Wire::Timeout, t.length()),
+        Msg::Sync(s) => (Wire::SyncInfo, s.length()),
+        Msg::Block(h, _) => (
+            Wire::Block,
+            HEADER_FIXED + h.qc.as_ref().map_or(0, |q| q.length()),
+        ),
+    }
+}
+
 // ---------------------------------------------------------------- the scenario of a seed
 
 #[derive(Clone, Debug)]
@@ -95,8 +347,16 @@ pub struct Scenario {
 
 impl Scenario {
     pub fn new(seed: u64) -> Self {
+        Self::sized(seed, None)
+    }
+
+    /// The scenario of a seed with `n` validators, or 4 to 14 drawn from the seed. The draws are the
+    /// same either way, so a seed of `new` is unchanged.
+    pub fn sized(seed: u64, n: Option<usize>) -> Self {
         let mut r = Rng(seed ^ 0xD1CE_F00D);
-        let n = 4 + r.below(11) as usize;
+        let drawn = 4 + r.below(11) as usize;
+        let n = n.unwrap_or(drawn);
+        assert!(n >= 4, "{n} validators: the simulator needs at least 4");
         let f = (n - 1) / 3;
         let nb = r.below(f as u64 + 1) as usize;
         let mut byz = BTreeSet::new();
@@ -356,7 +616,7 @@ enum Ev {
 struct Node {
     addr: Address,
     byz: bool,
-    bft: Option<Bft<Stand>>,
+    bft: Option<Bft<Signer>>,
     store: MemStore,
     /// The last record the store acknowledged or a restart loaded.
     acked: SafetyRecord,
@@ -420,6 +680,26 @@ impl Stats {
     }
 }
 
+/// What a run measured, for the classical and hybrid comparison.
+#[derive(Default, Clone, Debug)]
+pub struct Metrics {
+    /// Messages dropped by a link because they were over their cap, by `Wire` kind.
+    pub dropped_by_cap: [u64; 4],
+    /// The part of `dropped_by_cap` sent by honest validators (the rest is Byzantine, e.g. a SyncInfo with
+    /// more signatures than masternodes).
+    pub honest_dropped_by_cap: [u64; 4],
+    /// The highest round an honest node entered.
+    pub rounds: u64,
+    /// The highest block number an honest node committed.
+    pub committed: u64,
+    /// Rounds of which an honest node held a QC, and a TC.
+    pub qc_rounds: u64,
+    pub tc_rounds: u64,
+    /// For each round whose first block was sealed at or after GST: ticks from that seal to the first
+    /// honest node that held a QC of the round.
+    pub qc_ticks: Vec<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Report {
     pub n: usize,
@@ -429,6 +709,21 @@ pub struct Report {
     /// Ticks after GST at which every honest node had committed a block above the one committed at GST.
     pub recovery: Option<u64>,
     pub stats: Stats,
+    pub metrics: Metrics,
+}
+
+/// The setup of a run. `Setup::default()` is `run`: 4 to 14 validators from the seed, `Stand`, the
+/// unsized network, and the recovery bound as the end and the liveness check.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Setup {
+    /// The validator count; `None` draws 4 to 14 from the seed.
+    pub n: Option<usize>,
+    pub sig: Sig,
+    /// `None`: messages have no size and links no budget or cap.
+    pub net: Option<NetModel>,
+    /// `Some(h)`: the run ends `h` ticks after GST and reports its recovery (or none) instead of failing
+    /// on it. The safety checks are the same.
+    pub horizon: Option<u64>,
 }
 
 struct Sim {
@@ -450,6 +745,15 @@ struct Sim {
     recovery: Option<u64>,
     /// Print the run (the `trace` example).
     trace: bool,
+    scheme: Signer,
+    net: Option<(NetModel, [usize; 4], Links)>,
+    horizon: Option<u64>,
+    metrics: Metrics,
+    /// The tick of the first block of each round.
+    sealed: HashMap<u64, u64>,
+    /// The first tick an honest node held a QC of each round, and the rounds of the TCs held.
+    qc_seen: BTreeMap<u64, u64>,
+    tc_seen: BTreeSet<u64>,
 }
 
 fn kind_idx(k: Kind) -> u8 {
@@ -462,8 +766,8 @@ fn kind_idx(k: Kind) -> u8 {
 }
 
 impl Sim {
-    fn new(seed: u64) -> Self {
-        let sc = Scenario::new(seed);
+    fn new(seed: u64, setup: &Setup) -> Self {
+        let sc = Scenario::sized(seed, setup.n);
         let mut w = World {
             blocks: HashMap::new(),
             proposer: HashMap::new(),
@@ -539,6 +843,19 @@ impl Sim {
             base: None,
             recovery: None,
             trace: false,
+            scheme: setup.sig.scheme(),
+            net: setup.net.map(|m| {
+                (
+                    m,
+                    m.caps.table(setup.sig, sc.n),
+                    Links::new(m.link_bytes_per_tick),
+                )
+            }),
+            horizon: setup.horizon,
+            metrics: Metrics::default(),
+            sealed: HashMap::new(),
+            qc_seen: BTreeMap::new(),
+            tc_seen: BTreeSet::new(),
             sc,
         }
     }
@@ -563,13 +880,27 @@ impl Sim {
 
     /// Before GST a message may be lost, duplicated, delayed up to `delta_pre` and cut by a partition.
     /// From GST every message is delivered after 1 to `delta_post` ticks. A message to oneself is local.
+    /// With a `NetModel`, a message over its cap is dropped and counted, and each copy that goes on a link
+    /// waits for the bytes queued before it.
     fn send(&mut self, from: usize, to: usize, msg: Arc<Msg>) {
         let t = self.t;
         if from == to {
             return self.push(t, Ev::Deliver { to, from, msg });
         }
+        let mut bytes = 0;
+        if let Some((_, caps, _)) = &self.net {
+            let (kind, b) = wire(&msg);
+            if b > caps[kind as usize] {
+                self.metrics.dropped_by_cap[kind as usize] += 1;
+                if !self.nodes[from].byz {
+                    self.metrics.honest_dropped_by_cap[kind as usize] += 1;
+                }
+                return;
+            }
+            bytes = b;
+        }
         if t >= self.sc.gst {
-            let d = 1 + self.rng.below(self.sc.delta_post);
+            let d = 1 + self.rng.below(self.sc.delta_post) + self.transmit(from, to, bytes);
             return self.push(t + d, Ev::Deliver { to, from, msg });
         }
         if self.rng.pct(self.sc.loss_pct) || self.partitioned(from, to) {
@@ -578,7 +909,7 @@ impl Sim {
         }
         let d = 1 + self.rng.below(self.sc.delta_pre);
         if self.rng.pct(self.sc.dup_pct) {
-            let d2 = 1 + self.rng.below(self.sc.delta_pre);
+            let d2 = 1 + self.rng.below(self.sc.delta_pre) + self.transmit(from, to, bytes);
             self.push(
                 t + d2,
                 Ev::Deliver {
@@ -588,7 +919,16 @@ impl Sim {
                 },
             );
         }
+        let d = d + self.transmit(from, to, bytes);
         self.push(t + d, Ev::Deliver { to, from, msg });
+    }
+
+    /// Ticks a copy of `bytes` waits on the link `from -> to` (0 on the unsized network).
+    fn transmit(&mut self, from: usize, to: usize, bytes: usize) -> u64 {
+        let t = self.t;
+        self.net
+            .as_mut()
+            .map_or(0, |(_, _, links)| links.queue(from, to, t, bytes))
     }
 
     fn broadcast(&mut self, from: usize, msg: Msg) {
@@ -612,7 +952,7 @@ impl Sim {
         let mut cfg = self.cfg.clone();
         cfg.me = Some(self.nodes[id].addr);
         self.nodes[id].acked = rec.clone();
-        self.nodes[id].bft = Some(Bft::new(cfg, Stand, rec).map_err(|e| e.to_string())?);
+        self.nodes[id].bft = Some(Bft::new(cfg, self.scheme, rec).map_err(|e| e.to_string())?);
         self.step(id, Event::Synced)?;
         // the stored SyncInfo comes back as a SyncInfo of the node to itself: verified like any other
         if let Some(si) = self.nodes[id].stored.clone() {
@@ -678,10 +1018,17 @@ impl Sim {
         // every QC the node keeps has a quorum of distinct masternode signers
         let qc = bft.highest_qc();
         let key = (qc.proposed_block_info.round, qc.proposed_block_info.hash);
+        if key.0 > 0 {
+            self.qc_seen.entry(key.0).or_insert(self.t);
+        }
+        let tc = bft.highest_tc().round;
+        if tc > 0 {
+            self.tc_seen.insert(tc);
+        }
         if key != node.last_qc {
             if key.0 > 0 {
                 let d = qc_digest(qc);
-                let ok = unique_signers_with(&Stand, &d, &qc.signatures, &self.candidates)
+                let ok = unique_signers_with(&self.scheme, &d, &qc.signatures, &self.candidates)
                     .map_or(0, |s| s.len())
                     >= self.sc.need;
                 if !ok {
@@ -793,7 +1140,7 @@ impl Sim {
                             }
                         }
                     }
-                    sig = Some(sign(&self.nodes[id].addr, &i.digest, 0));
+                    sig = Some(self.scheme.sign(&self.nodes[id].addr, &i.digest, 0));
                 }
                 Effect::Send(out) => {
                     let s = sig.take();
@@ -958,7 +1305,7 @@ impl Sim {
         let mns = &self.epoch.masternodes;
         let leader = masternodes::leader(h.round, EPOCH, mns).ok();
         let qc_ok = qc.proposed_block_info.round == 0
-            || unique_signers_with(&Stand, &qc_digest(qc), &qc.signatures, mns)
+            || unique_signers_with(&self.scheme, &qc_digest(qc), &qc.signatures, mns)
                 .map_or(0, |s| s.len())
                 >= self.sc.need;
         leader == mns.get(proposer).copied()
@@ -1064,6 +1411,7 @@ impl Sim {
             id,
         );
         self.stats.blocks += 1;
+        self.sealed.entry(round).or_insert(self.t);
         if self.trace {
             eprintln!(
                 "t={} node {id} seals block {} round {round}",
@@ -1138,7 +1486,7 @@ impl Sim {
                     for nonce in 0..=self.rng.below(5) {
                         let v = Vote {
                             proposed_block_info: info.clone(),
-                            signature: sign(&me, &vote_digest(&info, 0), nonce),
+                            signature: self.scheme.sign(&me, &vote_digest(&info, 0), nonce),
                             gap_number: 0,
                         };
                         self.stats.byz_variants += u64::from(nonce > 0);
@@ -1159,7 +1507,7 @@ impl Sim {
                 for nonce in 0..=self.rng.below(4) {
                     let t = Timeout {
                         round: r,
-                        signature: sign(&me, &timeout_digest(r, 0), nonce),
+                        signature: self.scheme.sign(&me, &timeout_digest(r, 0), nonce),
                         gap_number: 0,
                     };
                     self.stats.byz_variants += u64::from(nonce > 0);
@@ -1223,6 +1571,7 @@ impl Sim {
                         },
                         id,
                     );
+                    self.sealed.entry(r).or_insert(self.t);
                     let msg = Arc::new(Msg::Block(h, id));
                     for &to in &honest {
                         if self.rng.pct(70) {
@@ -1250,25 +1599,27 @@ impl Sim {
                 };
                 let d = vote_digest(&info, 0);
                 let mut sigs: Vec<Bytes> = (0..1 + self.rng.below(self.sc.need as u64 - 1))
-                    .map(|k| sign(&me, &d, k))
+                    .map(|k| self.scheme.sign(&me, &d, k))
                     .collect();
                 match self.rng.below(3) {
                     0 => {}
                     1 => sigs.extend((0..self.sc.n).map(|i| {
-                        sign(&addr(i), &d, 99)
-                            .iter()
-                            .cloned()
-                            .take(20)
-                            .chain([7u8; 44])
-                            .collect::<Vec<u8>>()
-                            .into()
+                        self.scheme.pad(
+                            sign(&addr(i), &d, 99)
+                                .iter()
+                                .cloned()
+                                .take(20)
+                                .chain([7u8; 44])
+                                .collect::<Vec<u8>>()
+                                .into(),
+                        )
                     })),
-                    _ => sigs = vec![Bytes::from(vec![3u8; 60]); 151],
+                    _ => sigs = vec![self.scheme.pad(Bytes::from(vec![3u8; 60])); 151],
                 }
                 let tc_round = top.round + 1 + self.rng.below(20);
                 let tc = TimeoutCert {
                     round: tc_round,
-                    signatures: vec![sign(&me, &timeout_digest(tc_round, 0), 0)],
+                    signatures: vec![self.scheme.sign(&me, &timeout_digest(tc_round, 0), 0)],
                     gap_number: 0,
                 };
                 let si = SyncInfo {
@@ -1298,7 +1649,7 @@ impl Sim {
         for (t, node) in self.sc.kills.clone() {
             self.push(t, Ev::Kill { node });
         }
-        let end = self.sc.gst + self.sc.bound + 10;
+        let end = self.sc.gst + self.horizon.unwrap_or(self.sc.bound + 10);
         while let Some(((t, _), ev)) = self.q.pop_first() {
             if t > end {
                 break;
@@ -1341,11 +1692,28 @@ impl Sim {
                 Ev::ByzTick { node } => self.byz_tick(node),
             }
         }
-        for i in 0..self.sc.n {
-            if !self.nodes[i].byz && self.nodes[i].bft.is_none() {
+        for (i, nd) in self.nodes.iter().enumerate().take(self.sc.n) {
+            if !nd.byz && nd.bft.is_none() {
                 return Err(format!("node {i} is still down at the end"));
             }
         }
+        let mut m = std::mem::take(&mut self.metrics);
+        m.rounds = self.stats.rounds;
+        m.committed = self
+            .honest()
+            .map(|i| self.nodes[i].committed)
+            .max()
+            .unwrap_or(0);
+        m.qc_rounds = self.qc_seen.len() as u64;
+        m.tc_rounds = self.tc_seen.len() as u64;
+        m.qc_ticks = self
+            .qc_seen
+            .iter()
+            .filter_map(|(r, at)| {
+                let s = *self.sealed.get(r)?;
+                (s >= self.sc.gst).then(|| at.saturating_sub(s))
+            })
+            .collect();
         let report = Report {
             n: self.sc.n,
             byz: self.sc.byz.len(),
@@ -1353,8 +1721,10 @@ impl Sim {
             bound: self.sc.bound,
             recovery: self.recovery,
             stats: self.stats.clone(),
+            metrics: m,
         };
         match self.recovery {
+            _ if self.horizon.is_some() => Ok(report),
             Some(r) if r <= self.sc.bound => Ok(report),
             r => Err(format!(
                 "no recovery within the bound: {r:?} of {} ticks after GST {} (n {}, byz {:?}, T max {}, delta {}, rows {:?})",
@@ -1367,14 +1737,25 @@ impl Sim {
 
 /// Run one seed. `Err` names the violation or the missed recovery bound.
 pub fn run(seed: u64) -> Result<Report, String> {
-    Sim::new(seed)
+    run_with(seed, &Setup::default())
+}
+
+/// Run one seed with a setup: a validator count, a signature size, a sized network, a horizon.
+pub fn run_with(seed: u64, setup: &Setup) -> Result<Report, String> {
+    if setup.n.is_some_and(|n| n < 4) {
+        return Err(format!(
+            "seed {seed}: {:?} validators, at least 4 needed",
+            setup.n
+        ));
+    }
+    Sim::new(seed, setup)
         .run()
         .map_err(|e| format!("seed {seed}: {e}"))
 }
 
 /// `run` that prints the events of the run on stderr.
 pub fn run_traced(seed: u64) -> Result<Report, String> {
-    let mut s = Sim::new(seed);
+    let mut s = Sim::new(seed, &Setup::default());
     s.trace = true;
     eprintln!("{:?}", s.sc);
     s.run().map_err(|e| format!("seed {seed}: {e}"))
@@ -1388,4 +1769,115 @@ pub fn scenario(seed: u64) -> Scenario {
 /// Used by the tests to tell the Duration of a timer from a tick count.
 pub fn ticks(d: Duration) -> u64 {
     d.as_secs_f64().ceil() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_stand_has_the_hybrid_sizes_and_refuses_a_forged_mac() {
+        let (a, d) = (addr(3), keccak256(b"vote"));
+        for (h, bytes) in [
+            (HybridStand::ML_DSA_65, 3_374),
+            (HybridStand::ML_DSA_44, 2_485),
+        ] {
+            let s = h.sign(&a, &d, 0);
+            assert_eq!(s.len(), bytes);
+            assert_eq!(h.recover(&d, &s), Ok(a));
+            // another nonce is another valid signature of the same signer
+            assert_eq!(h.recover(&d, &h.sign(&a, &d, 9)), Ok(a));
+            // a forged MAC at the right size
+            let mut f = s.to_vec();
+            f[20] ^= 1;
+            assert_eq!(h.recover(&d, &f), Err(Error::SignatureUnrecoverable));
+            // another signer's address on this MAC
+            let mut f = s.to_vec();
+            f[..20].copy_from_slice(addr(4).as_slice());
+            assert_eq!(h.recover(&d, &f), Err(Error::SignatureUnrecoverable));
+            // the right MAC at another size: a classical stand-in, or one byte short
+            assert!(h.recover(&d, &sign(&a, &d, 0)).is_err());
+            assert!(h.recover(&d, &s[..bytes - 1]).is_err());
+            // another digest
+            assert!(h.recover(&keccak256(b"other"), &s).is_err());
+        }
+    }
+
+    #[test]
+    fn a_larger_message_on_a_link_is_delivered_later() {
+        let mut l = Links::new(1_000);
+        // a message that fits in the tick it is sent leaves in that tick
+        assert_eq!(l.queue(0, 1, 10, 1_000), 0);
+        // 3,500 bytes on a fresh link take three more ticks; 500 bytes on another fresh link none
+        assert_eq!(l.queue(0, 2, 10, 3_500), 3);
+        assert_eq!(l.queue(0, 3, 10, 500), 0);
+        // the link is in order: what comes after a big message waits for it
+        assert_eq!(l.queue(0, 2, 10, 1), 3);
+        // a later tick starts from that tick, not from an idle past
+        assert_eq!(l.queue(0, 1, 50, 1), 0);
+    }
+
+    #[test]
+    fn the_current_caps_are_those_of_xone_net() {
+        let codes = include_str!("../../crates/xone-net/src/eth/codes.rs");
+        for line in [
+            "pub const MAX_MESSAGE: usize = 10 * 1024 * 1024;",
+            "pub const MAX_VOTE: usize = 1024;",
+            "pub const MAX_TIMEOUT: usize = 1024;",
+            "pub const MAX_SYNC_INFO: usize = 32 * 1024;",
+        ] {
+            assert!(codes.contains(line), "codes.rs no longer has `{line}`");
+        }
+        assert_eq!(
+            Caps::Current.table(Sig::Hybrid65, 108),
+            [MAX_VOTE, MAX_TIMEOUT, MAX_SYNC_INFO, MAX_MESSAGE]
+        );
+        assert_eq!(
+            [MAX_VOTE, MAX_TIMEOUT, MAX_SYNC_INFO, MAX_MESSAGE],
+            [1024, 1024, 32 * 1024, 10 * 1024 * 1024]
+        );
+    }
+
+    #[test]
+    fn the_parametric_caps_admit_the_largest_valid_message_and_nothing_above() {
+        for sig in Sig::ALL {
+            for n in [4, 21, 73, 108] {
+                let caps = Caps::Parametric.table(sig, n);
+                let one = sig.scheme().sign(&addr(0), &B256::ZERO, 0);
+                assert_eq!(one.len(), sig.bytes());
+                let info = BlockInfo {
+                    hash: B256::ZERO,
+                    round: 7,
+                    number: 7,
+                };
+                let vote = Vote {
+                    proposed_block_info: info.clone(),
+                    signature: one.clone(),
+                    gap_number: 0,
+                };
+                assert!(vote.length() <= caps[Wire::Vote as usize]);
+                let sync = |k: usize| SyncInfo {
+                    highest_quorum_cert: QuorumCert {
+                        proposed_block_info: info.clone(),
+                        signatures: vec![one.clone(); k],
+                        gap_number: 0,
+                    },
+                    highest_timeout_cert: TimeoutCert {
+                        round: 7,
+                        signatures: vec![one.clone(); k],
+                        gap_number: 0,
+                    },
+                };
+                assert!(sync(n).length() <= caps[Wire::SyncInfo as usize]);
+                // one signature per certificate above the masternode count is over the cap
+                assert!(
+                    sync(n + 1).length() > caps[Wire::SyncInfo as usize],
+                    "{sig:?} {n}"
+                );
+            }
+        }
+        // a hybrid vote is over the 1,024 B vote cap of today, a classical one is not
+        assert!(Caps::Parametric.table(Sig::Hybrid44, 4)[0] > MAX_VOTE);
+        assert!(Caps::Parametric.table(Sig::Classical, 108)[0] <= MAX_VOTE);
+    }
 }

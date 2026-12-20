@@ -1,14 +1,20 @@
 import os
-import subprocess
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
+
+import ops_sandbox
 
 SCRIPT = Path(__file__).resolve().parents[2] / "ops/tools/xone-rollback-restore.sh"
 
 
 def run(d, bk, **env):
-    return subprocess.run(["bash", str(SCRIPT), str(d), str(bk)], capture_output=True, text=True, env={**os.environ, **env})
+    # in the ops sandbox: stubbed PATH (no systemctl), temp HOME and TMPDIR, no caller environment
+    with ops_sandbox.Sandbox() as sb:
+        r = sb.run(SCRIPT, d, bk, env=env)
+        assert sb.forbidden_calls() == [], sb.forbidden_calls()
+        return r
 
 
 class Rollback(unittest.TestCase):
@@ -59,15 +65,25 @@ class Rollback(unittest.TestCase):
         self.assertFalse(Path(str(self.d) + ".failed").exists())
 
     def test_running_node_lock_on_safety_rec_stops(self):
-        # the node flocks safety.rec (FileSafety::open); no LOCK file exists
+        # the node flocks safety.rec (FileSafety::open); no LOCK file exists. Whichever of the
+        # two names is held, with or without the other present, the script stops before the swap.
         import fcntl
-        (self.d / "xone/safety").mkdir(parents=True)
-        with open(self.d / "xone/safety/safety.rec", "w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            r = run(self.d, self.b)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("still holds", r.stderr)
-        self.assertFalse(Path(str(self.d) + ".failed").exists())
+        for held, other in (("safety.rec", None), ("safety.rec", "LOCK"), ("LOCK", "safety.rec"), ("LOCK", None)):
+            with self.subTest(held=held, other=other):
+                shutil.rmtree(self.d / "xone/safety", ignore_errors=True)
+                (self.d / "xone/safety").mkdir(parents=True)
+                if other:
+                    (self.d / "xone/safety" / other).write_text("")
+                with open(self.d / "xone/safety" / held, "w") as f:
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                    r = run(self.d, self.b)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("still holds", r.stderr)
+                self.assertFalse(Path(str(self.d) + ".failed").exists())
+                self.assertEqual((self.d / "xone/head").read_text(), "new")
+        shutil.rmtree(self.d / "xone/safety")
+        (self.d / "xone/safety").mkdir()
+        (self.d / "xone/safety/safety.rec").write_text("")
         self.assertEqual(run(self.d, self.b).returncode, 0)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads every file")

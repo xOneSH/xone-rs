@@ -88,16 +88,11 @@ pub(crate) fn served_list() -> String {
 
 /// The name of a `xone_snap::gauge` phase.
 fn stage(phase: u64) -> &'static str {
-    match phase {
-        1 => "accounts",
-        2 => "reconcile",
-        3 => "storage",
-        4 => "codes",
-        5 => "heal",
-        6 => "codes after heal",
-        7 => "verify",
-        _ => "finding a snap/1 peer and a pivot",
-    }
+    usize::try_from(phase)
+        .ok()
+        .and_then(|p| p.checked_sub(1))
+        .and_then(|i| xone_snap::gauge::PHASES.get(i).copied())
+        .unwrap_or("finding a snap/1 peer and a pivot")
 }
 
 fn hex(n: u64) -> Value {
@@ -768,6 +763,31 @@ mod tests {
             .is_some_and(|m| m.contains("oversized")));
         let full = s.body(&batch(MAX_BATCH), &|_| true).unwrap();
         assert_eq!(full.as_array().map(Vec::len), Some(MAX_BATCH));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(8))]
+        /// With no snap peer and no chain, `start` binds the HTTP port for any request id: the sync
+        /// status answers and echoes the id, and a state method never gets a result, only an error.
+        #[test]
+        fn the_stub_binds_the_port_and_serves_status_but_never_state(
+            id in proptest::prelude::any::<u32>(),
+            method in "eth_get[A-Z][a-z]{2,10}",
+        ) {
+            let mut cfg = crate::Config::default();
+            cfg.http.enabled = true;
+            cfg.http.addr = "127.0.0.1".into();
+            cfg.http.port = 0;
+            cfg.http.api = vec!["eth".into(), "net".into(), "web3".into()];
+            cfg.http.vhosts = vec!["localhost".into()];
+            let (rt, at) = start(&cfg, stub(&["eth", "net", "web3"])).expect("bound");
+            let r = post(at, "localhost", &format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"eth_syncing"}}"#));
+            proptest::prop_assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            proptest::prop_assert!(r.contains(&format!(r#""id":{id}"#)) && r.contains("currentBlock"), "{r}");
+            let r = post(at, "localhost", &format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}"}}"#));
+            proptest::prop_assert!(r.contains(r#""error""#) && !r.contains(r#""result""#), "{r}");
+            rt.shutdown_timeout(std::time::Duration::from_secs(2));
+        }
     }
 
     #[test]

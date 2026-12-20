@@ -43,6 +43,10 @@ checks) does not need a store or a signer.
 - The witness the guest would read already exists: `debug_executionWitness` serves it from
   memory and disk state, and `xone verify stateless` runs `stateless` on it natively.
 
+A RISC-V precompile backend is deferred for the same reason. No EIP schedules it
+(`EIPS/eip-7773.md` and `EIPS/eip-8081.md` on `ethereum/EIPs` `master`, commit `c589aaac4f1e`), and Ethereum
+mode follows only what Ethereum schedules. Record: `docs/decisions/riscv-precompile-backend-not-now.md`.
+
 Reopen the zkVM stateless guest issue when a consumer of XDC block proofs is named; start at step 1.
 
 ## References

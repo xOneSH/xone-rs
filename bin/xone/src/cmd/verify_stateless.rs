@@ -25,10 +25,14 @@
 //! [`xone_sync::seal::SealChain`], so a chain that links by hash but was not signed by the
 //! anchor epoch's masternodes (V1 seal, V2 quorum certificate and leader signature) is refused.
 //! The only trusted input is `--anchor`; the epoch's masternodes are read from the epoch opening
-//! header found by walking back from it. A new list that only its own signer vouches for (a V2
-//! epoch switch, or a V1 checkpoint sealed by a masternode it adds) is not trusted: that block and
+//! header found by walking back from it. A new list that nothing trusted vouches for (a V2 epoch
+//! switch, or a V1 checkpoint sealed by a masternode it adds, or listing a masternode the old list
+//! lacks, a key twice, fewer than two distinct ones, or fewer than two thirds of the distinct
+//! masternodes of the epoch the run started in) is not trusted: that block and
 //! the ones after it are `seal_unchecked`, and a run with `--follow` or `--data-dir` stops there
 //! until it is started again from a new trusted `--anchor` (see docs/ops/verify-stateless.md).
+//! A list set from a trusted source is accepted when the checkpoint carries it exactly, and the
+//! floor then follows it.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -196,7 +200,18 @@ fn seal_chain(a: &Args, number: u64, hash: B256) -> Result<SealChain, String> {
             head.hash()
         ));
     }
-    SealChain::start(&a.spec, &head, &fetch).map_err(|e| format!("seal check: {e}"))
+    let sc = SealChain::start(&a.spec, &head, &fetch).map_err(|e| format!("seal check: {e}"))?;
+    Ok(match &a.derive_pool {
+        // the answers are proven against the gap block's state root, so the source is not trusted
+        Some(url) => {
+            let url = url.clone();
+            sc.derive_pool(Box::new(move |g, root| {
+                let mut rpc = xone_node::services::gaprpc::Rpc::new(&url, g)?;
+                xone_node::services::gaprpc::pool(&mut rpc, root, g)
+            }))
+        }
+        None => sc,
+    })
 }
 
 fn verify_block(spec: &ChainSpec, rpcs: &[Client], wits: &[Client], n: u64, proofs: bool) -> Row {
@@ -336,6 +351,8 @@ struct Args {
     seal: bool,
     /// `--state proofs`
     proofs: bool,
+    /// `--follow.derive-pool`: the endpoint the 0x88 pool of a gap block is proven from.
+    derive_pool: Option<String>,
     /// `--follow`: keep going as the head moves; `poll` is the wait between looks at the head.
     follow: bool,
     poll: Duration,
@@ -498,6 +515,10 @@ fn parse(s: &ArgMatches) -> Result<Args, String> {
         spec,
         seal,
         proofs: s.get_one::<String>("state").is_some_and(|v| v == "proofs"),
+        derive_pool: s
+            .get_flag("follow.derive-pool")
+            .then(|| urls("rpc").first().map(|u| (*u).clone()))
+            .flatten(),
         follow: s.get_flag("follow"),
         poll: Duration::from_millis(poll_ms),
     })
@@ -662,6 +683,10 @@ fn run(s: &ArgMatches) -> Result<bool, String> {
     if a.list.is_some() {
         eprintln!("xone verify stateless: --block-list has no anchor: the headers are not linked or sealed (anchored: false)");
     }
+    if a.seal && a.derive_pool.is_some() {
+        // the pool is proven from state; the penalties are the switch header's own
+        eprintln!("xone verify stateless: penalties: header-trusted (epoch switches past the anchor: pool proven from state, penalties bound by the old list, blocks mined and the previous penalties)");
+    }
     let seal_checked = a.seal && a.resumed.as_ref().is_none_or(|p| p.seal_checked);
     let mut sealer = if a.seal {
         Some(
@@ -774,7 +799,7 @@ fn run(s: &ArgMatches) -> Result<bool, String> {
                             r.verdict = "seal_invalid";
                         } else if r.verdict == "ok" && seal == "unchecked" {
                             r.verdict = "seal_unchecked";
-                            r.detail = "an earlier header was refused or missing, or an epoch switch list cannot be verified".into();
+                            r.detail = "an earlier header was refused or missing, or an epoch switch or checkpoint list cannot be verified".into();
                         }
                         let line = json!({
                             "block": r.n,

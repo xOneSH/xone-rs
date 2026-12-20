@@ -5,13 +5,16 @@
 //!    | --aws-kms.key-id ID --aws-kms.region R [--aws-kms.endpoint URL] [--aws-kms.credentials-file F]
 //!    | --gcp-kms.key-version projects/../cryptoKeyVersions/N [--gcp-kms.token-file F] [--gcp-kms.endpoint URL]
 //!    | --software-key-file FILE --chain-id N)
-//!   [--tls-cert F --tls-key F --tls-client-ca F] [--init-fence]
+//!   [--tls-cert F --tls-key F --tls-client-ca F [--tls-policy compatible|tls13|pq-only|mlkem1024]] [--init-fence]
 //!
 //! Callers are authenticated. The default listener is `unix:<state-dir>/custody.sock`, mode 0600
 //! in a 0700 directory owned by the service user. A plain TCP listener must be loopback and needs
 //! `--auth-token-file` (mode 0600; the node sends it with `--signer.token-file`). With the three
 //! `--tls-*` files the listener speaks TLS and requires a client certificate signed by the client
 //! CA (mutual TLS); only then may it listen on a non-loopback address, and a token is optional.
+//! `--tls-policy` defaults to `compatible`, which keeps TLS 1.2 and classical groups.
+//! `tls13` serves TLS 1.3 only. `pq-only` and `mlkem1024` additionally require
+//! `X25519MLKEM768` or `MLKEM1024`, respectively. The negotiated group is logged at debug.
 //! Whoever passes this check can get any digest signed: the domain is not part of what is signed.
 //!
 //! The state directory must hold the fence file of the key (`fence-<address>`). It is written
@@ -33,13 +36,13 @@ use xone_signer::custody::{
     bind_unix, check_fence_file, serve_tls, serve_unix, tls_server_config, Custody, KeyBackend,
     SoftKey,
 };
+use xone_signer::remote::Policy;
 use xone_signer::token::BearerToken;
 
 fn need<T>(o: Option<T>, n: &str) -> Result<T, String> {
     o.ok_or(format!("{n} is required"))
 }
 
-#[cfg(feature = "pkcs11")]
 fn hsm(
     m: Option<PathBuf>,
     slot: u64,
@@ -54,17 +57,6 @@ fn hsm(
         &need(pin, "--pkcs11.pin-file")?,
         addr,
     )
-}
-
-#[cfg(not(feature = "pkcs11"))]
-fn hsm(
-    _: Option<PathBuf>,
-    _: u64,
-    _: Option<String>,
-    _: Option<PathBuf>,
-    _: Option<alloy_primitives::Address>,
-) -> Result<SoftKey, String> {
-    Err("--pkcs11.* needs a build with --features pkcs11".into())
 }
 
 /// `--aws-kms.*`: key id, region, endpoint, credentials file.
@@ -124,13 +116,21 @@ fn run() -> Result<(), String> {
     let mut g: Gcp = (None, None, None);
     let mut token_file: Option<PathBuf> = None;
     let mut init_fence = false;
+    let mut policy = Policy::default();
     while let Some(flag) = a.next() {
         if flag == "--init-fence" {
             init_fence = true;
             continue;
         }
-        let v = a.next().ok_or(format!("{flag} needs a value"))?;
-        match flag.as_str() {
+        let (flag, v) = if let Some(value) = flag.strip_prefix("--tls-policy=") {
+            ("--tls-policy", value.to_owned())
+        } else {
+            (
+                flag.as_str(),
+                a.next().ok_or(format!("{flag} needs a value"))?,
+            )
+        };
+        match flag {
             "--listen" => listen = Some(v),
             "--auth-token-file" => token_file = Some(PathBuf::from(v)),
             "--state-dir" => state = Some(PathBuf::from(v)),
@@ -151,12 +151,20 @@ fn run() -> Result<(), String> {
             "--tls-cert" => cert = Some(PathBuf::from(v)),
             "--tls-key" => key = Some(PathBuf::from(v)),
             "--tls-client-ca" => ca = Some(PathBuf::from(v)),
+            "--tls-policy" => {
+                policy = v
+                    .parse()
+                    .map_err(|why| format!("--tls-policy {v:?}: {why}"))?;
+            }
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
     let tls = match (&cert, &key, &ca) {
+        (None, None, None) if policy != Policy::Compatible => {
+            return Err("--tls-policy needs --tls-cert, --tls-key and --tls-client-ca".into())
+        }
         (None, None, None) => None,
-        (Some(c), Some(k), Some(a)) => Some(tls_server_config(c, k, a)?),
+        (Some(c), Some(k), Some(a)) => Some(tls_server_config(c, k, a, policy)?),
         _ => return Err("--tls-cert, --tls-key and --tls-client-ca go together".into()),
     };
     let state = need(state, "--state-dir")?;

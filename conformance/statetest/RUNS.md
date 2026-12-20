@@ -29,7 +29,7 @@ Correction to the run above: the runner of that run signed every transaction its
 
 ## 2026-11-26 IST, ethereum/tests `c67e485f`, first full run
 
-- `python3 conformance/ethtests/run.py <xone> --jobs 12`, xone internal build (release build), shared build machine, nice 15 / ionice idle. The runner and the suites are in `conformance/ethtests/README.md`.
+- `python3 conformance/ethtests/run.py <xone> --jobs 12`, a release build of xone, shared build machine, nice 15 / ionice idle. The runner and the suites are in `conformance/ethtests/README.md`.
 - 10 suites, **155,257 cases run, 155,257 passed, 0 failed**. The allowlist is empty and `allow_max` is 0. No fixture is skipped as broken: geth's "Broken tests" files (75 cases) all pass with EIP-7610.
 - TransitionTests: 18 of 18, with the `XToYAtN` networks and `HomesteadToDaoAt5` (the DAO fork).
 - Skipped, never a pass: the `Constantinople` network (EIP-1283, never on mainnet) 21,666; `sealEngine` `Ethash` 105; `ArrowGlacierToParisAtDiffC0000` 3 (a merge by total difficulty; the runner switches forks by block number only).
@@ -37,8 +37,8 @@ Correction to the run above: the runner of that run signed every transaction its
 
 ## 2026-11-26 IST, same `tests@v21.0.3` pin, after the fixes for the 79 failing cases
 
-- `python3 conformance/eest/ci.py <xone> --jobs 8`, xone internal build (release build), shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,198 passed, 0 failed. The allowlist is empty and `allow_max` is 0.
-- Intermediate run, xone internal build (header rules plus the first mapper entries): 26 failed, all text-mapping gaps fixed by the next two commits.
+- `python3 conformance/eest/ci.py <xone> --jobs 8`, a release build of xone, shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,198 passed, 0 failed. The allowlist is empty and `allow_max` is 0.
+- Intermediate run, an earlier xone build (header rules plus the first mapper entries): 26 failed, all text-mapping gaps fixed by the next two commits.
 - What the 79 were:
   - 27 `test_block_gas_limit_below_minimum`, Frontier to London: pre-Merge Ethereum headers had only the parent-link check. They now get gas used ≤ limit, the 1/1024 limit band with the 5000 floor, the London base fee (none before London), timestamp after the parent and at most 32 bytes of extra data. The proof-of-work difficulty and ommers stay unchecked.
   - 1 London `test_invalid_header` `field_base_fee_per_gas`: the same pre-Merge base-fee rule.
@@ -49,8 +49,8 @@ Correction to the run above: the runner of that run signed every transaction its
 ## 2026-11-25 IST, execution-specs `tests@v21.0.3`, full EEST gate
 
 - Release `tests@v21.0.3`, `fixtures.tar.gz` 944,748,649 bytes, sha256 `46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24` (checked against `PIN`).
-- `python3 conformance/eest/ci.py <xone> --jobs 8`, xone internal build, shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,119 passed, 79 failed, all 79 allowlisted. State tests: every case passes on every fork (Osaka runs 14,664, one fewer than v21.0.2).
-- Before the blocktest harness read the fixture `blobSchedule` and the BPO/transition networks (same pin, xone internal build): 187,893 cases, 4,995 failed (4,952 of them Amsterdam blob cases), 13 directories ran no case.
+- `python3 conformance/eest/ci.py <xone> --jobs 8`, a release build of xone, shared build machine, nice 10 / ionice idle: 60 suite/fork rows, 189,198 cases, 189,119 passed, 79 failed, all 79 allowlisted. State tests: every case passes on every fork (Osaka runs 14,664, one fewer than v21.0.2).
+- Before the blocktest harness read the fixture `blobSchedule` and the BPO/transition networks (same pin, an earlier xone build): 187,893 cases, 4,995 failed (4,952 of them Amsterdam blob cases), 13 directories ran no case.
 
 ## 2026-11-15, execution-specs `tests@v21.0.2` `fixtures.tar.gz`, `fixtures/state_tests`
 
@@ -214,4 +214,27 @@ Correction to the run above: the runner of that run signed every transaction its
 - `xone evm statetest --state.eth <dir>/state_tests/for_bogota/<fork>` (debug build of this branch): **23,975 cases run, 23,975 passed, 0 failed**. Bogota directory (the 7 Bogota EIPs) 1,289; Amsterdam 2,699; ported_static 7,285; Prague 3,280; Osaka 2,345; Frontier 2,074; Cancun 1,715; Byzantium 1,145; Istanbul 926; Berlin 622; Constantinople 228; Spurious Dragon 165; MPT 98; Shanghai 80; Homestead 18; London 6. Before this change every case was skipped as `unsupported fork Bogota`.
 - `xone evm blocktest --state.eth <dir>/blockchain_tests/for_bogota` (main of 28 Nov 2026): **33,503 run, 33,503 passed**; the Bogota directory 1,391 of them.
 - `xone evm t9n <dir>/transaction_tests/for_bogota`: 188 cases skipped (`fork Bogota not in this build`). Later the same day (Bogota transaction fixtures): **188 run, 188 passed, 0 failed**; pinned `tests@v21.0.3` `transaction_tests` 750/750 before and after.
-- Committed copy of one frame-transaction case: `conformance/vectors/statetest/bogota-frame-target.json`, test `statetest_runs_the_bogota_network`.
+- Committed copy of one frame-transaction case: `conformance/vectors/statetest/bogota-frame-target.json`, test `statetest_runs_the_bogota_network`. Both were later removed with the earlier frame payload; `tests-hegota-devnet@v0.1.0` `target_resolution/verify_frame_target_inside_the_precompile_gap` covers the case (`conformance/vectors/statetest/BOGOTA-FRAMES.md`).
+
+## 2026-12-04 IST, `tests@v21.0.3`, offline EEST gate on main (state, blockchain, transaction)
+
+- Source: `origin/main` of that day plus the two exception-text mappings in this change. Host: shared 20-core build host, load average 20 to 60 during the build and 20 at the run, `/mnt/data` 121 GB free (94% used) after the fixtures were extracted. Fixtures: `fixtures.tar.gz` sha256 `46bd48fb...fd24` (matches `PIN`), `state_tests`, `transaction_tests` and every `blockchain_tests` directory extracted outside the tree.
+- Build: `CARGO_INCREMENTAL=0 nice -n19 cargo build --release -p xone` (33 min cold, 6 min per rebuild under load). Run: `conformance/eest/ci.py <xone> --jobs 8` (about 30 s once warm).
+- First run, unmodified main: state_tests 83,559 / 83,559 and transaction_tests 750 / 750, but blockchain_tests failed 3 cases in each of Amsterdam, Osaka and Prague and 2 in Cancun (`test_tip_too_high`, `test_high_gas_price_paris`, and in Amsterdam, Osaka and Prague `test_set_code_transaction_fee_validations[priority_greater_than_max_fee_per_gas]`). All were rejected correctly; only the error text did not map to the EEST exception name (`max priority fee per gas higher ...` and `overflow payment ...`). Fixed in `bin/xone/src/cmd/evm/exceptions.rs`; no consensus code changed.
+- Result after the fix, every fork and transition directory, 0 failed, allowlist 0:
+
+  | Suite | Directories | Run | Passed | Failed |
+  |---|---:|---:|---:|---:|
+  | state_tests | 17 | 83,559 | 83,559 | 0 |
+  | blockchain_tests | 28 | 104,901 | 104,901 | 0 |
+  | transaction_tests | 15 | 750 | 750 | 0 |
+
+  Amsterdam: state 16,907, blockchain 26,417 (equal to baseline), transaction 94. BPO and Amsterdam-transition directories (`bpo1`, `bpo2`, `amsterdambpoincrease`, `amsterdambpodecrease`, `bpo1tobpo2attime15k`, `bpo2toamsterdamattime15k`, `amsterdamtobpo*attime15k`, `osakatobpo1attime15k`) all pass. `baseline.json` updated with `--update` (counts equal or higher, state_tests up by 1 in several forks).
+
+## 2026-12-04 IST, `tests@v21.0.3`, Hive `eels/consume-rlp` (partial, stopped on purpose, NOT a pass)
+
+- Source: `origin/main` of that day, release build `xone` sha256 `99b29b37...`. Host: shared 20-core build host, load average 30 to 47 during the run, `/mnt/data` 114 GB free. Hive at the pin `9a8517a3`, image `ghcr.io/ethereum/execution-specs/hive/consume-rlp:v21.0.3`.
+- Command: `./hive --sim ethereum/eels/consume-rlp --sim.buildarg tag=v21.0.3 --client xoners --sim.parallelism 2 --client.checktimelimit 300s` (nice -n19, Docker on this host, no remote host).
+- Result: **195 cases finished, 195 passed, 0 failed** in about 7 minutes (about 30 cases per minute at this load), then stopped by hand (SIGTERM). The simulator lists the cases in fixture order, so these are the first 195 of the Amsterdam fork only (`tests/frontier/opcodes` and the first `tests/amsterdam` files). The full simulator has tens of thousands of cases across Paris to Amsterdam: at this rate it needs many hours, so it belongs on a booked host. No suite file was kept for a completed run, so nothing is baselined in `expected-failures.json`.
+- What is already covered without Hive: the same `blockchain_tests` fixtures pass through `xone evm blocktest --state.eth` (104,901 / 104,901 in the offline gate above). `consume-rlp` adds the RLP block import path of the Hive client container; that is the part this partial run exercised.
+- Not run here: `consume-enginex`, `consume-sync`, `consume-reorg`, `consume-wirex` and `execute-blobs` need the same Docker simulator and host time; the repository has no Hive-free runner for them. `consume-engine` is owned by the Engine Hive pass-rate work.

@@ -9,7 +9,7 @@ to `$HIVE_RESULTS` (default `/results.jsonl`).
 
 ## Exclusions
 
-`exclusions.json` is the applicable-suite manifest. Ethereum-only consensus,
+`xoners/exclusions.json` is the applicable-suite manifest. Ethereum-only consensus,
 Engine API, blob, Clique and Ethash suites are listed with a reason and are
 refused when `HIVE_XONE_SUITE` matches. Do not copy Ethereum fork assumptions
 into an XDC genesis.
@@ -48,6 +48,8 @@ fail at client launch because `chain.rlp` import takes about 40 s):
 | discv4 / discv5 | 16 / 11 | 16 (not re-run) / 9 (two runs of main and two of a branch at Hive `9a8517a3` on 2026-11-28: 9 of 11 Hive tests, all but `PingMultiIP`; the Hive `go-ethereum` client fails it the same way on the same host. The host translates the source address of packets between Hive's Docker networks, so the PONG names the bridge gateway instead of the simulator's second address) |
 | eels/consume-engine (`tests/osaka`, Osaka) | 1335 | 1225 (7647/7647 with `tests/amsterdam` and Amsterdam on 2026-11-27) |
 
+2026-12-05, Hive `9a8517a3` (simulator logging changed locally to timestamp each RPC), `--sim.parallelism 2 --client.checktimelimit 300s`, release build of main plus the engine-sync fix, on a local Docker host with other work running (load 4 to 17): `engine-withdrawals` 35/35. Before the fix, main scored 34/35 on the same host: `Sync after 128 blocks - Withdrawals on Block 2 - Multiple Withdrawal Accounts (Paris)` ran out its 300 s. The first client built the 128 blocks in 189 s (each Engine API and eth call answered in under 60 ms; the mock CL sleeps 1 s per block). The second client then never synced: its log shows `engine-sync: backfill <head>` and `no progress ... for 60s`, and it sent no header request. Cause: the net service dials the bootnode before the engine-sync service subscribes to peer events, so when the only peer connected first its `Connected` event went to no one and the backfill had no peer to ask. Run alone the same case usually passed, because the event usually arrived after the subscription. The engine-sync and history backfill services now read the peers already connected when they start. After the fix the second client logged `reached <head> after 129 executed headers in 0.2s` and the case took 187 s. The same binary: `engine-api` 119/119, `engine-auth` 8/8, `engine-exchange-capabilities` 5/5 (the 6 Fork ID, 8 auth and 5 capability cases were rerun after the host disk filled during the first run). A second fresh release build of the same change, run alone at load 4 to 10, also scored `engine-withdrawals` 35/35, the case taking 173 s.
+
 2026-11-28, Hive `9a8517a3`, `--sim.parallelism 3 --client.checktimelimit 300s`, release build of main (the v0.2.8 build of 27 Nov 2026): `ethereum/engine` `engine-api` scored 117/119 (result file in `bench/report/hive-2026-11-28/`). The two failures were `Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=True, Invalid P9 (Paris)` and `Invalid Missing Ancestor ReOrg, StateRoot, EmptyTxs=False, Invalid P10 (Paris)`. Both, and the neighbouring P1/P9/P10 StateRoot cases, passed when rerun on their own against the same binary and Hive commit. Later runs below are clean.
 
 2026-11-28, Hive `9a8517a3`, release build of main plus the GraphQL estimateGas fix, `--client.checktimelimit 300s`, on a second host with other work running (load about 30), `--sim.limit engine-api`, four full runs: parallelism 3 scored 119/119 twice, parallelism 2 scored 117/119, parallelism 1 scored 119/119. P9 and P10 passed in all four. The parallelism 2 run failed `Invalid NewPayload, PrevRandao, Syncing=True, EmptyTxs=False, DynFeeTxs=False (Paris)` and `Invalid NewPayload, Transaction Gas, Syncing=True, EmptyTxs=False, DynFeeTxs=False (Paris)`: `engine_forkchoiceUpdatedV1` with a head the client had just accepted and payload attributes answered `-32000 "header not found"`, right after an `engine-sync` backfill had refused the altered block. The first failure of the day (P9/P10, a `getPayload` that hit the 10 s client deadline) happened while the client's own `df` call timed out for 10 s, so that host was starved; it did not recur. The cause was a race, fixed by the backfill engine-lock change (below).
@@ -71,6 +73,11 @@ fail at client launch because `chain.rlp` import takes about 40 s):
   too). The case also expects `estimateGas` 0x5208 for an empty create after London, where the intrinsic cost is 53000,
   so no correct client passes it. 38: the same sender and nonce as case 36 at +1 wei;
   the 10 % replacement bump refuses it when 36 runs first.
+  Both are fixture defects, not client defects, and no `ethereum_rules` result changes. A serial re-run (`--sim.parallelism 1`)
+  fails them the same way, so a race is ruled out. Fixture files: `simulators/ethereum/graphql/testcases/35_graphql_pending.json`
+  and `38_eth_sendRawTransaction_transferEther.json`. 35 needs a nonce-gapped queued transaction listed as pending and 0x5208 for an
+  empty create after EIP-2 (the correct value is 53000 = 0xcf08). 38 re-uses nonce 0x37 of case 36 at +1 wei, below the 10 % bump.
+  Upstream fixture fix: ethereum/hive#1683. Keep both as expected failures until it merges and the graphql suite is re-run.
 
 2026-11-27, Hive `9a8517a3`, same flags, on a local Docker host: `ethereum/engine` on main of that day
 passed engine-api 115/119, engine-cancun 212/216, engine-withdrawals 35/35, engine-auth 8/8 and
@@ -102,6 +109,19 @@ This Hive version has no separate `prague` or `osaka` Engine suite; `ethereum/en
 exchange-capabilities, withdrawals and cancun. EEST `consume-engine` for Prague and Osaka has
 about 6600 cases (about 35 per minute here). `run.sh` runs `tests/osaka` and `tests/amsterdam` (7647 cases, about 75 minutes at parallelism 3).
 
+2026-12-10, selection change, computed from the fixture list, not a run. The old limit
+`.*tests/(osaka|amsterdam)/.*fork_(Osaka|Amsterdam).*` does not match the 195 `fork_BPO2ToAmsterdamAtTime15k`
+(BPO2 to Amsterdam at time 15k) engine fixtures of EEST `v21.0.3` (141 under `tests/amsterdam`, 50 under
+`tests/berlin`, 4 under `tests/prague`): their ids carry neither `fork_Osaka` nor `fork_Amsterdam`, and 54 of them
+sit outside `tests/(osaka|amsterdam)`. `run.sh` now uses
+`.*(tests/(osaka|amsterdam)/.*fork_(Osaka|Amsterdam)|fork_BPO2ToAmsterdamAtTime15k).*`. Applied to the 83694
+fixture ids of the 10690 `blockchain_tests_engine` files of the `v21.0.3` release (`fixtures.tar.gz`), the old limit
+selects 7647 (the recorded baseline) and the new one 7842: the same 7647 plus the 195, nothing else removed or
+added. EELS applies the limit with Python `re.match` on the pytest node id (pytest-regex 0.2.0); Hive only passes
+it to the simulator as `HIVE_TEST_PATTERN` (read in the sources, not run). `expected-failures.json` still records
+7647: the 195 cases have not been run, so no passed count is recorded for the new total yet. `ci/tests/test_hive_run_selection.py` pins the
+limit against sample ids. `conformance/eest/consume_engine.py` runs the 195 as a third pseudo-fork `BPO2ToAmsterdamAtTime15k`. Left: a Hive run, then the 7842 baseline and a run date with Hive/EEST versions here.
+
 `expected-failures.json` lists each failing case by exact name with its open issue.
 `gate.py <hive>/workspace/logs` first prints the suites expected but not run and the suites run but
 not expected, then fails on a suite that did not run, a passed count below the baseline, or a
@@ -113,8 +133,9 @@ the file; then list each new suite's failures with their issues and prune entrie
 (`.github/workflows/hive.yml`) calls it, so a local run on any Docker host records the
 same suites. Hive is pinned at `9a8517a3` (it has `consume-reorg`). The list: `smoke/genesis`,
 `smoke/network`, `ethereum/rpc-compat`, `ethereum/graphql`, `ethereum/engine`, `ethereum/sync`,
-`devp2p`, `ethereum/eels/consume-engine` on the Osaka and Amsterdam fixtures (`--sim.limit
-'.*tests/(osaka|amsterdam)/.*fork_(Osaka|Amsterdam).*'`), and `consume-rlp`, `consume-sync`,
+`devp2p`, `ethereum/eels/consume-engine` on the Osaka and Amsterdam fixtures and the BPO2 to Amsterdam
+transition fixtures (`--sim.limit
+'.*(tests/(osaka|amsterdam)/.*fork_(Osaka|Amsterdam)|fork_BPO2ToAmsterdamAtTime15k).*'`), and `consume-rlp`, `consume-sync`,
 `consume-enginex`, `consume-reorg`, `consume-wirex` and `execute-blobs`. EELS simulators take the
 fixture release with `--sim.buildarg tag=v21.0.3` (`EELS_TAG` overrides it). All run with
 `--sim.parallelism 2 --client.checktimelimit 300s`. The suites added since the 2026-11-17 baseline
@@ -122,3 +143,43 @@ fixture release with `--sim.buildarg tag=v21.0.3` (`EELS_TAG` overrides it). All
 run lists them as "run but not expected", and `gate.py <logs> --update` records them. The entries
 that cite the closed EEST fixture and post-Merge header validation work are re-checked on that run: passing ones are removed, the rest
 re-cited.
+
+## Hegota devnet-0 (Bogota)
+
+`conformance/hive/run-hegota.sh <hive-checkout> <xone-binary> [results-dir]` runs `consume-engine`,
+`consume-enginex`, `consume-reorg` and `consume-sync` on the `tests-hegota-devnet@v0.1.0` fixtures:
+image tag `hegota-devnet-v0.1.0`, each pinned to the index digest under `profiles` in
+`expected-failures.json`, limited to the Bogota fork and the Amsterdam to Bogota transition
+(`--sim.limit '.*fork_(Bogota-|AmsterdamToBogotaAtTime15k).*'`). It is separate from `run.sh`, so the
+nightly list and the `suites` baseline do not change, and `gate.py` never asks for these suites. For a
+resumable consume-engine run with a per-fork summary:
+
+```text
+python3 conformance/eest/consume_engine.py <hive> <xone> --out DIR \
+  --forks Bogota,AmsterdamToBogotaAtTime15k --tag tests-hegota-devnet@v0.1.0
+```
+
+`--tag` takes the release name and turns it into the image tag as Hive documents it; the baseline is the
+profile's own `passed` (0 until the first recorded run), never the Amsterdam 7647. The method versions
+the fixtures use (V5 `newPayload`, V4 `forkchoiceUpdated`) are in
+`conformance/hegota-devnet-0/receipts/engine-fixture-versions.md`, read with
+`conformance/eest/engine_versions.py`. No Hive run of this profile is recorded yet: it needs a Docker
+host. After the first run, set each suite's `passed`, list every failure with its issue, and record
+the Hive commit and the client binary digest here.
+
+## revm vs evm2
+
+`conformance/hive/evm2-diff.sh <hive-checkout> <xone-binary> [sim ...]` builds the xoners image twice
+from `evm2-diff.yaml` (Dockerfile `ARG exec_backend`, passed to the node as `--exec.backend`; Hive
+names the images `xoners_revm` and `xoners_evm2`), runs each simulator on both, and compares the
+per-test results with `evm2_diff.py` (exit 1 when a test passes on one engine and fails on the other,
+or ran on one only). The client under test is the one named in the test name: a helper client in
+`clientInfo` (a sync source of the other image) is not a second result. Without `sim` arguments it runs smoke/genesis, rpc-compat, graphql, engine, sync
+and EELS consume-engine (Osaka and Amsterdam). Without the build argument the image runs the node
+default, which is evm2 on every network since 6 Dec 2026, so the gate above already runs evm2.
+
+Scope: only blocks the node executes after it starts run on the selected engine (Engine API
+`newPayload`, blocks it syncs). `xone import` of `/chain.rlp` and `/blocks/*.rlp` runs on revm in
+both images (`xone import` does not read `--exec.backend`), so for suites that load their chain by
+import (rpc-compat, graphql, eth, EELS consume-rlp) the diff compares the RPC answers over a
+revm-built state, not the engines.

@@ -25,6 +25,10 @@ what is still open.
   HTTP 12461-12472), geth on loopback HTTP (its IPC path would pass the 107-byte socket limit under the work
   directory), `--nodiscover`, `--netrestrict 127.0.0.0/8`. xone listens on 127.0.0.1 only (it gets a static peer
   entry that nothing answers, so it binds loopback and dials no real node).
+- The three geths leave their halted-tip wait at the same moment, so V1 can fork at block 2 or 3, and a geth that
+  lost never reorgs (`unknown ancestor`). `up` starts `heal` in the background: once x is at block 12, any geth
+  whose block 10 differs from x's is rewound with `debug_setHead 0x1` and logged in `WORK/events.log`.
+- xone's log lines (`WORK/x.log`, `WORK/f.log`) are stamped `HH:MM:SS` by bash `printf`, not awk.
 - Turn accounting from chain data only (`ops/devnet/turns.py`, read from a geth node): for every V2 round the
   leader is `masternodes[round % 30 % len]` in the list of the round's epoch (`XDPoS_getMasternodesByNumber`); a
   round with no canonical block is a timeout of its leader. Sign transactions: `ops/devnet/signs.py`. Safety
@@ -233,7 +237,7 @@ From this rehearsal (the owner runs the seat; these are the producer-side facts)
 ## Reproduce
 
 ```
-ops/devnet/gate-d.sh up   WORK XONE GETH      # chain + five nodes, meshed
+ops/devnet/gate-d.sh up   WORK XONE GETH      # chain + five nodes, meshed; heal runs in the background
 ops/devnet/gate-d.sh turns WORK 31 631        # requirement 1
 ops/devnet/gate-d.sh signs WORK 1 640         # requirement 3
 ops/devnet/gate-d.sh sealkill|kill9|stop|start|cut|mesh WORK [x|g1]   # faults

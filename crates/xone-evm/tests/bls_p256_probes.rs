@@ -44,19 +44,24 @@ fn bls12_g1add_infinity_plus_infinity() {
     assert!(out.bytes.iter().all(|b| *b == 0));
 }
 
-/// RIP-7212 / revm `ok_1` vector: a valid P-256 signature verifies. Osaka gas is 6900.
-#[test]
-fn p256verify_osaka_official_ok_1() {
-    let row = osaka_row();
-    assert!(row.executing().contains(&P256));
-    let input = hex::decode(
+/// The RIP-7212 / revm `ok_1` vector.
+fn p256_ok_1() -> Vec<u8> {
+    hex::decode(
         "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d\
 a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac36\
 dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d604aeb\
 d3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff37618b0\
 65f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e",
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// RIP-7212 / revm `ok_1` vector: a valid P-256 signature verifies. Osaka gas is 6900.
+#[test]
+fn p256verify_osaka_official_ok_1() {
+    let row = osaka_row();
+    assert!(row.executing().contains(&P256));
+    let input = p256_ok_1();
     assert_eq!(input.len(), 160);
     let out = row
         .run(&P256, &input)
@@ -66,5 +71,22 @@ d3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff37618b0\
     assert_eq!(
         out.bytes.as_ref(),
         &hex::decode("0000000000000000000000000000000000000000000000000000000000000001").unwrap()
+    );
+}
+
+/// The same two probes on the evm2 provider.
+#[cfg(feature = "evm2-backend")]
+#[test]
+fn the_probes_on_evm2() {
+    use xone_evm::{evm2_precompiles::call, precompiles::Outcome};
+    assert_eq!(
+        call(&prague_row(), &G1ADD, &[0u8; 256], u64::MAX),
+        Some(Outcome::Success(375, vec![0u8; 128].into()))
+    );
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    assert_eq!(
+        call(&osaka_row(), &P256, &p256_ok_1(), u64::MAX),
+        Some(Outcome::Success(6900, one.to_vec().into()))
     );
 }

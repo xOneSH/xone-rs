@@ -24,7 +24,9 @@ pub struct Scratch(pub PathBuf);
 impl Scratch {
     pub fn new(tag: &str) -> Self {
         // tmpfs when there is one: the matrix creates thousands of environments
-        let root = if Path::new("/dev/shm").is_dir() {
+        let root = if let Some(d) = std::env::var_os("XONE_FAULT_TMP") {
+            PathBuf::from(d)
+        } else if Path::new("/dev/shm").is_dir() {
             PathBuf::from("/dev/shm")
         } else {
             std::env::temp_dir()
@@ -61,6 +63,7 @@ pub fn cfg(retention: u64, per_file: u64) -> Config {
         // XONE_DISK_STATE=1 runs every suite over the disk flat state (`--state.disk`)
         disk_state: std::env::var_os("XONE_DISK_STATE").is_some(),
         cache_mb: 4096,
+        trie_cache_mb: 0,
         geometry: Default::default(),
     }
 }

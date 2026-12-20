@@ -23,6 +23,8 @@ prints them.
 
 `--db.autocompact` (off by default) rewrites `chain.mdbx` at the next start after prune or finalization, only when `--db.autocompact.interval` (default 24h) has passed. The live database is never replaced while it is open. The foreground command is `xone db compact`, with `--if-due` to skip the work when the interval has not passed.
 
+`xone import <file>` into a datadir compacts `chain.mdbx` itself once the import has finished and the database is closed, when it added blocks. A bulk import commits one block at a time and the rewritten pages stay in the file as free pages, so the file ends several times larger than its rows; compaction gives them back. The step uses the same swap as `xone db compact`, so a stop at any point leaves the old or the new database whole. It is skipped, with a note on stderr, when fewer than 64 MiB are free pages or the volume cannot hold the copy beside the old file (the live rows, an eighth more, and one growth step). `xone import --no-compact` leaves the file as the import wrote it. A skipped or failed compaction does not change the exit code.
+
 ## Unclean stop of a group-commit node
 
 A node that does not sign commits without fsync (`SafeNoSync`). After `kill -9`, a crash or a

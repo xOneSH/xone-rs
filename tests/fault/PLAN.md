@@ -10,16 +10,16 @@ A kill point is a named failpoint compiled under `fault-injection`. `fail_at(K)`
 
 | Group | IDs | Boundary |
 |---|---|---|
-| Journal | K01 before journal write; K02 written, unsynced; K03 fsynced, not renamed; K04 renamed, dir not synced | S1 |
 | Execute | K05 mid-execution | S2 |
 | Stage | K06 headers frame written; K07 bodies; K08 receipts; K09 new chunk file created, dir not synced | S3 |
 | Segment sync | K10 headers fsynced; K11 bodies; K12 receipts; K13 directories fsynced | S4 |
 | MDBX txn | K14 transaction complete, before commit | S5 |
 | Commit | K15 error inside commit (loop-device gate only); K16 commit returned | S6 |
-| Publish | K17 after visible-length swap; K18 journal unlinked, dir not synced; K19 dir synced | S7 |
-| Unwind | U1a journal written; U1b renamed; U3a before commit; U3b commit returned; U4a after first truncate; U4b after all truncates; U5a journal deleted; U5b dir synced | section 8 |
+| Publish | K17 after visible-length swap | S7 |
+| Unwind | U3a before commit; U3b commit returned; U4a after first truncate; U4b after all truncates | section 8 |
 | Prune | PR1 before floor commit; PR2 after commit; PR3 after first unlink; PR4 after last unlink; PR5 dir synced | section 10 |
 | Start-up repair | RP1 after truncate, before file fsync; RP2 after file fsync, before dir fsync; RP3 after quarantine copy, before truncate | section 7 |
+| Catch-up batch (`--sync.batch-blocks`) | KB1 before the batch's MDBX commit; KB2 after it | ADR section 15, batches |
 
 Coverage statement: the list is the full boundary list required by `xone-rs-durability-signer-gate` step 1. A boundary added to the ADR without a new ID here fails review. Random kills (section 6) supplement this list and never replace it.
 
@@ -27,16 +27,17 @@ Expected result at every ID, after restart: the head is one committed generation
 
 | Kill at | Expected head | Expected `reconcile` row |
 |---|---|---|
-| K01-K05 | g | D11 (segments untouched) |
+| K05 | g | D11 (segments untouched) |
 | K06-K14 | g | D11, D12 or D13 (staged tail, depending on what reached disk); an orphan new chunk file (K09, K13) is deleted by start-up, not by a table row |
 | K15 | g or g+1 (unknown commit outcome; the manifest decides) | D13 if g, D11 if g+1 |
-| K16-K19 | g+1 | D11 |
-| U1a-U3a | g | D11 |
+| K16-K17 | g+1 | D11 |
+| U3a | g | D11 |
 | U3b-U4b | g+1 (unwound) | D13 (segments longer than manifest) |
-| U5a-U5b | g+1 | D11 |
 | PR1 | g | D11 |
 | PR2-PR5 | g+1 | D11, then pruned-file cleanup |
 | RP1-RP3 | unchanged | same row again (repair is idempotent) |
+| K05-K17 and KB1 inside a batch | the last flushed batch (a kill -9 loses the open batch) | D13 (segment frames of the lost blocks), then the blocks are executed again |
+| KB2 | the batch just flushed | D11 |
 
 ## 2. Fault-injecting file abstraction (no device-mapper)
 
@@ -98,7 +99,7 @@ Mount options, kernel version and filesystem type are recorded per run (`xone-rs
 1. Inject `EIO` on `sync_all` at each of K10-K13 and on `Env::commit`. Expect: process exits non-zero, one alarm line, `FSYNC_FAILED` written with the boot id, no in-process retry (assert `sync_all` was called once per file).
 2. Restart in the same simulated boot: expect refusal `FsyncFailedSameBoot`.
 3. Restart after a simulated reboot (page cache dropped, boot id changed): expect recovery by the decision table or a typed refusal.
-4. ENOSPC on write at K06-K09 and K14: expect `Degraded(NoSpace)`, tail truncated to the committed `len`, no orphan chunk file, journal kept, reads still served, `may_sign()` false; then free space and expect import to resume and `may_sign()` true.
+4. ENOSPC on write at K06-K09 and K14: expect `Degraded(NoSpace)`, tail truncated to the committed `len`, no orphan chunk file, reads still served, `may_sign()` false; then free space and expect import to resume and `may_sign()` true.
 5. Cleanup failure (second `ENOSPC` during truncate): expect fail-stop.
 6. Signer interface: with a stub signer calling `durability().may_sign()` before each signature, count signatures released while `Degraded` over every case above. Expected 0.
 
@@ -124,7 +125,7 @@ Generator and forced classes. Each generated `k`-block range must contain, over 
 - a reward checkpoint block, an epoch switch, and a block with a wide-balance credit (the wide-balance boundary matrix, once it exists);
 - an empty block, a block whose receipts list is empty, a block that crosses a `BLOCKS_PER_FILE` chunk boundary (set `BLOCKS_PER_FILE` small in the test build so this is common), and a sibling-head reorg (unwind then a different `k`-block branch).
 
-Checks run on both a clean unwind and on a crash at each of U1a-U5b.
+Checks run on both a clean unwind and on a crash at each of U3a-U4b.
 
 Pass: 0 failures in at least 10,000 cases, plus every forced class covered at least 200 times (the harness prints the counts). A failure prints `(seed, N, k, block list)` and the first differing table and key.
 

@@ -6,6 +6,10 @@ head from genesis by a released build yet: the Ethereum follow issue
 tracks that, and [hoodi-follow.md](hoodi-follow.md) records the live runs so far. Use it to test
 and to report bugs. Do not use it for validators or anything that needs a correct head.
 
+The [support matrix](support-matrix.md) lists follow, sync, validate-attest and validate-propose for `hoodi`,
+`sepolia` and `mainnet`. Every one of those cells is `not-qualified`: no run on record reached the head
+(the Hoodi run in [hoodi-follow.md](hoodi-follow.md) ended at genesis) and no validator client has been run against xone.
+
 XDC networks (`--apothem`, `--xdcmainnet`, `--network`) are not affected by anything on this page:
 the Ethereum rules are on only when `--chain` names an Ethereum network.
 
@@ -35,6 +39,12 @@ It prints the chain id and genesis hash. The node logs the same genesis hash at 
   ```sh
   openssl rand -hex 32 | tr -d '\n' > jwt.hex && chmod 0400 jwt.hex
   ```
+
+  Mode 0600 or 0400 is best. When the two clients run as different users and the file must be
+  group- or world-readable (for example 0644 or 0666 on a shared volume), xone still loads it and
+  prints one warning that names the file and its mode. A file that is not a 32-byte hex secret
+  stops the start. `--rpc.jwtsecret` (HTTP and WebSocket RPC) keeps the stricter rule: there a file
+  that others can read or write is refused.
 
 - A checkpoint sync URL you trust for the network, for the consensus client
   (list: <https://eth-clients.github.io/checkpoint-sync-endpoints/>). Without it the consensus
@@ -78,6 +88,36 @@ docker compose -f ops/compose/ethereum.yml logs -f xone
 Pin both images by digest before you depend on them. `down` keeps the chain data and the secret;
 `down -v` deletes them.
 
+### Lighthouse version by network
+
+Hoodi needs Lighthouse v8.4.0-rc.1 or later. Glamsterdam (Gloas on the consensus layer) activates on
+Hoodi at 2026-12-15 19:12:24 UTC (epoch 143616, slot 4595712), and a beacon node without it stops
+following Hoodi there. The profile therefore pins `sigp/lighthouse:v8.4.0-rc.1` by digest. Why this tag:
+
+- The Ethereum Foundation Hoodi announcement of 2026-12-01 lists Lighthouse v8.4.0-rc.1 and says to use
+  only a release whose notes explicitly confirm support for the scheduled activation on Hoodi
+  (<https://blog.ethereum.org/2026/12/01/glamsterdam-hoodi-reschedule>, read 2026-12-10).
+- The v8.4.0-rc.1 notes say it is a required upgrade for all Hoodi users. The v8.3.3 notes do not mention
+  Hoodi Glamsterdam support, so it is not used for Hoodi (GitHub releases of sigp/lighthouse, read 2026-12-10).
+- v8.4.0-rc.1 is a pre-release for testnets, and its notes say not to run it with mainnet validators.
+
+| Network | Lighthouse | Why |
+| --- | --- | --- |
+| `hoodi` | `v8.4.0-rc.1` | Required for the fork on 2026-12-15 (above). |
+| `sepolia` | `v8.4.0-rc.1` (the profile default); `v8.3.0` or later also covers it | Gloas activated on Sepolia on 2026-10-06 13:53:36 UTC (epoch 353024); the v8.3.0 release notes list that fork, and v8.4.0-rc.1 includes v8.3.x. |
+| `mainnet` | `v8.3.3` (stable) | Gloas is not scheduled on mainnet; the v8.4.0-rc.1 notes say mainnet users do not need it. Set `LIGHTHOUSE_IMAGE` to the v8.3.3 line in `ops/compose/ethereum.env.sample`. |
+
+Image digests (the index digest of the multi-arch tag), read from the Docker Hub registry API with
+an anonymous token and checked with `docker buildx imagetools inspect`, on 2026-12-10:
+
+| Tag | Digest |
+| --- | --- |
+| `sigp/lighthouse:v8.4.0-rc.1` | `sha256:7d5d6fe886e708bc8692d91c47c49a6b1901988e1c706d43ba6b54a5b77789c4` |
+| `sigp/lighthouse:v8.3.3` | `sha256:53f9063d98c3d3a2d290207873f019ea2298cfc02f8cd58d87c33b04aab856d1` |
+
+Nothing was pulled or started to read them. Re-check the notes of any newer stable release before moving
+a Hoodi node to it. The installer's own Lighthouse pin is outside this tree and is not covered here.
+
 The image's health check calls `xone wait-ready`, which reports a syncing node as unhealthy.
 That is expected for the whole initial sync.
 
@@ -110,6 +150,34 @@ The auth port also serves:
 - Reth's `reth_forkchoiceUpdated(state)`.
 
 These methods are not served on the plain HTTP port. `engine_signalSuperchainV1` is refused, because this is not an OP Stack node.
+
+## Blobs in locally built blocks
+
+`--builder.max-blobs <n>` (also spelled `--miner.maxblobs`, or `builder_max_blobs` under
+`[mining]` in the config file) caps the blobs in each Engine API payload this node builds. It is
+useful when upload bandwidth is short.
+
+- Unset: the active fork's maximum from the blob schedule, BPO forks included. This is the default.
+- Above the active fork's maximum: clamped to it, with one log line for each maximum it meets.
+- `0`: payloads carry no blobs.
+
+A blob transaction that would go over the cap is left out of that payload only. It stays in the
+pool, and other transactions still fill the block. Payloads received from a consensus client or a
+relay are not checked against the cap. On an XDC network there is no Engine API payload building, so
+the option has no effect there.
+
+The same setting in other execution clients, by the option names Eth Docker passes for its
+`MAX_BLOBS` setting (https://github.com/ethstaker/eth-docker, read 9 Dec 2026; their behaviour is
+not verified by us):
+
+| Client | Option |
+|---|---|
+| geth | `--miner.maxblobs N` |
+| reth | `--builder.max-blobs N` |
+| Erigon | `--builder.maxblobs N` |
+| Besu | `--max-blobs-per-block N` |
+| Nethermind | `--Blocks.BlockProductionBlobLimit N` |
+| xOneRS | `--builder.max-blobs N` (or `--miner.maxblobs N`) |
 
 ## History archives (era1, EraE)
 
@@ -202,23 +270,36 @@ first two rows above.
 
 ## Not covered yet
 
-- Validators and block building (`engine_getPayload`) on public Ethereum networks.
+- Validators and block building (`engine_getPayload`) on public Ethereum networks (matrix cells `validate-attest` and `validate-propose`, all `not-qualified`).
 - Hive, Kurtosis and long-run qualification.
 - Multi-arch images.
+
+## Durability of local transactions
+
+Local transactions are journaled to `<datadir>/txpool-locals.bin` (`--txpool.journal`). A process crash loses nothing. A power loss can lose the local transactions you submitted since the last head, because the journal is synced once per new head. Submit them again after a restart.
 
 ## Relay block validation
 
 With `flashbots` in `--http.api` (it is never on by default), an Ethereum-rules node serves Reth's
-`flashbots_validateBuilderSubmissionV3`..`V5`. Nethermind serves V3 too. A relay sends a builder's
+`flashbots_validateBuilderSubmissionV3`..`V6` (V6 is the Gloas, EIP-7732, submission). Nethermind serves V3 too. A relay sends a builder's
 signed bid submission in beacon-API JSON. The answer is `null` when the block is valid and pays the
 proposer. Otherwise it is Reth's error: -32602 for an invalid block, -32603 for a parent that is
 missing or more than 3 blocks below the head. The checks run in Reth's order:
 
 1. The bid against the payload: block hash, parent hash, gas limit, gas used (V5 checks these first).
 2. The blobs bundle: KZG proofs, one per blob in V3/V4 and one per cell in V5, and its versioned
-   hashes against the block's blob transactions.
-3. The block hash of the payload. V4 and V5 include the `execution_requests` (EIP-7685) in the
-   header's requests hash.
+   hashes against the block's blob transactions (V6 as V5).
+3. The block hash of the payload. V4 to V6 include the `execution_requests` (EIP-7685) in the
+   header's requests hash; V6 also takes the EIP-8282 `builder_deposits` and `builder_exits`
+   lists and the Gloas payload fields `block_access_list` (its keccak is the header commitment)
+   and `slot_number`, and execution compares the block access list hash. These Gloas names are
+   read at ethereum/consensus-specs `4285d8aeeb2da9b19fa0eb2c80240671601be2ba`,
+   `specs/gloas/beacon-chain.md` lines 1002-1032 (`ExecutionPayload`), 466-475
+   (`BlockAccessList`), 1034-1048 (`ExecutionRequests`), 752-768 (builder request containers) and
+   2159-2178 (`get_execution_requests_list`).
+   The commit and the names are pinned in `conformance/epbs-pin.toml` (ledger row in
+   `conformance/UPSTREAM.md`); `cargo test -p xone-rpc epbs_names_match_the_conformance_pin` fails when
+   `flashbots.rs` and the pin differ. builder-specs v0.6.1 has no Gloas types.
 4. Parent and validation window. The gas limit must equal the parent's moved toward
    `registered_gas_limit` by less than 1/1024.
 5. Header and body rules, then execution on the parent's state. Nothing is stored. The state root,
@@ -229,9 +310,40 @@ missing or more than 3 blocks below the head. The checks run in Reth's order:
 
 `--builder.disallow <file>` (a JSON array of addresses, read once at start) refuses a block whose fee
 recipient, transaction sender or transaction recipient is listed, or an account in the post-state changes: `block accesses blacklisted address: <address>`.
-Differences from Reth: the list does not reload, and accounts only read, and EIP-7702 authorities, are not checked. V1 and V2 answer `unimplemented`, as in Reth. V6 (Gloas `ExecutionPayloadV4`, with builder
-deposit and exit requests) is refused until that request encoding is final. On an XDC network the
-methods are absent, as the Engine API is.
+Differences from Reth: the list does not reload, and accounts only read, and EIP-7702 authorities, are not checked. V1 and V2 answer `unimplemented`, as in Reth. V6 is served (the Gloas payload fields and the
+EIP-8282 builder deposit and exit requests, above). On an XDC network the methods are absent, as the
+Engine API is.
+
+### ePBS scope (EIP-7732)
+
+The execution client's part of ePBS here is relay validation and the consensus-side data it carries.
+No Engine API method changes: `engine_newPayload*`, `engine_getPayload*` and `engine_forkchoiceUpdated*`
+are as before, and executor and EVM code are not part of this work.
+
+What the execution client checks, through `flashbots_validateBuilderSubmissionV6`:
+
+- the Gloas `ExecutionPayload` fields `block_access_list` (its keccak is the header's block access list
+  hash, compared with the one execution produces) and `slot_number`;
+- the EIP-8282 `builder_deposits` (type 0x03) and `builder_exits` (type 0x04) in `execution_requests`,
+  encoded by type into the header's requests hash;
+- the parent and the validation window. A payload that was withheld, or revealed after its slot,
+  reaches the execution client only as a submission on a parent it does not have or that is more than
+  3 blocks below its head, and is refused with -32603;
+- the proposer payment of the bid, as in V5.
+
+Consensus-only (names as in ethereum/consensus-specs `4285d8aeeb2da9b19fa0eb2c80240671601be2ba`,
+`specs/gloas/beacon-chain.md`), not checked by the execution client: the signed bid
+(`ExecutionPayloadBid`, `process_execution_payload_bid`), the payload envelope and its reveal deadline
+(`ExecutionPayloadEnvelope`), payload timeliness attestations (`PayloadAttestation`,
+`process_payload_attestation`), builder pending payments (`BuilderPendingPayment`,
+`process_builder_pending_payments`), and the processing of builder deposits and exits in the beacon
+state. A Glamsterdam devnet run with a Gloas consensus client and a builder is still to be recorded.
+
+Test coverage: `crates/xone-rpc/tests/flashbots_v6.rs` runs V6 over a stand-in backend. Its withheld or
+late payload test and its access list mismatch test check that the RPC passes the backend's errors and
+codes through unchanged (-32603 for the parent and window, -32602 for the access list hash). They do not
+exercise the node's own parent, window or access list checks (`validate_block` in
+`crates/xone-node/src/services/rpc.rs`), and no test in the repository exercises those checks yet.
 
 ## Compared with the other clients
 

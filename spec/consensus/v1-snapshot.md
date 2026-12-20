@@ -22,7 +22,7 @@ State: `number`, `hash`, `signers` (a set), `recents` (block number to creator),
 
 `get_signers` lists `signers` ascending by address bytes. That is the order of the masternodes in a checkpoint header.
 
-`inturn(number, signer)`: with the ascending list, the signer is in turn if its index equals `number % len(signers)`. A signer that is not in the list is never in turn. An empty list is `MissingSigners` (geth divides by zero). This is the snapshot's own rule; V1 header verification does not use it, it uses the turn of the checkpoint's masternode list (see `header-verification-v1.md`, step 11, and `turn.rs`).
+geth `inturn` (`number % len(signers)`) is intentionally not ported. V1 header verification does not use it. Turn order is `v1::turn::in_turn`, from the checkpoint's masternode list (see `header-verification-v1.md`, step 11, and `turn.rs`).
 
 `reseed(signers)`: the signer set of a gap block is not voted. At the gap block (`number % epoch == epoch - gap`) geth replaces `signers` with the candidates the 0x88 contract holds in the state after that block, keeps everything else, and stores that snapshot (see `v1-checkpoint-masternodes.md`). A snapshot built by `apply` from an older one, without that step, has the wrong signers from the gap block on. xOneGo `bf73400a` is the same defect: Apothem block 1800 is a checkpoint whose list differs from the previous epoch's, so a snapshot that was not reseeded at block 1350 does not hold the new masternode.
 
@@ -32,7 +32,7 @@ All at the pin (`XDCIndia/go-ethereum` `6fc8e8c2`).
 
 - `consensus/XDPoS/snapshot.go:46-56` `Snapshot`; `:59-73` `newSnapshot`; `:99-122` `copy`; `:125-128` `validVote`; `:131-142` `cast`; `:145-160` `uncast`.
 - `:163-247` `apply`: `:167-174` chain checks (`errInvalidVotingChain`, `xdpos.go:170`); `:180-183` epoch reset; `:184-186` and `:224-226` `recents` limit; `:187-191` creator; `:193-199` withdrawn vote; `:201-209` nonce (`xdpos.go:97-98`, `errInvalidVote` `:118`); `:210-217` cast; `:219-242` threshold; `:244-245` number and hash.
-- `:249-263` `GetSigners`; `:266-272` `inturn`.
+- `:249-263` `GetSigners`; `:266-272` `inturn` (not ported).
 - `consensus/XDPoS/xdpos.go:269-295` `ecrecover` (the seal is in the last 65 bytes of `extraData`; the digest is `SealHash`, `:201`).
 - `consensus/XDPoS/xdpos.go:2156-2211` `UpdateMasternodes`; `:2185-2189` the signer set is replaced; `:2305-2505` `snapshot` (cache, disk, bootstrap, walk-back).
 
@@ -42,7 +42,7 @@ Every XDC network with a V1 phase. Apothem has no votes in the sampled windows; 
 
 ## Rust
 
-- `xone_consensus::v1::snapshot::Snapshot` with `new`, `apply(headers, epoch)`, `get_signers`, `inturn`, `reseed` (`crates/xone-consensus/src/v1/snapshot.rs`). Typed errors are `HeaderError` variants.
+- `xone_consensus::v1::snapshot::Snapshot` with `new`, `apply(headers, epoch)`, `get_signers`, `reseed` (`crates/xone-consensus/src/v1/snapshot.rs`). Typed errors are `HeaderError` variants.
 - Vectors: `snapvotes.jsonl` (24 synthetic chains with votes, 192 snapshots computed by the pinned geth, test `apply_counts_votes_like_geth`) and `conformance/vectors/consensus/v1/snapshot.jsonl`. Each line is a window of consecutive headers with `XDPoS_getSnapshot` of the archive before and after it. The test applies the window in one call and one header at a time and requires the whole snapshot (`number`, `hash`, `signers`, `recents`, `votes`, `tally`) to equal the archive's. Test: `crates/xone-consensus/tests/v1_vectors.rs`, `apply_reproduces_the_archive_snapshot_across_windows`.
 
 ## Not covered

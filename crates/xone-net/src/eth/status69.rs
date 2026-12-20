@@ -9,11 +9,7 @@ use alloy_rlp::{RlpDecodable, RlpEncodable};
 use crate::eth::status62::StatusError;
 
 /// EIP-2124 identifier as geth encodes it: `[hash:4, next]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, RlpEncodable, RlpDecodable)]
-pub struct ForkId {
-    pub hash: [u8; 4],
-    pub next: u64,
-}
+pub use xone_chainspec::ForkId;
 
 #[derive(Debug, Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
 pub struct Status69 {

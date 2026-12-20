@@ -1,0 +1,5 @@
+# Shared UTC review deadlines for the cargo-deny and cargo-audit ignores.
+RUSTSEC-2024-0388 = 2027-01-31
+RUSTSEC-2024-0436 = 2027-01-31
+RUSTSEC-2026-0387 = 2027-01-31
+RUSTSEC-2026-0543 = 2027-01-31

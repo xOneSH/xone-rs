@@ -532,7 +532,6 @@ pub(crate) fn k256_affine(p: &ProjectivePoint) -> Pt {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[derive(serde::Deserialize)]

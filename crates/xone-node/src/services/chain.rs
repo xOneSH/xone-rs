@@ -20,12 +20,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
-use alloy_primitives::{keccak256, Bytes, B256};
+use alloy_primitives::{keccak256, Address, Bytes, B256};
 use tokio::{
     runtime::Handle,
     sync::{
@@ -45,6 +45,8 @@ use xone_net::{
     rlpx::{DisconnectReason, PeerId},
 };
 use xone_primitives::Header;
+#[cfg(feature = "pq-devnet")]
+use xone_sync::chain::ChainRead;
 
 use super::{
     core::{now, Core, FUTURE_WINDOW},
@@ -114,6 +116,32 @@ fn bodies_answer(hashes: &[B256], mut get: impl FnMut(B256) -> Option<Body>) -> 
     out
 }
 
+/// The hashes of a `GetCells` that an answer can look at: the first
+/// [`super::custody::MAX_SERVE_CELL_HASHES`]. A job copies only these.
+fn cell_hashes(hashes: &[B256]) -> Vec<B256> {
+    hashes[..hashes.len().min(super::custody::MAX_SERVE_CELL_HASHES)].to_vec()
+}
+
+/// The cell bytes one `Cells` answer may carry: [`SOFT_LIMIT`], or nothing once the
+/// `--p2p.maxupload` budget is spent (the empty answer sends the peer elsewhere).
+fn cells_soft_limit(budget: Option<&super::upload_budget::UploadBudget>) -> usize {
+    if super::upload_budget::allows(budget) {
+        SOFT_LIMIT
+    } else {
+        0
+    }
+}
+
+/// The per-transaction cell lists of a `Cells` answer as one RLP list, charged to the budget.
+fn cells_raw(
+    cells: Vec<Vec<alloy_primitives::Bytes>>,
+    budget: Option<&super::upload_budget::UploadBudget>,
+) -> xone_net::eth::Raw {
+    let raw = alloy_rlp::encode(&cells);
+    super::upload_budget::charge(budget, raw.len());
+    xone_net::eth::Raw(raw.into())
+}
+
 /// The hashes of a request that an answer can serve: the first [`MAX_SERVE`]. A job copies only these, not
 /// the whole decoded list of up to about 317,000 hashes of a 10 MiB message.
 fn served(hashes: &[B256]) -> Vec<B256> {
@@ -130,15 +158,25 @@ fn served(hashes: &[B256]) -> Vec<B256> {
 /// Each payload is wrapped with [`to_wire`] so typed transactions (EIP-2718, first byte
 /// `< 0xc0`) go on the wire as RLP strings. Consensus bytes as a raw item decode as a
 /// "typed transaction too short" on the peer.
-fn pooled_answer(hashes: &[B256], mut get: impl FnMut(B256) -> Option<Bytes>) -> Vec<Raw> {
+///
+/// `elide` (an eth/72 or eth/73 peer, see [`elides_blobs`]): each type-3 wrapper goes out with
+/// `blobs = []` ([`elide_blobs`]); the peer fetches the cells with `GetCells`.
+fn pooled_answer(
+    hashes: &[B256],
+    elide: bool,
+    mut get: impl FnMut(B256) -> Option<Bytes>,
+) -> Vec<Raw> {
     let (mut out, mut bytes) = (vec![], 0);
     for h in hashes.iter().take(MAX_SERVE) {
         if bytes >= SOFT_LIMIT {
             break;
         }
-        let Some(raw) = get(*h) else {
+        let Some(mut raw) = get(*h) else {
             continue;
         };
+        if elide {
+            raw = elide_blobs(&raw).unwrap_or(raw);
+        }
         let wire = to_wire(&raw);
         bytes = bytes.saturating_add(wire.0.len());
         if !out.is_empty() && bytes > SOFT_LIMIT {
@@ -149,10 +187,83 @@ fn pooled_answer(hashes: &[B256], mut get: impl FnMut(B256) -> Option<Bytes>) ->
     out
 }
 
+/// EIP-8070: a `PooledTransactions` answer to an eth/72 peer (and eth/73, which extends it)
+/// elides the blob payload of each type-3 transaction. eth/66-71 and XDC eth/100-101 keep it.
+pub(super) fn elides_blobs(version: u64) -> bool {
+    matches!(version, 72 | 73 | xone_net::eth::sender_announce::VERSION)
+}
+
+/// The size to announce for pooled transaction `raw` to a peer of eth `version`: that of what
+/// [`pooled_answer`] serves it, blobs elided for eth/72 and eth/73. A peer drops one whose
+/// delivery differs from the announced size (geth, and [`Follower::announced_mismatch`]).
+pub(super) fn announced_size(version: Option<u64>, raw: &[u8]) -> u32 {
+    let elided = if version.is_some_and(elides_blobs) {
+        elide_blobs(raw)
+    } else {
+        None
+    };
+    let n = elided.as_ref().map_or(raw.len(), |e| e.len());
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// A type-3 network wrapper of EIP-7594 version 1, `0x03 || rlp([tx_payload_body,
+/// wrapper_version, blobs, commitments, cell_proofs])`, with `blobs` encoded as the empty list
+/// (`0xc0`), as EIP-8070 puts it on eth/72. Commitments and cell proofs stay. `None` for any
+/// other bytes: another type, the consensus encoding, a version 0 wrapper (eth/72 has none) or
+/// bytes that do not parse.
+fn elide_blobs(raw: &[u8]) -> Option<Bytes> {
+    // one RLP item of `buf`, header included, and the rest
+    fn item(buf: &[u8]) -> Option<(alloy_rlp::Header, &[u8], &[u8])> {
+        let mut b = buf;
+        let h = alloy_rlp::Header::decode(&mut b).ok()?;
+        let len = (buf.len() - b.len()).checked_add(h.payload_length)?;
+        let (one, rest) = (buf.get(..len)?, buf.get(len..)?);
+        Some((h, one, rest))
+    }
+    let (&ty, rest) = raw.split_first()?;
+    if ty != 3 {
+        return None;
+    }
+    let (outer, all, tail) = item(rest)?;
+    if !outer.list || !tail.is_empty() {
+        return None;
+    }
+    let fields = &all[all.len() - outer.payload_length..];
+    let (body_h, body, fields) = item(fields)?;
+    let (version_h, version, fields) = item(fields)?;
+    let (blobs_h, _, fields) = item(fields)?;
+    let (commitments_h, commitments, fields) = item(fields)?;
+    let (proofs_h, proofs, fields) = item(fields)?;
+    if !body_h.list
+        || version_h.list
+        || version != [1u8]
+        || !blobs_h.list
+        || !commitments_h.list
+        || !proofs_h.list
+        || !fields.is_empty()
+    {
+        return None;
+    }
+    let payload_length = body.len() + version.len() + 1 + commitments.len() + proofs.len();
+    let mut out = Vec::with_capacity(1 + 9 + payload_length);
+    out.push(3);
+    alloy_rlp::Header {
+        list: true,
+        payload_length,
+    }
+    .encode(&mut out);
+    out.extend_from_slice(body);
+    out.extend_from_slice(version);
+    out.push(alloy_rlp::EMPTY_LIST_CODE);
+    out.extend_from_slice(commitments);
+    out.extend_from_slice(proofs);
+    Some(out.into())
+}
+
 /// geth `maxPacketSize`: a mid-block receipt list is trimmed so one packet stays under 10 MiB
 /// (`eth/protocols/eth/handler.go`).
 const MAX_PACKET: usize = 10 * 1024 * 1024;
-/// The bodies of a peer's branch held while it is joined over several answers.
+/// The bodies of all peers' branches held while they are joined over several answers.
 const BRANCH_BYTES: usize = 4 * MAX_PACKET;
 
 /// geth `serviceGetReceiptsQuery70` (`handlers.go:309-347`). `first_index` applies only to the
@@ -241,6 +352,25 @@ fn access_lists_answer(hashes: &[B256], mut get: impl FnMut(B256) -> Option<Byte
         out.push(wire);
     }
     out
+}
+
+/// The `BlockAccessLists` answer from the lists kept in memory for the last executed blocks
+/// ([`super::core::BAL_CACHE_BLOCKS`]). Each kept list was checked against its header's
+/// `block_access_list_hash` when the block was executed. An older or unknown block is
+/// unavailable (EIP-8159). With the `--p2p.maxupload` budget spent every block is unavailable;
+/// the bytes of the answer are charged to the budget.
+fn access_lists_served(
+    core: &Core,
+    hashes: &[B256],
+    budget: Option<&super::upload_budget::UploadBudget>,
+) -> Vec<Raw> {
+    let lists = if super::upload_budget::allows(budget) {
+        access_lists_answer(hashes, |h| core.hist.recent_bal(h))
+    } else {
+        access_lists_answer(hashes, |_| None)
+    };
+    super::upload_budget::charge(budget, alloy_rlp::Encodable::length(&lists));
+    lists
 }
 
 /// Entries of one `NewBlockHashes` that are read. A node announces one block at a time; the rest of a
@@ -662,6 +792,21 @@ fn body_matches(h: &Header, b: &BlockBody) -> bool {
 /// Serves the data requests of peers (headers, bodies, receipts), apart from the follower: an import that
 /// the follower awaits (seconds, for a block of 20,000 transactions) never delays an answer, and an
 /// answer never delays an import.
+/// The requests the peer-events task hands to [`Server::serve`]; every other event goes on to
+/// the follower.
+fn for_server(m: &Message) -> bool {
+    matches!(
+        m,
+        Message::GetBlockHeaders { .. }
+            | Message::GetBlockBodies { .. }
+            | Message::GetReceipts { .. }
+            | Message::GetPooledTransactions { .. }
+            | Message::GetBlockAccessLists { .. }
+            | Message::GetCells { .. }
+            | Message::GetCellsIndexed { .. }
+    )
+}
+
 struct Server {
     core: Arc<Core>,
     peers: Peers,
@@ -672,6 +817,9 @@ struct Server {
     jobs: ServeJobs,
     /// `--p2p.maxupload`: bodies and receipts count against it.
     budget: Option<Arc<super::upload_budget::UploadBudget>>,
+    /// `--net.serve-cells` (or `--net.eth73`): answer `GetCells` from the held custody cells.
+    /// Off by default: inbound `GetCells` then get no answer, as before.
+    serve_cells: bool,
 }
 
 /// The bounded set of body and receipts jobs: at most [`SERVING`] + [`SERVE_QUEUE`] exist at once,
@@ -801,23 +949,61 @@ impl Server {
                     }
                 });
             }
+            Message::GetCells { .. } | Message::GetCellsIndexed { .. } if !self.serve_cells => {
+                return
+            }
+            // on the serving pool like every other answer: the custody lock is process-wide and
+            // this task also carries the BFT messages
+            Message::GetCells { id, hashes, mask } => {
+                let (id, mask, budget) = (*id, *mask, self.budget.clone());
+                let hashes = cell_hashes(hashes);
+                return self.serve_blocking(*peer, move |_| {
+                    let soft = cells_soft_limit(budget.as_deref());
+                    let (hashes, cells) =
+                        super::custody::held().shared_answer(&hashes, &mask, soft);
+                    Message::Cells {
+                        id,
+                        hashes,
+                        cells: cells_raw(cells, budget.as_deref()),
+                        mask,
+                    }
+                });
+            }
+            Message::GetCellsIndexed {
+                id,
+                hashes,
+                masks,
+                mask_ids,
+            } => {
+                let (id, budget) = (*id, self.budget.clone());
+                let (hashes, masks, mask_ids) =
+                    (cell_hashes(hashes), masks.clone(), mask_ids.clone());
+                return self.serve_blocking(*peer, move |_| {
+                    let soft = cells_soft_limit(budget.as_deref());
+                    let (hashes, cells, masks, mask_ids) =
+                        super::custody::held().indexed_answer(&hashes, &masks, &mask_ids, soft);
+                    Message::CellsIndexed {
+                        id,
+                        hashes,
+                        cells: cells_raw(cells, budget.as_deref()),
+                        masks,
+                        mask_ids,
+                    }
+                });
+            }
             Message::GetPooledTransactions { id, hashes } => {
                 let (id, hashes, pool) = (*id, served(hashes), self.pool.clone());
+                let elide = self.peers.eth_version(peer).is_some_and(elides_blobs);
                 return self.serve_blocking(*peer, move |_| Message::PooledTransactions {
                     id,
-                    txs: pooled_answer(&hashes, |h| pool.raw_served(&h)),
+                    txs: pooled_answer(&hashes, elide, |h| pool.raw_served(&h)),
                 });
             }
             Message::GetBlockAccessLists { id, hashes } => {
-                let (id, hashes) = (*id, served(hashes));
+                let (id, hashes, budget) = (*id, served(hashes), self.budget.clone());
                 return self.serve_blocking(*peer, move |core| Message::BlockAccessLists {
                     id,
-                    lists: access_lists_answer(&hashes, |h| {
-                        // Stored lists are not yet persisted on the serving path; an empty
-                        // string is a valid answer when the BAL is unavailable (EIP-8159).
-                        let _ = (core, h);
-                        None
-                    }),
+                    lists: access_lists_served(core, &hashes, budget.as_deref()),
                 });
             }
             _ => return,
@@ -866,6 +1052,9 @@ const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(60);
 struct Announced {
     meta: HashMap<PeerId, HashMap<B256, (u8, u64)>>,
     order: HashMap<PeerId, Vec<(B256, Instant)>>,
+    /// The EIP-8077 `(source, nonce)` of each outstanding hash a peer announced on the devnet
+    /// version; it leaves with the hash's `meta` entry.
+    origin: HashMap<PeerId, HashMap<B256, (Address, u64)>>,
 }
 
 impl Announced {
@@ -878,10 +1067,12 @@ impl Announced {
         self.order.get(peer)?.get(index).map(|(h, _)| h)
     }
 
-    /// Record an announcement and return `(to request, forgotten)`. A hash `held` (in the pool)
-    /// or already outstanding from this peer is skipped; at most [`MAX_ANNOUNCE_REQUEST`] are
-    /// taken. Timed-out entries, and then the oldest ones beyond [`MAX_ANNOUNCED_PER_PEER`], are
-    /// forgotten.
+    fn origin_of(&self, peer: &PeerId) -> Option<&HashMap<B256, (Address, u64)>> {
+        self.origin.get(peer)
+    }
+
+    /// [`Self::record_with`] fetching every hash that is not held or outstanding.
+    #[cfg(test)]
     fn record(
         &mut self,
         peer: PeerId,
@@ -889,9 +1080,30 @@ impl Announced {
         now: Instant,
         held: impl Fn(&B256) -> bool,
     ) -> (Vec<(B256, u8)>, Vec<B256>) {
+        self.record_with(peer, ann, now, held, |_, _| true)
+    }
+
+    /// Record an announcement and return `(to request, forgotten)`. A hash `held` (in the pool)
+    /// or already outstanding from this peer is skipped, and so is the `i`-th hash of type `typ`
+    /// when `wanted(i, typ)` is false (EIP-8077 nonce scheduling); at most
+    /// [`MAX_ANNOUNCE_REQUEST`] are taken. The announced source and nonce of a taken hash are kept
+    /// for the delivery check. Timed-out entries, and then the oldest ones beyond
+    /// [`MAX_ANNOUNCED_PER_PEER`], are forgotten.
+    fn record_with(
+        &mut self,
+        peer: PeerId,
+        ann: &xone_net::eth::NewPooledHashes,
+        now: Instant,
+        held: impl Fn(&B256) -> bool,
+        mut wanted: impl FnMut(usize, u8) -> bool,
+    ) -> (Vec<(B256, u8)>, Vec<B256>) {
         let mut gone = self.expire(&peer, now);
         let meta = self.meta.entry(peer).or_default();
         let order = self.order.entry(peer).or_default();
+        let origins = match (&ann.sources, &ann.nonces) {
+            (Some(s), Some(n)) => Some((s, n)),
+            _ => None,
+        };
         let mut take = Vec::new();
         for (i, h) in ann.hashes.iter().enumerate() {
             if take.len() >= MAX_ANNOUNCE_REQUEST {
@@ -901,14 +1113,24 @@ impl Announced {
                 continue;
             }
             let typ = ann.types.get(i).copied().unwrap_or(0);
+            if !wanted(i, typ) {
+                continue;
+            }
             let size = ann.sizes.get(i).copied().unwrap_or(0);
             meta.insert(*h, (typ, size));
+            if let Some((Some(s), Some(n))) = origins.map(|(s, n)| (s.get(i), n.get(i))) {
+                self.origin.entry(peer).or_default().insert(*h, (*s, *n));
+            }
             order.push((*h, now));
             take.push((*h, typ));
         }
         let over = order.len().saturating_sub(MAX_ANNOUNCED_PER_PEER);
+        let mut origin = self.origin.get_mut(&peer);
         for (h, _) in order.drain(..over) {
             meta.remove(&h);
+            if let Some(o) = origin.as_mut() {
+                o.remove(&h);
+            }
             gone.push(h);
         }
         (take, gone)
@@ -923,10 +1145,14 @@ impl Announced {
             .iter()
             .take_while(|(_, at)| now.saturating_duration_since(*at) >= ANNOUNCE_TIMEOUT)
             .count();
+        let mut origin = self.origin.get_mut(peer);
         order
             .drain(..old)
             .map(|(h, _)| {
                 meta.remove(&h);
+                if let Some(o) = origin.as_mut() {
+                    o.remove(&h);
+                }
                 h
             })
             .collect()
@@ -937,6 +1163,9 @@ impl Announced {
         if let Some(m) = self.meta.get_mut(peer) {
             m.retain(|h, _| !hashes.contains(h));
         }
+        if let Some(m) = self.origin.get_mut(peer) {
+            m.retain(|h, _| !hashes.contains(h));
+        }
         if let Some(o) = self.order.get_mut(peer) {
             o.retain(|(h, _)| !hashes.contains(h));
         }
@@ -945,6 +1174,7 @@ impl Announced {
     /// Forget everything of `peer`; returns the hashes it had outstanding.
     fn forget(&mut self, peer: &PeerId) -> Vec<B256> {
         self.meta.remove(peer);
+        self.origin.remove(peer);
         self.order
             .remove(peer)
             .map(|o| o.into_iter().map(|(h, _)| h).collect())
@@ -964,11 +1194,31 @@ const TX_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Blob sidecars kept for `Cells` verification, oldest out first. Each entry holds at most
 /// one transaction's commitments and cell proofs.
 const MAX_BLOB_SIDECARS: usize = 1024;
+/// Blobs one cached transaction may carry on any fork: the largest per-transaction limit of
+/// [`xone_evm::spec::max_blobs_per_tx`] (Prague, 9). The fork's own limit is applied before
+/// caching, by [`super::pool::PoolShared::check_basics`].
+const MAX_CACHED_BLOBS_PER_TX: usize = 9;
+/// Commitment and proof bytes of the largest honest [`BlobSidecars`] entry across forks: a
+/// version-1 Osaka sidecar of 6 blobs, one commitment and `CELLS_PER_EXT_BLOB` cell proofs per
+/// blob, 48 bytes each (37152 bytes). A version-0 Prague one of 9 blobs, one commitment and one
+/// proof each, is 864 bytes.
+const MAX_HONEST_SIDECAR_BYTES: usize = 6 * (1 + xone_evm::kzg::CELLS_PER_EXT_BLOB) * 48;
+/// Commitment and proof bytes [`BlobSidecars`] holds at most: [`MAX_BLOB_SIDECARS`] entries of
+/// [`MAX_HONEST_SIDECAR_BYTES`], about 36 MiB. Honest traffic meets the entry cap first; no
+/// delivery can make the cache hold more.
+const MAX_BLOB_SIDECAR_BYTES: usize = MAX_BLOB_SIDECARS * MAX_HONEST_SIDECAR_BYTES;
 /// Bytes of one EIP-7594 cell (`BYTES_PER_CELL`).
 const CELL_BYTES: usize = 2048;
 /// `Cells` replies waiting for their sidecar, and how long one waits.
 const MAX_PENDING_CELL_REPLIES: usize = 256;
 const PENDING_CELLS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Blobs of one transaction (geth `params.BlobTxMaxBlobs`): a waiting `Cells` entry holds at
+/// most this many cells per asked column.
+const MAX_CELL_BLOBS: usize = 6;
+/// Cell bytes held by [`PendingCellReplies`], oldest out first: one full-mask answer of a
+/// six-blob transaction (1.5 MiB) for each of the [`MAX_TX_REQUESTS_PER_PEER`] `GetCells` one
+/// peer may have open, 48 MiB, well under the 384 MiB of 256 such entries.
+const MAX_PENDING_CELL_BYTES: usize = MAX_TX_REQUESTS_PER_PEER * MAX_CELL_BLOBS * 128 * CELL_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxAsk {
@@ -981,13 +1231,32 @@ enum TxAsk {
 /// id; its reply closes the oldest bare request of that kind.
 #[derive(Debug, Default)]
 struct TxRequests {
-    open: HashMap<PeerId, VecDeque<(TxAsk, Option<u64>, Instant)>>,
+    open: HashMap<PeerId, VecDeque<OpenTxRequest>>,
 }
+
+/// An open request: its kind, id and send time, and for `GetCells` the hashes and mask asked.
+type OpenTxRequest = (TxAsk, Option<u64>, Instant, Vec<B256>, [u8; 16]);
 
 impl TxRequests {
     fn sent(&mut self, peer: PeerId, ask: TxAsk, id: Option<u64>, now: Instant) {
+        self.push(peer, (ask, id, now, Vec::new(), [0; 16]));
+    }
+
+    /// Records a `GetCells` of `hashes` with `mask`.
+    fn sent_cells(
+        &mut self,
+        peer: PeerId,
+        id: Option<u64>,
+        hashes: Vec<B256>,
+        mask: [u8; 16],
+        now: Instant,
+    ) {
+        self.push(peer, (TxAsk::Cells, id, now, hashes, mask));
+    }
+
+    fn push(&mut self, peer: PeerId, r: OpenTxRequest) {
         let q = self.open.entry(peer).or_default();
-        q.push_back((ask, id, now));
+        q.push_back(r);
         while q.len() > MAX_TX_REQUESTS_PER_PEER {
             q.pop_front();
         }
@@ -995,12 +1264,37 @@ impl TxRequests {
 
     /// Whether a reply of `ask` with `id` answers an open request of `peer`; that request closes.
     fn answer(&mut self, peer: &PeerId, ask: TxAsk, id: Option<u64>, now: Instant) -> bool {
-        let Some(q) = self.open.get_mut(peer) else {
-            return false;
-        };
-        q.retain(|(_, _, at)| now.saturating_duration_since(*at) < TX_REQUEST_TIMEOUT);
-        let at = q.iter().position(|(a, i, _)| *a == ask && *i == id);
-        at.and_then(|p| q.remove(p)).is_some()
+        self.take(peer, ask, id, now).is_some()
+    }
+
+    /// The hashes and mask of the open `GetCells` of `peer` that a `Cells` with `id` answers;
+    /// that request closes.
+    fn answer_cells(
+        &mut self,
+        peer: &PeerId,
+        id: Option<u64>,
+        mask: [u8; 16],
+        now: Instant,
+    ) -> Option<Vec<B256>> {
+        let q = self.open.get_mut(peer)?;
+        q.retain(|(_, _, at, _, _)| now.saturating_duration_since(*at) < TX_REQUEST_TIMEOUT);
+        let at = q
+            .iter()
+            .position(|(a, i, _, _, m)| *a == TxAsk::Cells && *i == id && *m == mask)?;
+        q.remove(at).map(|(_, _, _, hashes, _)| hashes)
+    }
+
+    fn take(
+        &mut self,
+        peer: &PeerId,
+        ask: TxAsk,
+        id: Option<u64>,
+        now: Instant,
+    ) -> Option<OpenTxRequest> {
+        let q = self.open.get_mut(peer)?;
+        q.retain(|(_, _, at, _, _)| now.saturating_duration_since(*at) < TX_REQUEST_TIMEOUT);
+        let at = q.iter().position(|(a, i, _, _, _)| *a == ask && *i == id)?;
+        q.remove(at)
     }
 
     fn forget(&mut self, peer: &PeerId) {
@@ -1009,25 +1303,39 @@ impl TxRequests {
 }
 
 /// [`CellProofs`] by transaction hash, with the peer that delivered them, at most
-/// [`MAX_BLOB_SIDECARS`], oldest out first. The first delivery of a hash is kept: a later one
+/// [`MAX_BLOB_SIDECARS`] and [`MAX_BLOB_SIDECAR_BYTES`], oldest out first. Proofs of more than
+/// [`MAX_CACHED_BLOBS_PER_TX`] blobs are not stored. The first delivery of a hash is kept: a later one
 /// for the same hash does not replace it. Each entry also keeps the first other peer whose cells
 /// failed against it, and the columns whose cells from another peer passed against it.
 #[derive(Debug, Default)]
 struct BlobSidecars {
     map: HashMap<B256, (CellProofs, PeerId, Option<PeerId>, u128)>,
     order: VecDeque<B256>,
+    bytes: usize,
+}
+
+/// The commitment and proof bytes of one [`BlobSidecars`] entry.
+fn cell_proofs_bytes((commitments, proofs): &CellProofs) -> usize {
+    commitments.iter().chain(proofs).map(Vec::len).sum()
 }
 
 impl BlobSidecars {
     /// Stores the proofs of `h` as delivered by `from`. An entry that is already there stays.
     fn insert(&mut self, h: B256, v: CellProofs, from: PeerId) {
+        if v.0.len() > MAX_CACHED_BLOBS_PER_TX {
+            return;
+        }
         if let std::collections::hash_map::Entry::Vacant(e) = self.map.entry(h) {
+            self.bytes += cell_proofs_bytes(&v);
             e.insert((v, from, None, 0));
             self.order.push_back(h);
         }
-        while self.order.len() > MAX_BLOB_SIDECARS {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
+        while self.order.len() > MAX_BLOB_SIDECARS || self.bytes > MAX_BLOB_SIDECAR_BYTES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((v, ..)) = self.map.remove(&old) {
+                self.bytes -= cell_proofs_bytes(&v);
             }
         }
     }
@@ -1076,7 +1384,8 @@ impl BlobSidecars {
     }
 
     fn remove(&mut self, h: &B256) {
-        if self.map.remove(h).is_some() {
+        if let Some((v, ..)) = self.map.remove(h) {
+            self.bytes -= cell_proofs_bytes(&v);
             self.order.retain(|x| x != h);
         }
     }
@@ -1101,37 +1410,131 @@ struct PendingCell {
     at: Instant,
 }
 
-/// [`PendingCell`]s, at most [`MAX_PENDING_CELL_REPLIES`] (oldest out first), each for at most
-/// [`PENDING_CELLS_TIMEOUT`], and none of a peer that went.
+/// [`PendingCell`]s, at most [`MAX_PENDING_CELL_REPLIES`] and [`MAX_PENDING_CELL_BYTES`] of
+/// cells (oldest out first), each for at most [`PENDING_CELLS_TIMEOUT`], and none of a peer that
+/// went.
 #[derive(Debug, Default)]
 struct PendingCellReplies {
     q: VecDeque<PendingCell>,
+    bytes: usize,
+}
+
+/// Cell bytes of `c`.
+fn pending_bytes(c: &PendingCell) -> usize {
+    c.cells.iter().map(|b| b.len()).sum()
 }
 
 impl PendingCellReplies {
     fn push(&mut self, c: PendingCell) {
+        self.bytes += pending_bytes(&c);
         self.q.push_back(c);
-        while self.q.len() > MAX_PENDING_CELL_REPLIES {
-            self.q.pop_front();
+        while self.q.len() > MAX_PENDING_CELL_REPLIES || self.bytes > MAX_PENDING_CELL_BYTES {
+            let Some(old) = self.q.pop_front() else { break };
+            self.bytes -= pending_bytes(&old);
         }
     }
 
     /// Every entry not timed out, oldest first; the queue is left empty.
     fn take(&mut self, now: Instant) -> Vec<PendingCell> {
+        self.bytes = 0;
         self.q
             .drain(..)
             .filter(|c| now.saturating_duration_since(c.at) < PENDING_CELLS_TIMEOUT)
             .collect()
     }
 
+    /// Drops the entries timed out at `now`.
+    fn expire(&mut self, now: Instant) {
+        self.retain(|c| now.saturating_duration_since(c.at) < PENDING_CELLS_TIMEOUT);
+    }
+
     fn forget(&mut self, peer: &PeerId) {
-        self.q.retain(|c| c.peer != *peer);
+        self.retain(|c| c.peer != *peer);
+    }
+
+    fn retain(&mut self, keep: impl Fn(&PendingCell) -> bool) {
+        self.q.retain(keep);
+        self.bytes = self.q.iter().map(pending_bytes).sum();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.q.len()
     }
+}
+
+/// Validator-side Option B PQ epoch attestation signer (loaded from `--mine.pq-key` on pq-devnet
+/// validator nodes). Signs deterministic epoch transition digests matching the validator's active
+/// leaf in `PQRegistry` (`0x009b`).
+#[cfg(feature = "pq-devnet")]
+pub struct EpochAttestationSigner {
+    candidate: alloy_primitives::Address,
+    keys: Vec<xone_consensus::v2::hybrid::PqKey>,
+}
+
+#[cfg(feature = "pq-devnet")]
+impl EpochAttestationSigner {
+    pub fn new(
+        candidate: alloy_primitives::Address,
+        keys: Vec<xone_consensus::v2::hybrid::PqKey>,
+    ) -> Self {
+        Self { candidate, keys }
+    }
+
+    pub fn candidate(&self) -> alloy_primitives::Address {
+        self.candidate
+    }
+
+    pub fn sign_for_leaf(
+        &self,
+        leaf: &xone_consensus::v2::pq_keys_root::ActiveKeyLeaf,
+        digest: B256,
+    ) -> Option<Vec<u8>> {
+        if leaf.candidate != self.candidate {
+            return None;
+        }
+        let key = self.keys.iter().find(|k| {
+            k.id() == leaf.scheme_id && k.public_key().as_ref() == leaf.active_pk.as_slice()
+        })?;
+        key.sign(digest.as_slice()).ok()
+    }
+}
+
+/// Record a verified Option B epoch proof into `Core::pq_epoch_proofs` for `eth_getPqEpochProof`.
+#[cfg(feature = "pq-devnet")]
+fn cache_pq_epoch_proof(core: &Core, proof: &xone_net::pq_epoch_proof::EpochProof) {
+    let view = xone_rpc::api::PqEpochProofView {
+        epoch: proof.epoch,
+        circuit_version: proof.circuit_version,
+        last_block_hash: proof.last_block_hash,
+        headers_root: proof.headers_root,
+        pq_keys_root: proof.pq_keys_root,
+        proof: proof.proof.clone(),
+    };
+    let mut map = core
+        .pq_epoch_proofs
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.insert(proof.epoch, view);
+    while map.len() > 64 {
+        let Some(&oldest) = map.keys().next() else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+/// PQ gossip for a `pq_devnet` chain spec: active from its `pqConsensusBlock`. Other chains get none.
+#[cfg(feature = "pq-devnet")]
+fn pq_gossip_for(spec: &xone_chainspec::ChainSpec) -> Option<super::pq_gossip::NodePqGossip> {
+    if !spec.pq_devnet() {
+        return None;
+    }
+    let fork = match spec.pq_consensus_block {
+        xone_chainspec::ForkBlock::At(n) => n,
+        _ => u64::MAX,
+    };
+    Some(super::pq_gossip::NodePqGossip::new(fork, spec.xdpos.epoch))
 }
 
 struct Follower {
@@ -1157,6 +1560,27 @@ struct Follower {
     ann: Announced,
     /// Commitments and cell proofs of type-3 txs, used to verify `Cells` replies, bounded.
     blob_sidecars: BlobSidecars,
+    /// PQ consensus sidecars and epoch proofs of peers on the PQ devnet eth version.
+    #[cfg(feature = "pq-devnet")]
+    pq: Option<super::pq_gossip::NodePqGossip>,
+    /// Option B off-critical-path epoch prover daemon (non-masternode full nodes only).
+    #[cfg(feature = "pq-devnet")]
+    epoch_prover: Option<Arc<super::pq_epoch_prover::EpochProverDaemon>>,
+    /// Validator-side PQ epoch attestation signer (`--mine.pq-key` on validator nodes only).
+    #[cfg(feature = "pq-devnet")]
+    epoch_attestation_signer: Option<Arc<EpochAttestationSigner>>,
+    /// Inbound validator epoch attestations collected over `0xe5`, bounded to 16 recent epochs.
+    #[cfg(feature = "pq-devnet")]
+    epoch_attestations: std::collections::BTreeMap<
+        u64,
+        std::collections::BTreeMap<alloy_primitives::Address, (u16, Vec<u8>)>,
+    >,
+    /// Epochs for which this validator already originated a `0xe5` attestation (bounded to 64).
+    #[cfg(feature = "pq-devnet")]
+    epoch_attested: std::collections::BTreeSet<u64>,
+    /// Epochs for which this prover already enqueued an Option B proof job (bounded to 64).
+    #[cfg(feature = "pq-devnet")]
+    epoch_proved_or_queued: std::collections::BTreeSet<u64>,
     /// Cells delivered before the matching sidecar was stored, bounded.
     pending_cell_replies: PendingCellReplies,
     /// Open `GetPooledTransactions` and `GetCells` requests: a reply must answer one.
@@ -1167,7 +1591,7 @@ struct Follower {
     /// Requests of snap/1 and xpre/1, to the [`SnapServer`] task.
     snap: mpsc::Sender<Request>,
     /// Votes, timeouts and SyncInfos for the producer's BFT machine (`--mine` only).
-    bft: Option<Bft>,
+    bft: Option<BftIntake>,
     /// Closed by the disk guard: no block is imported while it is closed (ADR-007 section 7).
     gate: crate::diskguard::ImportGate,
     /// `--synctarget`: nothing above this block is imported; once it is held, no more headers are asked.
@@ -1185,8 +1609,10 @@ struct Follower {
     wants: BlockWants,
     /// verified and claimed block numbers behind [`Progress::highest`].
     mark: Mark,
-    /// BFT messages dropped because the producer's channel was full.
+    /// BFT messages refused because the intake queue was full (or the peer's share of it).
     bft_dropped: u64,
+    /// BFT messages dropped before the queue because they need a block far past the head ([`bft_far_ahead`]).
+    bft_ahead: u64,
     /// BFT messages each peer handed the producer this second.
     bft_rate: BftRate,
     /// Sibling wants of votes that came while their peer had a request open, asked by `kick`.
@@ -1366,16 +1792,34 @@ impl BlockWants {
 
 /// Where the follower hands the BFT messages of its peers: the producer verifies them, then relays them.
 /// Bounded: a producer stalled in a seal wait or a retrying signer no longer lets it grow.
+/// This is the short hand-off channel behind [`BftIntake`]; the producer and the relay read it as before.
 pub type Bft = std::sync::mpsc::SyncSender<(PeerId, BftMessage)>;
 
-/// the bound of the [`Bft`] channel. 4096 messages is about 16 rounds of votes and timeouts of
+/// the bound of the [`BftIntake`] queue. 4096 messages is about 16 rounds of votes and timeouts of
 /// 108 masternodes and 100 peers' SyncInfos; per peer the net layer already keeps at most 256.
 pub const BFT_QUEUE: usize = 4096;
 
+/// the bound of the hand-off [`Bft`] channel that [`BftIntake`] feeds in round-robin order. It holds a
+/// couple of producer ticks (`INBOUND_PER_TICK` is 256), so the producer is never starved, while the
+/// queue behind it, where the fairness applies, is the part that grows under a flood.
+pub const BFT_HANDOFF: usize = 512;
+
+/// BFT messages one peer may hold in the [`BftIntake`] queue at once: a quarter of it. A peer past it
+/// is refused until the producer has taken some of its messages. An honest relay of a 108-node committee
+/// sends about 216 votes and timeouts a round, so it stays far below this.
+pub const BFT_PER_PEER_QUEUED: usize = BFT_QUEUE / 4;
+
+/// the bound of the side lane of [`BftIntake`] that holds messages needing a block past the head: an eighth of
+/// [`BFT_QUEUE`]. The node cannot judge such a message until it imports that block, so the lane is small and lossy.
+const BFT_AHEAD_QUEUE: usize = BFT_QUEUE / 8;
+
+/// messages one peer may hold in the side lane at once: a quarter of [`BFT_AHEAD_QUEUE`].
+const BFT_AHEAD_PER_PEER: usize = BFT_AHEAD_QUEUE / 4;
+
 /// BFT messages one peer may hand the producer per second. A committee of 108 sends about 108 votes and
-/// 108 timeouts a round, so an honest relay stays far below this, while one peer can no longer fill the
-/// shared [`BFT_QUEUE`] with junk the machine ignores unscored (another round, an unknown gap) and crowd out
-/// honest votes. Messages past it are dropped; the sender relays again or a SyncInfo carries
+/// 108 timeouts a round, so an honest relay stays far below this. It bounds the work one peer can cause;
+/// [`BftIntake`] bounds the share of the queue it can hold, so a few peers together cannot crowd out the
+/// rest either. Messages past it are dropped; the sender relays again or a SyncInfo carries
 /// the certificate.
 const BFT_PER_PEER_SEC: u32 = 1024;
 
@@ -1399,23 +1843,290 @@ impl BftRate {
     }
 }
 
-/// hand one BFT message to the producer. A full channel drops the new message, as xOneGo's
-/// per-peer BFT queues do (`eth/xdpos2_bft.go` `enqueueMessage`: "queue full ..., dropped"); the
-/// sender relays it again or a SyncInfo carries its certificate. Returns false when it was dropped.
-fn forward_bft(tx: &Bft, peer: PeerId, m: BftMessage, dropped: &mut u64) -> bool {
-    match tx.try_send((peer, m)) {
-        Ok(()) => true,
-        Err(std::sync::mpsc::TrySendError::Full(_)) => {
-            *dropped += 1;
-            if dropped.is_power_of_two() {
-                eprintln!(
-                    "chain: BFT queue to the producer is full ({BFT_QUEUE}); {dropped} message(s) dropped so far"
-                );
-            }
-            false
+/// What [`FairQueue::push`] did with a message.
+#[derive(Debug, PartialEq, Eq)]
+enum Pushed {
+    /// queued, nothing else lost
+    Queued,
+    /// queued; the oldest message of the peer that held the most was dropped to make room
+    Evicted,
+    /// refused: the peer is at its own share, or the queue is full and the peer holds the most
+    Refused,
+}
+
+/// The queue of BFT messages between the peers and the producer: one FIFO per peer, read round-robin.
+/// - a peer holds at most `per_peer` messages, so a few peers cannot take the whole queue;
+/// - when the queue is full, a message from a peer that holds less than the heaviest peer drops the
+///   heaviest peer's oldest message (longest-queue drop), so a flooder loses its own messages first and an
+///   honest relay with a few queued still gets in; a message from the heaviest peer itself is refused;
+/// - the producer takes one message per peer in turn, so an honest vote waits behind at most one message of
+///   every other peer, not behind everything a flooder queued before it.
+///
+/// A message that needs a block past the head goes to a second, smaller [`FairQueue`] (see [`Lanes`]).
+struct FairQueue {
+    cap: usize,
+    per_peer: usize,
+    len: usize,
+    /// the queued messages of each peer, oldest first; only non-empty queues are kept
+    queues: HashMap<PeerId, VecDeque<BftMessage>>,
+    /// the peers in `queues`, in the order their next message is taken
+    ring: VecDeque<PeerId>,
+}
+
+impl FairQueue {
+    fn new(cap: usize, per_peer: usize) -> Self {
+        Self {
+            cap,
+            per_peer,
+            len: 0,
+            queues: HashMap::new(),
+            ring: VecDeque::new(),
         }
-        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
     }
+
+    fn push(&mut self, peer: PeerId, m: BftMessage) -> Pushed {
+        let own = self.queues.get(&peer).map_or(0, VecDeque::len);
+        if own >= self.per_peer {
+            return Pushed::Refused;
+        }
+        let mut out = Pushed::Queued;
+        if self.len >= self.cap {
+            // the heaviest peer; on a tie the incoming peer is the one refused
+            let heaviest = self
+                .queues
+                .iter()
+                .max_by_key(|(_, q)| q.len())
+                .map(|(p, q)| (*p, q.len()));
+            match heaviest {
+                Some((victim, n)) if victim != peer && n > own => {
+                    self.evict_oldest(victim);
+                    out = Pushed::Evicted;
+                }
+                _ => return Pushed::Refused,
+            }
+        }
+        match self.queues.get_mut(&peer) {
+            Some(q) => q.push_back(m),
+            None => {
+                self.queues.insert(peer, VecDeque::from([m]));
+                self.ring.push_back(peer);
+            }
+        }
+        self.len += 1;
+        out
+    }
+
+    fn evict_oldest(&mut self, peer: PeerId) {
+        if let Some(q) = self.queues.get_mut(&peer) {
+            q.pop_front();
+            self.len -= 1;
+            if q.is_empty() {
+                self.queues.remove(&peer);
+                self.ring.retain(|p| *p != peer);
+            }
+        }
+    }
+
+    /// the oldest message of the peer whose turn it is
+    fn pop(&mut self) -> Option<(PeerId, BftMessage)> {
+        let peer = self.ring.pop_front()?;
+        let q = self.queues.get_mut(&peer)?;
+        let m = q.pop_front()?;
+        self.len -= 1;
+        if q.is_empty() {
+            self.queues.remove(&peer);
+        } else {
+            self.ring.push_back(peer);
+        }
+        Some((peer, m))
+    }
+
+    #[cfg(test)]
+    fn queued(&self, peer: &PeerId) -> usize {
+        self.queues.get(peer).map_or(0, VecDeque::len)
+    }
+}
+
+/// The two lanes of the [`BftIntake`] queue. A message whose block is at or below the head ([`bft_past_head`]
+/// false) goes to `now`; one that needs a block past the head goes to the small `ahead` lane. The producer takes
+/// from `ahead` only when `now` is empty, so a message that needs a block past the head never delays one that
+/// does not. The lane is the block number's, not a full judgement: a message at or below the head that the node
+/// still cannot judge (a `gap_number` that is not a gap block, a QC hash it does not hold) goes to `now`, where
+/// the per-peer share of [`FairQueue`] bounds it. The lane is chosen once, at [`BftIntake::offer`]: a message in
+/// `ahead` whose block is imported later still waits for `now` to empty.
+struct Lanes {
+    now: FairQueue,
+    ahead: FairQueue,
+}
+
+impl Lanes {
+    fn new(cap: usize, per_peer: usize) -> Self {
+        Self {
+            now: FairQueue::new(cap, per_peer),
+            ahead: FairQueue::new(BFT_AHEAD_QUEUE.min(cap), BFT_AHEAD_PER_PEER.min(per_peer)),
+        }
+    }
+
+    fn push(&mut self, peer: PeerId, m: BftMessage, ahead: bool) -> Pushed {
+        if ahead {
+            self.ahead.push(peer, m)
+        } else {
+            self.now.push(peer, m)
+        }
+    }
+
+    fn pop(&mut self) -> Option<(PeerId, BftMessage)> {
+        self.now.pop().or_else(|| self.ahead.pop())
+    }
+}
+
+struct IntakeShared {
+    queue: Mutex<Lanes>,
+    ready: Condvar,
+    closed: AtomicBool,
+}
+
+/// The follower's side of the BFT queue to the producer. [`BftIntake::offer`] queues a peer's message in
+/// a per-peer fair queue; a thread moves them, one peer at a time, into the short [`Bft`] hand-off channel that
+/// the producer or the relay reads. Dropping it stops the thread.
+pub struct BftIntake {
+    shared: Arc<IntakeShared>,
+}
+
+impl BftIntake {
+    /// a queue with no thread behind it; see [`BftIntake::spawn`]
+    fn unpumped(cap: usize, per_peer: usize) -> Self {
+        Self {
+            shared: Arc::new(IntakeShared {
+                queue: Mutex::new(Lanes::new(cap, per_peer)),
+                ready: Condvar::new(),
+                closed: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// the intake of a node: [`BFT_QUEUE`] messages, [`BFT_PER_PEER_QUEUED`] per peer, drained into `tx`
+    pub fn spawn(tx: Bft) -> Self {
+        let this = Self::unpumped(BFT_QUEUE, BFT_PER_PEER_QUEUED);
+        this.pump(tx);
+        this
+    }
+
+    fn pump(&self, tx: Bft) {
+        let shared = self.shared.clone();
+        let run = move || 'run: loop {
+            let mut next = {
+                let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(x) = q.pop() {
+                        break x;
+                    }
+                    if shared.closed.load(Ordering::Relaxed) {
+                        break 'run;
+                    }
+                    q = shared
+                        .ready
+                        .wait_timeout(q, Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            };
+            loop {
+                match tx.try_send(next) {
+                    Ok(()) => break,
+                    // the producer is behind: wait for room, unless the node is going down
+                    Err(std::sync::mpsc::TrySendError::Full(back)) => {
+                        if shared.closed.load(Ordering::Relaxed) {
+                            break 'run;
+                        }
+                        next = back;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break 'run,
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("bft-intake".into())
+            .spawn(run)
+        {
+            eprintln!("chain: BFT intake thread did not start: {e}");
+        }
+    }
+
+    /// queue one message of `peer`, in the `ahead` lane when it needs a block past the head. False when it was
+    /// refused (the peer's share or the lane is full and the peer holds the most); true when it was queued,
+    /// possibly in place of a flooder's oldest.
+    pub fn offer(&self, peer: PeerId, m: BftMessage, ahead: bool) -> bool {
+        let out = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(peer, m, ahead);
+        if out != Pushed::Refused {
+            self.shared.ready.notify_one();
+        }
+        out != Pushed::Refused
+    }
+}
+
+impl Drop for BftIntake {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Relaxed);
+        self.shared.ready.notify_all();
+    }
+}
+
+/// How many epochs past the local head the block a BFT message needs may lie for the message to be queued.
+/// Within this window a message can be judged once the node imports up to it; past it, the relay could only
+/// forget it again. Senders are not scored: an honest peer that is ahead of a syncing node sends such messages.
+/// Only blocks are counted, not rounds: a round advances with no new block while timeouts end a stalled round,
+/// so a round window would refuse honest timeouts. A message with a far round whose gap block the node holds is
+/// judged by the machine like any other.
+const BFT_AHEAD_EPOCHS: u64 = 2;
+
+/// The block the node must hold to judge `m`: the gap block of a vote or a timeout (its masternode set), the
+/// QC block of a SyncInfo. The TC of a SyncInfo is left to the machine on purpose: a near-head QC with a far TC
+/// gap is queued and judged, and `syncinfo::verify` refuses a TC gap that does not match with `GapMismatch`,
+/// which scores the sender.
+fn bft_needs(m: &BftMessage) -> u64 {
+    match m {
+        BftMessage::Vote(v) => v.gap_number,
+        BftMessage::Timeout(t) => t.gap_number,
+        BftMessage::SyncInfo(s) => s.highest_quorum_cert.proposed_block_info.number,
+    }
+}
+
+/// True when `m` needs a block more than [`BFT_AHEAD_EPOCHS`] epochs of `epoch` blocks past `head`: such a
+/// message is dropped before the intake queue, so it takes no queue slot and no consensus step.
+fn bft_far_ahead(m: &BftMessage, head: u64, epoch: u64) -> bool {
+    bft_needs(m) > head.saturating_add(epoch.max(1).saturating_mul(BFT_AHEAD_EPOCHS))
+}
+
+/// True when `m` needs a block past `head` ([`bft_needs`]): the relay cannot judge it until that block is
+/// imported, so it waits in the `ahead` lane of the intake, behind every message whose block is at or below
+/// the head.
+fn bft_past_head(m: &BftMessage, head: u64) -> bool {
+    bft_needs(m) > head
+}
+
+/// hand one BFT message to the intake queue, in the `ahead` lane when it needs a block past `head`
+/// ([`bft_past_head`]). A refused message is dropped, as xOneGo's per-peer BFT queues do (`eth/xdpos2_bft.go`
+/// `enqueueMessage`: "queue full ..., dropped"); the sender relays it again or a SyncInfo carries its
+/// certificate. Returns false when it was dropped.
+fn forward_bft(q: &BftIntake, peer: PeerId, m: BftMessage, head: u64, dropped: &mut u64) -> bool {
+    let ahead = bft_past_head(&m, head);
+    if q.offer(peer, m, ahead) {
+        return true;
+    }
+    *dropped += 1;
+    if dropped.is_power_of_two() {
+        eprintln!(
+            "chain: BFT queue to the producer refused a message ({BFT_QUEUE} queued at most, {BFT_PER_PEER_QUEUED} per peer); {dropped} message(s) dropped so far"
+        );
+    }
+    false
 }
 
 /// One block's receipts as eth/69+ carries them: each item is the network list
@@ -1578,6 +2289,12 @@ impl Follower {
         }
     }
 
+    /// `p` is set aside now: nothing is asked of it, and its transactions, announcements and
+    /// `NewBlock` are not read until the set-aside ends.
+    fn is_aside(&self, p: &PeerId) -> bool {
+        self.banned.get(p).is_some_and(|t| *t > Instant::now())
+    }
+
     /// Polls `p` after the others (`best()`); it keeps its claims, wants and body work.
     fn rest(&mut self, p: PeerId) {
         let now = Instant::now();
@@ -1619,15 +2336,20 @@ impl Follower {
     }
 
     fn on_announce(&mut self, peer: PeerId, ann: &xone_net::eth::NewPooledHashes) {
-        if ann.hashes.is_empty() {
+        if ann.hashes.is_empty() || self.is_aside(&peer) {
             return;
         }
         self.pool.gossip_known(&peer, &ann.hashes, false);
         self.note_availability(peer, ann);
         let pool = self.pool.clone();
-        let (take, gone) = self
-            .ann
-            .record(peer, ann, Instant::now(), |h| pool.raw(h).is_some());
+        let window = self.announce_nonce_window(ann);
+        let (take, gone) = self.ann.record_with(
+            peer,
+            ann,
+            Instant::now(),
+            |h| pool.raw(h).is_some(),
+            |i, typ| Self::announce_wanted(ann, &window, i, typ),
+        );
         for h in gone {
             self.pending_cells.remove(&h);
         }
@@ -1650,6 +2372,57 @@ impl Follower {
         );
         // GetCells is sent after the envelope is received (on_txs) so the
         // sidecar is already stored for cell verification.
+    }
+
+    /// EIP-8077: the `(account nonce, pending nonce)` of the announced sources whose nonce may be
+    /// judged (types 0x00-0x04, not held). The announced metadata is untrusted and its sources are
+    /// chosen by the peer, so at most [`MAX_ANNOUNCE_REQUEST`] distinct sources are read, under one
+    /// head state; empty unless the announcement carries sources and nonces.
+    fn announce_nonce_window(
+        &self,
+        ann: &xone_net::eth::NewPooledHashes,
+    ) -> HashMap<Address, (u64, u64)> {
+        let Some(sources) = ann.sources.as_ref().filter(|_| ann.nonces.is_some()) else {
+            return HashMap::new();
+        };
+        let mut who: Vec<Address> = ann
+            .hashes
+            .iter()
+            .zip(sources)
+            .enumerate()
+            .filter(|(i, (h, _))| {
+                let typ = ann.types.get(*i).copied().unwrap_or(0);
+                xone_builder::txpool::announce::compares_account_nonce(typ)
+                    && self.pool.raw(h).is_none()
+            })
+            .map(|(_, (_, s))| *s)
+            .collect();
+        who.sort_unstable();
+        who.dedup();
+        who.truncate(MAX_ANNOUNCE_REQUEST);
+        self.pool.nonce_window(&who)
+    }
+
+    /// EIP-8077 fetch scheduling for the `i`-th announced hash of type `typ`: skip it when its
+    /// nonce is below the account nonce of its source or far above the pending nonce
+    /// ([`xone_builder::txpool::announce::skip`]; never for a frame transaction). A hash without
+    /// a source, nonce or read nonce window is fetched.
+    fn announce_wanted(
+        ann: &xone_net::eth::NewPooledHashes,
+        window: &HashMap<Address, (u64, u64)>,
+        i: usize,
+        typ: u8,
+    ) -> bool {
+        let (Some(source), Some(nonce)) = (
+            ann.sources.as_ref().and_then(|s| s.get(i)),
+            ann.nonces.as_ref().and_then(|n| n.get(i)),
+        ) else {
+            return true;
+        };
+        let Some(&(account, pending)) = window.get(source) else {
+            return true;
+        };
+        xone_builder::txpool::announce::skip(typ, *nonce, account, pending).is_none()
     }
 
     /// eth/72: count `peer` as a full-availability announcer of the type-3 hashes it announced
@@ -1682,7 +2455,8 @@ impl Follower {
                 continue;
             }
             let (_, id) = self.rid(&d.peer);
-            self.tx_reqs.sent(d.peer, TxAsk::Cells, id, Instant::now());
+            self.tx_reqs
+                .sent_cells(d.peer, id, d.hashes.clone(), d.mask, Instant::now());
             let _ = self.peers.send(
                 &d.peer,
                 Message::GetCells {
@@ -1749,7 +2523,7 @@ impl Follower {
     fn tx_hash_candidates(cons: &[u8], wire: &[u8]) -> Vec<B256> {
         let mut out = Vec::with_capacity(3);
         if let Ok(c) = xone_executor::tx::consensus_encoding(cons) {
-            out.push(keccak256(&c));
+            out.push(xone_executor::tx::tx_hash(&c));
         }
         out.push(keccak256(cons));
         if wire != cons {
@@ -1774,6 +2548,16 @@ impl Follower {
         slot.get(self.ann.nth(&peer, index)?).copied()
     }
 
+    /// The EIP-8077 `(source, nonce)` `peer` announced for the delivered `cons`, if it announced
+    /// one on the devnet version. Looked up by hash only: the index fallback of
+    /// [`Self::announced_meta`] could pair a delivery with another transaction's source.
+    fn announced_origin(&self, peer: PeerId, cons: &[u8], wire: &[u8]) -> Option<(Address, u64)> {
+        let slot = self.ann.origin_of(&peer)?;
+        Self::tx_hash_candidates(cons, wire)
+            .into_iter()
+            .find_map(|h| slot.get(&h).copied())
+    }
+
     fn remember_blob_sidecar(&mut self, peer: PeerId, cons: &[u8], wire: &[u8]) {
         xone_evm::kzg::warmup();
         let Some((_, commitments, proofs)) = xone_executor::tx::blob_sidecar(cons) else {
@@ -1788,15 +2572,32 @@ impl Follower {
         }
     }
 
+    /// Frame transactions (type 6) to skip without a penalty: the chain schedules Bogota but the
+    /// pool head is still before it, as on a node that syncs from a genesis before the fork while
+    /// its peers, already at Bogota, gossip them. They are not a protocol violation there, and the
+    /// pool could not decode them yet. A chain without Bogota still disconnects the sender.
+    fn skip_frame_txs(&self) -> bool {
+        !self.pool.frame_txs_on() && self.pool.frame_txs_scheduled()
+    }
+
     fn on_pooled(&mut self, peer: PeerId, raws: &[Raw]) {
         // Check announcement metadata for the whole batch before any KZG work
         // so a size/type violation disconnects before Hive's ~2s read deadline.
+        let skip_frames = self.skip_frame_txs();
         for (i, r) in raws.iter().enumerate() {
             let cons = from_wire(r);
             let typ = match cons.first() {
                 Some(&b) if b < 0xc0 => b,
                 _ => 0,
             };
+            if typ == 6 && skip_frames {
+                continue;
+            }
+            if typ == 6 && !self.pool.frame_txs_on() {
+                // a chain without Bogota: type 6 is unknown, a client without EIP-8141 cannot decode it
+                self.drop_protocol(peer, "frame transaction before Bogota");
+                return;
+            }
             let meta = self.announced_meta(peer, &cons, &r.0, i);
             // Compare only geth Size() with an 8-byte wiggle. Wire and consensus
             // lengths can sit within 8 bytes of a Size()+10 announcement and
@@ -1805,20 +2606,37 @@ impl Follower {
                 self.drop_protocol(peer, "announced transaction type or size mismatch");
                 return;
             }
+            // EIP-8077: a delivered source or nonce unlike the announced one is a protocol
+            // violation of the announcer, handled as a wrong type or size
+            if let Some(announced) = self.announced_origin(peer, &cons, &r.0) {
+                let fetched = self.pool.announced_origin(&cons);
+                if fetched
+                    .is_some_and(|f| xone_builder::txpool::announce::origin_mismatch(announced, f))
+                {
+                    self.drop_protocol(peer, "announced transaction sender or nonce mismatch");
+                    return;
+                }
+            }
         }
         let version = self.known.get(&peer).map(|p| p.version).unwrap_or(0);
+        let profile = self.pool.frame_profile();
         for r in raws {
             let cons = from_wire(r);
+            if skip_frames && cons.first() == Some(&6) {
+                continue;
+            }
             if cons
                 .first()
                 .copied()
                 .is_some_and(xone_executor::tx::is_blob_type)
             {
-                if let Err(e) = xone_executor::tx::check_blob_delivery(&cons, version) {
+                if let Err(e) = xone_executor::tx::check_blob_delivery_in(&cons, version, profile) {
                     self.drop_protocol(peer, &format!("blob delivery: {e}"));
                     return;
                 }
-                self.remember_blob_sidecar(peer, &cons, &r.0);
+                if self.pool.check_basics(&cons).is_ok() {
+                    self.remember_blob_sidecar(peer, &cons, &r.0);
+                }
             }
         }
         // delivered: no longer outstanding
@@ -1831,7 +2649,16 @@ impl Follower {
         self.on_txs(peer, raws);
     }
 
-    fn on_cells(&mut self, peer: PeerId, hashes: &[B256], cells: &Raw, mask: [u8; 16]) {
+    /// A `Cells` reply of `peer` to a `GetCells` of `asked`; entries for other hashes, or a
+    /// second entry for one hash, are dropped.
+    fn on_cells(
+        &mut self,
+        peer: PeerId,
+        hashes: &[B256],
+        cells: &Raw,
+        mask: [u8; 16],
+        asked: &[B256],
+    ) {
         let per_tx = match decode_cells(cells, hashes.len()) {
             Ok(p) => p,
             Err(why) => {
@@ -1839,12 +2666,17 @@ impl Follower {
                 return;
             }
         };
+        let mut asked: HashSet<B256> = asked.iter().copied().collect();
+        let max_cells = custody_indices(&mask).len() * MAX_CELL_BLOBS;
         for (hash, delivered) in hashes.iter().zip(per_tx.iter()) {
+            if !asked.remove(hash) {
+                continue;
+            }
             if self.blob_sidecars.contains_key(hash) {
                 if !self.verify_cell_delivery(peer, hash, delivered, mask) {
                     return;
                 }
-            } else {
+            } else if delivered.len() <= max_cells {
                 self.pending_cell_replies.push(PendingCell {
                     peer,
                     hash: *hash,
@@ -1925,6 +2757,7 @@ impl Follower {
     /// a grown custody set fetches the new columns of the held transactions (the delta)
     /// from a peer that served them; columns a contraction dropped are pruned two slots later.
     fn custody_tick(&mut self, now: Instant) {
+        self.pending_cell_replies.expire(now);
         let deltas = {
             let mut h = super::custody::held();
             let t = now.into_std();
@@ -1938,7 +2771,8 @@ impl Follower {
                 continue;
             }
             let (_, id) = self.rid(&d.peer);
-            self.tx_reqs.sent(d.peer, TxAsk::Cells, id, now);
+            self.tx_reqs
+                .sent_cells(d.peer, id, d.hashes.clone(), d.mask, now);
             let _ = self.peers.send(
                 &d.peer,
                 Message::GetCells {
@@ -1951,18 +2785,40 @@ impl Follower {
     }
 
     fn on_txs(&mut self, peer: PeerId, raws: &[Raw]) {
-        if raws.is_empty() {
+        if raws.is_empty() || self.is_aside(&peer) {
             return;
         }
         let version = self.known.get(&peer).map(|p| p.version).unwrap_or(0);
+        let profile = self.pool.frame_profile();
+        let frames_on = self.pool.frame_txs_on();
+        let kept: Vec<Raw>;
+        let raws = if self.skip_frame_txs() && raws.iter().any(|r| from_wire(r).first() == Some(&6))
+        {
+            kept = raws
+                .iter()
+                .filter(|r| from_wire(r).first() != Some(&6))
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                return;
+            }
+            &kept[..]
+        } else {
+            raws
+        };
         for r in raws {
             let cons = from_wire(r);
+            if cons.first() == Some(&6) && !frames_on {
+                // a chain without Bogota: type 6 is unknown, a client without EIP-8141 cannot decode it
+                self.drop_protocol(peer, "frame transaction before Bogota");
+                return;
+            }
             if cons
                 .first()
                 .copied()
                 .is_some_and(xone_executor::tx::is_blob_type)
             {
-                if let Err(e) = xone_executor::tx::check_blob_delivery(&cons, version) {
+                if let Err(e) = xone_executor::tx::check_blob_delivery_in(&cons, version, profile) {
                     self.drop_protocol(peer, &format!("blob delivery: {e}"));
                     return;
                 }
@@ -2009,7 +2865,8 @@ impl Follower {
                 // known before admission, so the broadcast it starts skips the sender; first sender
                 // only of what the pool took, or refused junk would evict honest peers' credit
                 self.pool.gossip_known(&peer, &hashes, false);
-                let (bad, admitted) = self.pool.add_wire(&taken);
+                let ip = self.peers.remote_ip(&peer);
+                let (bad, admitted) = self.pool.add_wire(&peer, ip, &taken);
                 self.pool.gossip_known(&peer, &admitted, true);
                 self.charge_bad_txs(peer, bad);
             }
@@ -2115,7 +2972,7 @@ impl Follower {
     fn for_test(core: Arc<Core>) -> Self {
         let (peers, _) = Peers::new(
             xone_net::peers::Config::new("test", 1, core.genesis),
-            secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap_or_else(|e| panic!("{e}")),
+            secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap_or_else(|e| panic!("{e}")),
         );
         let pool = Arc::new(PoolShared::new(core.clone()).unwrap_or_else(|e| panic!("{e}")));
         Self {
@@ -2134,6 +2991,18 @@ impl Follower {
             avail: super::custody::Availability::default(),
             ann: Announced::default(),
             blob_sidecars: BlobSidecars::default(),
+            #[cfg(feature = "pq-devnet")]
+            pq: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_prover: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_attestation_signer: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_attestations: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_attested: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_proved_or_queued: std::collections::BTreeSet::new(),
             pending_cell_replies: PendingCellReplies::default(),
             tx_reqs: TxRequests::default(),
             inflights: HashMap::new(),
@@ -2147,6 +3016,7 @@ impl Follower {
             wants: BlockWants::default(),
             mark: Mark::default(),
             bft_dropped: 0,
+            bft_ahead: 0,
             bft_rate: BftRate::default(),
             deferred: Vec::new(),
             future: FutureQueue::default(),
@@ -2403,7 +3273,19 @@ impl Follower {
         }
         got.extend(bodies);
         got.truncate(headers.len());
-        if Self::body_bytes(&got) > BRANCH_BYTES {
+        // one budget for the bodies of every branch held, not one per peer: fork searches do not
+        // hold the header poll, so every peer can be fetching a branch at once (this one's inflight
+        // is already taken out). The budget is first come: a peer that holds most of it and stalls
+        // delays other peers' branches until REQUEST_TIMEOUT releases its inflight and bans it.
+        let held: usize = self
+            .inflights
+            .values()
+            .filter_map(|i| match &i.stage {
+                Stage::Branch(_, g) => Some(Self::body_bytes(g)),
+                _ => None,
+            })
+            .sum();
+        if held + Self::body_bytes(&got) > BRANCH_BYTES {
             return self.set_aside(peer, "a branch over the byte cap", NOT_YET);
         }
         if self.gate.stopped() {
@@ -2652,7 +3534,10 @@ impl Follower {
         let at = (self.clock)();
         let t0 = Instant::now();
         let s0 = xone_sync::timing::get();
+        let pool = self.pool.clone();
         let r = tokio::task::spawn_blocking(move || {
+            // gossiped frame transactions wait while the import runs
+            let _importing = pool.block_import_guard();
             let now = at;
             let mut kept = Vec::new();
             for (h, b) in blocks {
@@ -2874,7 +3759,7 @@ impl Follower {
         }
     }
 
-    /// One receive line for every announcement or delivery, with the peer and both clocks.
+    /// One debug event (off by default) for every announcement or delivery, with the peer and the clock.
     /// The `--debug.logslowblock` line is still written when that flag is set.
     fn log_receive(
         &self,
@@ -2890,14 +3775,14 @@ impl Follower {
                 .import_tallies
                 .seen(hash, crate::observe::metrics::unix_ms());
         }
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| format!("{}.{:03}", d.as_secs(), d.subsec_millis()))
-            .unwrap_or_else(|_| "?".into());
-        eprintln!(
-            "chain: received {how} number={number} hash={hash} peer={} t_mono_ms={} t_wall={wall}",
-            short(peer),
-            self.started.elapsed().as_millis()
+        tracing::debug!(
+            target: "chain",
+            how,
+            number,
+            %hash,
+            peer = %short(peer),
+            mono_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "received"
         );
         if let Some(l) = slow::receive_line(
             self.core.slow_block,
@@ -2965,6 +3850,9 @@ impl Follower {
     }
 
     async fn on_new_block(&mut self, peer: PeerId, nb: Box<xone_net::eth::NewBlock>) {
+        if self.is_aside(&peer) {
+            return;
+        }
         self.log_receive(
             "NewBlock",
             nb.block.header.number,
@@ -3049,6 +3937,417 @@ impl Follower {
         self.kick();
     }
 
+    /// Send the PQ gossip answers, disconnect peers that served a bad epoch proof, and cancel any
+    /// local epoch-prover job whose epoch was accepted from a peer (v0.5 section 5.9).
+    #[cfg(feature = "pq-devnet")]
+    fn pq_apply(&mut self, actions: super::pq_gossip::PqActions) {
+        if let Some(epoch) = actions.accepted_proof_epoch {
+            if let Some(proof) = self.pq.as_ref().and_then(|pq| pq.pooled_proof(epoch)) {
+                cache_pq_epoch_proof(&self.core, &proof);
+            }
+            if let Some(prover) = self.epoch_prover.as_ref() {
+                if prover.on_peer_proof_accepted(epoch) {
+                    tracing::debug!(
+                        target: "pq_epoch_prover",
+                        epoch,
+                        "cancelled local epoch proof job after accepting peer proof"
+                    );
+                }
+            }
+        }
+        for (peer, code, body) in actions.send {
+            let msg = Message::Opaque {
+                code,
+                item: xone_net::eth::Raw(body.into()),
+            };
+            let _ = self.peers.send(&peer, msg);
+        }
+        for peer in actions.disconnect {
+            self.peers
+                .disconnect(&peer, DisconnectReason::SubprotocolError);
+        }
+    }
+
+    /// Advance PQ gossip to the current head, record committed epoch roots for `0xe6..=0xe8`,
+    /// and publish any newly completed Option B epoch proofs over `0xe6`.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_advance_head(&mut self) {
+        let head = self.core.head().0;
+        let completed_epoch = match self.pq.as_mut() {
+            Some(pq) => pq.on_head(head),
+            None => return,
+        };
+        if let Some(epoch) = completed_epoch {
+            self.pq_record_completed_epoch(epoch);
+        }
+        let unannounced = match self.epoch_prover.as_ref() {
+            Some(prover) => prover.take_unannounced(),
+            None => Vec::new(),
+        };
+        for done in unannounced {
+            let wire = {
+                let Some(pq) = self.pq.as_ref() else {
+                    break;
+                };
+                super::pq_gossip::envelope_to_wire_proof(
+                    &done.envelope,
+                    done.last_block_hash,
+                    done.headers_root,
+                    pq.epoch_view().circuit_version,
+                )
+            };
+            cache_pq_epoch_proof(&self.core, &wire);
+            if let Some(pq) = self.pq.as_mut() {
+                let actions = pq.publish_local_proof(wire);
+                tracing::info!(
+                    target: "pq_epoch_prover",
+                    epoch = done.envelope.epoch,
+                    bytes = done.envelope.proof_bytes.len(),
+                    peers = actions.send.len(),
+                    "announced local Option B epoch proof over 0xe6"
+                );
+                self.pq_apply(actions);
+            }
+        }
+    }
+
+    /// Compute `(last_block_hash, headers_root, pq_keys_root, min_quorum)` for a completed epoch
+    /// and record it in `NodeEpochView` so `0xe6..=0xe8` relay checks 2..=4 can accept proofs.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_record_completed_epoch(&mut self, epoch: u64) {
+        use xone_consensus::v2::pq_epoch_prover::{compute_headers_root, supermajority_quorum};
+        use xone_consensus::v2::pq_registry_a1::{
+            mapping_u64_slot, PQ_REGISTRY_A1_ADDRESS, SLOT_PQ_KEYS_ROOT,
+        };
+        use xone_state::StateRead;
+
+        let Some(epoch_len) = self.pq.as_ref().map(|pq| pq.epoch_len()) else {
+            return;
+        };
+        let start = epoch.saturating_mul(epoch_len);
+        let end = start.saturating_add(epoch_len).saturating_sub(1);
+        let reader = self.core.chain.reader();
+        let Some(last_block_hash) = reader.canonical_hash(end) else {
+            return;
+        };
+        let mut hashes = Vec::with_capacity(usize::try_from(epoch_len).unwrap_or(900));
+        for n in start..=end {
+            let Some(h) = reader.canonical_hash(n) else {
+                return;
+            };
+            hashes.push(h);
+        }
+        let headers_root = compute_headers_root(&hashes);
+        let pq_keys_root = self
+            .core
+            .owned_state(last_block_hash)
+            .map(|st| {
+                let slot = mapping_u64_slot(epoch, SLOT_PQ_KEYS_ROOT);
+                B256::from(st.storage(PQ_REGISTRY_A1_ADDRESS, slot).to_be_bytes::<32>())
+            })
+            .unwrap_or(B256::ZERO);
+        if pq_keys_root.is_zero() {
+            return;
+        }
+        let roster_size = reader
+            .header(last_block_hash)
+            .map(|h| h.validators.len() / 20)
+            .filter(|&n| n > 0)
+            .unwrap_or(4);
+        let min_quorum = supermajority_quorum(roster_size);
+        let roots = super::pq_gossip::EpochRoots {
+            last_block_hash,
+            headers_root,
+            pq_keys_root,
+            min_quorum,
+        };
+        if let Some(pq) = self.pq.as_mut() {
+            if pq.record_committed_epoch(epoch, roots) {
+                tracing::debug!(
+                    target: "pq_epoch_prover",
+                    epoch,
+                    %last_block_hash,
+                    %headers_root,
+                    %pq_keys_root,
+                    min_quorum,
+                    "recorded committed PQ epoch roots for 0xe6..=0xe8"
+                );
+            }
+        }
+        if let Some(signer) = self.epoch_attestation_signer.clone() {
+            if !self.epoch_attested.contains(&epoch) {
+                self.pq_originate_epoch_attestation(
+                    epoch,
+                    epoch_len,
+                    last_block_hash,
+                    headers_root,
+                    pq_keys_root,
+                    &hashes,
+                    &signer,
+                );
+            }
+        }
+        self.pq_try_enqueue_epoch_proof(epoch);
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn pq_active_leaves(
+        &self,
+        epoch: u64,
+        last_block_hash: B256,
+    ) -> Vec<xone_consensus::v2::pq_keys_root::ActiveKeyLeaf> {
+        use xone_consensus::v2::pq_keys_root::ActiveKeyLeaf;
+        use xone_consensus::v2::pq_registry_a1::{read_candidate_record, PQ_REGISTRY_A1_ADDRESS};
+        use xone_state::StateRead;
+
+        let Some(st) = self.core.owned_state(last_block_hash) else {
+            return Vec::new();
+        };
+        let mut leaves = Vec::new();
+        for candidate in xone_state::system_contracts::validator_0x88::candidates(&st) {
+            let record =
+                read_candidate_record(candidate, |s| st.storage(PQ_REGISTRY_A1_ADDRESS, s));
+            if let Some(k) = record.effective_at(epoch) {
+                leaves.push(ActiveKeyLeaf {
+                    candidate,
+                    scheme_id: k.scheme_id,
+                    active_pk: k.public_key.to_vec(),
+                });
+            }
+        }
+        leaves.sort_by_key(|l| l.candidate);
+        leaves
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    #[allow(clippy::too_many_arguments)]
+    fn pq_originate_epoch_attestation(
+        &mut self,
+        epoch: u64,
+        epoch_len: u64,
+        last_block_hash: B256,
+        headers_root: B256,
+        pq_keys_root: B256,
+        hashes: &[B256],
+        signer: &EpochAttestationSigner,
+    ) {
+        use xone_consensus::v2::pq_epoch_prover::{
+            compute_epoch_sidecar_commitment, encode_epoch_attestation_sidecar,
+            epoch_attestation_digest,
+        };
+        use xone_net::pq_sidecar::SidecarChunk;
+
+        let leaves = self.pq_active_leaves(epoch, last_block_hash);
+        let Some((seat_idx, leaf)) = leaves
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.candidate == signer.candidate())
+        else {
+            return;
+        };
+        let quorum_cert_count = u32::try_from(epoch_len).unwrap_or(60).max(1);
+        let sidecar_commitment =
+            compute_epoch_sidecar_commitment(epoch, last_block_hash, headers_root);
+        let digest = epoch_attestation_digest(
+            epoch,
+            last_block_hash,
+            headers_root,
+            pq_keys_root,
+            B256::ZERO,
+            sidecar_commitment,
+            quorum_cert_count,
+        );
+        let Some(signature) = signer.sign_for_leaf(leaf, digest) else {
+            return;
+        };
+        let payload =
+            encode_epoch_attestation_sidecar(epoch, leaf.candidate, leaf.scheme_id, &signature);
+        let block_hash = hashes
+            .get(seat_idx % hashes.len().max(1))
+            .copied()
+            .unwrap_or(last_block_hash);
+        let chunk = SidecarChunk {
+            epoch,
+            block_hash,
+            scheme_id: leaf.scheme_id,
+            chunk_index: 0,
+            chunk_count: 1,
+            payload: payload.into(),
+        };
+        if let Some(pq) = self.pq.as_mut() {
+            match pq.originate_sidecar(&chunk) {
+                Ok(actions) => {
+                    self.epoch_attested.insert(epoch);
+                    while self.epoch_attested.len() > 64 {
+                        if let Some(&oldest) = self.epoch_attested.first() {
+                            self.epoch_attested.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                    tracing::info!(
+                        target: "pq_epoch_prover",
+                        epoch,
+                        candidate = %leaf.candidate,
+                        peers = actions.send.len(),
+                        "originated Option B PQ epoch attestation over 0xe5"
+                    );
+                    self.pq_apply(actions);
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        target: "pq_epoch_prover",
+                        epoch,
+                        error = %e,
+                        "failed to originate Option B PQ epoch attestation sidecar"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn pq_ingest_attestation_sidecar(&mut self, raw_body: &[u8]) {
+        use xone_consensus::v2::pq_epoch_prover::decode_epoch_attestation_sidecar;
+        use xone_net::pq_sidecar::SidecarChunk;
+
+        let Ok(chunk) = SidecarChunk::decode(raw_body) else {
+            return;
+        };
+        let Some((att_epoch, candidate, scheme_id, signature)) =
+            decode_epoch_attestation_sidecar(chunk.payload.as_ref())
+        else {
+            return;
+        };
+        if att_epoch != chunk.epoch || scheme_id != chunk.scheme_id {
+            return;
+        }
+        self.epoch_attestations
+            .entry(att_epoch)
+            .or_default()
+            .insert(candidate, (scheme_id, signature));
+        while self.epoch_attestations.len() > 16 {
+            if let Some(&oldest) = self.epoch_attestations.keys().next() {
+                self.epoch_attestations.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.pq_try_enqueue_epoch_proof(att_epoch);
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    fn pq_try_enqueue_epoch_proof(&mut self, epoch: u64) {
+        use xone_consensus::v2::pq_epoch_prover::{
+            compute_epoch_sidecar_commitment, epoch_attestation_digest, EpochProofInput,
+            EpochQuorumAttestation,
+        };
+        use xone_consensus::v2::pq_keys_root::{pq_keys_root as compute_root, prove_inclusion};
+
+        let Some(prover) = self.epoch_prover.as_ref() else {
+            return;
+        };
+        if self.epoch_proved_or_queued.contains(&epoch) {
+            return;
+        }
+        let Some((roots, epoch_len)) = self
+            .pq
+            .as_ref()
+            .and_then(|pq| pq.epoch_view().get(epoch).map(|r| (r, pq.epoch_len())))
+        else {
+            return;
+        };
+        let Some(raw_atts) = self.epoch_attestations.get(&epoch) else {
+            return;
+        };
+        if raw_atts.len() < usize::from(roots.min_quorum) {
+            return;
+        }
+        let leaves = self.pq_active_leaves(epoch, roots.last_block_hash);
+        if compute_root(&leaves).ok() != Some(roots.pq_keys_root) {
+            return;
+        }
+        let quorum_cert_count = u32::try_from(epoch_len).unwrap_or(60).max(1);
+        let sidecar_commitment =
+            compute_epoch_sidecar_commitment(epoch, roots.last_block_hash, roots.headers_root);
+        let digest = epoch_attestation_digest(
+            epoch,
+            roots.last_block_hash,
+            roots.headers_root,
+            roots.pq_keys_root,
+            B256::ZERO,
+            sidecar_commitment,
+            quorum_cert_count,
+        );
+        let mut verified = Vec::with_capacity(raw_atts.len());
+        for (&candidate, (scheme_id, sig)) in raw_atts {
+            let Some(leaf) = leaves
+                .iter()
+                .find(|l| l.candidate == candidate && l.scheme_id == *scheme_id)
+            else {
+                continue;
+            };
+            if !xone_evm::precompiles::pq_devnet_verify(
+                leaf.scheme_id,
+                &leaf.active_pk,
+                digest.as_slice(),
+                sig,
+            ) {
+                continue;
+            }
+            let Ok((_, key_proof)) = prove_inclusion(&leaves, candidate) else {
+                continue;
+            };
+            verified.push(EpochQuorumAttestation {
+                leaf: leaf.clone(),
+                key_proof,
+                signature: sig.clone(),
+            });
+        }
+        if verified.len() < usize::from(roots.min_quorum) {
+            return;
+        }
+        let input = EpochProofInput {
+            epoch,
+            last_block_hash: roots.last_block_hash,
+            headers_root: roots.headers_root,
+            pq_keys_root: roots.pq_keys_root,
+            prev_epoch_proof_hash: B256::ZERO,
+            sidecar_commitment,
+            quorum_cert_count,
+            quorum_threshold: roots.min_quorum,
+            attestations: verified,
+        };
+        let att_count = input.attestations.len();
+        match prover.enqueue(input) {
+            Ok(()) => {
+                self.epoch_proved_or_queued.insert(epoch);
+                while self.epoch_proved_or_queued.len() > 64 {
+                    if let Some(&oldest) = self.epoch_proved_or_queued.first() {
+                        self.epoch_proved_or_queued.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                tracing::info!(
+                    target: "pq_epoch_prover",
+                    epoch,
+                    attestations = att_count,
+                    min_quorum = roots.min_quorum,
+                    "queued live Option B epoch proof job"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "pq_epoch_prover",
+                    epoch,
+                    error = %e,
+                    "skipped Option B epoch proof enqueue"
+                );
+            }
+        }
+    }
+
     async fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Connected {
@@ -3058,14 +4357,13 @@ impl Follower {
                 head,
                 ..
             } => {
-                let wall = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| format!("{}.{:03}", d.as_secs(), d.subsec_millis()))
-                    .unwrap_or_else(|_| "?".into());
-                eprintln!(
-                    "chain: received Status head={head} rank={rank} peer={} t_mono_ms={} t_wall={wall}",
-                    short(&peer),
-                    self.started.elapsed().as_millis()
+                tracing::debug!(
+                    target: "chain",
+                    %head,
+                    rank,
+                    peer = %short(&peer),
+                    mono_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "received Status"
                 );
                 eprintln!(
                     "chain: peer {} connected, eth/{version}, rank {rank}",
@@ -3080,6 +4378,12 @@ impl Follower {
                         cap: PeerCap::default(),
                     },
                 );
+                #[cfg(feature = "pq-devnet")]
+                if let Some(pq) = self.pq.as_mut() {
+                    pq.on_connected(peer, version);
+                }
+                // geth `syncTransactions`: the new peer is sent the pending pool
+                self.pool.sync_new_peer(&peer, version);
                 // geth starts a header fetch only when the peer is ahead. Under Ethereum
                 // rules a peer that advertised our exact head (eth/69 Status.latestHash)
                 // must not get an immediate GetBlockHeaders: that request is wire code 19
@@ -3107,6 +4411,11 @@ impl Follower {
                 }
             }
             Event::Disconnected { peer } => {
+                #[cfg(feature = "pq-devnet")]
+                if let Some(pq) = self.pq.as_mut() {
+                    let actions = pq.on_disconnected(&peer);
+                    self.pq_apply(actions);
+                }
                 self.known.remove(&peer);
                 self.drop_claim(&peer);
                 self.forget_announced(&peer);
@@ -3119,7 +4428,24 @@ impl Follower {
                 }
                 self.kick();
             }
-            Event::Message { peer, msg } => match msg {
+            Event::Message { peer, msg, .. } => match msg {
+                #[cfg(feature = "pq-devnet")]
+                Message::Opaque { code, ref item }
+                    if xone_net::eth::codes::PQ_WIRE_RESERVED.contains(&code) =>
+                {
+                    self.pq_advance_head();
+                    if let Some(pq) = self.pq.as_mut() {
+                        let reader = self.core.chain.reader();
+                        if let Some(actions) =
+                            pq.on_message_with(&peer, code, &item.0, |h| reader.header(h).is_some())
+                        {
+                            self.pq_apply(actions);
+                        }
+                    }
+                    if code == xone_net::pq_sidecar::SIDECAR_CODE {
+                        self.pq_ingest_attestation_sidecar(&item.0);
+                    }
+                }
                 Message::BlockHeaders { id, headers } if self.matches(&peer, id) => {
                     match self.inflights.get(&peer).map(|i| &i.stage) {
                         Some(Stage::Headers(origin)) => {
@@ -3202,18 +4528,30 @@ impl Follower {
                     cells,
                     mask,
                 } => {
-                    if self.tx_reqs.answer(&peer, TxAsk::Cells, id, Instant::now()) {
-                        self.on_cells(peer, &hashes, &cells, mask);
+                    if let Some(asked) = self.tx_reqs.answer_cells(&peer, id, mask, Instant::now())
+                    {
+                        self.on_cells(peer, &hashes, &cells, mask, &asked);
                     } else {
                         tracing::debug!(target: "chain", "unsolicited Cells from {} dropped", short(&peer));
                     }
                 }
                 // geth `Bfter.Vote`/`Timeout`/`SyncInfo` (`eth/bft/handler.go:187-229`): a validator verifies
-                // and handles every BFT message of its peers. A node without `--mine` has no machine.
+                // and handles every BFT message of its peers. On an XDPoS V2 chain every node gets them: a node
+                // without `--mine` verifies and relays them (`producer::Relay`).
                 Message::Bft(m) => {
+                    #[cfg(feature = "pq-devnet")]
+                    if let Some(pq) = self.pq.as_mut() {
+                        pq.on_full_vote(&m.encode_body());
+                    }
                     if let Some(tx) = &self.bft {
-                        if self.bft_rate.allow(peer, Instant::now()) {
-                            forward_bft(tx, peer, m, &mut self.bft_dropped);
+                        let head = self.core.head().0;
+                        if bft_far_ahead(&m, head, self.core.spec.xdpos.epoch) {
+                            self.bft_ahead += 1;
+                            if self.bft_ahead.is_power_of_two() {
+                                tracing::debug!(target: "chain", "BFT message for block {} past head {head} dropped before the queue; {} so far", bft_needs(&m), self.bft_ahead);
+                            }
+                        } else if self.bft_rate.allow(peer, Instant::now()) {
+                            forward_bft(tx, peer, m, head, &mut self.bft_dropped);
                         }
                     }
                 }
@@ -3240,6 +4578,14 @@ impl Follower {
                 },
                 _ = tick.tick() => {
                     self.drain_wants();
+                    #[cfg(feature = "pq-devnet")]
+                    {
+                        self.pq_advance_head();
+                        if let Some(pq) = self.pq.as_mut() {
+                            let actions = pq.on_tick();
+                            self.pq_apply(actions);
+                        }
+                    }
                     let now = Instant::now();
                     let expired: Vec<_> = self
                         .inflights
@@ -3272,7 +4618,7 @@ pub struct ChainService {
     pool: Arc<PoolShared>,
     pub progress: Arc<Progress>,
     events: Option<Receiver<Event>>,
-    bft: Option<Bft>,
+    bft: Option<BftIntake>,
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
     gate: crate::diskguard::ImportGate,
@@ -3281,8 +4627,16 @@ pub struct ChainService {
     ingress: crate::config::TxIngress,
     /// `--p2p.maxupload`.
     budget: Option<Arc<super::upload_budget::UploadBudget>>,
+    /// `--net.serve-cells` / `--net.eth73`.
+    serve_cells: bool,
     /// Shared with the producer: votes for a missing block.
     wants: BlockWants,
+    /// Option B off-critical-path epoch prover daemon (non-masternode full nodes only).
+    #[cfg(feature = "pq-devnet")]
+    epoch_prover: Option<Arc<super::pq_epoch_prover::EpochProverDaemon>>,
+    /// Validator-side PQ epoch attestation signer (`--mine.pq-key` on validator nodes only).
+    #[cfg(feature = "pq-devnet")]
+    epoch_attestation_signer: Option<Arc<EpochAttestationSigner>>,
     /// The follower, the event pump and the data server are critical workers.
     supervisor: crate::lifecycle::Supervisor,
 }
@@ -3290,6 +4644,24 @@ pub struct ChainService {
 impl ChainService {
     pub fn with_supervisor(mut self, s: crate::lifecycle::Supervisor) -> Self {
         self.supervisor = s;
+        self
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    pub fn with_epoch_prover(
+        mut self,
+        prover: Option<Arc<super::pq_epoch_prover::EpochProverDaemon>>,
+    ) -> Self {
+        self.epoch_prover = prover;
+        self
+    }
+
+    #[cfg(feature = "pq-devnet")]
+    pub fn with_epoch_attestation_signer(
+        mut self,
+        signer: Option<Arc<EpochAttestationSigner>>,
+    ) -> Self {
+        self.epoch_attestation_signer = signer;
         self
     }
 
@@ -3301,6 +4673,12 @@ impl ChainService {
     /// `--p2p.maxupload`: the daily budget for bodies, receipts and snap answers.
     pub fn with_upload_budget(mut self, b: Option<super::upload_budget::UploadBudget>) -> Self {
         self.budget = b.map(Arc::new);
+        self
+    }
+
+    /// `--net.serve-cells` / `--net.eth73`: answer inbound `GetCells` from the held cells.
+    pub fn with_serve_cells(mut self, on: bool) -> Self {
+        self.serve_cells = on;
         self
     }
 
@@ -3334,7 +4712,7 @@ impl ChainService {
         net: NetHandle,
         pool: Arc<PoolShared>,
         events: Receiver<Event>,
-        bft: Option<Bft>,
+        bft: Option<BftIntake>,
     ) -> Self {
         let progress = Arc::new(Progress::default());
         let (n, _) = core.head();
@@ -3356,7 +4734,12 @@ impl ChainService {
             halt: Default::default(),
             ingress: Default::default(),
             budget: None,
+            serve_cells: false,
             wants: BlockWants::default(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_prover: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_attestation_signer: None,
             supervisor: Default::default(),
         }
     }
@@ -3402,6 +4785,18 @@ impl Service for ChainService {
             inflights: HashMap::new(),
             batch: None,
             bft: self.bft.take(),
+            #[cfg(feature = "pq-devnet")]
+            pq: pq_gossip_for(&self.core.spec),
+            #[cfg(feature = "pq-devnet")]
+            epoch_prover: self.epoch_prover.clone(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_attestation_signer: self.epoch_attestation_signer.clone(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_attestations: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_attested: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_proved_or_queued: std::collections::BTreeSet::new(),
             gate: self.gate.clone(),
             stop_at: self.stop_at,
             halt: self.halt.clone(),
@@ -3415,6 +4810,7 @@ impl Service for ChainService {
                 linked: HashMap::new(),
             },
             bft_dropped: 0,
+            bft_ahead: 0,
             bft_rate: BftRate::default(),
             deferred: Vec::new(),
             future: FutureQueue::default(),
@@ -3428,6 +4824,7 @@ impl Service for ChainService {
             serving: Arc::new(Semaphore::new(SERVING)),
             jobs: ServeJobs::new(SERVING + SERVE_QUEUE),
             budget: self.budget.clone(),
+            serve_cells: self.serve_cells,
         };
         let (fwd, rest) = mpsc::channel(1024);
         let senders = self.core.senders.clone();
@@ -3449,15 +4846,9 @@ impl Service for ChainService {
                     senders.warm(txs);
                 }
                 match ev {
-                    Event::Message {
-                        peer,
-                        msg:
-                            m @ (Message::GetBlockHeaders { .. }
-                            | Message::GetBlockBodies { .. }
-                            | Message::GetReceipts { .. }
-                            | Message::GetPooledTransactions { .. }
-                            | Message::GetBlockAccessLists { .. }),
-                    } => server.serve(&peer, &m),
+                    Event::Message { peer, msg, .. } if for_server(&msg) => {
+                        server.serve(&peer, &msg)
+                    }
                     ev => {
                         if fwd.send(ev).await.is_err() {
                             break;
@@ -3492,7 +4883,10 @@ impl Service for ChainService {
 /// counted before anything is allocated: a 10 MiB list of empty lists decodes to about
 /// 26 bytes of memory per wire byte, so a count other than `want` is refused unread. Each cell must be a
 /// string of [`CELL_BYTES`]: an inner list of empty strings would decode to 32 bytes per wire byte.
-fn decode_cells(cells: &Raw, want: usize) -> Result<Vec<Vec<Bytes>>, &'static str> {
+///
+/// `pub` and hidden only so `tests/cells_alloc.rs` can count the bytes a refusal allocates.
+#[doc(hidden)]
+pub fn decode_cells(cells: &Raw, want: usize) -> Result<Vec<Vec<Bytes>>, &'static str> {
     const MALFORMED: &str = "malformed cells";
     let mut buf = &cells.0[..];
     let outer = alloy_rlp::Header::decode(&mut buf).map_err(|_| MALFORMED)?;
@@ -3630,6 +5024,27 @@ mod tests {
         assert!(!reply_matches(Some(101), 0, None));
     }
 
+    /// Headers carrying a 108-signer hybrid ML-DSA-65 QC (the PQ devnet row) are served
+    /// under the byte budget, so a full 192-header request is answered within `MAX_MESSAGE`; the
+    /// 192-header count cap itself is unchanged.
+    #[test]
+    fn hybrid_qc_headers_answer_stays_under_max_message() {
+        use xone_primitives::pq_limits::{limits, HYBRID_MLDSA65, OVERHEADS};
+        let l = limits(HYBRID_MLDSA65, 108, OVERHEADS);
+        let h = |n: u64| {
+            Some(Header {
+                number: n,
+                extra_data: vec![2; l.v2_extra].into(),
+                ..Header::default()
+            })
+        };
+        let out = headers_answer(Some(0), MAX_HEADERS_SERVE, 1, false, h);
+        let bytes: usize = out.iter().map(alloy_rlp::Encodable::length).sum();
+        assert!(!out.is_empty() && (out.len() as u64) < MAX_HEADERS_SERVE);
+        assert!(bytes + OVERHEADS.response <= xone_net::eth::codes::MAX_MESSAGE);
+        assert_eq!(MAX_HEADERS_SERVE, 192);
+    }
+
     /// one peer hands the producer at most `BFT_PER_PEER_SEC` messages a second, so it
     /// cannot fill the shared channel alone; another peer and the next second are not held back.
     #[test]
@@ -3644,23 +5059,343 @@ mod tests {
         assert!(r.allow(pid(1), t0 + Duration::from_secs(1)));
     }
 
-    #[test]
-    fn the_bft_channel_is_bounded_and_counts_drops() {
-        // the producer is not reading; ten times the bound is sent
-        let (tx, rx) = std::sync::mpsc::sync_channel(BFT_QUEUE);
-        let mut dropped = 0;
-        let msg = BftMessage::Timeout(xone_primitives::Timeout {
-            round: 1,
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+        /// Any bursts of any peers: a peer never gets more than two windows
+        /// of messages through in one second (a window edge can add a second window). If
+        /// `allow` admits everything, a burst past two windows fails the bound.
+        #[test]
+        fn bft_admission_is_bounded_per_peer_whatever_the_others_send(
+            bursts in proptest::collection::vec(
+                (0u8..3, 0u64..400, 1u32..=3 * BFT_PER_PEER_SEC),
+                1..8,
+            ),
+        ) {
+            let mut r = BftRate::default();
+            let t0 = Instant::now();
+            let mut at = 0u64;
+            let mut admitted: HashMap<u8, Vec<u64>> = HashMap::new();
+            for (peer, gap, n) in bursts {
+                at += gap;
+                for _ in 0..n {
+                    if r.allow(pid(peer), t0 + Duration::from_millis(at)) {
+                        admitted.entry(peer).or_default().push(at);
+                    }
+                }
+            }
+            for times in admitted.values() {
+                for (i, t) in times.iter().enumerate() {
+                    let span = times[i..].iter().take_while(|u| **u < t + 1000).count();
+                    proptest::prop_assert!(span <= 2 * BFT_PER_PEER_SEC as usize);
+                }
+            }
+        }
+    }
+
+    fn timeout_msg(round: u64) -> BftMessage {
+        BftMessage::Timeout(xone_primitives::Timeout {
+            round,
             signature: Bytes::new(),
             gap_number: 0,
-        });
-        for _ in 0..10 * BFT_QUEUE {
-            forward_bft(&tx, pid(9), msg.clone(), &mut dropped);
+        })
+    }
+
+    fn round_of(m: &BftMessage) -> u64 {
+        match m {
+            BftMessage::Timeout(t) => t.round,
+            _ => unreachable!("tests queue timeouts only"),
         }
-        assert_eq!(rx.try_iter().count(), BFT_QUEUE);
+    }
+
+    #[test]
+    fn the_bft_queue_is_bounded_and_counts_drops() {
+        // the producer is not reading; ten times the bound is sent, by enough peers that none is at its share
+        let q = BftIntake::unpumped(BFT_QUEUE, BFT_QUEUE);
+        let mut dropped = 0;
+        for _ in 0..10 * BFT_QUEUE {
+            forward_bft(&q, pid(9), timeout_msg(1), 0, &mut dropped);
+        }
+        let g = q.shared.queue.lock().unwrap();
+        assert_eq!(g.now.len, BFT_QUEUE);
         assert_eq!(dropped, 9 * BFT_QUEUE as u64);
+        drop(g);
         // drained: it takes messages again
-        assert!(forward_bft(&tx, pid(9), msg, &mut dropped));
+        let mut g = q.shared.queue.lock().unwrap();
+        assert!(g.pop().is_some());
+        drop(g);
+        assert!(forward_bft(&q, pid(9), timeout_msg(1), 0, &mut dropped));
+    }
+
+    /// A vote or timeout whose gap block, or a SyncInfo whose QC block, lies more than two epochs past the
+    /// head is dropped before the queue; up to the window, and anything behind the head, is queued.
+    #[test]
+    fn a_bft_message_far_past_the_head_is_dropped_before_the_queue() {
+        use xone_primitives::{BlockInfo, QuorumCert, SyncInfo, TimeoutCert, Vote};
+        let epoch = 900;
+        let head = 10_000;
+        let edge = head + BFT_AHEAD_EPOCHS * epoch;
+        let timeout = |gap| {
+            BftMessage::Timeout(xone_primitives::Timeout {
+                round: 1,
+                signature: Bytes::new(),
+                gap_number: gap,
+            })
+        };
+        let info = |number| BlockInfo {
+            hash: B256::ZERO,
+            round: 1,
+            number,
+        };
+        let vote = |gap| {
+            BftMessage::Vote(Vote {
+                proposed_block_info: info(head),
+                signature: Bytes::new(),
+                gap_number: gap,
+            })
+        };
+        let sync = |number| {
+            BftMessage::SyncInfo(SyncInfo {
+                highest_quorum_cert: QuorumCert {
+                    proposed_block_info: info(number),
+                    signatures: vec![],
+                    gap_number: 0,
+                },
+                highest_timeout_cert: TimeoutCert {
+                    round: 0,
+                    signatures: vec![],
+                    gap_number: 0,
+                },
+            })
+        };
+        for m in [
+            timeout(0),
+            timeout(head),
+            timeout(edge),
+            vote(edge),
+            sync(edge),
+        ] {
+            assert!(!bft_far_ahead(&m, head, epoch), "{m:?}");
+        }
+        for m in [
+            timeout(edge + 1),
+            vote(edge + 1),
+            sync(edge + 1),
+            vote(u64::MAX),
+        ] {
+            assert!(bft_far_ahead(&m, head, epoch), "{m:?}");
+        }
+        // a vote's own block does not count, only its gap block
+        let mut far_block = vote(head);
+        if let BftMessage::Vote(v) = &mut far_block {
+            v.proposed_block_info.number = u64::MAX;
+        }
+        assert!(!bft_far_ahead(&far_block, head, epoch));
+        // a chain spec with epoch 0 still has a window of two blocks, and the head never overflows
+        assert!(!bft_far_ahead(&timeout(head + 2), head, 0));
+        assert!(bft_far_ahead(&timeout(head + 3), head, 0));
+        assert!(!bft_far_ahead(&timeout(u64::MAX), u64::MAX, epoch));
+    }
+
+    /// only a message whose gap block (or QC block) lies past the head goes to the `ahead` lane
+    #[test]
+    fn only_a_message_that_needs_a_block_past_the_head_goes_to_the_ahead_lane() {
+        let timeout = |gap| {
+            BftMessage::Timeout(xone_primitives::Timeout {
+                round: 1,
+                signature: Bytes::new(),
+                gap_number: gap,
+            })
+        };
+        let head = 10_000;
+        assert!(!bft_past_head(&timeout(0), head));
+        assert!(!bft_past_head(&timeout(head), head));
+        assert!(bft_past_head(&timeout(head + 1), head));
+        assert!(bft_past_head(&timeout(u64::MAX), head));
+    }
+
+    /// the follower's hand-off picks the lane: a timeout whose gap block is the head goes to the main lane, one
+    /// at head + 1 to the side lane, and the main lane is taken first
+    #[test]
+    fn forward_bft_puts_a_message_past_the_head_in_the_side_lane() {
+        let head = 10_000;
+        let timeout = |gap| {
+            BftMessage::Timeout(xone_primitives::Timeout {
+                round: gap,
+                signature: Bytes::new(),
+                gap_number: gap,
+            })
+        };
+        let q = BftIntake::unpumped(BFT_QUEUE, BFT_PER_PEER_QUEUED);
+        let mut dropped = 0;
+        let (at, past) = (timeout(head), timeout(head + 1));
+        assert!(forward_bft(&q, pid(1), past, head, &mut dropped));
+        assert!(forward_bft(&q, pid(1), at, head, &mut dropped));
+        let mut g = q.shared.queue.lock().unwrap();
+        assert_eq!((g.now.len, g.ahead.len), (1, 1));
+        assert_eq!(round_of(&g.pop().unwrap().1), head);
+        assert_eq!(round_of(&g.pop().unwrap().1), head + 1);
+        assert!(g.pop().is_none());
+        assert_eq!(dropped, 0);
+    }
+
+    /// 8 peers flood messages that need a block past the head: they fill only the small `ahead` lane, each
+    /// peer within its share there, and a message the node can judge, queued after them, is taken first
+    #[test]
+    fn messages_past_the_head_wait_in_a_small_lane_behind_the_ones_the_node_can_judge() {
+        let mut q = Lanes::new(BFT_QUEUE, BFT_PER_PEER_QUEUED);
+        for round in 0..BFT_AHEAD_QUEUE as u64 {
+            for f in 1..=8u8 {
+                q.push(pid(f), timeout_msg(1_000_000 + round), true);
+            }
+        }
+        assert_eq!(q.ahead.len, BFT_AHEAD_QUEUE);
+        assert_eq!(q.now.len, 0);
+        for f in 1..=8u8 {
+            assert!(q.ahead.queued(&pid(f)) <= BFT_AHEAD_PER_PEER);
+        }
+        // a flooder's own judgeable message and an honest vote still get in, and come out first
+        assert_eq!(q.push(pid(1), timeout_msg(7), false), Pushed::Queued);
+        assert_eq!(q.push(pid(100), timeout_msg(8), false), Pushed::Queued);
+        let first: Vec<u64> = (0..2).map(|_| round_of(&q.pop().unwrap().1)).collect();
+        assert_eq!(first, vec![7, 8]);
+        // then the ahead lane drains
+        assert_eq!(std::iter::from_fn(|| q.pop()).count(), BFT_AHEAD_QUEUE);
+    }
+
+    /// one peer never holds more than its share, however fast it sends
+    #[test]
+    fn one_peer_cannot_hold_more_than_its_share_of_the_bft_queue() {
+        let mut q = FairQueue::new(BFT_QUEUE, BFT_PER_PEER_QUEUED);
+        for _ in 0..3 * BFT_PER_PEER_QUEUED {
+            q.push(pid(1), timeout_msg(9));
+        }
+        assert_eq!(q.queued(&pid(1)), BFT_PER_PEER_QUEUED);
+        // the rest of the queue is still open to others
+        assert_eq!(q.push(pid(2), timeout_msg(1)), Pushed::Queued);
+    }
+
+    /// 8 peers send junk until the queue is full, as in a junk flood (unjudgeable messages cost
+    /// the same to queue as any other); an honest relay then sends its 108 votes of a round. All
+    /// 108 get in, and the producer reaches all of them within one message of every junk peer each, not
+    /// after the 4096 queued before them. Before the quota the queue was FIFO and the 108 were
+    /// dropped at the full queue.
+    #[test]
+    fn flooding_peers_cannot_crowd_honest_bft_votes_out_of_the_queue() {
+        let mut q = FairQueue::new(BFT_QUEUE, BFT_PER_PEER_QUEUED);
+        let flooders: Vec<PeerId> = (1..=8).map(pid).collect();
+        // 8 x 512 fills 4096; each flooder is under its own share, so only the queue bound stops it
+        for round in 0..BFT_QUEUE / 8 {
+            for f in &flooders {
+                assert_eq!(
+                    q.push(*f, timeout_msg(1_000_000 + round as u64)),
+                    Pushed::Queued
+                );
+            }
+        }
+        assert_eq!(q.len, BFT_QUEUE);
+        let honest = pid(100);
+        for round in 0..108u64 {
+            assert!(
+                q.push(honest, timeout_msg(round)) == Pushed::Evicted,
+                "vote {round} must get in by evicting a flooder's oldest"
+            );
+        }
+        // the queue is still bounded, the honest relay holds its 108, the flooders gave them up
+        assert_eq!(q.len, BFT_QUEUE);
+        assert_eq!(q.queued(&honest), 108);
+        let lost: usize = flooders.iter().map(|f| BFT_QUEUE / 8 - q.queued(f)).sum();
+        assert_eq!(lost, 108);
+        // taken in turn: all 108 honest votes, in order, within 9 x 108 messages
+        let mut next_honest = 0u64;
+        for _ in 0..9 * 108 {
+            let (p, m) = q.pop().unwrap();
+            if p == honest {
+                assert_eq!(round_of(&m), next_honest);
+                next_honest += 1;
+            }
+        }
+        assert_eq!(next_honest, 108);
+    }
+
+    /// a flooder that is itself the heaviest peer cannot evict anyone, and cannot evict an honest peer
+    /// that holds as much as it does
+    #[test]
+    fn eviction_takes_from_the_heaviest_peer_only() {
+        let mut q = FairQueue::new(4, 4);
+        assert_eq!(q.push(pid(1), timeout_msg(1)), Pushed::Queued);
+        assert_eq!(q.push(pid(1), timeout_msg(2)), Pushed::Queued);
+        assert_eq!(q.push(pid(2), timeout_msg(3)), Pushed::Queued);
+        assert_eq!(q.push(pid(2), timeout_msg(4)), Pushed::Queued);
+        // full, equal: the newcomer's peer is refused
+        assert_eq!(q.push(pid(2), timeout_msg(5)), Pushed::Refused);
+        assert_eq!(q.push(pid(1), timeout_msg(5)), Pushed::Refused);
+        // a third peer holds nothing: it evicts the oldest of a heaviest peer
+        assert_eq!(q.push(pid(3), timeout_msg(6)), Pushed::Evicted);
+        assert_eq!(q.len, 4);
+        assert_eq!(q.queued(&pid(1)) + q.queued(&pid(2)), 3);
+        // a peer with one queued now evicts from the one with two, never from itself
+        let heavy = if q.queued(&pid(1)) == 2 {
+            pid(1)
+        } else {
+            pid(2)
+        };
+        assert_eq!(q.push(pid(3), timeout_msg(7)), Pushed::Evicted);
+        assert_eq!(q.queued(&pid(3)), 2);
+        assert_eq!(q.queued(&heavy), 1);
+    }
+
+    /// the producer takes one message per peer in turn, and each peer's own messages in order
+    #[test]
+    fn the_bft_queue_is_read_round_robin_and_first_in_first_out_per_peer() {
+        let mut q = FairQueue::new(64, 64);
+        for i in 0..3u64 {
+            q.push(pid(1), timeout_msg(10 + i));
+        }
+        q.push(pid(2), timeout_msg(20));
+        let got: Vec<(PeerId, u64)> = std::iter::from_fn(|| q.pop())
+            .map(|(p, m)| (p, round_of(&m)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(pid(1), 10), (pid(2), 20), (pid(1), 11), (pid(1), 12)]
+        );
+        assert_eq!(q.len, 0);
+        assert!(q.ring.is_empty() && q.queues.is_empty());
+    }
+
+    /// through the thread: a flood queued first and an honest vote after it, with a producer that reads
+    /// slowly, reaches the producer's channel within one message per flooder
+    #[test]
+    fn the_intake_thread_hands_honest_votes_over_ahead_of_a_flood() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let q = BftIntake::unpumped(BFT_QUEUE, BFT_PER_PEER_QUEUED);
+        for round in 0..400u64 {
+            for f in 1..=4u8 {
+                assert!(q.offer(pid(f), timeout_msg(1_000 + round), false));
+            }
+        }
+        assert!(q.offer(pid(100), timeout_msg(7), false));
+        q.pump(tx);
+        let mut taken = 0;
+        loop {
+            let (p, m) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            taken += 1;
+            if p == pid(100) {
+                assert_eq!(round_of(&m), 7);
+                break;
+            }
+        }
+        // 4 flooders and one honest peer take turns: the honest vote is among the first 5
+        assert!(taken <= 5, "honest vote came after {taken} messages");
+        // dropping the intake stops the thread: the channel disconnects once it is drained
+        drop(q);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+            assert!(
+                std::time::Instant::now() < end,
+                "the intake thread did not stop"
+            );
+        }
     }
 
     #[test]
@@ -3761,6 +5496,27 @@ mod tests {
         assert!(body_matches(&header, &body(Raw(legacy.clone()))));
         let wrapped = Raw(alloy_rlp::encode(&legacy).into());
         assert!(!body_matches(&header, &body(wrapped)));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+        /// For generated items: a legacy list is kept as is, a string around a list is never
+        /// unwrapped (so its body root differs), and a string around a typed item is unwrapped.
+        #[test]
+        fn from_wire_unwraps_only_a_string_around_a_typed_item(
+            fields in proptest::collection::vec(proptest::collection::vec(0u8.., 0..40), 1..12),
+            ty in 0u8..0xc0,
+            payload in proptest::collection::vec(0u8.., 1..80),
+        ) {
+            let legacy: Bytes = alloy_rlp::encode(
+                fields.into_iter().map(Bytes::from).collect::<Vec<_>>()).into();
+            proptest::prop_assert_eq!(from_wire(&Raw(legacy.clone())), legacy.clone());
+            let wrapped: Bytes = alloy_rlp::encode(&legacy).into();
+            proptest::prop_assert_eq!(from_wire(&Raw(wrapped.clone())), wrapped);
+            let typed: Bytes = [&[ty][..], &payload].concat().into();
+            proptest::prop_assert_eq!(
+                from_wire(&Raw(alloy_rlp::encode(&typed).into())), typed);
+        }
     }
 
     /// a body that does not match its header is refused at fill and attributed to its
@@ -3871,6 +5627,39 @@ mod tests {
         );
     }
 
+    /// A sidecar of more blobs than any fork allows (10) is not cached, nine are, and any
+    /// number of the largest honest sidecars stays within the byte cap.
+    #[test]
+    fn blob_sidecars_hold_no_oversized_entry_and_stay_under_the_byte_cap() {
+        let cells = xone_evm::kzg::CELLS_PER_EXT_BLOB;
+        let entry = |n: usize| (vec![vec![1u8; 48]; n], vec![vec![2u8; 48]; n * cells]);
+        let h = |i: usize| B256::from(alloy_primitives::U256::from(i));
+        let mut s = BlobSidecars::default();
+        s.insert(h(0), entry(10), pid(1));
+        assert!(!s.contains_key(&h(0)), "a 10-blob sidecar is cached");
+        s.insert(
+            h(0),
+            (vec![vec![1u8; 48]; 9], vec![vec![2u8; 48]; 9]),
+            pid(1),
+        );
+        assert!(
+            s.contains_key(&h(0)),
+            "a 9-blob version-0 sidecar is not cached"
+        );
+        for i in 1..=2 * MAX_BLOB_SIDECARS {
+            s.insert(h(i), entry(6), pid(1));
+        }
+        let held: usize = s
+            .map
+            .values()
+            .map(|((c, p), ..)| c.iter().chain(p).map(Vec::len).sum::<usize>())
+            .sum();
+        assert!(
+            held <= MAX_BLOB_SIDECARS * 6 * (1 + cells) * 48,
+            "{held} sidecar bytes held"
+        );
+    }
+
     /// unsolicited replies answer no request; the blob sidecars and the waiting cells stay
     /// within their bounds, time out and leave with their peer.
     #[test]
@@ -3935,6 +5724,76 @@ mod tests {
         assert_eq!(p.len(), 0);
     }
 
+    /// EIP-8077 scheduling on announcements of the devnet version: a type-2 hash whose nonce is
+    /// below its source's account nonce is not fetched, a frame transaction (type 6) with the same
+    /// source and nonce is, and so is a second frame transaction with the same source and nonce
+    /// (`<source, nonce>` is not its identity). The announced source and nonce are kept for the
+    /// delivery check and leave with the delivery.
+    #[test]
+    fn sender_announce_skips_stale_nonces_but_never_frame_transactions() {
+        use xone_net::eth::NewPooledHashes;
+        let peer = PeerId::from([5u8; 64]);
+        let src = Address::repeat_byte(0xaa);
+        let ann = NewPooledHashes {
+            types: vec![0x02u8, 0x06, 0x06, 0x02].into(),
+            sizes: vec![100; 4],
+            hashes: (1..=4u8).map(B256::repeat_byte).collect(),
+            mask: None,
+            sources: Some(vec![src; 4]),
+            nonces: Some(vec![5, 5, 5, 1_000 + 5]),
+        };
+        let window: HashMap<Address, (u64, u64)> = [(src, (1_000, 1_000))].into_iter().collect();
+        let mut a = Announced::default();
+        let (take, _) = a.record_with(
+            peer,
+            &ann,
+            Instant::now(),
+            |_| false,
+            |i, typ| Follower::announce_wanted(&ann, &window, i, typ),
+        );
+        let taken: Vec<B256> = take.iter().map(|(h, _)| *h).collect();
+        assert_eq!(
+            taken,
+            vec![
+                B256::repeat_byte(2),
+                B256::repeat_byte(3),
+                B256::repeat_byte(4)
+            ]
+        );
+        let origin = a.origin_of(&peer).cloned().unwrap_or_default();
+        assert_eq!(origin.get(&B256::repeat_byte(2)), Some(&(src, 5)));
+        assert!(!origin.contains_key(&B256::repeat_byte(1)));
+        // a fetched sender or nonce unlike the announced one is the peer's fault
+        let announced = origin[&B256::repeat_byte(4)];
+        assert!(xone_builder::txpool::announce::origin_mismatch(
+            announced,
+            (Address::repeat_byte(0xbb), 1_005)
+        ));
+        assert!(!xone_builder::txpool::announce::origin_mismatch(
+            announced,
+            (src, 1_005)
+        ));
+        a.delivered(&peer, &[B256::repeat_byte(4)].into_iter().collect());
+        assert!(!a
+            .origin_of(&peer)
+            .is_some_and(|o| o.contains_key(&B256::repeat_byte(4))));
+        // an announcement without sources (every shipped version) fetches as before
+        let plain = NewPooledHashes {
+            sources: None,
+            nonces: None,
+            hashes: (11..=14u8).map(B256::repeat_byte).collect(),
+            ..ann.clone()
+        };
+        let (take, _) = a.record_with(
+            peer,
+            &plain,
+            Instant::now(),
+            |_| false,
+            |i, typ| Follower::announce_wanted(&plain, &window, i, typ),
+        );
+        assert_eq!(take.len(), 4);
+    }
+
     /// three times the per-peer cap, announced in several messages, keeps the state and
     /// every request at or below the caps; held and repeated hashes are not asked again; delivery,
     /// timeout and disconnect remove entries.
@@ -3949,6 +5808,8 @@ mod tests {
             sizes: vec![100; n],
             hashes: (from..from + n).map(hash).collect(),
             mask: None,
+            sources: None,
+            nonces: None,
         };
         let t0 = Instant::now();
         let total = 3 * MAX_ANNOUNCED_PER_PEER;
@@ -4003,6 +5864,65 @@ mod tests {
             wants.push(peer, B256::from(alloy_primitives::U256::from(i)), 1);
         }
         assert_eq!(wants.take().len(), MAX_BLOCK_WANTS);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        /// Through any run of pushes and drains, the queue holds each `(peer, hash)` once,
+        /// in arrival order, and never more than `MAX_BLOCK_WANTS`.
+        #[test]
+        fn prop_block_wants_stay_unique_and_bounded(
+            run in crate::services::bounded_ops::ops(2_000, 1_200)
+        ) {
+            use crate::services::bounded_ops::Op;
+            let wants = BlockWants::default();
+            let mut model: Vec<(PeerId, B256)> = vec![];
+            let key = |k: u32| {
+                let peer = PeerId::from([u8::try_from(k % 4).unwrap(); 64]);
+                (peer, B256::from(alloy_primitives::U256::from(k / 4)))
+            };
+            let drain = |wants: &BlockWants, model: &mut Vec<(PeerId, B256)>| {
+                let got: Vec<_> = wants.take().into_iter().map(|w| (w.peer, w.hash)).collect();
+                std::mem::take(model) == got
+            };
+            for op in run {
+                match op {
+                    Op::Push(k) => {
+                        let (peer, hash) = key(k);
+                        wants.push(peer, hash, 1);
+                        if model.len() < MAX_BLOCK_WANTS && !model.contains(&(peer, hash)) {
+                            model.push((peer, hash));
+                        }
+                    }
+                    Op::Remove(_) => proptest::prop_assert!(drain(&wants, &mut model)),
+                }
+            }
+            proptest::prop_assert!(drain(&wants, &mut model));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        /// A `Cells` reply of `n` lists is accepted for exactly `want == n`, and only with
+        /// cells of `CELL_BYTES`.
+        #[test]
+        fn prop_a_cells_reply_must_match_the_request(
+            n in 0usize..300, want in 0usize..300, bad in 0usize..4096,
+        ) {
+            let empties = vec![0xc0u8; n];
+            let mut wire = Vec::new();
+            alloy_rlp::Header { list: true, payload_length: n }.encode(&mut wire);
+            wire.extend_from_slice(&empties);
+            proptest::prop_assert_eq!(
+                decode_cells(&Raw(wire.into()), want).is_ok(),
+                n == want
+            );
+            let one: Vec<Vec<Bytes>> = vec![vec![Bytes::from(vec![1u8; bad])]];
+            proptest::prop_assert_eq!(
+                decode_cells(&Raw(alloy_rlp::encode(&one).into()), 1).is_ok(),
+                bad == CELL_BYTES
+            );
+        }
     }
 
     #[test]
@@ -4163,6 +6083,30 @@ mod tests {
         assert_eq!(kept[..], raws[..MAX_TXS_PER_MESSAGE]);
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+        /// Any message length, any ingress mode, either peer kind: never more than
+        /// `MAX_TXS_PER_MESSAGE` come out, and when ordinary transactions are taken they are the
+        /// first ones in order. Without the truncation a long message comes out whole.
+        #[test]
+        fn a_transactions_message_is_capped_for_any_length_and_ingress(
+            extra in MAX_TXS_PER_MESSAGE + 1..2 * MAX_TXS_PER_MESSAGE,
+            mode in 0u8..3,
+            trusted in proptest::prelude::any::<bool>(),
+        ) {
+            use crate::config::TxIngress;
+            let ingress = [TxIngress::All, TxIngress::Trusted, TxIngress::None][usize::from(mode)];
+            let raws: Vec<Raw> = (0..extra)
+                .map(|i| Raw(Bytes::from(i.to_be_bytes().to_vec())))
+                .collect();
+            let kept = ingress_filter(ingress, trusted, raws.clone());
+            proptest::prop_assert!(kept.len() <= MAX_TXS_PER_MESSAGE);
+            if ingress.takes(trusted) {
+                proptest::prop_assert_eq!(&kept[..], &raws[..extra.min(MAX_TXS_PER_MESSAGE)]);
+            }
+        }
+    }
+
     #[test]
     fn transactions_wait_for_the_initial_sync_and_stay_open() {
         let mut t = TxIntake::default();
@@ -4310,6 +6254,7 @@ mod tests {
             serving: Arc::new(Semaphore::new(SERVING)),
             jobs: ServeJobs::new(SERVING + SERVE_QUEUE),
             budget: None,
+            serve_cells: false,
         };
         let msg = Message::GetBlockHeaders {
             id: Some(1),
@@ -4334,6 +6279,150 @@ mod tests {
         drop(t.join().unwrap());
         assert!(returned, "serve waited for the history lock");
         drop((f, rt));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// EIP-8408 between two nodes in process: a sampler and a provider negotiate eth/73 over
+    /// real RLPx sessions, the sampler sends an indexed `GetCells`, and the provider's server
+    /// answers from its held custody cells. The answer holds only the held subset (per
+    /// transaction), passes the same mask-table validation a requester runs, and has the cells in
+    /// blob order, then column order. A provider without `--net.serve-cells` sends nothing. The
+    /// flags go through the node's own `cell_net`, the request through `for_server`, and the
+    /// answer through the serving pool.
+    #[test]
+    fn a_sampler_gets_its_cells_from_a_provider_over_eth73() {
+        use xone_net::eth::indexed;
+        use xone_net::peers::Event;
+        // the flags as the node reads them: off, `--net.serve-cells`, `--net.eth73`
+        let p2p = |eth73: bool, serve_cells: bool| {
+            let mut p = crate::config::Config::default().p2p;
+            (p.eth73, p.serve_cells) = (eth73, serve_cells);
+            p
+        };
+        let (off_versions, off_serves) = crate::services::cell_net(&p2p(false, false), vec![72]);
+        let (sc_versions, sc_serves) = crate::services::cell_net(&p2p(false, true), vec![72]);
+        let (versions, serves) = crate::services::cell_net(&p2p(true, false), vec![72]);
+        assert_eq!((off_versions, off_serves), (vec![72], false));
+        assert_eq!((sc_versions, sc_serves), (vec![72], true));
+        assert_eq!((versions.clone(), serves), (vec![73, 72], true));
+        let dir = std::env::temp_dir().join(format!("xone-node-eth73-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let net = xone_chainspec::Network::Apothem;
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let f = Follower::for_test(core.clone());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let cfg = || {
+            let mut c = xone_net::peers::Config::new("eth73", 5551, B256::repeat_byte(0x42));
+            c.ethereum_rules = true;
+            c.versions = versions.clone();
+            c
+        };
+        let key = |b: u8| secp256k1::SecretKey::from_secret_bytes([b; 32]).unwrap();
+        let (provider, mut prx) = Peers::new(cfg(), key(0x11));
+        let (sampler, mut srx) = Peers::new(cfg(), key(0x12));
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (to_sampler, to_provider) = rt.block_on(async {
+            tokio::join!(
+                provider.attach(a, None),
+                sampler.attach(b, Some(provider.id()))
+            )
+        });
+        let (to_sampler, to_provider) = (to_sampler.unwrap(), to_provider.unwrap());
+        let mask = |cols: &[usize]| {
+            let mut m = [0u8; 16];
+            for c in cols {
+                m[c / 8] |= 1 << (c % 8);
+            }
+            m
+        };
+        let cell =
+            |b: usize, col: usize| Bytes::from(vec![u8::try_from(b * 16 + col).unwrap(); 2048]);
+        // the provider holds columns 3, 9 and 70 of a two-blob transaction
+        let x = B256::repeat_byte(0x8a);
+        let held: Vec<Bytes> = (0..2)
+            .flat_map(|b| [3, 9, 70].into_iter().map(move |c| cell(b, c)))
+            .collect();
+        crate::services::custody::held().record(x, pid(9), &mask(&[3, 9, 70]), 2, &held, false);
+        // the process-wide entry goes even when an assertion below fails
+        struct Forget(B256);
+        impl Drop for Forget {
+            fn drop(&mut self) {
+                crate::services::custody::held().remove(&self.0);
+            }
+        }
+        let _forget = Forget(x);
+        let ask = Message::GetCellsIndexed {
+            id: Some(5),
+            hashes: vec![x, B256::repeat_byte(0x8b)],
+            masks: vec![mask(&[3, 9, 100]), mask(&[70])],
+            mask_ids: vec![0, 1],
+        };
+        let next = |rx: &mut tokio::sync::mpsc::Receiver<Event>, wait: Duration| {
+            rt.block_on(async {
+                loop {
+                    match timeout(wait, rx.recv()).await {
+                        Ok(Some(Event::Message { peer, msg, .. })) => return Some((peer, msg)),
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => return None,
+                    }
+                }
+            })
+        };
+        let server = |serve_cells| Server {
+            core: core.clone(),
+            peers: provider.clone(),
+            pool: f.pool.clone(),
+            serving: Arc::new(Semaphore::new(SERVING)),
+            jobs: ServeJobs::new(SERVING + SERVE_QUEUE),
+            budget: None,
+            serve_cells,
+        };
+        // off: the request arrives and gets no answer
+        sampler.send(&to_provider, ask.clone()).unwrap();
+        let (peer, got) = next(&mut prx, Duration::from_secs(10)).unwrap();
+        assert_eq!((peer, &got), (to_sampler, &ask));
+        assert!(
+            for_server(&got),
+            "the peer-events task hands GetCells to the server"
+        );
+        let mut off = server(off_serves);
+        off.serve(&peer, &got);
+        assert!(next(&mut srx, Duration::from_millis(500)).is_none());
+        // on: the held subset of the first transaction, the unknown one left out
+        sampler.send(&to_provider, ask.clone()).unwrap();
+        let (peer, got) = next(&mut prx, Duration::from_secs(10)).unwrap();
+        // the answer is built on the serving pool: the server must live until it is sent
+        let mut on = server(serves);
+        on.serve(&peer, &got);
+        let (from, reply) = next(&mut srx, Duration::from_secs(10)).unwrap();
+        assert_eq!(from, to_provider);
+        let Message::CellsIndexed {
+            id,
+            hashes,
+            cells,
+            masks,
+            mask_ids,
+        } = reply
+        else {
+            panic!("not an indexed Cells: {reply:?}");
+        };
+        assert_eq!(id, Some(5));
+        assert_eq!(hashes, vec![x]);
+        assert_eq!(
+            (masks.clone(), mask_ids.clone()),
+            (vec![mask(&[3, 9])], vec![0])
+        );
+        indexed::validate(&hashes, &masks, &mask_ids, true).unwrap();
+        let cells: Vec<Vec<Bytes>> = alloy_rlp::decode_exact(&cells.0).unwrap();
+        assert_eq!(
+            cells,
+            vec![vec![cell(0, 3), cell(0, 9), cell(1, 3), cell(1, 9)]]
+        );
+        drop((off, on, provider, sampler, f));
+        drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4382,6 +6471,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        /// Through any run of deliveries and removals, the stored proofs of a hash are the
+        /// first ones delivered (a later delivery never overwrites them), and the first cell
+        /// sender that disagrees with another peer's proofs neither blames that peer nor drops them.
+        #[test]
+        fn prop_a_stored_sidecar_is_the_first_delivery(
+            run in crate::services::bounded_ops::ops(40, 200)
+        ) {
+            use crate::services::bounded_ops::Op;
+            let mut s = BlobSidecars::default();
+            let mut model: HashMap<B256, (u8, u8)> = HashMap::new();
+            let hash = |k: u32| B256::from(alloy_primitives::U256::from(k / 4));
+            for op in run {
+                match op {
+                    Op::Push(k) => {
+                        let tag = u8::try_from(k).unwrap();
+                        s.insert(hash(k), (vec![vec![tag; 48]], vec![vec![tag; 48]; 128]), pid(tag % 4 + 1));
+                        model.entry(hash(k)).or_insert((tag, tag % 4 + 1));
+                    }
+                    Op::Remove(k) => {
+                        s.remove(&hash(k));
+                        model.remove(&hash(k));
+                    }
+                }
+            }
+            let held: usize = s.map.values().map(|(v, ..)| cell_proofs_bytes(v)).sum();
+            proptest::prop_assert_eq!(s.bytes, held);
+            for (h, (tag, owner)) in &model {
+                proptest::prop_assert_eq!(s.get(h).unwrap().0[0][0], *tag);
+                let other = pid(if *owner == 9 { 8 } else { 9 });
+                proptest::prop_assert_eq!(s.dispute(h, other, 1), None);
+                proptest::prop_assert!(s.contains_key(h));
+            }
+        }
+    }
+
     /// a delivered transaction the pool refuses earns its sender no first-sender
     /// slot, so junk deliveries cannot evict honest peers' inclusion credit.
     #[test]
@@ -4407,6 +6533,472 @@ mod tests {
         f.on_txs(pid(1), &[junk]);
         assert_eq!(f.bad_txs.get(&pid(1)), Some(&1), "the pool refused it");
         assert_eq!(g.first_sender(&hash), None);
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// a peer set aside for invalid transactions is not read until the set-aside ends: its
+    /// transactions are not decoded or charged again, and its announcements ask nothing.
+    #[test]
+    fn a_set_aside_peer_is_not_read_again() {
+        let dir = std::env::temp_dir().join(format!("xone-node-aside-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let net = xone_chainspec::Network::Apothem;
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let mut f = Follower::for_test(core);
+        f.txs.open();
+        let junk = |i: u32| {
+            Raw(Bytes::from(
+                [&[0xf8u8, 0x01][..], &i.to_be_bytes()].concat(),
+            ))
+        };
+        let first: Vec<_> = (0..40).map(junk).collect();
+        f.on_txs(pid(1), &first);
+        assert!(
+            f.banned.contains_key(&pid(1)),
+            "32 permanent refusals set the peer aside"
+        );
+        let before = f.bad_txs.get(&pid(1)).copied().unwrap_or(0);
+        // fewer than the limit, so a peer that is read again shows them in its strike count
+        let more: Vec<_> = (40..71).map(junk).collect();
+        f.on_txs(pid(1), &more);
+        let after = f.bad_txs.get(&pid(1)).copied().unwrap_or(0);
+        assert_eq!(
+            after, before,
+            "the txs of a set-aside peer were decoded and charged again"
+        );
+        let ann = xone_net::eth::NewPooledHashes {
+            types: vec![2u8].into(),
+            sizes: vec![100],
+            hashes: vec![B256::repeat_byte(0x77)],
+            mask: None,
+            sources: None,
+            nonces: None,
+        };
+        let id = f.next_id;
+        f.on_announce(pid(1), &ann);
+        assert_eq!(
+            f.next_id, id,
+            "an announcement of a set-aside peer was fetched"
+        );
+        drop(f);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer that delivers a PROOF-frame transaction (type 6, which `is_blob_type`
+    /// covers) stays connected once `proofFramesTime` is on, over both `Transactions` and
+    /// `PooledTransactions`; with `bogotaTime` alone the payload does not decode and it is dropped.
+    #[test]
+    fn a_peer_delivering_a_frame_transaction_stays_connected_from_bogota() {
+        use super::super::proof_fixtures::{genesis_json, proof_tx};
+        let raw = Raw(proof_tx(vec![]));
+        let run = |proof: bool, pooled: bool| {
+            let json = genesis_json(proof);
+            let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+            let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "xone-node-proof-peer-{proof}-{pooled}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let core = Arc::new(Core::open(spec, &g, &dir.join("xone"), 0).unwrap());
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _in_rt = rt.enter();
+            let mut f = Follower::for_test(core);
+            f.txs.open();
+            let p = pid(1);
+            connect(&mut f, p, 1);
+            if pooled {
+                f.on_pooled(p, std::slice::from_ref(&raw));
+            } else {
+                f.on_txs(p, std::slice::from_ref(&raw));
+            }
+            let kept = f.known.contains_key(&p);
+            drop(f);
+            let _ = std::fs::remove_dir_all(&dir);
+            kept
+        };
+        for pooled in [false, true] {
+            assert!(run(true, pooled), "Bogota, pooled={pooled}");
+            assert!(!run(false, pooled), "before Bogota, pooled={pooled}");
+        }
+    }
+
+    /// A chain that schedules Bogota while its head is still before it (a node syncing from
+    /// genesis): a peer that gossips a frame transaction (type 6) stays connected over both
+    /// `Transactions` and `PooledTransactions`, is not charged for it, and the pool does not take it.
+    #[test]
+    fn a_frame_transaction_before_a_scheduled_bogota_is_skipped_not_dropped() {
+        use super::super::proof_fixtures::{genesis_json, proof_tx};
+        let raw = Raw(proof_tx(vec![]));
+        for pooled in [false, true] {
+            let json =
+                genesis_json(true).replace(r#""bogotaTime":0"#, r#""bogotaTime":4000000000"#);
+            let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+            let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "xone-node-frame-skip-{pooled}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let core = Arc::new(Core::open(spec, &g, &dir.join("xone"), 0).unwrap());
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _in_rt = rt.enter();
+            let mut f = Follower::for_test(core);
+            f.txs.open();
+            assert!(!f.pool.frame_txs_on() && f.pool.frame_txs_scheduled());
+            let p = pid(1);
+            connect(&mut f, p, 1);
+            if pooled {
+                f.on_pooled(p, std::slice::from_ref(&raw));
+            } else {
+                f.on_txs(p, std::slice::from_ref(&raw));
+            }
+            assert!(f.known.contains_key(&p), "peer dropped, pooled={pooled}");
+            assert_eq!(
+                f.bad_txs.get(&p).copied().unwrap_or(0),
+                0,
+                "peer charged, pooled={pooled}"
+            );
+            assert!(
+                !f.banned.contains_key(&p),
+                "peer set aside, pooled={pooled}"
+            );
+            drop(f);
+            drop(rt);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A blob-less wrapper whose proofs list does not hold one 48-byte cell proof per
+    /// cell of each commitment is refused before its sidecar is cached.
+    #[test]
+    fn a_blobless_wrapper_with_an_uncounted_proofs_list_is_not_cached() {
+        use alloy_primitives::{Address, U256};
+        use alloy_rlp::Encodable;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let c = vec![0xc0u8; 48];
+        let vh = xone_evm::kzg::versioned_hash(&c);
+        let wrapper = |proofs: Vec<Bytes>| {
+            let mut b = Vec::new();
+            1u64.encode(&mut b);
+            0u64.encode(&mut b);
+            U256::from(1).encode(&mut b);
+            U256::from(1).encode(&mut b);
+            21000u64.encode(&mut b);
+            Address::repeat_byte(1).encode(&mut b);
+            U256::ZERO.encode(&mut b);
+            Bytes::new().encode(&mut b);
+            Vec::<Bytes>::new().encode(&mut b);
+            1u128.encode(&mut b);
+            vec![vh].encode(&mut b);
+            0u8.encode(&mut b);
+            U256::from(1).encode(&mut b);
+            U256::from(1).encode(&mut b);
+            let mut w = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: b.len(),
+            }
+            .encode(&mut w);
+            w.extend(b);
+            1u8.encode(&mut w);
+            Vec::<Bytes>::new().encode(&mut w);
+            vec![Bytes::from(c.clone())].encode(&mut w);
+            proofs.encode(&mut w);
+            let mut raw = vec![3u8];
+            alloy_rlp::Header {
+                list: true,
+                payload_length: w.len(),
+            }
+            .encode(&mut raw);
+            raw.extend(w);
+            Raw(alloy_rlp::encode(Bytes::from(raw)).into())
+        };
+        let held = |proofs: Vec<Bytes>| {
+            let mut f = follower("h5445");
+            let p = pid(1);
+            connect(&mut f, p, 1);
+            f.on_pooled(p, &[wrapper(proofs)]);
+            f.blob_sidecars
+                .map
+                .values()
+                .map(|(cp, ..)| cp.1.len())
+                .sum::<usize>()
+        };
+        let cells = xone_evm::kzg::CELLS_PER_EXT_BLOB;
+        assert_eq!(held(vec![Bytes::new(); 100_000]), 0, "empty proofs cached");
+        assert_eq!(
+            held(vec![Bytes::from(vec![0u8; 48]); cells + 1]),
+            0,
+            "an extra cell proof cached"
+        );
+    }
+
+    /// A signed blob-less wrapper of `version` from `k` at `nonce` with `blobs` blobs and their
+    /// proofs (one per blob for version 0, the cell proofs for version 1), as a
+    /// `PooledTransactions` item; without `valid_sig` its `r` is zero.
+    fn signed_blobless_wrapper(
+        k: &secp256k1::SecretKey,
+        chain: u64,
+        nonce: u64,
+        version: u8,
+        blobs: usize,
+        valid_sig: bool,
+    ) -> Raw {
+        use alloy_primitives::{Address, U256};
+        use alloy_rlp::Encodable;
+        let mut c = vec![0u8; 48];
+        c[0] = 0xc0;
+        let vh = xone_evm::kzg::versioned_hash(&c);
+        let list = |p: Vec<u8>| {
+            let mut out = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: p.len(),
+            }
+            .encode(&mut out);
+            out.extend(p);
+            out
+        };
+        let body = |sig: Option<(u8, U256, U256)>| {
+            let mut p = Vec::new();
+            chain.encode(&mut p);
+            nonce.encode(&mut p);
+            U256::from(2_000_000_000u64).encode(&mut p);
+            U256::from(3_000_000_000u64).encode(&mut p);
+            21000u64.encode(&mut p);
+            Address::repeat_byte(1).encode(&mut p);
+            U256::ZERO.encode(&mut p);
+            Bytes::new().encode(&mut p);
+            Vec::<Bytes>::new().encode(&mut p);
+            10u128.encode(&mut p);
+            vec![vh; blobs].encode(&mut p);
+            if let Some((y, r, s)) = sig {
+                y.encode(&mut p);
+                r.encode(&mut p);
+                s.encode(&mut p);
+            }
+            list(p)
+        };
+        let mut pre = vec![3u8];
+        pre.extend(body(None));
+        let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+            secp256k1::Message::from_digest(keccak256(&pre).0),
+            k,
+        );
+        let (id, rs) = sig.serialize_compact();
+        let r = if valid_sig {
+            U256::from_be_slice(&rs[..32])
+        } else {
+            U256::ZERO
+        };
+        let mut w = body(Some((u8::from(id), r, U256::from_be_slice(&rs[32..]))));
+        let per = if version == 0 {
+            1
+        } else {
+            version.encode(&mut w);
+            xone_evm::kzg::CELLS_PER_EXT_BLOB
+        };
+        Vec::<Bytes>::new().encode(&mut w);
+        vec![Bytes::from(c.clone()); blobs].encode(&mut w);
+        vec![Bytes::from(c); blobs * per].encode(&mut w);
+        let mut raw = vec![3u8];
+        raw.extend(list(w));
+        Raw(alloy_rlp::encode(Bytes::from(raw)).into())
+    }
+
+    /// A node core on a fresh chain, for the serving path of block access lists.
+    fn bal_core(tag: &str) -> (Arc<Core>, std::path::PathBuf) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let (f, dir) = blob_follower(&format!("bal-{tag}"), "");
+        (f.core.clone(), dir)
+    }
+
+    fn bal_block(i: usize) -> B256 {
+        B256::from(alloy_primitives::U256::from(i as u64 + 1))
+    }
+
+    /// A raw access list: an RLP list holding one string of `len` bytes.
+    fn bal_raw(i: usize, len: usize) -> Bytes {
+        alloy_rlp::encode(vec![Bytes::from(vec![i as u8; len])]).into()
+    }
+
+    /// EIP-8159: the access list of a block executed recently is served as kept; a block this
+    /// node does not hold is the empty string (`0x80`), and the rest of the request is answered.
+    #[test]
+    fn a_peer_gets_the_access_list_of_a_recent_block() {
+        let (core, dir) = bal_core("recent");
+        let empty = Raw(Bytes::from_static(&[0x80]));
+        let (a, b) = (bal_raw(1, 40), bal_raw(2, 300));
+        core.hist.remember_bal(bal_block(1), a.clone());
+        core.hist.remember_bal(bal_block(2), b.clone());
+        let got = access_lists_served(&core, &[bal_block(1), bal_block(9), bal_block(2)], None);
+        assert_eq!(got, vec![Raw(a), empty, Raw(b)]);
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the last [`super::super::core::BAL_CACHE_BLOCKS`] executed blocks are held: the
+    /// oldest one past that window and an unknown block are unavailable, the oldest kept one is
+    /// still served.
+    #[test]
+    fn an_access_list_out_of_the_kept_window_is_unavailable() {
+        let (core, dir) = bal_core("window");
+        let empty = Raw(Bytes::from_static(&[0x80]));
+        let kept = super::super::core::BAL_CACHE_BLOCKS;
+        for i in 0..=kept {
+            core.hist.remember_bal(bal_block(i), bal_raw(i, 8));
+        }
+        let unknown = bal_block(kept + 50);
+        let got = access_lists_served(
+            &core,
+            &[bal_block(0), bal_block(1), bal_block(kept), unknown],
+            None,
+        );
+        assert_eq!(
+            got,
+            vec![
+                empty.clone(),
+                Raw(bal_raw(1, 8)),
+                Raw(bal_raw(kept, 8)),
+                empty
+            ]
+        );
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Served lists keep the response limits: at most [`MAX_SERVE`] entries, the answer stops at
+    /// the list that takes it past [`SOFT_LIMIT`] (the first one is always sent), and with the
+    /// `--p2p.maxupload` budget spent every block is unavailable.
+    #[test]
+    fn served_access_lists_keep_the_response_limits() {
+        let (core, dir) = bal_core("limits");
+        let empty = Raw(Bytes::from_static(&[0x80]));
+        let half = SOFT_LIMIT / 2 + 16;
+        for i in 0..3 {
+            core.hist.remember_bal(bal_block(i), bal_raw(i, half));
+        }
+        let big = [bal_block(0), bal_block(1), bal_block(2)];
+        let got = access_lists_served(&core, &big, None);
+        assert_eq!(
+            got,
+            vec![Raw(bal_raw(0, half))],
+            "the soft limit does not hold"
+        );
+        let many: Vec<B256> = (0..MAX_SERVE + 10).map(|i| bal_block(i + 1000)).collect();
+        assert_eq!(access_lists_served(&core, &many, None).len(), MAX_SERVE);
+        // a one-byte budget: the first answer spends it, the next one serves nothing
+        let budget = super::super::upload_budget::UploadBudget::new(1, std::time::Instant::now());
+        let first = access_lists_served(&core, &big[..1], Some(&budget));
+        assert_eq!(first, vec![Raw(bal_raw(0, half))]);
+        let spent = access_lists_served(&core, &big[..1], Some(&budget));
+        assert_eq!(
+            spent,
+            vec![empty],
+            "a spent budget still serves access lists"
+        );
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A follower, its intake gate closed, on an Ethereum-rules chain from Cancun and Prague at
+    /// genesis plus `forks` (extra `config` JSON), with no funded account.
+    fn blob_follower(tag: &str, forks: &str) -> (Follower, std::path::PathBuf) {
+        let json = format!(
+            r#"{{"config": {{"chainId": 1337, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0,
+            "eip158Block": 0, "byzantiumBlock": 0, "constantinopleBlock": 0, "petersburgBlock": 0,
+            "istanbulBlock": 0, "berlinBlock": 0, "londonBlock": 0, "mergeNetsplitBlock": 0,
+            "terminalTotalDifficulty": 0, "terminalTotalDifficultyPassed": true, "shanghaiTime": 0,
+            "cancunTime": 0, "pragueTime": 0{forks}}},
+            "difficulty": "0x0", "gasLimit": "0x1c9c380", "timestamp": "0x0", "nonce": "0x0",
+            "baseFeePerGas": "0x3b9aca00",
+            "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "coinbase": "0x0000000000000000000000000000000000000000",
+            "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "extraData": "0x", "alloc": {{}}}}"#
+        );
+        let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+        let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("xone-node-h5445-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(Core::open(spec, &g, &dir.join("xone"), 0).unwrap());
+        let mut f = Follower::for_test(core);
+        connect(&mut f, pid(1), 1);
+        (f, dir)
+    }
+
+    /// The consensus hash of a `PooledTransactions` item.
+    fn pooled_hash(r: &Raw) -> B256 {
+        keccak256(xone_executor::tx::consensus_encoding(&from_wire(r)).unwrap())
+    }
+
+    /// On Osaka a delivered blob sidecar is cached once its transaction passes the
+    /// stateless checks (geth `ValidateTxBasics` before `BlobBuffer.AddTx`), with the intake gate
+    /// closed and from an unfunded sender; a bad signature, or more than the fork's six blobs,
+    /// leaves nothing behind.
+    #[test]
+    fn a_blob_sidecar_is_cached_after_the_basic_checks_even_with_the_intake_gate_closed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let k = secp256k1::SecretKey::from_secret_bytes([8; 32]).unwrap();
+        let (mut f, dir) = blob_follower("osaka", r#", "osakaTime": 0"#);
+        let p = pid(1);
+        f.on_pooled(p, &[signed_blobless_wrapper(&k, 1337, 0, 1, 1, false)]);
+        assert_eq!(
+            f.blob_sidecars.len(),
+            0,
+            "a bad signature's sidecar is cached"
+        );
+        f.on_pooled(p, &[signed_blobless_wrapper(&k, 1337, 0, 1, 7, true)]);
+        assert_eq!(f.blob_sidecars.len(), 0, "a 7-blob Osaka sidecar is cached");
+        let good = signed_blobless_wrapper(&k, 1337, 0, 1, 1, true);
+        f.on_pooled(p, std::slice::from_ref(&good));
+        assert_eq!(
+            f.blob_sidecars
+                .get(&pooled_hash(&good))
+                .map(|(c, p)| (c.len(), p.len())),
+            Some((1, xone_evm::kzg::CELLS_PER_EXT_BLOB)),
+            "a valid sidecar is not cached while the intake gate is closed"
+        );
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The blob limit is the fork's: on Prague (nine per transaction) a version-0 sidecar
+    /// of nine blobs is cached and one of ten is not.
+    #[test]
+    fn a_prague_sidecar_of_nine_blobs_is_cached_and_of_ten_is_not() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let k = secp256k1::SecretKey::from_secret_bytes([8; 32]).unwrap();
+        let (mut f, dir) = blob_follower("prague", "");
+        let p = pid(1);
+        let ten = signed_blobless_wrapper(&k, 1337, 0, 0, 10, true);
+        f.on_pooled(p, std::slice::from_ref(&ten));
+        assert_eq!(
+            f.blob_sidecars.len(),
+            0,
+            "a 10-blob Prague sidecar is cached"
+        );
+        let nine = signed_blobless_wrapper(&k, 1337, 0, 0, 9, true);
+        f.on_pooled(p, std::slice::from_ref(&nine));
+        assert_eq!(
+            f.blob_sidecars
+                .get(&pooled_hash(&nine))
+                .map(|(c, p)| (c.len(), p.len())),
+            Some((9, 9)),
+            "a 9-blob Prague sidecar is not cached"
+        );
         drop(f);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4667,7 +7259,7 @@ mod tests {
         for b in apothem_blocks(n) {
             core.import(b.header.clone(), body_of(&b), now()).unwrap();
         }
-        let key = secp256k1::SecretKey::from_slice(&[3; 32]).unwrap();
+        let key = secp256k1::SecretKey::from_secret_bytes([3; 32]).unwrap();
         let (peers, _) = Peers::new(xone_net::peers::Config::new("t", 51, B256::ZERO), key);
         Follower {
             snap: mpsc::channel(1).0,
@@ -4685,6 +7277,18 @@ mod tests {
             avail: super::super::custody::Availability::default(),
             ann: Announced::default(),
             blob_sidecars: BlobSidecars::default(),
+            #[cfg(feature = "pq-devnet")]
+            pq: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_prover: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_attestation_signer: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_attestations: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_attested: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_proved_or_queued: std::collections::BTreeSet::new(),
             pending_cell_replies: PendingCellReplies::default(),
             tx_reqs: TxRequests::default(),
             inflights: HashMap::new(),
@@ -4698,6 +7302,7 @@ mod tests {
             wants: BlockWants::default(),
             mark: Mark::default(),
             bft_dropped: 0,
+            bft_ahead: 0,
             bft_rate: BftRate::default(),
             deferred: Vec::new(),
             future: FutureQueue::default(),
@@ -4759,6 +7364,31 @@ mod tests {
         }
     }
 
+    /// An announcement is counted for the received-time metric and writes no stderr line: the
+    /// per-announcement line is a debug event, not an unconditional `eprintln!`.
+    #[test]
+    fn a_receive_is_counted_and_not_printed() {
+        let f = apothem_follower("log-receive", 1);
+        let hash = B256::repeat_byte(0x77);
+        let n = f.core.head().0 + 1;
+        f.log_receive("NewBlockHashes", n, hash, &pid(1));
+        f.core.import_tallies.head(hash, u64::MAX);
+        assert_ne!(
+            f.core
+                .import_tallies
+                .head_received_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            u64::MAX,
+            "the first arrival was remembered"
+        );
+        let src = include_str!("chain.rs");
+        assert!(
+            !src.contains(concat!("eprintln!(\n", "            \"chain: received")),
+            "log_receive must not print on stderr"
+        );
+        assert!(!src.contains(concat!("\"chain: received ", "Status")));
+    }
+
     /// The queue keeps a block only inside the window and above the head, hands each block out once when its
     /// time has come, drops stale ones, and never holds more than [`FUTURE_PARKED`].
     #[test]
@@ -4787,6 +7417,43 @@ mod tests {
         assert!(!q.park(100, 5, parked(99, 121)));
         assert!(q.park(100, 5, parked(98, 101)));
         assert_eq!(q.held.len(), FUTURE_PARKED);
+    }
+
+    /// F-2026-20644 (geth-XDC skipped eth/100 peers in its at-tip check, so one eth/69 peer could end bulk
+    /// sync early): the caught-up proof has no per-version filter. An announcement above our head from any
+    /// peer, here an eth/100 one, clears it, so `eth_syncing` turns back to an object.
+    #[tokio::test]
+    async fn an_eth100_announcement_above_the_head_clears_the_caught_up_proof() {
+        let mut f = apothem_follower("f20644", 0);
+        let a = pid(1); // `connect` makes it an eth/100 peer
+        connect(&mut f, a, 0);
+        f.progress.confirmed.store(true, Ordering::Relaxed);
+        // a block we already hold does not clear it
+        let ours = xone_net::eth::BlockAnnounce {
+            hash: f.core.head().1,
+            number: f.core.head().0,
+        };
+        f.on_event(Event::Message {
+            peer: a,
+            msg: Message::NewBlockHashes(vec![ours]),
+            held: Default::default(),
+        })
+        .await;
+        assert!(f.progress.confirmed.load(Ordering::Relaxed));
+        let ahead = xone_net::eth::BlockAnnounce {
+            hash: B256::repeat_byte(0xab),
+            number: f.core.head().0 + 1,
+        };
+        f.on_event(Event::Message {
+            peer: a,
+            msg: Message::NewBlockHashes(vec![ahead]),
+            held: Default::default(),
+        })
+        .await;
+        assert!(
+            !f.progress.confirmed.load(Ordering::Relaxed),
+            "an eth/100 peer ahead of us left the caught-up proof standing"
+        );
     }
 
     /// A block dated one second ahead of our clock is not imported and not blamed, leaves no dump, is kept,
@@ -5080,6 +7747,39 @@ mod tests {
         assert!(aside(&f, d) > Duration::ZERO && aside(&f, d) <= NOT_YET);
     }
 
+    /// The byte cap is one budget for the branches of all peers. A body under the cap alone is
+    /// not held while another peer's open branch already holds most of it.
+    #[tokio::test]
+    async fn branches_of_all_peers_share_one_byte_budget() {
+        let mut f = apothem_follower("branch-budget", 2);
+        let (b, c) = (pid(1), pid(2));
+        for p in [b, c] {
+            connect(&mut f, p, 1);
+        }
+        let blocks = apothem_blocks(4);
+        let half = |i: usize| {
+            let body = BlockBody {
+                transactions: blocks[i].transactions.clone(),
+                uncles: vec![blocks[0].header.clone(); BRANCH_BYTES / 2 / 500],
+                withdrawals: None,
+            };
+            let mut h = blocks[i].header.clone();
+            h.uncle_hash = keccak256(alloy_rlp::encode(&body.uncles));
+            (h, body)
+        };
+        let (hb, bb) = half(1);
+        let (hc, bc) = half(2);
+        assert!(Follower::body_bytes(std::slice::from_ref(&bc)) < BRANCH_BYTES);
+        pending(
+            &mut f,
+            b,
+            Stage::Branch(vec![hb, blocks[2].header.clone()], vec![bb]),
+        );
+        f.on_branch_bodies(c, vec![hc, blocks[3].header.clone()], Vec::new(), vec![bc])
+            .await;
+        assert!(aside(&f, c) > Duration::ZERO && aside(&f, c) <= NOT_YET);
+    }
+
     /// a peer's open fork search (its pages or its branch bodies) does not hold the header poll: another
     /// peer is polled from our head.
     #[tokio::test]
@@ -5199,7 +7899,7 @@ mod tests {
             .unwrap(),
         );
         let pool = Arc::new(PoolShared::new(core.clone()).unwrap());
-        let key = secp256k1::SecretKey::from_slice(&[4u8; 32]).unwrap();
+        let key = secp256k1::SecretKey::from_secret_bytes([4u8; 32]).unwrap();
         let peers = Peers::new(xone_net::peers::Config::new("t", 1, B256::ZERO), key).0;
         Follower {
             snap: mpsc::channel(1).0,
@@ -5217,6 +7917,18 @@ mod tests {
             avail: super::super::custody::Availability::default(),
             ann: Announced::default(),
             blob_sidecars: BlobSidecars::default(),
+            #[cfg(feature = "pq-devnet")]
+            pq: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_prover: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_attestation_signer: None,
+            #[cfg(feature = "pq-devnet")]
+            epoch_attestations: std::collections::BTreeMap::new(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_attested: std::collections::BTreeSet::new(),
+            #[cfg(feature = "pq-devnet")]
+            epoch_proved_or_queued: std::collections::BTreeSet::new(),
             pending_cell_replies: PendingCellReplies::default(),
             tx_reqs: TxRequests::default(),
             inflights: HashMap::new(),
@@ -5230,6 +7942,7 @@ mod tests {
             wants: BlockWants::default(),
             mark: Mark::default(),
             bft_dropped: 0,
+            bft_ahead: 0,
             bft_rate: BftRate::default(),
             deferred: Vec::new(),
             future: FutureQueue::default(),
@@ -5313,6 +8026,882 @@ mod tests {
         f.publish_mark();
         assert_eq!(f.progress.proven.load(Ordering::Relaxed), 0);
     }
+
+    /// One step of a peer script for [`peer_scripts_never_steer_the_producer_gate`].
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// an announcement (NewBlockHashes, NewBlock, BlockRangeUpdate, a vote): any number
+        Claim(u8, u64),
+        /// the top of a linked header run the peer served
+        Linked(u8, u64),
+        /// a block we imported
+        Verified(u64),
+        /// a live body batch with this many headers above genesis
+        Batch(u8, u64),
+        /// the batch ends (all bodies in, or abandoned)
+        EndBatch,
+        /// the peer is banned or set aside
+        Ban(u8),
+    }
+
+    fn step() -> impl proptest::strategy::Strategy<Value = Step> {
+        use proptest::prelude::*;
+        let peer = 0u8..4;
+        let n = prop_oneof![
+            0u64..64,
+            (MAX_AHEAD - 2)..(MAX_AHEAD + 2),
+            (MAX_CORROBORATED_AHEAD - 2)..(MAX_CORROBORATED_AHEAD + 2),
+            Just(u64::MAX),
+            any::<u64>(),
+        ];
+        prop_oneof![
+            4 => (peer.clone(), n).prop_map(|(p, n)| Step::Claim(p, n)),
+            2 => (peer.clone(), 0u64..64).prop_map(|(p, n)| Step::Linked(p, n)),
+            1 => (0u64..64).prop_map(Step::Verified),
+            1 => (peer.clone(), 1u64..24).prop_map(|(p, n)| Step::Batch(p, n)),
+            1 => Just(Step::EndBatch),
+            2 => peer.prop_map(Step::Ban),
+        ]
+    }
+
+    /// P7: whatever peers announce, the producer's gate (`proven`, [`Progress::ahead_of`]) moves only with
+    /// headers: our imports, a linked run while its peer stays, and a live batch until it ends, even after its
+    /// header peer leaves. `highest` (eth_syncing) may carry claims, but one peer stays within
+    /// `head + MAX_AHEAD`, any number of peers within `head + MAX_CORROBORATED_AHEAD`, and a banned peer's
+    /// claims leave with it.
+    #[test]
+    fn peer_scripts_never_steer_the_producer_gate() {
+        use proptest::test_runner::{Config, TestRunner};
+        let f = std::cell::RefCell::new(follower("p7"));
+        let head = f.borrow().core.head().0;
+        let mut runner = TestRunner::new(Config::with_cases(1_000));
+        runner
+            .run(&proptest::collection::vec(step(), 1..40), |script| {
+                let f = &mut *f.borrow_mut();
+                f.mark = Mark::default();
+                f.batch = None;
+                f.banned.clear();
+                f.publish_mark();
+                // the model: what headers prove, per live peer
+                let mut verified = 0u64;
+                let mut linked: HashMap<PeerId, u64> = HashMap::new();
+                let mut claimed: HashSet<PeerId> = HashSet::new();
+                let mut batch = 0u64;
+                for s in script {
+                    match s {
+                        Step::Claim(p, n) => {
+                            f.mark_claim(pid(p + 1), n);
+                            claimed.insert(pid(p + 1));
+                        }
+                        Step::Linked(p, n) => {
+                            f.mark_linked(pid(p + 1), n);
+                            let l = linked.entry(pid(p + 1)).or_default();
+                            *l = (*l).max(n);
+                        }
+                        Step::Verified(n) => {
+                            f.mark_verified(n);
+                            verified = verified.max(n);
+                        }
+                        Step::Batch(p, n) => {
+                            f.batch = Some(BodyBatch::new(chain(1, n, B256::ZERO, 0), pid(p + 1)));
+                            f.publish_mark();
+                            batch = n;
+                        }
+                        Step::EndBatch => {
+                            f.batch = None;
+                            f.publish_mark();
+                            batch = 0;
+                        }
+                        Step::Ban(p) => {
+                            f.ban(pid(p + 1), "p7 script");
+                            linked.remove(&pid(p + 1));
+                            claimed.remove(&pid(p + 1));
+                        }
+                    }
+                    let proven = linked.values().copied().fold(verified.max(batch), u64::max);
+                    let got = f.progress.proven.load(Ordering::Relaxed);
+                    proptest::prop_assert_eq!(got, proven, "proven follows headers only");
+                    proptest::prop_assert_eq!(f.progress.ahead_of(head), proven > head);
+                    let highest = f.progress.highest.load(Ordering::Relaxed);
+                    proptest::prop_assert!(highest >= proven);
+                    let bound = match claimed.len() {
+                        0 => proven,
+                        1 => proven.max(head + MAX_AHEAD),
+                        _ => proven.max(head + MAX_CORROBORATED_AHEAD),
+                    };
+                    proptest::prop_assert!(highest <= bound, "highest {highest} over {bound}");
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// P7: bans never shorten and do expire. Over any mix of bans, short set-asides, rests and
+    /// expiries, a peer's set-aside end only moves later until it expires, `best()` never picks a peer that is
+    /// still set aside, and it picks someone whenever a known peer is free.
+    #[test]
+    fn bans_never_shorten_and_expire() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let f = std::cell::RefCell::new(follower("p7-bans"));
+        let mut runner = TestRunner::new(Config::with_cases(1_000));
+        let op = (0u8..4, 0u8..4);
+        runner
+            .run(&proptest::collection::vec(op, 1..40), |script| {
+                let f = &mut *f.borrow_mut();
+                f.banned.clear();
+                f.rested.clear();
+                f.known.clear();
+                for i in 0..4u8 {
+                    meet(f, pid(i + 1), u64::from(i));
+                }
+                for (p, what) in script {
+                    let p = pid(p + 1);
+                    let before = f.banned.get(&p).copied();
+                    match what {
+                        0 => f.ban(p, "p7 ban"),
+                        1 => f.set_aside(p, "p7 lag", NOT_YET),
+                        2 => f.rest(p),
+                        _ => {
+                            // the set-aside runs out
+                            if let Some(t) = f.banned.get_mut(&p) {
+                                *t = Instant::now() - Duration::from_millis(1);
+                            }
+                            continue_check(f)?;
+                            continue;
+                        }
+                    }
+                    if let (Some(b), Some(a)) = (before, f.banned.get(&p)) {
+                        prop_assert!(*a >= b, "a set-aside never ends sooner");
+                    }
+                    continue_check(f)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        fn continue_check(f: &Follower) -> Result<(), proptest::test_runner::TestCaseError> {
+            let now = Instant::now();
+            let free: Vec<PeerId> = f
+                .known
+                .keys()
+                .filter(|id| f.banned.get(*id).is_none_or(|u| *u <= now))
+                .copied()
+                .collect();
+            match f.best() {
+                Some(b) => {
+                    proptest::prop_assert!(free.contains(&b), "best() picked a peer set aside")
+                }
+                None => proptest::prop_assert!(free.is_empty(), "a free peer is never skipped"),
+            }
+            // a peer set aside to be polled last (an echo) never beats one that is not
+            let fresh = |id: &PeerId| f.rested.get(id).is_none_or(|u| *u <= now);
+            if let Some(b) = f.best() {
+                proptest::prop_assert!(
+                    fresh(&b) || !free.iter().any(fresh),
+                    "best() picked a rested peer over a fresh one"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// P7: over any script of bans, expiries and asks, `ask` builds no request for a
+    /// peer that is still set aside, and builds exactly one for a free peer with none open.
+    #[test]
+    fn an_ask_never_goes_to_a_peer_that_is_set_aside() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let f = std::cell::RefCell::new(apothem_follower("p7-ask", 0));
+        let mut runner = TestRunner::new(Config::with_cases(300));
+        runner
+            .run(
+                &proptest::collection::vec((0u8..3, 0u8..3), 1..30),
+                |script| {
+                    let f = &mut *f.borrow_mut();
+                    f.banned.clear();
+                    f.inflights.clear();
+                    for (p, what) in script {
+                        let p = pid(p + 1);
+                        connect(f, p, 1);
+                        match what {
+                            0 => f.ban(p, "p7 ask"),
+                            1 => {
+                                if let Some(t) = f.banned.get_mut(&p) {
+                                    *t = Instant::now() - Duration::from_millis(1);
+                                }
+                            }
+                            _ => {
+                                let set_aside =
+                                    f.banned.get(&p).is_some_and(|t| *t > Instant::now());
+                                let open = f.inflights.contains_key(&p);
+                                let before = f.next_id;
+                                f.ask(
+                                    p,
+                                    Origin::Hash(B256::repeat_byte(7)),
+                                    Stage::Headers(B256::ZERO),
+                                );
+                                let built = f.next_id - before;
+                                prop_assert_eq!(
+                                    built,
+                                    u64::from(!set_aside && !open),
+                                    "ask built {} requests",
+                                    built
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    /// P7: the header poll waits for a body request, a sibling request and a poll from a block
+    /// we hold, and for nothing else: not for a by-hash ask of an unknown block, a fork search or its branch
+    /// bodies. Whatever mix is open, `kick` polls exactly when none of the first three is.
+    #[test]
+    fn the_header_poll_waits_only_for_the_requests_that_hold_it() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let f = std::cell::RefCell::new(apothem_follower("p7-poll", 1));
+        let mut runner = TestRunner::new(Config::with_cases(300));
+        runner
+            .run(&proptest::collection::vec(0u8..7, 0..4), |open| {
+                let f = &mut *f.borrow_mut();
+                f.banned.clear();
+                f.rested.clear();
+                f.inflights.clear();
+                f.deferred.clear();
+                let head = f.core.head().1;
+                let mut held = false;
+                for (i, k) in open.into_iter().enumerate() {
+                    let p = pid(i as u8 + 1);
+                    connect(f, p, 1);
+                    let stage = match k {
+                        0 => Stage::Headers(B256::repeat_byte(0x55)),
+                        1 => Stage::Headers(head),
+                        2 => Stage::Headers(f.core.hist.read().hash_at(0).unwrap()),
+                        3 => Stage::Fork(Vec::new()),
+                        4 => Stage::Branch(Vec::new(), Vec::new()),
+                        5 => Stage::Bodies(0),
+                        _ => Stage::Sibling(Box::default()),
+                    };
+                    held |= matches!(k, 1 | 2 | 5 | 6);
+                    pending(f, p, stage);
+                }
+                let free = pid(9);
+                connect(f, free, 1);
+                let before = f.next_id;
+                f.kick();
+                prop_assert_eq!(f.next_id - before, u64::from(!held), "held {}", held);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// P7: a fork page that does not start with the last header joined so far (a peer
+    /// that reorged between the pages), or adds nothing to it, asks nothing and is no offence: the peer is
+    /// rested, never set aside, whatever the pages are.
+    #[test]
+    fn a_fork_page_off_the_joined_run_only_rests_the_peer() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let f = std::cell::RefCell::new(apothem_follower("p7-fork", 4));
+        let mut runner = TestRunner::new(Config::with_cases(300));
+        runner
+            .run(
+                &(0u64..4, 0u64..5, 0u64..5, any::<u8>()),
+                |(k, a, b, salt)| {
+                    let f = &mut *f.borrow_mut();
+                    f.banned.clear();
+                    f.rested.clear();
+                    f.inflights.clear();
+                    let p = pid(1);
+                    connect(f, p, 1);
+                    let ours = |lo: u64, hi: u64| -> Vec<Header> {
+                        let h = f.core.hist.read();
+                        (lo..=hi)
+                            .map(|i| h.header_at(i).unwrap().into_owned())
+                            .collect()
+                    };
+                    let joined = ours(0, k);
+                    let page = if salt % 2 == 0 {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        ours(lo, hi)
+                    } else {
+                        // a sibling run: its first header is not ours
+                        chain(a, b + 1, B256::repeat_byte(salt), salt)
+                    };
+                    let links = page.first().map(Header::hash)
+                        == Some(joined[joined.len() - 1].hash())
+                        && page.len() >= 2;
+                    pending(f, p, Stage::Fork(joined));
+                    let before = f.next_id;
+                    f.on_fork_headers(p, page);
+                    if !links {
+                        prop_assert_eq!(f.next_id, before, "a page off the run was followed");
+                        prop_assert_eq!(
+                            aside(f, p),
+                            Duration::ZERO,
+                            "an honest reorg was set aside"
+                        );
+                        prop_assert!(f.rested.contains_key(&p));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    /// P7: a peer of any rank serves a linked run of forged headers of any length, and any
+    /// number of honest peers answer the body asks empty. A run longer than a request is refused and its
+    /// supplier set aside at once. A shorter run starts a batch; the honest peers are only rested
+    /// ([`NOT_YET`]), the batch goes after [`MAX_BODY_PEERS`] empty answers and then the supplier, and no
+    /// earlier.
+    #[test]
+    fn one_forged_header_run_wedges_no_batch_and_blames_no_honest_peer() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let f = std::cell::RefCell::new(apothem_follower("p7-forged", 0));
+        let mut runner = TestRunner::new(Config::with_cases(200));
+        runner
+            .run(
+                &(
+                    prop_oneof![1u64..20, (MAX_HEADERS_SERVE - 3)..(MAX_HEADERS_SERVE + 2)],
+                    0usize..(2 * MAX_BODY_PEERS),
+                ),
+                |(n, honest)| {
+                    let f = &mut *f.borrow_mut();
+                    f.banned.clear();
+                    f.rested.clear();
+                    f.inflights.clear();
+                    f.known.clear();
+                    f.batch = None;
+                    let genesis = f.core.hist.read().tip().header.clone();
+                    let gh = genesis.hash();
+                    let forger = pid(1);
+                    connect(f, forger, u64::MAX);
+                    let mut run = vec![genesis];
+                    run.extend(chain(1, n, gh, 9));
+                    let too_long = run.len() as u64 > MAX_HEADERS_SERVE;
+                    rt.block_on(f.on_headers(forger, gh, run));
+                    if too_long {
+                        prop_assert!(f.batch.is_none());
+                        prop_assert!(aside(f, forger) > NOT_YET);
+                        return Ok(());
+                    }
+                    prop_assert_eq!(f.batch.as_ref().map(|b| b.supplier), Some(forger));
+                    for i in 0..honest {
+                        let p = pid(2 + i as u8);
+                        connect(f, p, 1);
+                        pending(f, p, Stage::Bodies(0));
+                        rt.block_on(f.on_bodies(p, vec![]));
+                        prop_assert!(aside(f, p) <= NOT_YET, "honest peer {} was banned", i);
+                        prop_assert_eq!(f.batch.is_none(), i + 1 >= MAX_BODY_PEERS);
+                    }
+                    prop_assert_eq!(aside(f, forger) > NOT_YET, honest >= MAX_BODY_PEERS);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    /// P7: over any script of job asks and job ends of up to three peers, `try_spawn` admits a
+    /// job exactly when its peer holds fewer than [`SERVE_PER_PEER`] jobs, so no peer holds more and a flood
+    /// of one peer leaves the others served.
+    #[test]
+    fn a_peer_never_holds_more_than_its_share_of_serving_jobs() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut runner = TestRunner::new(Config::with_cases(200));
+        runner
+            .run(
+                &proptest::collection::vec((0u8..3, 0u8..4), 1..80),
+                |script| {
+                    rt.block_on(async {
+                        let mut jobs = ServeJobs::new(SERVING + SERVE_QUEUE);
+                        let mut held: HashMap<u8, Vec<tokio::sync::oneshot::Sender<()>>> =
+                            HashMap::new();
+                        for (p, what) in script {
+                            let ask = what != 0;
+                            let mine = held.entry(p).or_default();
+                            if ask {
+                                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                                let before = mine.len();
+                                let ok = jobs.try_spawn(pid(p), || async move {
+                                    let _ = rx.await;
+                                });
+                                prop_assert_eq!(
+                                    ok,
+                                    before < SERVE_PER_PEER,
+                                    "peer {} holds {}",
+                                    p,
+                                    before
+                                );
+                                if ok {
+                                    mine.push(tx);
+                                }
+                            } else if let Some(tx) = mine.pop() {
+                                let _ = tx.send(());
+                                for _ in 0..4 {
+                                    tokio::task::yield_now().await;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .unwrap();
+    }
+
+    /// P7: a peer's branch that leaves our chain at any block and passes our head, served in
+    /// pages of any size, is followed page by page until its bodies are asked: every page asks the next
+    /// request and no page sets the peer aside, however deep the fork is below the page size.
+    #[test]
+    fn a_branch_deeper_than_a_page_is_followed_to_its_bodies() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let f = std::cell::RefCell::new(apothem_follower("p7-deep-fork", 4));
+        let mut runner = TestRunner::new(Config::with_cases(300));
+        runner
+            .run(&(0u64..4, 2usize..6, any::<u8>()), |(k, page, salt)| {
+                let f = &mut *f.borrow_mut();
+                f.banned.clear();
+                f.rested.clear();
+                f.inflights.clear();
+                let p = pid(1);
+                connect(f, p, 1);
+                let (head, mut theirs) = {
+                    let h = f.core.hist.read();
+                    let ours: Vec<Header> = (0..=k)
+                        .map(|i| h.header_at(i).unwrap().into_owned())
+                        .collect();
+                    (h.tip().header.number, ours)
+                };
+                // the fork leaves our block `k` and ends two blocks above our head
+                let tip = theirs[theirs.len() - 1].hash();
+                theirs.extend(chain(k + 1, head + 2 - k, tip, salt | 1));
+                let mut joined: Vec<Header> = Vec::new();
+                let mut at = 0usize;
+                loop {
+                    let end = (at + page).min(theirs.len());
+                    let before = f.next_id;
+                    if joined.is_empty() {
+                        f.on_fork_headers(p, theirs[at..end].to_vec());
+                        joined = theirs[at..end].to_vec();
+                    } else {
+                        pending(f, p, Stage::Fork(joined.clone()));
+                        f.on_fork_headers(p, theirs[at..end].to_vec());
+                        joined.extend(theirs[at + 1..end].iter().cloned());
+                    }
+                    prop_assert_eq!(
+                        f.next_id,
+                        before + 1,
+                        "page ending at {} asked nothing",
+                        end
+                    );
+                    prop_assert_eq!(aside(f, p), Duration::ZERO);
+                    if joined[joined.len() - 1].number > head {
+                        return Ok(());
+                    }
+                    at = end - 1;
+                }
+            })
+            .unwrap();
+    }
+
+    /// P7: a branch whose first header fails its rules is refused before any of our blocks
+    /// is unwound. Over any fork point and any change of the first header, the head, every canonical hash
+    /// and the pool's touched set (an unwind resets it) are as they were.
+    #[test]
+    fn a_branch_with_a_bad_first_header_leaves_our_chain_alone() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let f = std::cell::RefCell::new(apothem_follower("p7-adopt", 4));
+        let blocks = apothem_blocks(4);
+        let mut runner = TestRunner::new(Config::with_cases(60));
+        runner
+            .run(&(0usize..3, 0u8..4, 1u64..200), |(k, field, d)| {
+                let f = &mut *f.borrow_mut();
+                // block k + 2 on block k + 1: a sibling of block k + 2 that is not ours
+                let (b, parent) = (&blocks[k + 1], &blocks[k]);
+                let mut forged = b.header.clone();
+                match field {
+                    0 => forged.timestamp += d,
+                    1 => forged.gas_limit += d,
+                    2 => forged.coinbase = alloy_primitives::Address::repeat_byte(d as u8),
+                    _ => forged.mix_digest = B256::repeat_byte(d as u8),
+                }
+                prop_assert_eq!(forged.parent_hash, parent.header.hash());
+                // linked children up to a block above our head, so the branch is long enough to be tried
+                let mut run = vec![(forged.clone(), body_of(b))];
+                while run[run.len() - 1].0.number <= 4 {
+                    let last = &run[run.len() - 1].0;
+                    let mut child = last.clone();
+                    child.number += 1;
+                    child.parent_hash = last.hash();
+                    run.push((child, body_of(b)));
+                }
+                let before: Vec<_> = {
+                    let h = f.core.hist.read();
+                    (0..=4).map(|i| h.hash_at(i)).collect()
+                };
+                let head = f.core.head();
+                let _ = f.core.take_touched();
+                let r = f.core.adopt(run, now());
+                prop_assert!(r.is_err(), "a forged first header was adopted");
+                prop_assert_eq!(f.core.head(), head);
+                let after: Vec<_> = {
+                    let h = f.core.hist.read();
+                    (0..=4).map(|i| h.hash_at(i)).collect()
+                };
+                prop_assert_eq!(after, before, "our blocks were unwound");
+                prop_assert!(
+                    f.core.take_touched().is_some(),
+                    "our blocks were unwound for a bad first header: {r:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// P7: over any script of parks and clock ticks, the future queue hands a block out at most
+    /// once and only when its time has come above the head, and a block it kept is handed out, never lost, once
+    /// the clock reaches it (the queue is not full here; the bound is the example test's).
+    #[test]
+    fn the_future_queue_keeps_what_it_accepts_and_hands_it_out_once() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let mut runner = TestRunner::new(Config::with_cases(1_000));
+        runner
+            .run(
+                &proptest::collection::vec((0u64..8, 90u64..140, any::<bool>()), 1..30),
+                |script| {
+                    let (head, mut now) = (5u64, 100u64);
+                    let mut q = FutureQueue::default();
+                    let mut kept: HashSet<(u64, u64)> = HashSet::new();
+                    let mut out: HashSet<(u64, u64)> = HashSet::new();
+                    for (n, t, tick) in script {
+                        if tick {
+                            now += t % 7;
+                            for p in q.take_due(now, head) {
+                                let k = (p.header.number, p.header.timestamp);
+                                prop_assert!(k.1 <= now && k.0 > head);
+                                prop_assert!(out.insert(k), "block {:?} handed out twice", k);
+                                prop_assert!(kept.remove(&k), "block {:?} was never kept", k);
+                            }
+                        } else if q.park(now, head, parked(head + 1 + n, t)) {
+                            prop_assert!(t <= now + FUTURE_WINDOW);
+                            kept.insert((head + 1 + n, t));
+                            out.remove(&(head + 1 + n, t));
+                        }
+                    }
+                    for p in q.take_due(u64::MAX, head) {
+                        prop_assert!(kept.remove(&(p.header.number, p.header.timestamp)));
+                    }
+                    prop_assert!(kept.is_empty(), "kept blocks were lost: {:?}", kept);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    /// P7: whatever the open deadlines are, an import of any length moves every one of them
+    /// by that length and by no more: no request is timed out for the time our import took, and none is
+    /// reset to a full timeout (a silent peer's request would then stay open for ever).
+    #[test]
+    fn an_import_moves_every_open_deadline_by_its_own_length() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let f = std::cell::RefCell::new(apothem_follower("p7-deadline", 0));
+        let mut runner = TestRunner::new(Config::with_cases(300));
+        runner
+            .run(
+                &(proptest::collection::vec(0u64..20_000, 0..5), 0u64..30_000),
+                |(offsets, import_ms)| {
+                    let f = &mut *f.borrow_mut();
+                    f.inflights.clear();
+                    let base = Instant::now();
+                    for (i, o) in offsets.iter().enumerate() {
+                        let p = pid(i as u8 + 1);
+                        pending(f, p, Stage::Bodies(0));
+                        f.inflights.get_mut(&p).unwrap().deadline =
+                            base + Duration::from_millis(*o);
+                    }
+                    let took = Duration::from_millis(import_ms);
+                    f.extend_deadlines(Instant::now() - took);
+                    for (i, o) in offsets.iter().enumerate() {
+                        let moved = f.inflights[&pid(i as u8 + 1)].deadline
+                            - (base + Duration::from_millis(*o));
+                        prop_assert!(moved >= took, "moved {moved:?} for an import of {took:?}");
+                        prop_assert!(
+                            moved < took + Duration::from_secs(2),
+                            "moved {moved:?} for an import of {took:?}"
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    /// P7: a delivery the pool refuses, of any bytes, takes no first-sender slot, and the
+    /// refusal is counted against its sender.
+    #[test]
+    fn junk_deliveries_never_take_a_first_sender_slot() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let dir = std::env::temp_dir().join(format!("xone-node-p7-junk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let net = xone_chainspec::Network::Apothem;
+        let core = Arc::new(
+            Core::open(net.spec(), &net.genesis().unwrap(), &dir.join("xone"), 0).unwrap(),
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let f = std::cell::RefCell::new(Follower::for_test(core));
+        let g = Arc::new(super::super::txgossip::TxGossip::new(
+            f.borrow().peers.clone(),
+            pid(9),
+        ));
+        {
+            let mut f = f.borrow_mut();
+            f.pool.set_gossip(g.clone());
+            f.txs.open();
+        }
+        let mut runner = TestRunner::new(Config::with_cases(300));
+        runner
+            .run(
+                &proptest::collection::vec(proptest::collection::vec(any::<u8>(), 1..40), 1..4),
+                |junk| {
+                    let f = &mut *f.borrow_mut();
+                    f.bad_txs.clear();
+                    let raws: Vec<Raw> = junk.iter().map(|b| Raw(Bytes::from(b.clone()))).collect();
+                    f.on_txs(pid(1), &raws);
+                    for r in &raws {
+                        prop_assert_eq!(g.first_sender(&keccak256(&r.0)), None);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Per-peer serving load (P7): any script of requests from a few peers, whose jobs hold, finish
+    /// or panic, never gives a peer more than [`SERVE_PER_PEER`] jobs or the node more than its capacity,
+    /// and once every job has ended each ticket is back (a panic releases like a return).
+    #[test]
+    fn serve_jobs_never_exceed_the_per_peer_permits_and_always_release() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        use std::sync::atomic::AtomicUsize;
+        struct Live(Arc<AtomicUsize>);
+        impl Drop for Live {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        const CAP: usize = 10;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut runner = TestRunner::new(Config::with_cases(1_000));
+        // (peer, 0 = hold until the end, 1 = return at once, 2 = panic at once)
+        runner
+            .run(
+                &proptest::collection::vec((0u8..4, 0u8..3), 1..60),
+                |script| {
+                    rt.block_on(async {
+                        let mut jobs = ServeJobs::new(CAP);
+                        let gate = Arc::new(Semaphore::new(0));
+                        let live: Vec<Arc<AtomicUsize>> =
+                            (0..4).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+                        for (p, kind) in script {
+                            let g = gate.clone();
+                            let c = live[p as usize].clone();
+                            let peer = PeerId::from([p; 64]);
+                            jobs.try_spawn(peer, move || {
+                                c.fetch_add(1, Ordering::SeqCst);
+                                let guard = Live(c);
+                                async move {
+                                    let _guard = guard;
+                                    match kind {
+                                        0 => drop(g.acquire_owned().await),
+                                        1 => {}
+                                        _ => panic!("job failed"),
+                                    }
+                                }
+                            });
+                            tokio::task::yield_now().await;
+                            let mut total = 0;
+                            for c in &live {
+                                let n = c.load(Ordering::SeqCst);
+                                prop_assert!(n <= SERVE_PER_PEER, "a peer holds {n} jobs");
+                                total += n;
+                            }
+                            prop_assert!(total <= CAP, "{total} jobs over {CAP}");
+                        }
+                        gate.add_permits(1_000);
+                        while jobs.tasks.join_next().await.is_some() {}
+                        prop_assert_eq!(jobs.admitted.available_permits(), CAP);
+                        for s in jobs.per_peer.values() {
+                            prop_assert_eq!(s.available_permits(), SERVE_PER_PEER);
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .unwrap();
+    }
+
+    /// Asks `asked` of `p` with `ask_mask`, answers with `n` cells for each of `hashes` under
+    /// `mask`, and returns the cells then waiting for a sidecar.
+    async fn cells_kept_after(
+        f: &mut Follower,
+        p: PeerId,
+        (asked, ask_mask): (B256, [u8; 16]),
+        (hashes, mask, n): (Vec<B256>, [u8; 16], usize),
+    ) -> usize {
+        f.send_cell_fetches(vec![crate::services::custody::Delta {
+            peer: p,
+            hashes: vec![asked],
+            mask: ask_mask,
+        }]);
+        let id = f.tx_reqs.open[&p].back().unwrap().1;
+        let lists = vec![vec![Bytes::from(vec![7u8; CELL_BYTES]); n]; hashes.len()];
+        f.on_event(Event::Message {
+            peer: p,
+            msg: Message::Cells {
+                id,
+                hashes,
+                cells: Raw(alloy_rlp::encode(&lists).into()),
+                mask,
+            },
+            held: Default::default(),
+        })
+        .await;
+        f.pending_cell_replies.q.iter().map(|c| c.cells.len()).sum()
+    }
+
+    /// A `Cells` reply keeps nothing for a hash not asked, for a mask other than the one
+    /// asked, beyond the asked columns of a six-blob transaction, or twice for one hash.
+    #[tokio::test]
+    async fn a_cells_reply_keeps_only_asked_hashes_and_cells_within_the_mask() {
+        let mut f = follower("f5446");
+        let p = pid(1);
+        connect(&mut f, p, 1);
+        f.known.get_mut(&p).unwrap().version = 72;
+        let all = [0xff; 16];
+        let mut one = [0u8; 16];
+        one[0] = 1;
+        let h = B256::repeat_byte(0xaa);
+        let other = B256::repeat_byte(0xab);
+        let full = 128 * 6;
+        let kept = cells_kept_after(&mut f, p, (h, all), (vec![other], all, 600)).await;
+        assert_eq!(kept, 0, "{kept} cells kept for a hash never asked");
+        let kept = cells_kept_after(&mut f, p, (h, all), (vec![h], all, full + 1)).await;
+        assert_eq!(kept, 0, "{kept} cells kept beyond the mask");
+        let kept = cells_kept_after(&mut f, p, (h, all), (vec![h], one, 1)).await;
+        assert_eq!(kept, 0, "{kept} cells kept under a mask not asked");
+        let kept = cells_kept_after(&mut f, p, (h, all), (vec![h, h], all, full)).await;
+        assert_eq!(kept, full, "an asked full-mask answer is kept once");
+    }
+
+    /// A `Cells` reply under a mask not asked leaves the request open, so the asked
+    /// answer after it is still kept.
+    #[tokio::test]
+    async fn a_wrong_mask_cells_reply_leaves_the_request_open() {
+        let mut f = follower("f5446mask");
+        let p = pid(1);
+        connect(&mut f, p, 1);
+        f.known.get_mut(&p).unwrap().version = 72;
+        let h = B256::repeat_byte(0xaa);
+        let mut one = [0u8; 16];
+        one[0] = 1;
+        f.send_cell_fetches(vec![crate::services::custody::Delta {
+            peer: p,
+            hashes: vec![h],
+            mask: [0xff; 16],
+        }]);
+        let id = f.tx_reqs.open[&p].back().unwrap().1;
+        for (mask, n) in [(one, 6), ([0xff; 16], 128 * 6)] {
+            let lists = vec![vec![Bytes::from(vec![7u8; CELL_BYTES]); n]];
+            f.on_event(Event::Message {
+                peer: p,
+                msg: Message::Cells {
+                    id,
+                    hashes: vec![h],
+                    cells: Raw(alloy_rlp::encode(&lists).into()),
+                    mask,
+                },
+                held: Default::default(),
+            })
+            .await;
+        }
+        let kept: usize = f.pending_cell_replies.q.iter().map(|c| c.cells.len()).sum();
+        assert_eq!(
+            kept,
+            128 * 6,
+            "the asked answer after a wrong-mask one is dropped"
+        );
+    }
+
+    /// Full-mask waiting entries of 256 transactions hold no more than
+    /// [`MAX_PENDING_CELL_BYTES`] of cells, and the newest stays.
+    #[test]
+    fn waiting_cells_are_capped_in_bytes() {
+        let cell = Bytes::from(vec![7u8; CELL_BYTES]);
+        let mut p = PendingCellReplies::default();
+        let now = Instant::now();
+        for i in 0..MAX_PENDING_CELL_REPLIES {
+            p.push(PendingCell {
+                peer: pid(1),
+                hash: B256::with_last_byte(u8::try_from(i % 256).unwrap()),
+                cells: vec![cell.clone(); 128 * 6],
+                mask: [0xff; 16],
+                at: now,
+            });
+        }
+        let held: usize = p.q.iter().flat_map(|c| &c.cells).map(|b| b.len()).sum();
+        assert!(held <= MAX_PENDING_CELL_BYTES, "{held} cell bytes held");
+        assert_eq!(p.q.back().unwrap().hash, B256::with_last_byte(255));
+    }
+
+    /// The tick drops a waiting entry older than [`PENDING_CELLS_TIMEOUT`] with no
+    /// `PooledTransactions` in between, and keeps a young one.
+    #[tokio::test]
+    async fn the_tick_drops_waiting_cells_past_their_timeout() {
+        let mut f = follower("f5446tick");
+        let now = Instant::now();
+        let cell = |hash: u8, at: Instant| PendingCell {
+            peer: pid(1),
+            hash: B256::repeat_byte(hash),
+            cells: vec![Bytes::from(vec![7u8; CELL_BYTES])],
+            mask: [0xff; 16],
+            at,
+        };
+        f.pending_cell_replies
+            .push(cell(1, now - PENDING_CELLS_TIMEOUT));
+        f.pending_cell_replies.push(cell(2, now));
+        f.custody_tick(now);
+        let left: Vec<B256> = f.pending_cell_replies.q.iter().map(|c| c.hash).collect();
+        assert_eq!(
+            left,
+            vec![B256::repeat_byte(2)],
+            "a timed-out entry is still held"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5343,7 +8932,7 @@ mod pooled_answer_tests {
     #[test]
     fn pooled_answer_omits_unknown_keeps_bytes_and_ids_order() {
         let known = raw(1, 4);
-        let got = pooled_answer(&[h(1), h(9), h(2), h(1)], |x| {
+        let got = pooled_answer(&[h(1), h(9), h(2), h(1)], false, |x| {
             if x == h(1) {
                 Some(known.clone())
             } else if x == h(2) {
@@ -5356,7 +8945,7 @@ mod pooled_answer_tests {
         assert_eq!(got[0], to_wire(&known));
         assert_eq!(got[1], to_wire(&raw(2, 3)));
         assert_eq!(got[2], to_wire(&known));
-        assert!(pooled_answer(&[h(9), h(8)], |_| None).is_empty());
+        assert!(pooled_answer(&[h(9), h(8)], false, |_| None).is_empty());
     }
 
     #[test]
@@ -5365,11 +8954,11 @@ mod pooled_answer_tests {
             .map(|i| B256::from(alloy_primitives::U256::from(i as u64)))
             .collect();
         // every hash is known; only MAX_SERVE are served
-        let got = pooled_answer(&hashes, |_| Some(raw(1, 1)));
+        let got = pooled_answer(&hashes, false, |_| Some(raw(1, 1)));
         assert_eq!(got.len(), MAX_SERVE);
         // byte cap: first item always included, later ones stop at SOFT_LIMIT
         let big = raw(7, SOFT_LIMIT);
-        let got = pooled_answer(&[h(1), h(2)], |x| {
+        let got = pooled_answer(&[h(1), h(2)], false, |x| {
             if x == h(1) {
                 Some(big.clone())
             } else {
@@ -5381,9 +8970,99 @@ mod pooled_answer_tests {
 
         // Typed (EIP-2718) transactions must be RLP strings on the wire.
         let typed = raw(0x02, 8);
-        let got = pooled_answer(&[h(1)], |_| Some(typed.clone()));
+        let got = pooled_answer(&[h(1)], false, |_| Some(typed.clone()));
         assert_eq!(got, vec![to_wire(&typed)]);
         assert_ne!(got[0].0.as_ref(), typed.as_ref());
+    }
+
+    /// A type-3 network wrapper `0x03 || rlp([body, (version,) blobs, commitments, proofs])` with
+    /// `blobs`, one commitment and 128 cell proofs; `version` `None` is the EIP-4844 form without
+    /// a version item.
+    fn blob_wrapper(version: Option<u8>, blobs: Vec<Bytes>) -> Bytes {
+        use alloy_rlp::Encodable;
+        let body = vec![1u64, 2, 3];
+        let mut fields = Vec::new();
+        body.encode(&mut fields);
+        if let Some(v) = version {
+            v.encode(&mut fields);
+        }
+        blobs.encode(&mut fields);
+        vec![Bytes::from(vec![0xaa; 48])].encode(&mut fields);
+        vec![Bytes::from(vec![0xbb; 48]); 128].encode(&mut fields);
+        let mut raw = vec![3u8];
+        alloy_rlp::Header {
+            list: true,
+            payload_length: fields.len(),
+        }
+        .encode(&mut raw);
+        raw.extend(fields);
+        raw.into()
+    }
+
+    /// EIP-8070: an eth/72 `PooledTransactions` answer carries a type-3 transaction as
+    /// `0x03 || rlp([tx_payload_body, wrapper_version, [], commitments, cell_proofs])`: the blobs
+    /// field is the empty list `0xc0` (not the empty string `0x80`), the rest is unchanged and the
+    /// transaction hash is the same. eth/66-71 and XDC eth/100-101 answers keep the blobs.
+    #[test]
+    fn an_eth72_pooled_answer_elides_the_blobs_of_a_type3_transaction() {
+        let full = blob_wrapper(Some(1), vec![Bytes::from(vec![0x11; 131_072])]);
+        let sent = |elide| pooled_answer(&[h(1)], elide, |_| Some(full.clone()));
+
+        let got = sent(true);
+        assert_eq!(got.len(), 1);
+        let elided = from_wire(&got[0]);
+        // the same wrapper built with an empty blob list (RLP `0xc0`)
+        assert_eq!(elided, blob_wrapper(Some(1), vec![]));
+        let (blobs, commitments, proofs) = xone_executor::tx::blob_sidecar(&elided).unwrap();
+        let (_, c_full, p_full) = xone_executor::tx::blob_sidecar(&full).unwrap();
+        assert!(blobs.is_empty(), "blobs not elided");
+        assert_eq!((commitments, proofs), (c_full, p_full));
+        assert_eq!(
+            xone_executor::tx::consensus_encoding(&elided).unwrap(),
+            xone_executor::tx::consensus_encoding(&full).unwrap(),
+            "the consensus encoding (and so the hash) changed"
+        );
+
+        // eth/66-71 and XDC peers get the stored bytes unchanged
+        assert_eq!(sent(false), vec![to_wire(&full)]);
+        for v in [66, 67, 68, 69, 70, 71, 100, 101] {
+            assert!(!elides_blobs(v), "eth/{v} elides");
+        }
+        assert!(elides_blobs(72) && elides_blobs(73));
+
+        // only a version 1 type-3 wrapper is changed
+        let v0 = blob_wrapper(None, vec![Bytes::from(vec![0x11; 64])]);
+        let typed = raw(0x02, 8);
+        for other in [v0, typed] {
+            let got = pooled_answer(&[h(1)], true, |_| Some(other.clone()));
+            assert_eq!(got, vec![to_wire(&other)]);
+        }
+    }
+
+    /// The size announced for a type-3 transaction is that of what `PooledTransactions` serves
+    /// the same peer, so a receiver's size check passes on eth/66-72: an announcement of the
+    /// full wrapper followed by an elided eth/72 delivery is dropped as a mismatch.
+    #[test]
+    fn the_announced_size_matches_the_served_form_of_a_type3_transaction() {
+        let full = blob_wrapper(Some(1), vec![Bytes::from(vec![0x11; 131_072])]);
+        for v in [66, 67, 68, 69, 70, 71, 72, 73] {
+            let got = pooled_answer(&[h(1)], elides_blobs(v), |_| Some(full.clone()));
+            let delivered = Follower::geth_tx_size(&from_wire(&got[0]));
+            let announced = u64::from(announced_size(Some(v), &full));
+            assert!(
+                !Follower::announced_mismatch(Some(&(3, announced)), 3, &[delivered]),
+                "eth/{v}: announced {announced}, delivered {delivered}"
+            );
+        }
+        // the full wrapper's size announced to an eth/72 peer that gets the elided form
+        let got = pooled_answer(&[h(1)], true, |_| Some(full.clone()));
+        let delivered = Follower::geth_tx_size(&from_wire(&got[0]));
+        let full_size = u64::try_from(full.len()).unwrap();
+        assert!(Follower::announced_mismatch(
+            Some(&(3, full_size)),
+            3,
+            &[delivered]
+        ));
     }
 
     #[test]

@@ -95,6 +95,9 @@ pub struct PushCfg {
     pub interval_secs: u64,
     /// `{k=v,...}` labels of the application name (network, role, version).
     pub labels: Vec<(String, String)>,
+    /// `--pprof.push.allow-plaintext`: send `XONE_PPROF_PUSH_AUTH` over `http://` to a
+    /// non-loopback host (with a WARN). False refuses the start.
+    pub allow_plaintext: bool,
 }
 
 /// The environment variable whose value is sent verbatim as the `Authorization` header of a
@@ -193,7 +196,12 @@ impl Service for PprofPusher {
         let (cfg, stop) = (self.cfg.clone(), self.stop.clone());
         let auth = std::env::var(PUSH_AUTH_ENV).ok().filter(|v| !v.is_empty());
         if auth.is_some() && !t.tls {
-            crate::endpoints::warn_secret_in_clear("pprof.push", &t.host);
+            crate::endpoints::guard_secret_in_clear(
+                "pprof.push",
+                &t.host,
+                self.cfg.allow_plaintext,
+            )
+            .map_err(ServiceError)?;
         }
         let th = thread::Builder::new()
             .name("pprof-push".into())
@@ -581,6 +589,7 @@ mod tests {
                 ("network".into(), "1".into()),
                 ("role".into(), "node".into()),
             ],
+            allow_plaintext: true,
         };
         push_profile(&cfg, Some("Bearer t0k"), 10, 20, b"PROFILE").unwrap();
         let e = push_profile(&cfg, None, 10, 20, b"PROFILE").unwrap_err();

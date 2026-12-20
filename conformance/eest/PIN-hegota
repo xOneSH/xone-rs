@@ -1,0 +1,14 @@
+# Hegotá devnet fixtures for the second EEST gate (conformance/eest/baseline-hegota.json).
+# Kept apart from PIN (tests@v21.0.3): the Amsterdam gate never reads this file.
+# Fetch with: EEST_PIN=hegota FETCH_FORKS="bogota amsterdamtobogotaattime15k" conformance/eest/fetch.sh
+repository: https://github.com/ethereum/execution-specs
+tag: tests-hegota-devnet@v0.1.0
+# Published 2026-12-11 (pre-release) at ethereum/execution-specs 58942c65b3f1e13b4fc513d5a0b0ab22455ae252.
+release_url: https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet@v0.1.0
+# Release asset name (the Amsterdam release calls it fixtures.tar.gz).
+archive: fixtures_hegota-devnet.tar.gz
+# Bytes and sha256 of the archive, from a verified download on 2026-12-14; the same hash as
+# release_sha256 in conformance/hegota-devnet-0/manifest.toml. fetch.sh re-checks both before
+# extract. The tarball is not vendored.
+size: 1863606261
+sha256: 481361a8c4e6accde005a3bf47bd14576a31c9dc331aa5d7bc9533c41a6e1f39

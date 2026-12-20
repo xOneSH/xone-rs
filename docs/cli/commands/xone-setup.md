@@ -9,12 +9,12 @@ Usage: xone setup [OPTIONS]
 
 Options:
       --network <network>
-          Built-in network (default: apothem). Mainnet is not qualified and needs --accept-unqualified.
+          Built-in network (default: apothem). Mainnet and the retired net2040 are not qualified and need --accept-unqualified.
 
-          [possible values: mainnet, apothem, devnet, devnet551, net2040]
+          [possible values: mainnet, apothem, devnet, devnet551, net2040, qnet]
 
       --role <role>
-          Node role. Only follower is accepted; a producer on a public network waits for Gate D.
+          Node role. Only follower is accepted; start a producer with --mine (and --mine.mainnet on XDC mainnet).
 
           [default: follower]
 
@@ -52,7 +52,7 @@ Options:
           Language for human setup guidance. Missing translations fall back to English. Command names, error text, JSON keys and --events output stay the same in every locale. The choice is kept in the operator workspace.
 
       --accept-unqualified
-          Plan a follower on a network the support matrix marks not-qualified (mainnet today). Without this flag, xone setup refuses mainnet.
+          Plan a follower on a network the support matrix marks not-qualified (mainnet and the retired net2040 today). Without this flag, xone setup refuses them.
 
   -h, --help
           Print help

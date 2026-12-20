@@ -66,7 +66,7 @@ the datadir alone. Move the datadir aside by hand to change chains.
 
 ## Observability
 
-Code: `xone_node::observe::{ethstats, heartbeat, metrics, logs}`; pages: `spec/ops/`.
+Code: `xone_node::observe::{ethstats, metrics, logs}`; pages: `spec/ops/`.
 
 * `--ethstats name:secret@host[:port]` (secret from `ETHSTATS_SECRET` in the env file, no default).
   TLS by default: no scheme means `wss://host/api`. `ws://` is refused unless the caller sets
@@ -77,8 +77,6 @@ Code: `xone_node::observe::{ethstats, heartbeat, metrics, logs}`; pages: `spec/o
   timeout round does not mark every node not ready). Scrape only over localhost or a private network.
   Grafana dashboard, alert rules and a local stack: `ops/grafana/`, `ops/prometheus/`,
   [docs/ops/monitoring.md](../docs/ops/monitoring.md).
-* Heartbeat: `HeartbeatCfg { url, allow_plaintext, interval, authorization }`. The URL and the
-  authorization value come from the env file; neither is printed.
 * Logs: `--verbosity` and per-module levels; budgets 32 KiB/s global; file sink rotates at
   64 MiB x 8. Under systemd with stdout, set `LogRateLimitBurst`/`LogRateLimitIntervalSec` in the
   unit: xone cannot enforce the journald limit.

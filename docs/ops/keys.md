@@ -30,7 +30,6 @@ Use the keystore that `geth account new` (or the XDC tooling) wrote. xOneRS read
 - Keystore file, password file and `nodekey`: mode **0600** or narrower (0400 is fine). Owner only.
 - The data directory: 0700. xOneRS creates a missing directory with 0700.
 - A file with any group or other bit, or any execute bit, is **refused** with a `Permissions` error that names the file and the mode. Fix it with `chmod 600 <file>`.
-- `AllowInsecurePermissions` is an explicit override in the calling code. It is not a command-line flag or an environment variable and there is none planned. When it is used, xOneRS logs a `warn` line with the path and mode on every load. Use it only to get a node up while you fix the mode, never in production.
 - xOneRS does not check who owns the file or the mode of the directory above it. Keep the keystore directory 0700 yourself.
 
 ## What xOneRS never does
@@ -38,6 +37,7 @@ Use the keystore that `geth account new` (or the XDC tooling) wrote. xOneRS read
 - It never writes a private key, a password or a decrypted key to a log, an error message, a panic message, an RPC response or a metric. Tests sign 1,000 digests at trace level and format every error path, and fail if the key appears raw, in hex, or in base64.
 - It never accepts a key or password on the command line or in an environment variable (so it cannot show in `ps` or `/proc`).
 - It never silently replaces a node key. If `nodekey` exists but cannot be read or is malformed, the node stops with an error and leaves the file alone. A new `nodekey` is created only when the file is missing. (geth creates a new one after any read error; the node identity then changes without notice.)
+- `--nodekey <file>` (same format and 0600 check) or `--nodekeyhex <64 hex digits>` sets the node key instead; the datadir `nodekey` is then neither read nor created, and the two flags cannot be combined. Prefer the file: a hex on the command line is visible in `ps`. `dumpconfig` hides the hex.
 - It never writes a validator key. It only reads a keystore you made.
 - It never leaves key or password bytes in memory after use on purpose: they are zeroized when dropped. An OS that swaps the process or writes a core dump is outside what the program can prevent; disable swap and core dumps on a validator host.
 - It never signs through the remote-signer interface with a fencing token older than one the signer has already seen: the request is refused (`StaleFence`).
@@ -145,8 +145,12 @@ asks for `--password FILE` (mode 0600). Typed passwords stay in buffers cleared 
 The `admin_*ValidatorKey` methods are served only where the admin namespace is enabled
 (authenticated IPC or a loopback-authenticated listener). They list, import, disable, enable,
 and rotate validator keys and return only public metadata (address, file name, enabled,
-hasSafety). Import and rotate pause block production and leave the new key disabled until
-`admin_enableValidatorKey` sees a signer safety record. Secret material is never returned.
+hasSafety). Import and rotate pause block production and leave the new key disabled.
+`admin_enableValidatorKey(address)` enables a key only when a signer safety record of that key
+exists (the base record is this key's, or the `safety.rec` in `<datadir>/xone/safety/identities/<addr>/` is); another
+key's record does not count, and `hasSafety` is reported per key. For a key that never signed
+anywhere, `admin_enableValidatorKey(address, true)` enables it without one and the node logs a
+warning; its record is made at its first round. Secret material is never returned.
 
 ## Slashing-protection interchange
 
@@ -173,3 +177,13 @@ xone signer clear-identity [--datadir D | --ipcpath P] [--json]
 * A `signer-swaps.log` written before this rule also names swap attempts that failed: it was written before the swap. A key named only by such an attempt has no record, so its first swap is refused with `safety record missing`. If you know that key never signed on this node, stop the node, copy the log to `signer-swaps.log.pre-upgrade`, rewrite it without only the lines whose `"to"` is that key (`grep -vi '"to":"0xADDR"' signer-swaps.log.pre-upgrade > signer-swaps.log`), start the node and swap again. Do not move the whole log aside: the other keys it names would lose the missing-record check.
 * The base record and an `identities/<addr>` record that hold the same key (left by an older version after the base record was removed) are refused at boot and on a swap: either can be the newer one. Keep the one with the higher rounds and move the other away. Compare them offline, with the node stopped: `xone account safety-export base.json` reads the base record; then move the base `safety.rec` aside, copy the `safety.rec` of `identities/<addr>` in its place, run `xone account safety-export id.json`, and put the base record back. Do not start a producer to read the rounds: it could sign from the older record.
 * A swap that fails after the old key was taken down puts the old key back with its quiet-window state; the error says so. A swap keeps a `miner_stop` pause: call `miner_start` to resume.
+
+## PQ role keys: backup and restore drill (devnet)
+
+A PQ devnet validator has three ML-DSA-65 role keys (seal, vote, timeout) as `<prefix>-seal.json`, `<prefix>-vote.json` and `<prefix>-timeout.json` (`xone pq keygen`, mode 0600, one password). Run this drill once per validator before it registers its keys, and again after any change to the key files or the signer host.
+
+1. **Back up.** Copy the three files and the password file to offline media. Record `xone pq keygen`'s `key-keccak256` line for each role.
+2. **Check the copy.** On another host, run `xone pq convert --in <copy> --out /tmp/check.json --password <pw>` for each copy. It checks the MAC and the ML-DSA-65 key pair without signing. Delete `/tmp/check.json` after the check.
+3. **Restore drill.** Stop the signer (`xone pq signer`) or the node (`--mine.pq-key`). Move the live key files aside. Restore the three copies, mode 0600. Start again and confirm the log line names the vote, timeout and seal keys, and that `xone pq status --address <validator>` shows the vote key as registered.
+4. **Safety record.** Do not restore the node's safety record from a backup. The record in `<datadir>/xone/safety` is never lowered. For the remote signer, keep its `--state-dir`: a lost fence file is refused at start unless `--init-fence`, and that flag is for the first start only.
+5. **A key that is lost.** There is no recovery path for a lost role key on the devnet registry yet (`docs/pq/role-key-recovery.md`). A stolen key that still signs is revoked with `xone pq revoke --role <role>`. A lost key keeps the role from signing until the validator leaves with the 0x88 `resign`.

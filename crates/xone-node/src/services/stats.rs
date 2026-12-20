@@ -7,7 +7,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use alloy_primitives::keccak256;
 use xone_net::peers::Peers;
 
 use super::{chain::Progress, core::Core, hist::Stored, pool::PoolShared};
@@ -48,6 +47,24 @@ pub struct NodeStats {
     pub initial_sync: std::sync::atomic::AtomicBool,
 }
 
+/// RLP length of the block as `eth_getBlockByNumber` reports it as `size` (geth `Block.Size`):
+/// the same encoding `services::rpc` builds for `BlockView::raw`, including the empty withdrawals
+/// list a datadir initialised earlier lacks for a Shanghai genesis.
+fn block_size(header: &xone_primitives::Header, body: &xone_consensus::verify::Body) -> u64 {
+    let withdrawals = match &body.withdrawals {
+        Some(w) => Some(w.clone()),
+        None if header.withdrawals_hash.is_some() => Some(Vec::new()),
+        None => None,
+    };
+    let raw = alloy_rlp::encode(xone_net::eth::Block {
+        header: header.clone(),
+        transactions: body.transactions.iter().map(super::to_wire).collect(),
+        uncles: body.uncles.clone(),
+        withdrawals: withdrawals.map(|w| w.into_iter().map(xone_net::eth::Raw).collect()),
+    });
+    raw.len() as u64
+}
+
 fn info(s: &Stored) -> BlockInfo {
     let h = &s.header;
     BlockInfo {
@@ -59,9 +76,15 @@ fn info(s: &Stored) -> BlockInfo {
         gas_used: h.gas_used,
         gas_limit: h.gas_limit,
         difficulty: u64::try_from(h.difficulty).unwrap_or(u64::MAX),
-        tx_hashes: s.body.transactions.iter().map(|t| keccak256(t).0).collect(),
+        tx_hashes: s
+            .body
+            .transactions
+            .iter()
+            .map(|t| xone_executor::tx::tx_hash(t).0)
+            .collect(),
         tx_root: h.tx_root.0,
         state_root: h.state_root.0,
+        size: block_size(h, &s.body),
     }
 }
 
@@ -71,14 +94,20 @@ impl ChainStats for NodeStats {
     }
 
     fn block(&self, number: u64) -> Option<BlockInfo> {
-        let (mut i, in_memory, hash) = {
+        let (mut i, in_memory, hash, header) = {
             let g = self.core.hist.read();
             let s = g.at(number)?;
-            (info(s), g.in_memory(number), s.hash)
+            (info(s), g.in_memory(number), s.hash, s.header.clone())
         };
         if !in_memory {
+            // below the memory window the history keeps no body, so read it from the store
             let (body, _) = self.core.records(number, hash)?;
-            i.tx_hashes = body.transactions.iter().map(|t| keccak256(t).0).collect();
+            i.tx_hashes = body
+                .transactions
+                .iter()
+                .map(|t| xone_executor::tx::tx_hash(t).0)
+                .collect();
+            i.size = block_size(&header, &body);
         }
         Some(i)
     }
@@ -123,6 +152,8 @@ impl MetricsSource for NodeStats {
         let logs = crate::observe::logs::installed()
             .map(|l| l.counters())
             .unwrap_or((0, 0));
+        self.core.sample_trie_cache();
+        let peer_list = self.peers.snapshot();
         let (number, timestamp) = {
             let g = self.core.hist.read();
             let t = g.tip();
@@ -165,16 +196,27 @@ impl MetricsSource for NodeStats {
                 .then(|| self.pool.blob_bytes()),
             peer_clients: {
                 let mut c = [0; xone_net::peers::meter::CLIENTS.len()];
-                for p in self.peers.snapshot() {
+                for p in &peer_list {
                     c[xone_net::peers::meter::client_family(&p.name)] += 1;
                 }
                 c
             },
-            peers_by_asn: self.peers.asmap_loaded().then(|| {
-                crate::observe::metrics::peers_by_asn(
-                    self.peers.snapshot().into_iter().map(|p| p.asn),
-                )
-            }),
+            peers_by_transport: self.peers.transport_counts(),
+            rlpx_mode: xone_net::rlpx::pq_mode(),
+            peers_by_direction: crate::observe::metrics::peer_directions(
+                peer_list.iter().map(|p| p.inbound),
+            ),
+            peer_subnets: crate::observe::metrics::peer_subnets(
+                peer_list.iter().filter_map(|p| p.remote).map(|a| a.ip()),
+            ),
+            logs_range: self.rpc_methods.logs_range_snapshot(),
+            reorgs: crate::observe::metrics::REORGS.snapshot(),
+            binary_sha256: crate::observe::metrics::BINARY_SHA256.get().cloned(),
+            config_sha256: crate::observe::metrics::CONFIG_SHA256.get().cloned(),
+            peers_by_asn: self
+                .peers
+                .asmap_loaded()
+                .then(|| crate::observe::metrics::peers_by_asn(peer_list.iter().map(|p| p.asn))),
             db_readers: self
                 .core
                 .chain
@@ -222,6 +264,12 @@ impl MetricsSource for NodeStats {
             slow_blocks_total: self.core.slow_blocks.load(Relaxed),
             engine: self.core.engine_tallies.snapshot(),
             import: self.core.import_tallies.snapshot(),
+            hegota: self
+                .core
+                .spec
+                .time_fork("bogota")
+                .is_some()
+                .then(crate::observe::metrics::HegotaCounts::read),
             witness: crate::observe::metrics::WITNESS_TALLIES.snapshot(),
             bal: crate::observe::metrics::BalCounts::now(),
             shadow: crate::observe::metrics::SHADOW_TALLIES.snapshot(),
@@ -335,6 +383,10 @@ impl PeerStats for NodeStats {
     fn peer_count(&self) -> usize {
         self.peers.peer_count()
     }
+    #[cfg(feature = "pq-devnet")]
+    fn transport_counts(&self) -> (u64, u64) {
+        self.peers.transport_counts()
+    }
 }
 
 #[cfg(test)]
@@ -425,5 +477,52 @@ mod syncing_tests {
         );
         assert!(!syncing_of(10, 10, 1, true), "confirmed at the tip");
         assert!(syncing_of(10, 20, 0, true), "a higher block is known");
+    }
+
+    /// `block_size` is the length of the block RLP that `eth_getBlockByNumber` reports as `size`:
+    /// legacy and typed transactions, and the empty withdrawals list of a Shanghai header whose
+    /// stored body has none.
+    #[test]
+    fn block_size_is_the_rlp_length_eth_get_block_reports() {
+        use alloy_primitives::Bytes;
+        use xone_consensus::verify::Body;
+        use xone_primitives::Header;
+
+        let legacy = Bytes::from(vec![0xc5, 0x01, 0x02, 0x03, 0x04, 0x05]);
+        let typed = Bytes::from(vec![0x02, 0xc2, 0x01, 0x02]);
+        let h = Header {
+            number: 9,
+            gas_limit: 420_000_000,
+            ..Default::default()
+        };
+        let body = Body {
+            transactions: vec![legacy, typed],
+            uncles: vec![],
+            withdrawals: None,
+        };
+        assert_eq!(
+            super::block_size(&h, &body),
+            xone_sync::export::encode_block(&h, &body).len() as u64
+        );
+        let shanghai = Header {
+            withdrawals_hash: Some(alloy_primitives::B256::repeat_byte(0x56)),
+            ..h.clone()
+        };
+        let stored_shanghai = Body {
+            withdrawals: Some(Vec::new()),
+            ..body.clone()
+        };
+        assert_eq!(
+            super::block_size(&shanghai, &body),
+            xone_sync::export::encode_block(&shanghai, &stored_shanghai).len() as u64
+        );
+        let stored_empty = Body {
+            withdrawals: Some(Vec::new()),
+            ..body.clone()
+        };
+        assert_eq!(
+            super::block_size(&shanghai, &body),
+            super::block_size(&shanghai, &stored_empty)
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! `eth_simulateV1`, `eth_callMany` and `eth_callBundle`.
+//! `eth_simulateV1`.
 //! Simulation never writes the stored state.
 
 use crate::{
@@ -8,12 +8,12 @@ use crate::{
     server::{Cost, Ctx, Registry},
     types::{Params, RpcError},
 };
-use alloy_primitives::{keccak256, Bytes, B256, U256};
+use alloy_primitives::{Bytes, B256, U256};
 use serde_json::{json, Map, Value};
 use xone_executor::call::{BlockOverrides, CallStatus, Overrides};
 use xone_executor::simulate::{
-    SimBlock, SimBlockOut, SimCallIn, SimFullBlock, SimFullOut, EMPTY_REQUESTS_HASH,
-    EMPTY_UNCLE_HASH, EMPTY_WITHDRAWALS_HASH,
+    SimCallIn, SimFullBlock, SimFullOut, EMPTY_REQUESTS_HASH, EMPTY_UNCLE_HASH,
+    EMPTY_WITHDRAWALS_HASH,
 };
 use xone_primitives::{BlockNonce, Header};
 
@@ -42,20 +42,6 @@ struct SimRequest {
     validation: bool,
     trace_transfers: bool,
     full_tx: bool,
-}
-
-fn header_from(base: &Header, o: &BlockOverrides) -> Header {
-    Header {
-        number: o.number.unwrap_or(base.number.saturating_add(1)),
-        difficulty: o.difficulty.unwrap_or(base.difficulty),
-        timestamp: o.time.unwrap_or(base.timestamp.saturating_add(1)),
-        gas_limit: o.gas_limit.unwrap_or(base.gas_limit),
-        coinbase: o.coinbase.unwrap_or(base.coinbase),
-        base_fee: o.base_fee.or(base.base_fee),
-        mix_digest: o.prev_randao.unwrap_or(base.mix_digest),
-        parent_hash: base.hash(),
-        ..base.clone()
-    }
 }
 
 fn parse_call(
@@ -167,25 +153,6 @@ fn parse_simulate(
     })
 }
 
-fn parse_legacy_bundles(parsed_calls: Vec<(Overrides, Vec<CallRequest>)>) -> Vec<ParsedBlock> {
-    parsed_calls
-        .into_iter()
-        .map(|(overrides, calls)| ParsedBlock {
-            number: overrides.block.number,
-            time: overrides.block.time,
-            overrides,
-            beacon_root: None,
-            calls: calls
-                .into_iter()
-                .map(|req| ParsedCall {
-                    gas_set: req.gas.is_some(),
-                    req,
-                })
-                .collect(),
-        })
-        .collect()
-}
-
 /// geth `sanitizeChain`: strictly increasing numbers and timestamps; fill gaps with empty blocks.
 fn sanitize_chain(parent: &Header, req: &mut SimRequest) -> Result<(), RpcError> {
     let mut prev_number = parent.number;
@@ -295,7 +262,11 @@ fn make_headers(
             validators: Bytes::new(),
             validator: Bytes::new(),
             penalties: Bytes::new(),
-            ethereum_layout: parent.ethereum_layout || post_merge,
+            layout: if parent.is_ethereum_layout() || post_merge {
+                xone_primitives::HeaderLayout::Ethereum
+            } else {
+                xone_primitives::HeaderLayout::Xdc
+            },
             base_fee: if !spec.ethereum_rules {
                 // XDC: the header must carry the fixed tier from Eip1559Block on, and none before
                 // (geth `VerifyEIP1559Header`); London alone does not add one
@@ -335,7 +306,6 @@ fn make_headers(
             block_access_list_hash: None,
             slot_number: prev.slot_number.map(|s| s + 1),
             next_validators: Bytes::new(),
-            subnet_layout: false,
         };
         let _ = &h;
         prev = h.clone();
@@ -355,63 +325,6 @@ fn make_headers(
         out.push(h);
     }
     Ok(out)
-}
-
-fn to_sim(base: &Header, parsed: Vec<ParsedBlock>) -> Vec<SimBlock> {
-    let mut header = base.clone();
-    parsed
-        .into_iter()
-        .map(|b| {
-            header = header_from(&header, &b.overrides.block);
-            SimBlock {
-                header: header.clone(),
-                overrides: b.overrides,
-                calls: b
-                    .calls
-                    .iter()
-                    .map(|c| crate::exec::call_msg(&c.req))
-                    .collect(),
-            }
-        })
-        .collect()
-}
-
-fn encode_legacy(out: &SimBlockOut) -> Value {
-    let calls: Vec<Value> = out
-        .calls
-        .iter()
-        .map(|c| {
-            let ok = !c.result.failed();
-            let mut m = Map::new();
-            m.insert(
-                "returnData".into(),
-                json!(format!(
-                    "0x{}",
-                    alloy_primitives::hex::encode(&c.result.output)
-                )),
-            );
-            m.insert("gasUsed".into(), q(c.result.gas_used));
-            m.insert(
-                "status".into(),
-                if ok { json!("0x1") } else { json!("0x0") },
-            );
-            match &c.result.status {
-                CallStatus::Success => {}
-                CallStatus::Revert => {
-                    m.insert(
-                        "error".into(),
-                        json!({"message": xone_executor::call::revert_message(&c.result.output)}),
-                    );
-                }
-                CallStatus::Halt(h) => {
-                    m.insert("error".into(), json!({"message": h}));
-                }
-            }
-            m.insert("logs".into(), json!([]));
-            Value::Object(m)
-        })
-        .collect();
-    json!({ "calls": calls })
 }
 
 fn encode_full(out: &SimFullOut, spec: &xone_chainspec::ChainSpec, full_tx: bool) -> Value {
@@ -436,10 +349,10 @@ fn encode_full(out: &SimFullOut, spec: &xone_chainspec::ChainSpec, full_tx: bool
             let from = out.senders.get(i).copied();
             match crate::json::tx_json_from(raw, spec.chain_id, Some(&loc), from) {
                 Ok(v) => txs.push(v),
-                Err(_) => txs.push(h256(keccak256(raw))),
+                Err(_) => txs.push(h256(xone_executor::tx::tx_hash(raw))),
             }
         } else {
-            txs.push(h256(keccak256(raw)));
+            txs.push(h256(xone_executor::tx::tx_hash(raw)));
         }
     }
     m.insert("transactions".into(), Value::Array(txs));
@@ -452,7 +365,10 @@ fn encode_full(out: &SimFullOut, spec: &xone_chainspec::ChainSpec, full_tx: bool
     for (i, c) in out.calls.iter().enumerate() {
         let index = u64::try_from(i).unwrap_or(u64::MAX);
         let ok = !c.result.failed();
-        let tx_hash = out.txs.get(i).map_or_else(|| B256::ZERO, keccak256);
+        let tx_hash = out
+            .txs
+            .get(i)
+            .map_or_else(|| B256::ZERO, |t| xone_executor::tx::tx_hash(t));
         let loc = Loc {
             block: out.hash,
             number: out.header.number,
@@ -466,8 +382,14 @@ fn encode_full(out: &SimFullOut, spec: &xone_chainspec::ChainSpec, full_tx: bool
             ),
         };
         let mut logs = Vec::new();
-        for l in &c.result.logs {
-            logs.push(log_json(l, &loc, tx_hash, index, log_index, false));
+        for (j, l) in c.result.logs.iter().enumerate() {
+            let at = crate::json::log_index(
+                spec,
+                loc.time,
+                log_index,
+                u64::try_from(j).unwrap_or(u64::MAX),
+            );
+            logs.push(log_json(l, &loc, tx_hash, index, at, false));
             log_index += 1;
         }
         let mut cm = Map::new();
@@ -575,54 +497,6 @@ fn map_exec(e: RpcError) -> RpcError {
     }
 }
 
-/// `gas` clamped to `--rpc.gascap` (0: no cap), as `call_args::parse` does.
-fn capped_gas(gas: u64, cap: u64) -> u64 {
-    if cap == 0 {
-        gas
-    } else {
-        gas.min(cap)
-    }
-}
-
-fn check_legacy_xdcx_override(
-    spec: &xone_chainspec::ChainSpec,
-    base: &Header,
-    parsed: &[ParsedBlock],
-) -> Result<(), RpcError> {
-    let base_xdcx = xone_evm::spec::rules_at(spec, base.number, base.timestamp, base.difficulty)
-        .map(|r| r.xdcx_precompiles)
-        .unwrap_or(false);
-    if base_xdcx {
-        return Ok(());
-    }
-    for b in parsed {
-        if let Some(n) = b.overrides.block.number {
-            let t = b.overrides.block.time.unwrap_or(base.timestamp);
-            let d = b.overrides.block.difficulty.unwrap_or(base.difficulty);
-            if xone_evm::spec::rules_at(spec, n, t, d)
-                .map(|r| r.xdcx_precompiles)
-                .unwrap_or(false)
-            {
-                return Err(RpcError::invalid_params(
-                    "block number override cannot re-enable XDCx precompiles",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn run_legacy(c: &Ctx, hash: B256, parsed: Vec<ParsedBlock>) -> Result<Value, RpcError> {
-    let base =
-        c.be.chain
-            .header(hash)
-            .ok_or_else(|| RpcError::server("header not found"))?;
-    check_legacy_xdcx_override(c.be.chain.spec(), &base, &parsed)?;
-    let blocks = to_sim(&base, parsed);
-    let out = c.be.state.simulate(hash, blocks, c.cancel)?;
-    Ok(Value::Array(out.iter().map(encode_legacy).collect()))
-}
-
 fn run_v1(c: &Ctx, hash: B256, req: SimRequest) -> Result<Value, RpcError> {
     run_v1_with(c, hash, req, false).map(|(json, _)| Value::Array(json))
 }
@@ -645,7 +519,7 @@ fn run_v1_with(c: &Ctx, hash: B256, mut req: SimRequest, traced: bool) -> Result
     };
     let validation = req.validation;
     let mut blocks = Vec::with_capacity(req.blocks.len());
-    for (h, b) in headers.into_iter().zip(req.blocks.into_iter()) {
+    for (h, b) in headers.into_iter().zip(req.blocks) {
         blocks.push(SimFullBlock {
             header: h,
             overrides: b.overrides,
@@ -752,144 +626,4 @@ pub fn register(r: &mut Registry) {
         let (_, hash) = crate::eth::state_block(c, p, 1)?;
         run_v1(c, hash, parsed)
     });
-    r.add("eth_callMany", Cost::C3, |c, p| {
-        let list = p
-            .opt(0)
-            .and_then(Value::as_array)
-            .ok_or_else(|| RpcError::invalid_params("expected an array of bundles"))?;
-        if list.len() > MAX_BLOCKS {
-            return Err(RpcError::invalid_params(format!(
-                "too many bundles: {} > {MAX_BLOCKS}",
-                list.len()
-            )));
-        }
-        let mut bundles = Vec::new();
-        let mut ncalls = 0usize;
-        for b in list {
-            let bo = b
-                .as_object()
-                .ok_or_else(|| RpcError::invalid_params("expected bundle object"))?;
-            let accounts = crate::overrides::state(
-                bo.get("stateOverride"),
-                0,
-                c.be.chain.spec().ethereum_rules,
-            )?;
-            let block = crate::overrides::block(bo.get("blockOverride"), 0)?;
-            let mut calls = Vec::new();
-            if let Some(cs) = bo.get("transactions").and_then(Value::as_array) {
-                for t in cs {
-                    let obj = t.as_object().ok_or_else(|| {
-                        RpcError::invalid_params("invalid transaction: expected object")
-                    })?;
-                    // the node's chain id and --rpc.gascap, as eth_call and eth_simulateV1
-                    calls.push(call_args::parse(
-                        obj,
-                        c.limits.call_gas_cap,
-                        c.be.chain.spec().chain_id,
-                        c.be.chain.spec().ethereum_rules,
-                    )?);
-                }
-            }
-            ncalls += calls.len();
-            if ncalls > MAX_CALLS {
-                return Err(RpcError::invalid_params(format!(
-                    "too many calls: {ncalls} > {MAX_CALLS}"
-                )));
-            }
-            bundles.push((Overrides { accounts, block }, calls));
-        }
-        let (_, hash) = crate::eth::state_block(c, p, 1)?;
-        run_legacy(c, hash, parse_legacy_bundles(bundles))
-    });
-    r.add("eth_callBundle", Cost::C3, |c, p| {
-        let o = p
-            .opt(0)
-            .and_then(Value::as_object)
-            .ok_or_else(|| RpcError::invalid_params("expected object"))?;
-        let txs = o
-            .get("txs")
-            .and_then(Value::as_array)
-            .ok_or_else(|| RpcError::invalid_params("missing txs"))?;
-        if txs.len() > MAX_CALLS {
-            return Err(RpcError::invalid_params(format!(
-                "too many txs: {} > {MAX_CALLS}",
-                txs.len()
-            )));
-        }
-        let chain_id = c.be.chain.spec().chain_id;
-        let mut calls = Vec::new();
-        for t in txs {
-            let s = t
-                .as_str()
-                .ok_or_else(|| RpcError::invalid_params("tx must be a hex string"))?;
-            let raw = alloy_primitives::hex::decode(s)
-                .map_err(|_| RpcError::invalid_params("invalid tx: not hex"))?;
-            let tx = xone_executor::tx::decode(&raw, chain_id)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            calls.push(CallRequest {
-                from: Some(tx.from),
-                to: tx.to,
-                gas: Some(capped_gas(tx.gas, c.limits.call_gas_cap)),
-                gas_price: Some(tx.gas_price),
-                max_fee: None,
-                max_priority_fee: tx.priority_fee,
-                value: Some(tx.value),
-                data: tx.data,
-                nonce: Some(tx.nonce),
-                access_list: None,
-                chain_id: tx.chain_id,
-                blob_fee_cap: tx.blob_fee_cap.map(U256::from),
-                blob_hashes: tx.blob_hashes,
-                authorizations: tx.authorizations,
-                overrides: Overrides::default(),
-            });
-        }
-        let (_, hash) = crate::eth::state_block(c, p, 1)?;
-        run_legacy(
-            c,
-            hash,
-            parse_legacy_bundles(vec![(Overrides::default(), calls)]),
-        )
-    });
-}
-
-#[cfg(test)]
-mod gas_cap_tests {
-    use super::capped_gas;
-
-    /// eth_callBundle gas follows --rpc.gascap; 0 is no cap.
-    #[test]
-    fn bundle_gas_is_clamped_to_the_rpc_gas_cap() {
-        assert_eq!(capped_gas(50_000_000, 10_000_000), 10_000_000);
-        assert_eq!(capped_gas(21_000, 10_000_000), 21_000);
-        assert_eq!(capped_gas(50_000_000, 0), 50_000_000);
-    }
-
-    #[test]
-    fn legacy_block_override_cannot_reenable_xdcx_precompiles() {
-        let spec = xone_chainspec::mainnet();
-        let disable = match spec.effective.tip_xdcx_miner_disable {
-            xone_chainspec::ForkBlock::At(b) => b,
-            _ => panic!("mainnet must disable XDCx miner"),
-        };
-        let base = super::Header {
-            number: disable,
-            ..Default::default()
-        };
-        let parsed = vec![super::ParsedBlock {
-            overrides: super::Overrides {
-                block: super::BlockOverrides {
-                    number: Some(disable - 1),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            beacon_root: None,
-            number: Some(disable - 1),
-            time: None,
-            calls: vec![],
-        }];
-        let err = super::check_legacy_xdcx_override(&spec, &base, &parsed).unwrap_err();
-        assert!(err.message.contains("XDCx precompiles"), "{}", err.message);
-    }
 }

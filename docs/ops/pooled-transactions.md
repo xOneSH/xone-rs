@@ -14,3 +14,7 @@ Code 0x08 (`NewPooledTransactionHashes` / legacy `OrderTxMsg`) is still drained 
 This node does not yet announce or fetch by hash over 0x08.
 
 No operator flag is required. The pool contents are those already subject to `--txpool.*`.
+
+## Type 0x50 on a pq-devnet build
+
+A pq-devnet build checks the post-quantum signature before it accepts a type 0x50 transaction. A bad signature spends a verify budget, and so does a signature that verifies and is then not admitted. Peers in one IPv4 prefix of 24 bits, or one IPv6 prefix of 48 bits, share a budget. Peers behind one proxy share it too, because they share the prefix. A refusal waits until the budget refills. The peer is not disconnected for it. Peers with no address share one budget, so a new node key does not start a fresh one. A second budget caps the total rate across every prefix, so holding many prefixes does not multiply it. A heavier signature scheme spends more of the budget than ML-DSA-65. Transactions this node already took, its journal and its reinjection, do not spend either budget. A signature that already verified is not verified again while that result is still cached.

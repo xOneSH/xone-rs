@@ -21,10 +21,24 @@ xone-primitives.workspace = true
 xone-state.workspace = true
 serde_json.workspace = true
 
+[features]
+# Pool admission of the PQ transaction type 0x50 from `pqTxBlock`. Forwarded by xone-node
+# `pq-devnet`; bin/xone does not enable it, so a default build refuses the type as before.
+pq-devnet = ["xone-executor/pq-devnet", "xone-chainspec/pq-devnet"]
+# Lab only, off by default, never with `pq-devnet`: the proposer seal under a post-quantum signature profile
+# (`producer::seal_v2::seal_profiled`). bin/xone does not enable it.
+pq-profiles-lab = ["xone-consensus/pq-profiles-lab"]
+
 [dev-dependencies]
 proptest.workspace = true
+# the shared test fake testkit::MemState
+xone-state = { workspace = true, features = ["testkit"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 k256.workspace = true
 alloy-trie.workspace = true
 xone-db = { workspace = true, features = ["fault-injection"] }
 serde.workspace = true
+# real ML-DSA signatures for the 0x50 admission tests (feature `pq-devnet`); same pin as xone-executor
+fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
+# SLH-DSA signatures of the largest FIPS 205 sets for the 0x50 size tests; same pin as xone-executor
+slh-dsa = "=0.2.0"

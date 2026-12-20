@@ -69,7 +69,7 @@ fn num(p: &Params, i: usize) -> Result<usize, RpcError> {
     let n = match p.opt(i) {
         Some(Value::Number(n)) => n.as_u64().ok_or_else(bad)?,
         Some(Value::String(s)) => {
-            u64::from_str_radix(s.strip_prefix("0x").ok_or_else(bad)?, 16).map_err(|_| bad())?
+            crate::types::hex_u64(s.strip_prefix("0x").ok_or_else(bad)?).ok_or_else(bad)?
         }
         _ => return Err(bad()),
     };
@@ -90,8 +90,9 @@ fn slim(mut b: Value, count: usize) -> Value {
 fn receipts(c: &Ctx, b: &crate::api::BlockView) -> Result<(Vec<Value>, U256), RpcError> {
     c.be.chain.history(Class::Receipt, b.header.number)?;
     let rc = c.receipts_of(b.hash, || RpcError::server("receipts not found"))?;
-    let id = c.be.chain.spec().chain_id;
-    let (mut out, mut fees, mut first_log) = (Vec::with_capacity(b.txs.len()), U256::ZERO, 0usize);
+    let (mut out, mut fees, mut first_log, mut sum_before) =
+        (Vec::with_capacity(b.txs.len()), U256::ZERO, 0usize, 0u64);
+    let per_tx = c.be.chain.spec().is_eip8116_at(b.header.timestamp);
     for (i, t) in b.txs.iter().enumerate() {
         let l = Loc {
             block: b.hash,
@@ -105,7 +106,10 @@ fn receipts(c: &Ctx, b: &crate::api::BlockView) -> Result<(Vec<Value>, U256), Rp
                 b.header.excess_blob_gas,
             ),
         };
-        let r = receipt_json_at(t, &rc, i, first_log, &l, id)?;
+        let r = receipt_json_at(t, &rc, i, first_log, sum_before, &l, c.be.chain.spec())?;
+        if per_tx {
+            sum_before = sum_before.saturating_add(rc.get(i).map_or(0, |r| r.cumulative_gas_used));
+        }
         first_log += rc.get(i).map_or(0, |r| r.logs.len());
         let field = |k: &str| {
             r.get(k)
@@ -403,8 +407,8 @@ pub(crate) fn mined_by_sender_nonce(
             .and_then(|h| c.be.chain.block(h));
     Ok(b.and_then(|b| {
         b.txs.iter().find_map(|raw| {
-            let t = tx::decode(raw, chain_id).ok()?;
-            (t.from == who && t.nonce == nonce).then(|| keccak256(raw))
+            let t = tx::decode_stored(raw, chain_id, None).ok()?;
+            (t.from == who && t.nonce == nonce).then(|| xone_executor::tx::tx_hash(raw))
         })
     }))
 }
@@ -453,7 +457,12 @@ pub(crate) fn creator_tx(
     for (raw, out) in b.txs.iter().zip(traces) {
         if let crate::api::TraceOut::Call(f) = out {
             if let Some(creator) = creating_frame(&f, who) {
-                return Ok(Some((n, raw.clone(), keccak256(raw), creator)));
+                return Ok(Some((
+                    n,
+                    raw.clone(),
+                    xone_executor::tx::tx_hash(raw),
+                    creator,
+                )));
             }
         }
     }
@@ -470,7 +479,7 @@ pub fn touched(
 ) -> std::collections::BTreeSet<Address> {
     let mut out = std::collections::BTreeSet::new();
     for raw in txs {
-        if let Ok(t) = tx::decode(raw, chain_id) {
+        if let Ok(t) = tx::decode_stored(raw, chain_id, None) {
             out.insert(t.from);
             out.extend(t.to);
         }
@@ -630,7 +639,7 @@ fn append_touching(
     let (rcs, _) = receipts(c, &b)?;
     let mut hits: Vec<(Value, Value)> = Vec::new();
     for (i, raw) in b.txs.iter().enumerate() {
-        let Ok(t) = tx::decode(raw, chain_id) else {
+        let Ok(t) = tx::decode_stored(raw, chain_id, None) else {
             continue;
         };
         let in_logs = rcs.get(i).is_some_and(|r| {

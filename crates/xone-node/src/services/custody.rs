@@ -65,6 +65,9 @@ pub const MAX_HELD: usize = 4096;
 /// ponytail: a constant, tie it to `--blobpool.datacap` if an operator needs to raise it.
 pub const MAX_HELD_BYTES: usize = 1 << 30;
 
+/// Hashes looked at for one inbound `GetCells` (the eth/72 soft limit and the EIP-8408 cap).
+pub const MAX_SERVE_CELL_HASHES: usize = 64;
+
 fn cell_bytes(cells: &[Bytes]) -> usize {
     cells.iter().map(|c| c.len()).sum()
 }
@@ -191,6 +194,88 @@ impl<P: Copy + Eq + std::hash::Hash> Held<P> {
     /// The cells held of `hash` at column `col`, one per blob.
     pub fn cells(&self, hash: &B256, col: u8) -> Option<&[Bytes]> {
         self.txs.get(hash)?.cols.get(&col).map(Vec::as_slice)
+    }
+
+    /// The held cells of `hash` among the columns `want`: the columns actually held and the
+    /// cells in EIP-8408 `Cells` order (blob order, then increasing column). `None` when none of
+    /// `want` is held.
+    pub fn answer(&self, hash: &B256, want: &CustodyBitmap) -> Option<(CustodyBitmap, Vec<Bytes>)> {
+        let t = self.txs.get(hash)?;
+        let cols: Vec<&Vec<Bytes>> = t
+            .cols
+            .iter()
+            .filter(|(c, _)| has(want, usize::from(**c)))
+            .map(|(_, v)| v)
+            .collect();
+        let blobs = cols.first()?.len();
+        if cols.iter().any(|v| v.len() != blobs) {
+            return None;
+        }
+        let mut mask = [0u8; 16];
+        for (c, _) in t.cols.iter().filter(|(c, _)| has(want, usize::from(**c))) {
+            mask[usize::from(*c) / 8] |= 1 << (c % 8);
+        }
+        let cells = (0..blobs)
+            .flat_map(|b| cols.iter().map(move |v| v[b].clone()))
+            .collect();
+        Some((mask, cells))
+    }
+
+    /// The answer to a shared (eth/72) `GetCells`: one mask for every returned transaction, so
+    /// only transactions holding all of `want` are returned. At most [`MAX_SERVE_CELL_HASHES`]
+    /// hashes are looked at, and the answer stops once `soft_bytes` of cells are in it.
+    pub fn shared_answer(
+        &self,
+        hashes: &[B256],
+        want: &CustodyBitmap,
+        soft_bytes: usize,
+    ) -> (Vec<B256>, Vec<Vec<Bytes>>) {
+        let (mut hs, mut cells, mut bytes) = (Vec::new(), Vec::new(), 0usize);
+        for h in hashes.iter().take(MAX_SERVE_CELL_HASHES) {
+            if bytes >= soft_bytes {
+                break;
+            }
+            if let Some((got, c)) = self.answer(h, want) {
+                if got == *want && !hs.contains(h) {
+                    bytes += cell_bytes(&c);
+                    hs.push(*h);
+                    cells.push(c);
+                }
+            }
+        }
+        (hs, cells)
+    }
+
+    /// The answer to an eth/73 indexed `GetCells` whose table already passed
+    /// `xone_net::eth::indexed::validate`: per returned transaction the held part of its
+    /// requested mask (a subset, EIP-8408 `Cells` rule 4), and the canonical table of those
+    /// masks. Bounded like [`Self::shared_answer`].
+    #[allow(clippy::type_complexity)]
+    pub fn indexed_answer(
+        &self,
+        hashes: &[B256],
+        masks: &[CustodyBitmap],
+        ids: &[u8],
+        soft_bytes: usize,
+    ) -> (Vec<B256>, Vec<Vec<Bytes>>, Vec<CustodyBitmap>, Vec<u8>) {
+        let (mut hs, mut cells, mut got, mut bytes) = (Vec::new(), Vec::new(), Vec::new(), 0usize);
+        for (h, id) in hashes.iter().zip(ids).take(MAX_SERVE_CELL_HASHES) {
+            if bytes >= soft_bytes {
+                break;
+            }
+            let Some(want) = masks.get(usize::from(*id)) else {
+                continue;
+            };
+            if let Some((m, c)) = self.answer(h, want) {
+                bytes += cell_bytes(&c);
+                hs.push(*h);
+                cells.push(c);
+                got.push(m);
+            }
+        }
+        // at most 64 hashes, so at most 64 distinct masks
+        let (table, ids) = xone_net::eth::indexed::table(&got).unwrap_or_default();
+        (hs, cells, table, ids)
     }
 
     /// Forget `hash` (it left the pool or was included).
@@ -592,6 +677,46 @@ mod tests {
         assert_eq!(h.bytes, h.txs.len() * per_tx);
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+        /// Through any run of records (1 to 6 blobs, cells up to 64 KiB, all 128
+        /// columns) and removals, the byte count is exact and stays within `MAX_HELD_BYTES`
+        /// unless one transaction alone is larger.
+        #[test]
+        fn prop_held_cells_stay_within_the_byte_cap(
+            run in crate::services::bounded_ops::ops(400, 300)
+        ) {
+            use crate::services::bounded_ops::Op;
+            let mut h: Held<u8> = Held::default();
+            for op in run {
+                let hash = |k: u32| B256::from(alloy_primitives::U256::from(k));
+                match op {
+                    Op::Push(k) => {
+                        let blobs = 1 + usize::try_from(k % 6).unwrap();
+                        let size = 2048 << (k % 6);
+                        let cell = Bytes::from(vec![0u8; size]);
+                        let cells = vec![cell; blobs * 128];
+                        h.record(hash(k), 1, &CUSTODY_BITMAP_ALL, blobs, &cells, k % 2 == 0);
+                    }
+                    Op::Remove(k) => h.remove(&hash(k)),
+                }
+                let exact: usize = h
+                    .txs
+                    .values()
+                    .map(|t| t.cols.values().map(|v| cell_bytes(v)).sum::<usize>())
+                    .sum();
+                proptest::prop_assert_eq!(h.bytes, exact);
+                proptest::prop_assert_eq!(h.order.len(), h.txs.len());
+                proptest::prop_assert!(
+                    h.bytes <= MAX_HELD_BYTES || h.txs.len() == 1,
+                    "{} bytes in {} transactions",
+                    h.bytes,
+                    h.txs.len()
+                );
+            }
+        }
+    }
+
     #[test]
     fn held_cells_are_kept_per_column_in_either_order() {
         let mut h: Held<u8> = Held::default();
@@ -855,5 +980,101 @@ mod tests {
         let (roll, _) = rolls();
         assert!(roll < 100);
         set(CUSTODY_BITMAP_ALL);
+    }
+
+    /// Cell `b`,`col` of the synthetic held transaction: 2048 bytes of `b * 16 + col`.
+    fn cell73(b: usize, col: usize) -> Bytes {
+        Bytes::from(vec![u8::try_from(b * 16 + col).unwrap(); 2048])
+    }
+
+    /// `Held` with one transaction of `blobs` blobs whose columns `cols` are held.
+    fn held_with(hash: B256, blobs: usize, cols: &[usize]) -> Held<u8> {
+        let mut h = Held::<u8>::default();
+        let mut mask = [0u8; 16];
+        for c in cols {
+            mask[c / 8] |= 1 << (c % 8);
+        }
+        // record takes blob-major cells: blob 0's columns, then blob 1's
+        let cells: Vec<Bytes> = (0..blobs)
+            .flat_map(|b| cols.iter().map(move |c| cell73(b, *c)))
+            .collect();
+        h.record(hash, 1, &mask, blobs, &cells, false);
+        h
+    }
+
+    fn mask_of(cols: &[usize]) -> CustodyBitmap {
+        let mut m = [0u8; 16];
+        for c in cols {
+            m[c / 8] |= 1 << (c % 8);
+        }
+        m
+    }
+
+    /// EIP-8408 `Cells` rule 5: blob order first, then increasing column; only held columns
+    /// of the request come back, and the answer mask says which.
+    #[test]
+    fn an_answer_is_the_held_part_of_the_request_in_blob_then_column_order() {
+        let x = B256::repeat_byte(0x31);
+        let h = held_with(x, 2, &[3, 9, 70]);
+        let (m, cells) = h.answer(&x, &mask_of(&[9, 3, 100])).unwrap();
+        assert_eq!(m, mask_of(&[3, 9]));
+        assert_eq!(
+            cells,
+            vec![cell73(0, 3), cell73(0, 9), cell73(1, 3), cell73(1, 9)]
+        );
+        assert!(h.answer(&x, &mask_of(&[100])).is_none());
+        assert!(h.answer(&B256::ZERO, &mask_of(&[3])).is_none());
+    }
+
+    /// The shared (eth/72) answer has one mask, so a transaction that holds only part of it
+    /// is left out; unknown hashes are left out too.
+    #[test]
+    fn a_shared_answer_returns_only_full_holders() {
+        let (a, b) = (B256::repeat_byte(0x41), B256::repeat_byte(0x42));
+        let mut h = held_with(a, 1, &[1, 2]);
+        let more = held_with(b, 1, &[1]);
+        h.txs.extend(more.txs);
+        let (hs, cells) = h.shared_answer(&[B256::ZERO, a, b], &mask_of(&[1, 2]), 1 << 20);
+        assert_eq!(hs, vec![a]);
+        assert_eq!(cells, vec![vec![cell73(0, 1), cell73(0, 2)]]);
+        // the soft limit stops the answer after the first transaction that reaches it
+        let (hs, _) = h.shared_answer(&[a, a], &mask_of(&[1, 2]), 1);
+        assert_eq!(hs, vec![a]);
+    }
+
+    /// The indexed (eth/73) answer gives each transaction its held subset and a canonical
+    /// table, which passes the same validation a requester runs, and survives the wire codec.
+    #[test]
+    fn an_indexed_answer_has_per_transaction_subsets_and_a_valid_table() {
+        use xone_net::eth::{self, indexed, Framing, Message, Raw};
+        let (a, b, c) = (
+            B256::repeat_byte(0x51),
+            B256::repeat_byte(0x52),
+            B256::repeat_byte(0x53),
+        );
+        let mut h = held_with(a, 1, &[1, 2]);
+        h.txs.extend(held_with(b, 2, &[2]).txs);
+        let req_masks = [mask_of(&[1, 2]), mask_of(&[2, 5])];
+        let (hs, cells, masks, ids) = h.indexed_answer(&[a, b, c], &req_masks, &[0, 1, 0], 1 << 20);
+        assert_eq!(hs, vec![a, b]);
+        assert_eq!(masks, vec![mask_of(&[1, 2]), mask_of(&[2])]);
+        assert_eq!(ids, vec![0, 1]);
+        assert_eq!(cells[1], vec![cell73(0, 2), cell73(1, 2)]);
+        indexed::validate(&hs, &masks, &ids, true).unwrap();
+        let reply = Message::CellsIndexed {
+            id: Some(4),
+            hashes: hs,
+            cells: Raw(alloy_rlp::encode(&cells).into()),
+            masks,
+            mask_ids: ids,
+        };
+        let (code, body) = eth::encode_for(Framing::RequestId, 73, &reply).unwrap();
+        assert_eq!(
+            eth::decode_for(Framing::RequestId, 73, code, &body).unwrap(),
+            reply
+        );
+        // nothing held: the EIP-8408 empty answer
+        let (hs, cells, masks, ids) = h.indexed_answer(&[c], &req_masks[..1], &[0], 1 << 20);
+        assert!(hs.is_empty() && cells.is_empty() && masks.is_empty() && ids.is_empty());
     }
 }

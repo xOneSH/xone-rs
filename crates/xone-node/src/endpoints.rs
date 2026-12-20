@@ -109,9 +109,10 @@ pub fn warn_unless_loopback(service: &str, addr: &str) {
     }
 }
 
-/// Warns when `service` sends a credential over plain HTTP to `host` (a name or IP, optionally
-/// `:port` or `[v6]:port`) that is not loopback. True when it warned.
-pub fn warn_secret_in_clear(service: &str, host: &str) -> bool {
+/// Guards a credential sent over plain HTTP to `host` (a name or IP, optionally `:port` or
+/// `[v6]:port`). Loopback passes silently. Another host is refused unless `allow` is set; with
+/// `allow` the send goes ahead with a WARN line (opt-in).
+pub fn guard_secret_in_clear(service: &str, host: &str, allow: bool) -> Result<(), String> {
     let name = match host.strip_prefix('[') {
         Some(r) => r.split(']').next().unwrap_or(r),
         None => match host.rsplit_once(':') {
@@ -120,13 +121,16 @@ pub fn warn_secret_in_clear(service: &str, host: &str) -> bool {
         },
     };
     if is_loopback(name) {
-        return false;
+        return Ok(());
     }
-    eprintln!("WARN {service}: the credential goes in clear over http:// to {name}; use a loopback endpoint or a TLS proxy");
-    true
+    if !allow {
+        return Err(format!("{service}: refusing to send the credential in clear over http:// to {name}; use https://, a loopback endpoint, or --{service}.allow-plaintext"));
+    }
+    eprintln!("WARN {service}: the credential goes in clear over http:// to {name}; use https://, a loopback endpoint or a TLS proxy");
+    Ok(())
 }
 
-/// The connections a side listener (pprof, MCP, light RPC, dev explorer) serves at once:
+/// The connections a side listener (pprof, light RPC) serves at once:
 /// each one holds a thread, so a client cannot make the listener start threads
 /// without bound. Over the cap a new connection is closed at once.
 #[derive(Clone)]
@@ -150,7 +154,7 @@ impl ConnSlots {
     pub fn take(&self) -> Option<ConnSlot> {
         let max = self.max;
         self.live
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < max).then_some(n + 1)
             })
             .ok()
@@ -168,16 +172,19 @@ impl Drop for ConnSlot {
 mod tests {
     use super::*;
 
-    /// a credential over plain HTTP to a non-loopback host is warned about.
+    /// a credential over plain HTTP to a non-loopback host is refused without the opt-in, and
+    /// passes (with a WARN) with it; loopback always passes.
     #[test]
-    fn credential_over_plaintext_to_a_remote_host_warns() {
+    fn credential_over_plaintext_to_a_remote_host_needs_the_opt_in() {
         for h in [
             "203.0.113.9:8086",
             "influx.corp:8086",
             "[2001:db8::1]:8086",
             "2001:db8::1",
         ] {
-            assert!(warn_secret_in_clear("t", h), "{h}");
+            let e = guard_secret_in_clear("t", h, false).unwrap_err();
+            assert!(e.contains("--t.allow-plaintext"), "{e}");
+            assert!(guard_secret_in_clear("t", h, true).is_ok(), "{h}");
         }
         for h in [
             "127.0.0.1:8086",
@@ -186,7 +193,46 @@ mod tests {
             "::1",
             "127.0.0.1",
         ] {
-            assert!(!warn_secret_in_clear("t", h), "{h}");
+            assert!(guard_secret_in_clear("t", h, false).is_ok(), "{h}");
+        }
+    }
+
+    fn any_ip() -> impl proptest::strategy::Strategy<Value = std::net::IpAddr> {
+        use proptest::prelude::*;
+        prop_oneof![
+            any::<[u8; 4]>().prop_map(std::net::IpAddr::from),
+            any::<[u8; 4]>().prop_map(|o| std::net::IpAddr::from([127, o[1], o[2], o[3]])),
+            any::<[u8; 16]>().prop_map(std::net::IpAddr::from),
+            Just(std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST)),
+        ]
+    }
+
+    proptest::proptest! {
+        /// A push URL's credential is refused without the opt-in exactly when the URL
+        /// scheme is `http` and the host is not loopback, for the host form either pusher passes.
+        #[test]
+        fn prop_credential_in_clear_matches_the_url_scheme(
+            ip in any_ip(),
+            tls in proptest::prelude::any::<bool>(),
+            port in proptest::option::of(1u16..),
+        ) {
+            let host = match ip {
+                std::net::IpAddr::V4(a) => a.to_string(),
+                std::net::IpAddr::V6(a) => format!("[{a}]"),
+            };
+            let scheme = if tls { "https" } else { "http" };
+            let url = match port {
+                Some(p) => format!("{scheme}://{host}:{p}/m"),
+                None => format!("{scheme}://{host}/m"),
+            };
+            let t = crate::observe::wire::parse_target(&url, ["https", "http"], "/").unwrap();
+            proptest::prop_assert_eq!(t.tls, tls);
+            let want = !tls && !ip.is_loopback();
+            for h in [t.host.clone(), t.authority()] {
+                let refused = !t.tls && guard_secret_in_clear("t", &h, false).is_err();
+                proptest::prop_assert_eq!(refused, want, "{} via {}", url, h);
+                proptest::prop_assert!(guard_secret_in_clear("t", &h, true).is_ok());
+            }
         }
     }
 
@@ -213,7 +259,7 @@ mod tests {
 
     #[test]
     fn only_a_local_host_header_passes() {
-        let req = |h: &str| format!("POST /mcp HTTP/1.1\r\n{h}Content-Length: 0");
+        let req = |h: &str| format!("POST / HTTP/1.1\r\n{h}Content-Length: 0");
         for ok in [
             "Host: 127.0.0.1:8755\r\n",
             "host: localhost\r\n",

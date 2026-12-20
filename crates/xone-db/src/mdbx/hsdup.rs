@@ -19,7 +19,7 @@ use std::sync::{PoisonError, RwLock};
 pub(crate) const NAME: &str = "HashedStorages";
 pub(crate) const TMP: &str = "_HashedStoragesDup";
 pub(crate) const TRIE: &str = "TrieNodes";
-const SLOT: usize = 32;
+pub(crate) const SLOT: usize = 32;
 /// `pathpack::PACK_VER`: the first byte of a packed path (never a nibble of a legacy key).
 const PACK_VER: u8 = 0x81;
 /// `pathpack`: values of a 2-byte chunk are below this; a chunk of 3 nibbles is full.
@@ -97,6 +97,11 @@ impl Shape {
                 .then(|| (&key[..o], &key[o..])),
         }
     }
+}
+
+/// Whether the layout can hold the logical key `key` ([`put`] refuses one it cannot).
+pub(crate) fn holds(sh: Shape, key: &[u8]) -> bool {
+    sh.split(key).is_some()
 }
 
 pub(crate) fn flags_for(name: &str) -> TableFlags {
@@ -214,11 +219,11 @@ pub(crate) fn unpack_node(v: &[u8]) -> Cow<'_, [u8]> {
             out.extend_from_slice(&u16::try_from(payload).unwrap_or(0).to_be_bytes());
         }
     }
-    let mut h = hashes.chunks_exact(32);
+    let mut h = hashes.as_chunks::<32>().0.iter();
     for i in 0..16 {
         if mask & (1 << i) != 0 {
             out.push(0xa0);
-            out.extend_from_slice(h.next().unwrap_or(&[]));
+            out.extend_from_slice(h.next().map_or(&[][..], |c| &c[..]));
         } else {
             out.push(0x80);
         }

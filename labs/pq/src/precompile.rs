@@ -6,6 +6,15 @@
 //! - EIP-8052 Falcon-512 split into `FALCON_HASH_TO_POINT_SHAKE256`, `FALCON_HASH_TO_POINT_KECCAKPRNG`
 //!   (1000 gas each) and `FALCON_CORE` (2000 gas). Addresses are TBD in the EIP; the lab uses none.
 //!
+//! - BSC BEP-736 (merged Draft, 3 Dec 2026) `MLDSA44VERIFY` (0x101) and `SLHDSASHA2128SVERIFY`
+//!   (0x102): input `pk ++ msg(32) ++ sig`, exact length, pure mode, empty context, 1 or 0 out,
+//!   fixed gas 10,000 and 60,000. Modelled for comparison with EIP-8355; see `docs/pq/precompile-lab.md`
+//!   section 6.
+//! - BEP-736 for Hooke as bnb-chain/BEPs#743 and bnb-chain/bsc#3927 have it (both open,
+//!   UNVERIFIED-upstream): `MLDSA65VERIFY` (0x71, fixed 9,000) and `SLHDSASHA2128SVERIFY` (0x72, fixed
+//!   30,000), same input and output rules. Devnet profile rows `BEP743_*`; see
+//!   `docs/pq/bsc-bep736-hooke.md`.
+//!
 //! Interpretation choices where EIP-8052 is open are listed in `docs/pq/precompile-lab.md` section 3.
 
 use alloy_primitives::keccak256;
@@ -92,6 +101,136 @@ fn verify_mldsa<P: MlDsaParams>(input: &[u8], pk_len: usize, sig_len: usize) -> 
     ml_dsa::Signature::<P>::decode(&sig).is_some_and(|s| vk.verify_with_context(msg, &[], &s))
 }
 
+// ---------------------------------------------------------------- BSC BEP-736
+// Used by tests/bep736.rs; the timing loop already covers ML-DSA-44 through the EIP-8355 row.
+
+/// Which FIPS scheme a BEP-736 precompile verifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Bep736Scheme {
+    MlDsa44,
+    /// The Hooke rows of bnb-chain/BEPs#743 only.
+    MlDsa65,
+    SlhDsaSha2_128s,
+}
+
+/// One BEP-736 precompile (bnb-chain/BEPs `BEP-736.md` at `22dab0ff`, sections 4.1-4.4).
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub struct Bep736Pc {
+    pub name: &'static str,
+    pub address: u16,
+    pub scheme: Bep736Scheme,
+    pub pk_len: usize,
+    pub sig_len: usize,
+    pub gas: u64,
+}
+
+/// BEP-736 signs exactly 32 bytes; the length is part of the input check.
+#[allow(dead_code)]
+pub const BEP736_MSG_LEN: usize = 32;
+
+#[allow(dead_code)]
+pub const BEP736_MLDSA44: Bep736Pc = Bep736Pc {
+    name: "MLDSA44VERIFY",
+    address: 0x101,
+    scheme: Bep736Scheme::MlDsa44,
+    pk_len: 1312,
+    sig_len: 2420,
+    gas: 10_000,
+};
+#[allow(dead_code)]
+pub const BEP736_SLHDSA128S: Bep736Pc = Bep736Pc {
+    name: "SLHDSASHA2128SVERIFY",
+    address: 0x102,
+    scheme: Bep736Scheme::SlhDsaSha2_128s,
+    pk_len: 32,
+    sig_len: 7856,
+    gas: 60_000,
+};
+
+// BEP-736 as bnb-chain/BEPs#743 (head `d8c0b847`, open, updated 15 Dec 2026) and bnb-chain/bsc#3927
+// (head `4d45611b`, open) change it for the Hooke fork: ML-DSA-65 at 0x71 for a fixed 9,000 gas and
+// SLH-DSA-SHA2-128s at 0x72 for a fixed 30,000 gas, exact-length `pk ++ msg(32) ++ sig`, pure ML-DSA and
+// SLH-DSA with an empty context, a 32-byte 1 or 0 and never a revert. UNVERIFIED-upstream: neither PR
+// is merged. Lab rows for a devnet profile only; the 22dab0ff rows above stay (the 0x0101 devnet
+// verifier, the fuzz target and the verify cache use them).
+
+/// BEPs#743 `MLDSA65VERIFY` (Hooke).
+#[allow(dead_code)]
+pub const BEP743_MLDSA65: Bep736Pc = Bep736Pc {
+    name: "MLDSA65VERIFY",
+    address: 0x71,
+    scheme: Bep736Scheme::MlDsa65,
+    pk_len: 1952,
+    sig_len: 3309,
+    gas: 9_000,
+};
+/// BEPs#743 `SLHDSASHA2128SVERIFY` (Hooke).
+#[allow(dead_code)]
+pub const BEP743_SLHDSA128S: Bep736Pc = Bep736Pc {
+    name: "SLHDSASHA2128SVERIFY",
+    address: 0x72,
+    scheme: Bep736Scheme::SlhDsaSha2_128s,
+    pk_len: 32,
+    sig_len: 7856,
+    gas: 30_000,
+};
+
+#[allow(dead_code)]
+impl Bep736Pc {
+    pub fn input_len(&self) -> usize {
+        self.pk_len + BEP736_MSG_LEN + self.sig_len
+    }
+
+    /// `pk ++ msg ++ sig`; any other length, or an encoding the standard rejects, is 0. Never reverts.
+    pub fn run(&self, input: &[u8]) -> [u8; 32] {
+        if input.len() != self.input_len() {
+            return [0; 32];
+        }
+        let (pk, rest) = input.split_at(self.pk_len);
+        let (msg, sig) = rest.split_at(BEP736_MSG_LEN);
+        let ok = match self.scheme {
+            Bep736Scheme::MlDsa44 => {
+                let (Ok(pk), Ok(sig)) = (
+                    EncodedVerifyingKey::<MlDsa44>::try_from(pk),
+                    EncodedSignature::<MlDsa44>::try_from(sig),
+                ) else {
+                    return [0; 32];
+                };
+                let vk = ml_dsa::VerifyingKey::<MlDsa44>::decode(&pk);
+                ml_dsa::Signature::<MlDsa44>::decode(&sig)
+                    .is_some_and(|s| vk.verify_with_context(msg, &[], &s))
+            }
+            Bep736Scheme::MlDsa65 => {
+                let (Ok(pk), Ok(sig)) = (
+                    EncodedVerifyingKey::<MlDsa65>::try_from(pk),
+                    EncodedSignature::<MlDsa65>::try_from(sig),
+                ) else {
+                    return [0; 32];
+                };
+                let vk = ml_dsa::VerifyingKey::<MlDsa65>::decode(&pk);
+                ml_dsa::Signature::<MlDsa65>::decode(&sig)
+                    .is_some_and(|s| vk.verify_with_context(msg, &[], &s))
+            }
+            Bep736Scheme::SlhDsaSha2_128s => {
+                use fips205::slh_dsa_sha2_128s as slh;
+                use fips205::traits::{SerDes as _, Verifier as _};
+                let sig: [u8; slh::SIG_LEN] = sig.try_into().expect("length checked");
+                <[u8; slh::PK_LEN]>::try_from(pk)
+                    .ok()
+                    .and_then(|pk| slh::PublicKey::try_from_bytes(pk).ok())
+                    .is_some_and(|pk| pk.verify(msg, &sig, &[]))
+            }
+        };
+        if ok {
+            ONE
+        } else {
+            [0; 32]
+        }
+    }
+}
+
 // ---------------------------------------------------------------- EIP-8052 Falcon-512
 
 pub const N: usize = 512;
@@ -145,7 +284,7 @@ pub fn hash_to_point(xof: Xof, salt: &[u8], msg: &[u8]) -> [u16; N] {
                 b[..32].copy_from_slice(state.as_slice());
                 b[32..].copy_from_slice(&k.to_be_bytes());
                 let blk = keccak256(b);
-                for ch in blk.chunks_exact(2) {
+                for ch in blk.as_chunks::<2>().0 {
                     take(u16::from_be_bytes([ch[0], ch[1]]), &mut c, &mut i);
                 }
                 k += 1;
@@ -408,6 +547,20 @@ mod tests {
         alloy_primitives::hex::decode(s.trim()).unwrap()
     }
 
+    /// The precompile lengths are a second copy of the shipping size table.
+    #[test]
+    fn precompile_lengths_match_the_shipping_pq_sizes() {
+        for (pc, id) in [(MLDSA65, 0x0002), (MLDSA87, 0x0003)] {
+            let s = xone_primitives::pq_sizes(id).unwrap();
+            assert_eq!(
+                (pc.pk_len, pc.sig_len),
+                (s.public_key, s.signature),
+                "{}",
+                pc.name
+            );
+        }
+    }
+
     #[test]
     fn polymul_matches_schoolbook() {
         let a: [u32; N] = std::array::from_fn(|i| (i as u32 * 7919 + 3) % Q);
@@ -486,6 +639,43 @@ mod tests {
     }
 
     #[test]
+    fn falcon_verify_rejects_malformed_inputs() {
+        let (pk, nonce, msg, s2) = kats("falcon512-KAT.rsp").remove(0);
+        let ok = |pk: &[u8], s2: &[u8]| falcon_verify(Xof::Shake256, pk, &nonce, &msg, s2);
+        assert!(ok(&pk, &s2));
+        let mut bad = pk.clone();
+        bad[0] = 0x0a; // wrong header byte
+        assert!(!ok(&bad, &s2));
+        assert!(!ok(&pk[..896], &s2));
+        let mut long = pk.clone();
+        long.push(0);
+        assert!(!ok(&long, &s2));
+        // Zero padding up to 626 bytes is the same signature; one more byte is refused.
+        let mut padded = s2.clone();
+        padded.resize(626, 0);
+        assert!(ok(&pk, &padded));
+        padded.push(0);
+        assert!(!ok(&pk, &padded));
+        padded.push(0);
+        assert!(!ok(&pk, &padded));
+    }
+
+    #[test]
+    fn norm_centres_residues_at_the_half_modulus() {
+        let (zero_s, zero_h) = ([0i16; N], [0u16; N]);
+        let mut c = [0u16; N];
+        // q/2 = 6144 stays positive; 6145 and 7000 wrap to -(q - c).
+        for (v, want) in [(6144u32, 6144u64), (6145, 6144), (7000, 5289), (12288, 1)] {
+            c[0] = v as u16;
+            assert_eq!(norm(&c, &zero_s, &zero_h), want * want, "c = {v}");
+        }
+        // The s2 term counts too.
+        let mut s = [0i16; N];
+        s[3] = -5;
+        assert_eq!(norm(&[0; N], &s, &zero_h), 25);
+    }
+
+    #[test]
     fn falcon512_nist_kats() {
         run_kats("falcon512-KAT.rsp", Xof::Shake256, Xof::KeccakPrng);
     }
@@ -529,6 +719,102 @@ mod tests {
         assert_eq!(h2p_precompile(Xof::KeccakPrng, &h[1..]), None);
         h[32 + 40..].fill(0); // all-zero s2 cannot decode (unary terminator missing)
         assert_eq!(h2p_precompile(Xof::Shake256, &h), None);
+    }
+
+    /// Falcon compressed encoding (spec 3.11.1) of `v`, as bits, then zero padding to `total` bytes.
+    fn compress(v: &[i16; N], total: usize) -> (Vec<u8>, usize) {
+        let mut bits = Vec::new();
+        for &x in v {
+            bits.push(x < 0);
+            let m = x.unsigned_abs();
+            bits.extend((0..7).rev().map(|i| (m >> i) & 1 == 1));
+            bits.extend(std::iter::repeat_n(false, usize::from(m >> 7)));
+            bits.push(true);
+        }
+        let pad = bits.len().div_ceil(8) * 8 - bits.len();
+        bits.extend(std::iter::repeat_n(false, pad));
+        let mut out: Vec<u8> = bits
+            .chunks(8)
+            .map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | u8::from(b)))
+            .collect();
+        out.resize(total, 0);
+        (out, pad)
+    }
+
+    #[test]
+    fn decompress_round_trips_and_checks_bounds() {
+        let v: [i16; N] = std::array::from_fn(|i| match i % 6 {
+            0 => (i as i16 * 37) % 2048,
+            1 => -((i as i16 * 53) % 2047) - 1,
+            2 => 0,
+            3 => 127,
+            4 => -128,
+            _ => 128 + (i as i16 % 5) * 300,
+        });
+        let (b, _) = compress(&v, 1000);
+        assert_eq!(decompress(&b), Some(v));
+        // The bound is |s| <= 2047: accepted at 2047 and -2047, refused at 2048.
+        for (x, ok) in [(2047, true), (-2047, true), (2048, false), (-2048, false)] {
+            let mut w = [0i16; N];
+            w[0] = x;
+            let (b, _) = compress(&w, 626);
+            assert_eq!(decompress(&b).is_some(), ok, "coefficient {x}");
+        }
+        // A buffer that ends before 512 coefficients are read is refused.
+        let (b, _) = compress(&v, 1000);
+        let stream = b.iter().rposition(|&x| x != 0).unwrap() + 1;
+        assert!(decompress(&b[..stream]).is_some());
+        assert!(decompress(&b[..stream - 1]).is_none());
+    }
+
+    #[test]
+    fn decompress_rejects_nonzero_padding_bits_and_trailing_bytes() {
+        let mut w = [0i16; N];
+        w[0] = 128; // 10 bits for this coefficient: the stream ends 7 bits into a byte
+        let (b, pad) = compress(&w, 626);
+        assert_eq!(pad, 7);
+        assert!(decompress(&b).is_some());
+        let end = (512usize * 9 + 1).div_ceil(8) - 1;
+        // Any one of the padding bits set, and nothing else wrong.
+        for k in 0..pad {
+            let mut x = b.clone();
+            x[end] |= 1 << k;
+            assert!(decompress(&x).is_none(), "padding bit {k}");
+        }
+        // A nonzero byte after the stream, padding bits clean.
+        let mut x = b.clone();
+        x[end + 1] = 1;
+        assert!(decompress(&x).is_none());
+        let mut x = b;
+        *x.last_mut().unwrap() = 1;
+        assert!(decompress(&x).is_none());
+    }
+
+    #[test]
+    fn mldsa_empty_message_and_exact_lengths() {
+        use ml_dsa::{Keypair, SigningKey};
+        fn go<P: MlDsaParams>(pc: &MlDsaPc) {
+            let sk = SigningKey::<P>::from_seed(&[3u8; 32].into());
+            let pk = sk.verifying_key().encode().to_vec();
+            for msg in [&b""[..], b"x", &[0xa5; 64]] {
+                let sig = sk.expanded_key().sign_deterministic(msg, &[]).unwrap();
+                let input = [&pk[..], &sig.encode()[..], msg].concat();
+                assert_eq!(input.len(), pc.pk_len + pc.sig_len + msg.len());
+                assert_eq!(pc.run(&input), ONE, "{} msg_len {}", pc.name, msg.len());
+                assert_eq!(pc.run(&input[..input.len() - 1]), [0; 32]);
+                let mut bad = input.clone();
+                *bad.last_mut().unwrap() ^= 1;
+                assert_eq!(pc.run(&bad), [0; 32]);
+            }
+            assert_eq!(pc.gas(0), pc.base_gas);
+            assert_eq!(pc.gas(pc.pk_len + pc.sig_len), pc.base_gas);
+            assert_eq!(pc.gas(pc.pk_len + pc.sig_len + 1), pc.base_gas + 6);
+            assert_eq!(pc.gas(pc.pk_len + pc.sig_len + 32), pc.base_gas + 6);
+            assert_eq!(pc.gas(pc.pk_len + pc.sig_len + 33), pc.base_gas + 12);
+        }
+        go::<MlDsa44>(&MLDSA44);
+        go::<MlDsa65>(&MLDSA65);
+        go::<MlDsa87>(&MLDSA87);
     }
 
     #[test]

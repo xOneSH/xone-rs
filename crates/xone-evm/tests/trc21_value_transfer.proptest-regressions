@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 14a553727616757d5b328a1d7717dc50a76db409e181c90ae6060ed89c3cdcc2 # shrinks to priced = true, balance = 0, value = 0, gas_price = 0, gas_limit = 30000, slack = 0
+cc bf98401b47a0466f51df4b01020f7708cc680bfe6fa839844b4f6a0cf7efbd1f # shrinks to priced = false, balance = 0, value = 1, gas_price = 0, gas_limit = 30000, slack = 0

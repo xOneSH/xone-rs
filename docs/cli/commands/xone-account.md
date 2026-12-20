@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Manage keystore accounts: new, import, list, roles, export, verify-export, delete, update, safety-export, safety-import.
+Manage keystore accounts: new, import, list, roles, export, verify-export, sign-message, verify-message, delete, update, safety-export, safety-import.
 
 Usage: xone account <COMMAND>
 
@@ -12,6 +12,8 @@ Commands:
   roles            Report the node's identities without unlocking: the p2p node id (nodekey), the validator address and its keystore file, and the password file. Prints no secret.
   export           Copy keystore files (encrypted only) into a new backup directory with a manifest of addresses and digests. No password, no safety record, nothing decrypted.
   verify-export    Check a backup made by `account export` against its manifest.
+  sign-message     Sign a text message (EIP-191 personal_sign, as geth `ethkey signmessage`) with a keystore key and print the address and the 65-byte r||s||v signature (v 27 or 28). Decrypts in memory only; the key and password are never printed.
+  verify-message   Check that a signature of `account sign-message` (EIP-191, 65 bytes, v 27 or 28, low S) over a message was made by an address (0x or xdc prefix). Prints valid or invalid; exits 1 when it does not match.
   verify-backup    Check that a keystore file (a backup) unlocks with its password and holds the expected address. Decrypts in memory only; writes no key file, safety record or transaction.
   new              Create a new key and store it encrypted.
   import           Encrypt a hex private key file into the keystore.

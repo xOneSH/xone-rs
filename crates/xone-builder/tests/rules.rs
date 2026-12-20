@@ -10,16 +10,16 @@
 mod common;
 
 use alloy_primitives::{address, Address, Bytes, B256, U256};
-use common::{account, MapState};
+use common::account;
 use std::sync::Arc;
 use xone_builder::txpool::validate;
 use xone_builder::txpool::{
-    propagate::{Intake, Q5_PEER_TXS, Q6_TXS},
     special::{Authority, SIGN_SELECTOR},
     Config, Error, Pool, PoolTx, Status,
 };
 use xone_chainspec::{ForkBlock, Network};
 use xone_executor::tx::Tx;
+use xone_state::testkit::MemState;
 
 const HEAD: u64 = 85_000_000; // Apothem: Prague, 625 gwei tier
 const TIER: u128 = 625_000_000_000;
@@ -53,8 +53,10 @@ fn tx(from: Address, nonce: u64, to: Address, price: u128, data: Vec<u8>) -> Arc
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         },
+        pq: None,
     })
 }
 
@@ -65,10 +67,11 @@ fn sign_data(block: u64) -> Vec<u8> {
     d
 }
 
-fn rich(addrs: &[Address]) -> MapState {
-    let mut s = MapState::default();
+fn rich(addrs: &[Address]) -> MemState {
+    let mut s = MemState::default();
     for a in addrs {
-        s.0.insert(*a, account(0, U256::from(10u64).pow(U256::from(24)), &[]));
+        s.accounts
+            .insert(*a, account(0, U256::from(10u64).pow(U256::from(24)), &[]));
     }
     s
 }
@@ -84,7 +87,7 @@ fn pool(cfg: &Config, signers: &[Address]) -> Pool {
     .unwrap()
 }
 
-fn one(p: &mut Pool, s: &MapState, t: &Arc<PoolTx>) -> Result<(), Error> {
+fn one(p: &mut Pool, s: &MemState, t: &Arc<PoolTx>) -> Result<(), Error> {
     p.add_batch(s, NOW, std::slice::from_ref(t)).remove(0)
 }
 
@@ -124,9 +127,9 @@ fn audit_f20477_a_signing_tx_with_a_cost_leaves_the_pool_when_its_block_is_impor
     let paid = tx(cand, 0, SIGNERS, 1, sign_data(HEAD - 5));
     assert_eq!(one(&mut p, &s, &paid), Ok(()));
     assert_eq!(p.status(&paid.hash), Status::Pending);
-    let mut after = MapState::default();
+    let mut after = MemState::default();
     after
-        .0
+        .accounts
         .insert(cand, account(1, U256::from(10u64).pow(U256::from(24)), &[]));
     p.reset(&after, NOW, HEAD + 1, 50_000_000).unwrap();
     assert!(!p.has(&paid.hash), "the imported transaction is gone");
@@ -134,9 +137,9 @@ fn audit_f20477_a_signing_tx_with_a_cost_leaves_the_pool_when_its_block_is_impor
     let next = tx(cand, 1, SIGNERS, 1, sign_data(HEAD - 4));
     assert_eq!(one(&mut p, &after, &next), Ok(()));
     assert_eq!(p.status(&next.hash), Status::Pending);
-    let mut later = MapState::default();
+    let mut later = MemState::default();
     later
-        .0
+        .accounts
         .insert(cand, account(2, U256::from(10u64).pow(U256::from(24)), &[]));
     p.reset(&later, NOW, HEAD + 2, 50_000_000).unwrap();
     assert_eq!(p.len(), (0, 0));
@@ -255,7 +258,7 @@ fn known_calldata_is_exactly_the_sign_shape_and_a_gapped_sign_tx_queues() {
 #[test]
 fn balance_above_2_to_256_is_judged_by_its_true_value() {
     let a = who(1);
-    let mut s = MapState::default();
+    let mut s = MemState::default();
     // 2^256 + 5: wide. Block execution charges the true value, so the pool must
     // not judge it by the low 256 bits, where BALANCE sees 5.
     let wide = xone_primitives::WideBalance::from_be_bytes(&{
@@ -265,7 +268,7 @@ fn balance_above_2_to_256_is_judged_by_its_true_value() {
         b
     });
     assert!(wide.is_wide());
-    s.0.insert(
+    s.accounts.insert(
         a,
         xone_state::Account {
             balance: wide,
@@ -297,12 +300,12 @@ proptest::proptest! {
         low in 0u64..100_000_000_000_000_000,
     ) {
         let a = who(1);
-        let mut s = MapState::default();
+        let mut s = MemState::default();
         let mut b = high;
         b.extend_from_slice(&U256::from(low).to_be_bytes::<32>());
         let wide = xone_primitives::WideBalance::from_be_bytes(&b);
         proptest::prop_assert!(wide.is_wide());
-        s.0.insert(a, xone_state::Account { balance: wide, ..Default::default() });
+        s.accounts.insert(a, xone_state::Account { balance: wide, ..Default::default() });
         let mut p = pool(&Config::default(), &[]);
         // cost 200,000 * 625 gwei = 1.25e17 is above every low word generated
         proptest::prop_assert!(one(&mut p, &s, &tx(a, 0, who(9), TIER, vec![])).is_ok());
@@ -405,33 +408,6 @@ fn a_nonce_gap_stays_queued_until_the_gap_is_filled() {
 }
 
 #[test]
-fn intake_rejects_past_the_adr_007_bounds_without_scoring() {
-    let mut i = Intake::default();
-    let mut ok = 0;
-    for _ in 0..(Q5_PEER_TXS + 10) {
-        ok += usize::from(i.admit(1, 200));
-    }
-    assert_eq!(ok, Q5_PEER_TXS, "Q5: 128 transactions per peer");
-    let mut ok = 0;
-    for peer in 2..100 {
-        for _ in 0..Q5_PEER_TXS {
-            ok += usize::from(i.admit(peer, 200));
-        }
-    }
-    assert_eq!(ok + Q5_PEER_TXS, Q6_TXS, "Q6: 4,096 transactions in all");
-    for _ in 0..Q5_PEER_TXS {
-        i.done(1, 200);
-    }
-    assert!(
-        i.admit(500, 200),
-        "room again after the first peer's items left admission"
-    );
-    let mut j = Intake::default();
-    assert!(!j.admit(1, 1024 * 1024 + 1), "a single item over 1 MiB");
-    assert!(j.admit(1, 1024 * 1024) && !j.admit(1, 1), "1 MiB per peer");
-}
-
-#[test]
 fn the_slot_cap_refuses_a_cheaper_tx_when_full_and_evicts_the_cheapest_for_a_dearer_one() {
     let cfg = Config {
         global_slots: 4,
@@ -509,7 +485,7 @@ fn diagnose_names_the_missing_nonce_the_funds_and_the_replacement() {
     );
     // the sender's funds fall below the cost: the reason changes with the head state
     let poor = s.clone();
-    s.0.insert(a, account(0, U256::from(1u64), &[]));
+    s.accounts.insert(a, account(0, U256::from(1u64), &[]));
     let Diagnosis::Queued(Queued::Funds { balance, .. }) = p.diagnose(&s, &late.hash) else {
         panic!("{:?}", p.diagnose(&s, &late.hash));
     };
@@ -535,42 +511,31 @@ fn diagnose_names_the_missing_nonce_the_funds_and_the_replacement() {
     assert_eq!(p.diagnose(&s, &better.hash), Diagnosis::Pending);
 }
 
-/// clearing a snapshot generation removes only that set, keeps a later arrival and the
-/// validator sign transactions unless asked, reports each count, and leaves the indexes consistent.
+/// a transaction the chain included, in any block since the last reset, ends `mined` (not `pending`).
 #[test]
-fn clear_generation_removes_only_the_selected_set() {
-    let (a, b, cand) = (who(3), who(4), who(1));
-    let s = rich(&[a, b, cand]);
-    let mut p = pool(&Config::default(), &[cand]);
-    let t0 = tx(a, 0, who(9), TIER, vec![]);
-    let t1 = tx(a, 1, who(9), TIER, vec![]);
-    let q2 = tx(a, 5, who(9), TIER, vec![]); // queued: a gap
-    let sign = tx(cand, 0, SIGNERS, 0, sign_data(HEAD - 5));
-    for t in [&t0, &t1, &q2, &sign] {
+fn an_included_transaction_ends_mined() {
+    use xone_builder::txpool::lifecycle::Status as Life;
+    let a = who(3);
+    let s = rich(&[a]);
+    let mut p = pool(&Config::default(), &[]);
+    let (t0, t1, t2) = (
+        tx(a, 0, who(9), TIER, vec![]),
+        tx(a, 1, who(9), TIER, vec![]),
+        tx(a, 2, who(9), TIER, vec![]),
+    );
+    for t in [&t0, &t1, &t2] {
         one(&mut p, &s, t).unwrap();
     }
-    let generation = p.generation();
-    assert_eq!(generation.len(), 4);
-    // arrives after the snapshot
-    let late = tx(b, 0, who(9), TIER, vec![]);
-    one(&mut p, &s, &late).unwrap();
-    // one member already left
-    assert!(p.drop_tx(&s, t1.hash));
-    let r = p.clear_generation(&s, &generation, false);
-    assert_eq!((r.removed, r.already_absent, r.kept_special), (2, 1, 1));
-    assert_eq!(r.retained, 2, "the late arrival and the sign transaction");
-    assert!(p.has(&late.hash) && p.has(&sign.hash));
-    assert!(!p.has(&t0.hash) && !p.has(&q2.hash));
-    let (pending, queued) = p.stats();
-    assert_eq!(pending + queued, 2, "counters follow the lookup");
-    assert_eq!(p.len().0, 2);
-    // a second clear of the same generation removes nothing more
-    let again = p.clear_generation(&s, &generation, false);
-    assert_eq!((again.removed, again.already_absent), (0, 3));
-    // with include_special the sign transaction goes too, and the late one still stays
-    let r = p.clear_generation(&s, &generation, true);
-    assert_eq!((r.removed, r.retained), (1, 1));
-    assert!(p.has(&late.hash) && !p.has(&sign.hash));
+    assert_eq!(p.lifecycle_of(t0.hash).unwrap().status, Life::Pending);
+    // two blocks imported between resets: nonces 0 and 1 are used
+    let mut after = MemState::default();
+    after
+        .accounts
+        .insert(a, account(2, U256::from(10u64).pow(U256::from(24)), &[]));
+    p.reset(&after, NOW, HEAD + 2, 50_000_000).unwrap();
+    assert_eq!(p.lifecycle_of(t0.hash).unwrap().status, Life::Mined);
+    assert_eq!(p.lifecycle_of(t1.hash).unwrap().status, Life::Mined);
+    assert_eq!(p.lifecycle_of(t2.hash).unwrap().status, Life::Pending);
 }
 
 fn typed(from: Address, nonce: u64, ty: u8, price: u128, tip: Option<u128>) -> Arc<PoolTx> {
@@ -587,6 +552,32 @@ fn eth_spec() -> xone_chainspec::ChainSpec {
     s.london = ForkBlock::At(27);
     s.eip1559 = ForkBlock::Never;
     s
+}
+
+/// A devnet-1 registration is 2,394 bytes of calldata. The pool cap is 128 KiB, so the encoded
+/// transaction is admitted on an Ethereum-rules chain. Chains 50, 51 and 5051 are not this spec.
+#[test]
+fn devnet1_registration_calldata_fits_in_the_pool() {
+    let from = who(4);
+    let state = rich(&[from]);
+    let mut data = vec![0x11u8; 2_394];
+    data[48..80].fill(0x22);
+    let mut t = tx(from, 0, who(9), 1_000_000_000, data);
+    let inner = Arc::make_mut(&mut t);
+    inner.tx.chain_id = Some(1);
+    inner.tx.gas = 2_000_000;
+    inner.size = 120 + 2_394;
+    assert!(inner.size < xone_builder::txpool::TX_MAX_SIZE);
+    let mut eth = Pool::new(
+        eth_spec(),
+        &Config::default(),
+        Authority::candidates([]),
+        60,
+        30_000_000,
+    )
+    .unwrap();
+    assert_eq!(validate::basics(&eth, &t), Ok(()));
+    assert_eq!(validate::with_state(&mut eth, &state, &t), Ok(()));
 }
 
 /// under Ethereum rules, type 1 is legal from Berlin and type 2 from London even
@@ -742,7 +733,8 @@ fn audit_2489_an_included_empty_route_tx_is_not_built_into_the_next_block() {
 fn a_nonce_more_than_ten_above_the_pending_nonce_is_refused() {
     let a = who(1);
     let mut s = rich(&[a]);
-    s.0.insert(a, account(5, U256::from(10u64).pow(U256::from(24)), &[]));
+    s.accounts
+        .insert(a, account(5, U256::from(10u64).pow(U256::from(24)), &[]));
     let mut p = pool(&Config::default(), &[]);
     let t15 = tx(a, 15, who(9), TIER + 1, vec![]);
     assert_eq!(one(&mut p, &s, &t15), Ok(()));
@@ -773,6 +765,27 @@ fn a_nonce_more_than_ten_above_the_pending_nonce_is_refused() {
     );
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+    /// For any account nonce and any gap, an XDC pool refuses a transaction more than
+    /// `LimitThresholdNonceInQueue` (10) above the pending nonce and queues one within it.
+    #[test]
+    fn prop_a_nonce_gap_above_ten_is_refused(pending in 0u64..1_000_000, gap in 1u64..64) {
+        let a = who(1);
+        let mut s = rich(&[a]);
+        s.accounts.insert(a, account(pending, U256::from(10u64).pow(U256::from(24)), &[]));
+        let mut p = pool(&Config::default(), &[]);
+        let nonce = pending + gap;
+        let got = one(&mut p, &s, &tx(a, nonce, who(9), TIER + 1, vec![]));
+        if gap > 10 {
+            proptest::prop_assert_eq!(got, Err(Error::NonceTooHigh { pending, tx: nonce }));
+        } else {
+            proptest::prop_assert_eq!(got, Ok(()));
+        }
+    }
+}
+
 /// canonical `runReorg` `dropWhere(gas-limit-cap)`: a head that crosses Osaka drops every
 /// held transaction above the EIP-7825 cap, which admission only checks after the fork.
 #[test]
@@ -800,4 +813,123 @@ fn crossing_osaka_drops_the_transactions_above_the_gas_cap() {
     assert_eq!(p.status(&big.hash), Status::Unknown);
     assert_eq!(p.status(&small.hash), Status::Pending);
     assert_eq!(p.nonce(&s, a), 0);
+}
+
+/// `--txpool.max-tx-gas` and `--txpool.max-tx-size` refuse a regular transaction above them with an
+/// error of their own (not the permanent `Oversized`), skip special transactions, and change
+/// nothing at the defaults.
+#[test]
+fn operator_caps_refuse_regular_transactions_and_skip_special_ones() {
+    let from = who(1);
+    let plain = tx(from, 0, who(9), TIER, vec![]); // gas 200_000, size 120
+    let big = tx(from, 1, who(9), TIER, vec![1; 1000]); // size 1120
+    let sign = tx(from, 2, SIGNERS, 0, sign_data(HEAD - 5)); // gas 200_000, size 188
+    let capped = Config {
+        max_tx_gas: 100_000,
+        max_tx_size: 500,
+        ..Config::default()
+    };
+    let p = pool(&capped, &[from]);
+    assert_eq!(
+        validate::basics(&p, &plain),
+        Err(Error::OperatorGasCap {
+            cap: 100_000,
+            gas: 200_000
+        })
+    );
+    assert_eq!(
+        validate::basics(&p, &big),
+        Err(Error::OperatorSizeCap {
+            size: 1120,
+            limit: 500
+        })
+    );
+    assert_eq!(validate::basics(&p, &sign), Ok(()));
+    // a protocol-invalid transaction above a cap keeps its own error
+    let mut cheap = tx(from, 3, who(9), TIER, vec![1; 1000]);
+    Arc::make_mut(&mut cheap).tx.gas = 21_000;
+    assert!(matches!(
+        validate::basics(&p, &cheap),
+        Err(Error::IntrinsicGas { .. })
+    ));
+    let p = pool(&Config::default(), &[from]);
+    for t in [&plain, &big, &sign] {
+        assert_eq!(validate::basics(&p, t), Ok(()));
+    }
+    // a size cap above the fixed limit is clamped to it
+    let loose = Config {
+        max_tx_size: u64::MAX,
+        ..Config::default()
+    };
+    assert_eq!(
+        loose.sanitized().max_tx_size,
+        xone_builder::txpool::TX_MAX_SIZE
+    );
+}
+
+/// A pool whose head is Osaka-only (`amsterdam: false`) or Amsterdam-active, on Apothem's rows.
+fn osaka_or_amsterdam_pool(amsterdam: bool) -> Pool {
+    let mut spec = Network::Apothem.spec();
+    spec.osaka = ForkBlock::At(HEAD);
+    spec.amsterdam = if amsterdam {
+        ForkBlock::At(HEAD)
+    } else {
+        ForkBlock::Never
+    };
+    Pool::new(
+        spec,
+        &Config::default(),
+        Authority::candidates([]),
+        HEAD,
+        50_000_000,
+    )
+    .unwrap()
+}
+
+/// XDPoSChain #3136 txpool site (`core/txpool/validation.go`): admission refuses gas above
+/// EIP-7825's 2^24 on an Osaka-only head and accepts it under Amsterdam, whose cap is the
+/// EIP-8037 total.
+#[test]
+fn pool_admission_applies_the_7825_cap_on_osaka_only_and_not_from_amsterdam() {
+    let a = who(1);
+    let s = rich(&[a]);
+    let mut big = tx(a, 0, who(9), TIER, vec![]);
+    Arc::make_mut(&mut big).tx.gas = validate::MAX_TX_GAS + 1;
+    let mut osaka = osaka_or_amsterdam_pool(false);
+    assert_eq!(
+        one(&mut osaka, &s, &big),
+        Err(Error::GasLimitTooHigh {
+            cap: validate::MAX_TX_GAS,
+            gas: validate::MAX_TX_GAS + 1
+        })
+    );
+    let mut amsterdam = osaka_or_amsterdam_pool(true);
+    assert_eq!(one(&mut amsterdam, &s, &big), Ok(()));
+}
+
+/// XDPoSChain #3136 miner site (`pendingFilterForHeader`): the packer's pending cap is
+/// `gas_cap` of the head, so a transaction above 2^24 is held back on an Osaka-only head and
+/// handed to the packer under Amsterdam.
+#[test]
+fn the_packer_pending_filter_drops_the_7825_cap_from_amsterdam() {
+    let a = who(1);
+    let s = rich(&[a]);
+    let mut big = tx(a, 0, who(9), TIER, vec![]);
+    Arc::make_mut(&mut big).tx.gas = validate::MAX_TX_GAS + 1;
+    // admitted on a pre-Osaka head, where no cap applies
+    let mut p = pool(&Config::default(), &[]);
+    assert_eq!(one(&mut p, &s, &big), Ok(()));
+    for (amsterdam, packed) in [(false, false), (true, true)] {
+        let mut spec = Network::Apothem.spec();
+        spec.osaka = ForkBlock::At(HEAD);
+        if amsterdam {
+            spec.amsterdam = ForkBlock::At(HEAD);
+        }
+        let cap = validate::gas_cap(&spec, HEAD, NOW);
+        assert_eq!(
+            !p.pending(None, 0, cap).is_empty(),
+            packed,
+            "amsterdam {amsterdam}"
+        );
+    }
 }

@@ -1,0 +1,76 @@
+id	area	location	relied_on_by	impact
+1	XDPoS V2 signing	crates/xone-consensus/src/v2/safety.rs (SafetyRecord::transition)	producer signer, double-sign guard	P0 slashing/equivocation
+2	XDPoS V2 signing	crates/xone-consensus/src/v2/safety.rs (sign)	producer signer	P0 equivocation
+3	XDPoS V2 signing	crates/xone-consensus/src/v2/safety.rs	vote path	P0 equivocation
+4	XDPoS V2 signing	crates/xone-consensus/src/v2/safety.rs	timeout path	P0 equivocation
+5	XDPoS V2 signing	crates/xone-consensus/src/v2/safety.rs (import, decode)	restart, interchange import	P0 equivocation
+6	XDPoS V2 signing	crates/xone-consensus/src/v2/safety.rs (encode/decode)	safety record on disk	P0 equivocation after restart
+7	XDPoS V2 signing	crates/xone-consensus/src/v2/safety.rs (join)	interchange merge	P0 equivocation
+8	XDPoS V2 signing	crates/xone-consensus/src/v2/interchange.rs	operator key move	P0 equivocation
+9	XDPoS V2 signing	crates/xone-consensus/src/v2/safety.rs (seq)	record ordering	P1
+10	XDPoS V2 signing	crates/xone-consensus/src/v2/safety.rs (fence) + node	key handover	P0 equivocation
+11	XDPoS V2 signing	crates/xone-builder (producer)	record adoption	P0 equivocation
+12	storage	crates/xone-db/src/manifest.rs	restart recovery	P1 datadir loss
+13	storage	crates/xone-db/src/recover.rs	restart recovery	P1
+14	storage	crates/xone-db/src/recover.rs	restart recovery	P1
+15	storage	crates/xone-db/src/recover.rs	segment repair	P1
+16	node key	crates/xone-node (load_or_create_key)	p2p identity	P2
+17	pruning	crates/xone-db/src/manifest.rs	pruner	P1 history loss
+18	pruning	crates/xone-sync (keep floor)	pruner, RPC window	P1
+19	chain	crates/xone-sync/src/mdbx/mod.rs (unwind_inner backstop)	reorg, set_head	P0 finality
+20	chain	crates/xone-sync/src/mdbx	restart	P0 head/state mismatch
+21	storage	crates/xone-db segments	restart	P1
+22	state trie	crates/xone-state/src/pathpack.rs	trie node keys	P0 state root
+23	state trie	crates/xone-state/src/pathpack.rs	key migration	P0 state root
+24	state trie	crates/xone-state/src/mpt.rs	trie decode	P0 state root
+25	balances	crates/xone-primitives/src/wide_balance.rs	XDC wide balances (evm2 guard)	P0 conservation
+26	balances	crates/xone-evm (wide journal)	XDC wide balances	P0 conservation
+27	state	crates/xone-state (changesets)	unwind, history RPC	P0 unwind correctness
+28	XDPoS V2 gap	crates/xone-consensus/src/v2/subnet_snapshot.rs	snapshot at gap blocks	P0 masternode list
+29	XDPoS V1	crates/xone-consensus/src/v1/double_validation.rs	M2 validator choice	P0 V1 header validity
+30	XDPoS V1	crates/xone-consensus/src/v1/turn.rs	V1 producer turn	P0 V1 header validity
+31	XDPoS V1	crates/xone-consensus/src/v1/turn.rs	V1 difficulty	P0 V1 header validity
+32	XDPoS V2	crates/xone-builder (leader rule)	producer	P0 liveness/equivocation
+33	txpool	crates/xone-builder/src/txpool/list.rs (List::add)	mempool replacement	P2 mempool DoS
+34	txpool	crates/xone-builder/src/txpool/list.rs (total)	balance admission	P2
+35	txpool	crates/xone-builder/src/txpool	local tx retention	P3
+37	snap	crates/xone-snap, crates/xone-sync bootstrap	snap download	P0 state integrity
+38	codecs	crates/xone-primitives, crates/xone-snap decoders	every peer message	P1 remote crash
+39	limits	crates/xone-primitives/src/limits/queue.rs	peer queues	P2 memory DoS
+40	limits	crates/xone-primitives/src/limits/bucket.rs	peer rate limits	P2 DoS
+41	execution	crates/xone-executor, crates/xone-consensus/src/verify/body.rs	block import	P0 receipt root
+42	snap	crates/xone-sync/src/mdbx/snapstate.rs	snap rows	P0 state integrity
+44	Signer safety log	crates/xone-db/src/safety.rs (swap log record)	signer swap audit, operator reading the log	P2 audit log integrity
+45	Segment store	crates/xone-db/src/segments.rs (stage)	segment readers, ancient store	P1 store write refused later by readers
+46	Receipt retention	crates/xone-sync/src/bootstrap/retention.rs, crates/xone-sync/src/mdbx/mod.rs (parse_retain_logs, ReceiptKeep)	operator --retain-logs flag, receipt pruning	P2 config accepted then truncated
+47	Store open modes	crates/xone-sync/src/mdbx/mod.rs (head_flat, disk_state)	state.disk nodes, snap sync	P1 panic on a state-mode mismatch
+48	XDPoS rewards	crates/xone-consensus/src/reward/mod.rs (tier_reward)	checkpoint reward map (tiered, Apothem 83.6M+)	P0 state root at checkpoints
+49	XDPoS rewards	crates/xone-consensus/src/reward/mod.rs (tier_reward)	checkpoint reward map	P0 state root at checkpoints
+50	XDPoS rewards	crates/xone-consensus/src/reward/mod.rs (percent, split)	checkpoint reward map	P0 conservation
+51	XDPoS rewards	crates/xone-consensus/src/reward/proportional.rs (payout)	TIPProportionalReward	P0 conservation
+52	XDPoS rewards	crates/xone-consensus/src/reward/tiered.rs (tiers)	protector/observer sets	P0 state root at checkpoints
+53	XDPoS rewards	crates/xone-consensus/src/reward/mod.rs (split, fold: U256 + wraps silently)	checkpoint reward map	P0 conservation
+54	XDPoS V2 epochs	crates/xone-consensus/src/v2/epoch_switch.rs (is_epoch_switch)	switch detection, masternode list	P0 header validity
+55	XDPoS V2 epochs	crates/xone-consensus/src/v2/epoch_switch.rs (is_epoch_switch)	first V2 block	P0 header validity
+56	Ethereum PoW headers	crates/xone-consensus/src/verify/eth_header.rs (calc_difficulty)	pre-Merge header check, era1 import, EEST	P1 header validity
+57	XDPoS V2 epochs	crates/xone-consensus/src/v2/epoch_switch.rs (lists: switch_block + 1)	switch header lists	P3 custom chainspec only
+58	fork choice	crates/xone-sync/src/chain/fork_choice.rs (decide), chain/insert.rs (settle)	every import	P0 head selection
+59	fork choice	fork_choice.rs + unwind_inner backstop	every reorg	P0 finality
+60	fork choice	fork_choice.rs (decide)	every import	P0 head selection
+61	snap sync	crates/xone-node/src/services/snapsync.rs (repivot_with)	mainnet snap	P1 liveness
+62	snap sync	snapsync.rs (repivot_with)	memory-store snap	P2 liveness
+63	snap sync	snapsync.rs (repivot_with)	durable snap	P2 liveness
+64	snap sync	snapsync.rs (repivot_with: SyncError::Peer arm)	durable snap on a thin peer set	P1 liveness
+65	commit pipeline	crates/xone-sync/src/chain/pipeline.rs, chain/mod.rs (store_mut, into_store)	shutdown, tests, owners	P1 crash
+66	commit pipeline	pipeline.rs (handoff_commit, flush)	block import	P0 head/state order
+67	commit pipeline	chain/pipeline.rs (with_state_open)	RPC and execution on the block in flight	P0 state reads
+68	execution	crates/xone-evm/src/handler.rs (reimburse_caller: refunded as u64, unchecked sum)	every XDC transaction	P0 gas/balance
+69	execution	crates/xone-evm/src/spec.rs (fake_exponential)	blob fee	P1 header check, DoS
+70	execution	crates/xone-evm (evm2 backend vs revm)	--exec evm2 (the evm2 flip)	P0 state root
+71	fees (Ethereum)	crates/xone-evm/src/basefee.rs (eip1559_next_base_fee)	Ethereum header check, pending block, eth_feeHistory	P0 header validity (Ethereum networks)
+72	fees (Ethereum)	crates/xone-consensus/src/verify/eth_header.rs (validate_header)	Ethereum header check	P0 header validity (Ethereum networks)
+73	XDPoS V2 BFT	crates/xone-consensus/src/v2/bft/mod.rs (process_qc, process_tc, set_new_round)	vote and timeout paths, SyncInfo, restart recovery	P1 liveness and safety precondition
+74	XDPoS V2 timer	crates/xone-consensus/src/v2/timer.rs (pow, delay)	round timer schedule	P2 liveness (timeout length)
+75	group commit crash points	crates/xone-sync/src/mdbx/mod.rs (commit_stage K06-K08, steady)	every non-signing node restart after a crash	P1 durability (a steady commit that covers a block without its rows)
+76	MDBX ordered write	crates/xone-db/src/mdbx.rs (put_ordered)	bulk loads, snapshot import, backfill	P2 correctness (append against upsert)
+77	snapshot import manifest	crates/xone-sync/src/bootstrap/import.rs (window checks)	snapshot import of an untrusted file	P2 robustness (no panic or wrap on a hostile manifest)

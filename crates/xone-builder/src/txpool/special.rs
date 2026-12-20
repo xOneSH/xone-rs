@@ -269,8 +269,10 @@ mod expiry_tests {
                 blob_fee_cap: None,
                 blob_hashes: vec![],
                 authorizations: vec![],
+                authorities: vec![],
                 frame: None,
             },
+            pq: None,
         }
     }
 

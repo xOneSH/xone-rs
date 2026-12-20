@@ -32,15 +32,16 @@ impl MetricsSource for Src {
 fn url_rules() {
     let t = target("http://gw:9091", "xone").unwrap();
     assert_eq!(
-        (t.host.as_str(), t.path.as_str()),
-        ("gw:9091", "/metrics/job/xone")
+        (t.host.as_str(), t.port, t.path.as_str()),
+        ("gw", 9091, "/metrics/job/xone")
     );
     let t = target("http://gw/pfx/", "n-1").unwrap();
     assert_eq!(
-        (t.host.as_str(), t.path.as_str()),
-        ("gw:80", "/pfx/metrics/job/n-1")
+        (t.host.as_str(), t.port, t.path.as_str()),
+        ("gw", 80, "/pfx/metrics/job/n-1")
     );
-    assert!(target("https://gw", "x").is_err());
+    assert!(target("https://gw", "x").unwrap().tls);
+    assert!(target("ftp://gw", "x").is_err());
     assert!(target("http://u:p@gw:9091", "x").is_err());
     assert!(target("http://gw:9091", "a/b").is_err());
 }

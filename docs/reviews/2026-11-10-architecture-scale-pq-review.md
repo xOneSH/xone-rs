@@ -140,7 +140,7 @@ Use open-loop load or a coordinated-omission-aware method below, near and above 
 
 ## Post-quantum architecture
 
-> Replace the promise **quantum proof** with **post-quantum migration readiness under explicit security assumptions**. No language or single cryptographic library can guarantee resistance to all future attacks.
+> Describe the work as **post-quantum research and migration groundwork under explicit security assumptions**, not as a guarantee. No language or single cryptographic library can guarantee resistance to all future attacks.
 
 The supplied plan has no PQ workstream. Its B10 wire/consensus freeze is appropriate for the compatible rebuild, but a later PQ transition may require versioned changes to transaction authentication, votes, key registration and transport. A single client cannot activate incompatible rules safely. Separate compatible engineering from reviewed protocol proposals and coordinated activation.
 

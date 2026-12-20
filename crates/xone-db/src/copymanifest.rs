@@ -69,9 +69,8 @@ fn io_err(e: impl ToString) -> CopyError {
 
 /// Length and keccak256 of a file, streamed.
 pub fn hash_file(path: &Path) -> Result<(u64, B256), CopyError> {
-    use sha3::{Digest, Keccak256};
     let mut f = File::open(path).map_err(|e| io_err(format!("{}: {e}", path.display())))?;
-    let mut h = Keccak256::new();
+    let mut h = alloy_primitives::Keccak256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut len = 0u64;
     loop {
@@ -84,8 +83,7 @@ pub fn hash_file(path: &Path) -> Result<(u64, B256), CopyError> {
         h.update(&buf[..n]);
         len = len.saturating_add(n as u64);
     }
-    let d = h.finalize();
-    Ok((len, B256::from_slice(&d)))
+    Ok((len, h.finalize()))
 }
 
 /// Relative file paths under `dir`, files only, custody and locks omitted.
@@ -353,6 +351,30 @@ mod tests {
             f.get(n)
                 .map(|d| (u64::try_from(d.len()).unwrap(), keccak256(d)))
         }
+    }
+
+    /// The streamed digest is the one-shot keccak256 of the bytes, across the 64 KiB read
+    /// boundary, so a manifest written before the hasher change still verifies.
+    #[test]
+    fn hash_file_is_the_keccak256_of_the_whole_file() {
+        let dir = std::env::temp_dir().join(format!("xone-db-hash-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for len in [0usize, 1, 64 * 1024, 64 * 1024 + 1, 200_003] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            let p = dir.join(format!("f{len}"));
+            std::fs::write(&p, &data).unwrap();
+            assert_eq!(
+                hash_file(&p).unwrap(),
+                (u64::try_from(len).unwrap(), keccak256(&data))
+            );
+        }
+        assert_eq!(
+            hash_file(&dir.join("f0")).unwrap().1,
+            alloy_primitives::b256!(
+                "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

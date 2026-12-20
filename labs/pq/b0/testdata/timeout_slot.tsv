@@ -1,0 +1,41 @@
+# Stride-4 timeout slot vectors. This file is written by the code under test
+# (B0_UPDATE_KAT=1 regenerates it), so it proves nothing by itself: the expected values were
+# derived by hand, outside the code, from slot = 1 + (((gap + 450) / 900) mod 2) and
+# leaf = 1 + 4 * (round - r_f) + slot. A change here needs the same hand check.
+gap	gap=0	index=0	slot=1
+gap	gap=449	index=0	slot=1
+gap	gap=450	index=1	slot=2
+gap	gap=1349	index=1	slot=2
+gap	gap=1350	index=2	slot=1
+gap	gap=2249	index=2	slot=1
+gap	gap=2250	index=3	slot=2
+gap	gap=3150	index=4	slot=1
+gap	gap=18446744073709551615	index=20496382304121724	slot=1
+leaf	r_f=0	round=10	gap=0	leaf=Ok(42)
+leaf	r_f=0	round=10	gap=450	leaf=Ok(43)
+leaf	r_f=0	round=10	gap=1350	leaf=Ok(42)
+sign	head=899	round=900	gap=0	index=0	slot=1	leaf=BeforeOrigin
+sign	head=900	round=900	gap=0	index=0	slot=1	leaf=BeforeOrigin
+sign	head=1799	round=1800	gap=450	index=1	slot=2	leaf=43
+sign	head=1800	round=1800	gap=450	index=1	slot=2	leaf=43
+refuse	head=1799	round=2700
+sign	head=2699	round=2700	gap=1350	index=2	slot=1	leaf=3642
+sign	head=2700	round=2700	gap=1350	index=2	slot=1	leaf=3642
+refuse	head=899	round=1800
+refuse	head=2699	round=3600
+sign	head=3599	round=3600	gap=2250	index=3	slot=2	leaf=7243
+sign	head=4499	round=4500	gap=3150	index=4	slot=1	leaf=10842
+sign	head=900	round=1800	gap=0	index=0	slot=1	leaf=42
+sign	head=951	round=1800	gap=0	index=0	slot=1	leaf=42
+sign	head=952	round=1800	gap=450	index=1	slot=2	leaf=43
+sign	head=1100	round=1800	gap=450	index=1	slot=2	leaf=43
+clamp	sign	head=0	round=0	gap=0	index=0	slot=1	leaf=BeforeOrigin
+lag0	sign	head=1100	round=1100	gap=450	index=1	slot=2	leaf=BeforeOrigin
+lag0	sign	head=1799	round=1800	gap=1350	index=2	slot=1	leaf=42
+lag0	sign	head=1810	round=1810	gap=1350	index=2	slot=1	leaf=82
+lag-steps-up	sign	head=1100	round=1100	gap=450	index=1	slot=2	leaf=BeforeOrigin
+lag-steps-up	sign	head=1799	round=1800	gap=450	index=1	slot=2	leaf=43
+lag-steps-up	sign	head=1810	round=1810	gap=450	index=1	slot=2	leaf=83
+skip-covers-start	sign	head=1100	round=1100	gap=450	index=1	slot=2	leaf=BeforeOrigin
+skip-covers-start	sign	head=1799	round=1800	gap=450	index=1	slot=2	leaf=43
+skip-covers-start	sign	head=1810	round=1810	gap=450	index=1	slot=2	leaf=83

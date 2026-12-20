@@ -80,7 +80,7 @@ Sweeps: gosort 231 mutants (188 caught, 11 timeouts, 32 missed); reward 145 (122
 Tests added:
 - `gosort`: `equals_geth_sort_slice_on_ties`, 195 cases from geth-XDC's own `common/sort.Slice` (`conformance/vectors/gosort`, ties, sorted, reversed, sawtooth, organ pipe and median-of-three killer inputs).
 - `reward`: `tier_reward_equals_go_big_float` (613 values from Go's `big.Float`, `conformance/vectors/reward/tier_reward_bits.json`) and `flat_counts_drop_failed_sign_txs_only_under_the_receipt_rule` (also `masternodes()` and `Holders::root`).
-- `xone-primitives`: `tests/mutation_2439.rs` (wide balance edges, header trailing bytes, the 0x80 hash placeholder, subnet header lists, `SealedHeader`, queue and peer-budget state, `HYBRID_FRAMING`) and `tests/signer_cache_len.rs`.
+- `xone-primitives`: `tests/mutation_2439.rs` (wide balance edges, header trailing bytes, the 0x80 hash placeholder, subnet header lists, queue and peer-budget state, `HYBRID_FRAMING`) and `tests/signer_cache_len.rs`.
 
 Equivalent:
 - `reward/mod.rs` `split` lines 312 to 321: `VOTER_PERCENT` is 0, so the voter pool is 0 and every share is 0 with or without the mutation.

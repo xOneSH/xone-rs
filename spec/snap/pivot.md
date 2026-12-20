@@ -51,6 +51,37 @@ same peer; every peer may be a witness for the pin.
      peers (a peer vote, `Witnesses`, `Disputed`), and the start logs a warning. This is weaker than geth,
      which links the header chain of its peers to its own genesis; a peer vote is not that model. A fresh
      pivot after a move gets its own switch header the same way.
+   - `--snap.pin-chain` (with `--snap.pins`; refused on XDC mainnet with `SnapSyncError::PinChainMainnet`):
+     when no pin names the pivot's switch, the newest pin below it that is an epoch-switch header on the
+     pivot peer's chain is walked up to the switch (`PinChain` in `crates/xone-sync/src/bootstrap/anchor.rs`). The walk
+     starts at the pin's gap block (`N - N%epoch - gap`), not at the pin: V2 switch numbers are not epoch
+     multiples, so a gap block can lie below the switch before it (Apothem switch 86180279 has gap block
+     86179050, below switch 86179380), and two switches can share one. Each header must
+     link to the one before. Each epoch switch on the way must carry a QC of its parent signed by the
+     threshold of the list before it; that certifies every linked header below it, the gap block
+     included. The QC does not cover the switch's own list, so the list must also be geth
+     `calcMasternodes` of the 0x88 pool of its gap block (proven against the gap header's state root,
+     from an xOne peer or `--snap.gap-rpc`) less its penalties, in pool order, cut at `MaxMasternodes`;
+     and its penalties must follow geth `HookPenalty` as far as the headers show: they must name every
+     address of the old list, and every address that mined, with fewer blocks than the epoch minimum
+     in the epoch that ends (the minimum of the config at the parent's round, as geth `HookPenalty`);
+     no address that mined the minimum; and no address outside the old list and
+     the penalties of the switch before (the comeback source). Not checked: which of the previous
+     penalties stay penalised (the sign-tx release needs the block bodies). Not refused: a switch one
+     block after a switch, where nothing was mined and the whole old list is penalised; a peer that
+     forges the round of such a header seats the rest of the proven pool. A minimum epoch length is
+     an owner decision. A switch that is itself a gap block (`N % epoch == epoch - gap`) keeps its root
+     for the next switch. A pin that is not such a header
+     is skipped (no peer fault); with none left the stop is `PinsStale`. The pin header is fetched by
+     its hash; only a pinned header that is not a V2 switch with a list is skipped. A peer that does
+     not serve the pinned header by its hash, or the linked run from the pin's gap block to it, has
+     that pin skipped for an older one (a mistyped newest pin does not hide a valid older pin); when
+     no pin walks, it is a peer fault, and the pivot is retried with
+     another peer. A walk that fails past the pin
+     is a fault of the pivot peer, except a gap pool with no source, a pruned or an unreachable
+     `--snap.gap-rpc`: that error (`GapSource`, `GapRpcPruned`, `Gap`) is returned as it is. The switches reached are kept for the run: a pivot in the epoch of
+     one is covered without a walk, and a re-pivot walks only the new epochs; the first walk from an old pin reads every header in between and proves one pool
+     per epoch.
    The pin source (the file, or the peer ids and the hash they served) is in the log line of the pivot and in
    `<datadir>/xone/snap-pivot.txt`.
 5. A V1 pivot or a V1 gap pool (the first V2 epoch) is refused (`SnapSyncError::V1`).

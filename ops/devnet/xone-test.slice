@@ -1,0 +1,17 @@
+# Test workloads on a host that also runs devnet validator ELs (docs/ops/devnet-host-capacity.md).
+# Install: cp ops/devnet/xone-test.slice /etc/systemd/system/ && systemctl daemon-reload
+# Run a test under it: systemd-run --slice=xone-test.slice --scope -- <command>
+# Containers: dockerd with the systemd cgroup driver, `docker run --cgroup-parent=xone-test.slice ...`
+[Unit]
+Description=xone test workloads, capped so devnet EL nodes keep their CPU and memory share
+Before=slices.target
+
+[Slice]
+# The EL drop-in gives xone@ instances CPUWeight=1000; under contention tests get 1/50 of that.
+CPUWeight=20
+IOWeight=20
+# Reclaim above MemoryHigh, OOM inside the slice at MemoryMax: never a host-wide OOM kill.
+MemoryHigh=50%
+MemoryMax=60%
+MemorySwapMax=1G
+TasksMax=4096

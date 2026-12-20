@@ -36,7 +36,7 @@ fn get_account(c: &Ctx, p: &Params) -> R {
             "eth_getAccount is not served on pending",
         ));
     };
-    let proof = c.be.state.get_proof(h, a, &[])?;
+    let proof = c.be.state.get_proof(h, a, &[], c.cancel)?;
     Ok(match proof.account {
         None => Value::Null,
         Some(acct) => json!({

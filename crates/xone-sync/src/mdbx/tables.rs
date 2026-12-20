@@ -68,8 +68,8 @@ pub const TABLES: [Table; 36] = [
     row(
         T::CodeAnalysis,
         "code hash B256",
-        "versioned jumpdest analysis (V2: padded length + bitmap)",
-        "xone_executor::analysis::encode / decode",
+        "versioned jumpdest analysis (V2: padded length + bitmap); no longer read or written, kept so old datadirs open",
+        "none (rows from older builds are ignored)",
     ),
     row(
         T::HashedAccounts,
@@ -96,7 +96,7 @@ pub const TABLES: [Table; 36] = [
         "Account RLP",
     ),
     row(
-        T::StorageChangeSets,
+        crate::mdbx::slotcs::TABLE,
         "block u64 BE || keccak(address) || keccak(slot)",
         "prior value, compact U256 (legacy 32-byte BE still reads)",
         "codec::enc_slot_value",

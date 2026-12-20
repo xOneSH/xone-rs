@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
 //! storage, bytecode and heal requests overlap (several in flight, answers out of
 //! order), a peer timing out costs only that request, and every proof is checked as before.
 

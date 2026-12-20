@@ -17,19 +17,15 @@ use std::{fs, path::PathBuf, process::Command};
 /// that must fail are `targets_of(file)`.
 const MUTANTS: &[(&str, &str, &str)] = &[
     ("verify/header.rs", "if round <= qc_round {", "if false {"),
-    ("verify/header.rs", "if info.round > 0 && (signers.len() as f64) < need {", "if false {"),
-    ("verify/header.rs", "if EcdsaSignature::from_slice(&sig[..64])", "if false && EcdsaSignature::from_slice(&sig[..64])"),
-    // Not the byte-level duplicate skip: that one is an optimisation of geth (same address, counted once),
-    // so removing it changes nothing. This counts raw signatures instead of distinct signers.
-    ("verify/header.rs", "if info.round > 0 && (signers.len() as f64) < need {", "if info.round > 0 && (qc.signatures.len() as f64) < need {"),
-    ("verify/header.rs", "if !masternodes.contains(&who) {", "if false {"),
+    // The QC threshold, signature and membership checks live in v2/cert.rs now; v2_mutants.rs
+    // flips them there.
     ("verify/header.rs", "if expected != qc.gap_number {", "if false {"),
-    ("verify/header.rs", "if !same_set(&ctx.masternodes, &listed) {", "if false {"),
-    ("verify/header.rs", "if self.spec.validator_order.is_active(h.number) && ctx.masternodes != listed {", "if false {"),
+    ("verify/header.rs", "if !same_set(&masternodes, &listed) {", "if false {"),
+    ("verify/header.rs", "if self.spec.validator_order.is_active(h.number) && masternodes != listed {", "if false {"),
     ("verify/header.rs", "if !same_set(&ctx.penalties, &addresses(&h.penalties)) {", "if false {"),
     ("verify/header.rs", "} else if !h.validators.is_empty() || !h.penalties.is_empty() {", "} else if false {"),
-    ("verify/header.rs", "if ctx.masternodes[leader] != validator {", "if false {"),
-    ("verify/header.rs", "if !ctx.masternodes.contains(&validator) {", "if false {"),
+    ("verify/header.rs", "        if leader != validator {\n            return Err(HeaderError::NotItsTurn(validator));\n        }\n        Ok(())\n    }\n\n    /// Official XDC-Subnet", "        if false {\n            return Err(HeaderError::NotItsTurn(validator));\n        }\n        Ok(())\n    }\n\n    /// Official XDC-Subnet"),
+    ("verify/header.rs", "        let validator = self.v2_seal_signer(h, ctx)?;\n        if !masternodes.contains(&validator) {\n            return Err(HeaderError::ValidatorNotWithinMasternodes(validator));\n        }\n        if validator != h.coinbase {\n            return Err(HeaderError::CoinbaseAndValidatorMismatch {\n                coinbase: h.coinbase,\n                validator,\n            });\n        }\n        let leader = v2::masternodes::leader(round, epoch, &masternodes)\n            .map_err(HeaderError::SwitchDerivation)?;\n        if leader != validator {\n            return Err(HeaderError::NotItsTurn(validator));\n        }\n        Ok(())\n    }\n\n    /// Official XDC-Subnet", "        let validator = self.v2_seal_signer(h, ctx)?;\n        if false {\n            return Err(HeaderError::ValidatorNotWithinMasternodes(validator));\n        }\n        if validator != h.coinbase {\n            return Err(HeaderError::CoinbaseAndValidatorMismatch {\n                coinbase: h.coinbase,\n                validator,\n            });\n        }\n        let leader = v2::masternodes::leader(round, epoch, &masternodes)\n            .map_err(HeaderError::SwitchDerivation)?;\n        if leader != validator {\n            return Err(HeaderError::NotItsTurn(validator));\n        }\n        Ok(())\n    }\n\n    /// Official XDC-Subnet"),
     ("verify/header.rs", "Some(have) if have != want => {", "Some(have) if false && have != want => {"),
     ("verify/header.rs", "if !same_set(&listed, &ctx.checkpoint_signers) {", "if false {"),
     ("verify/header.rs", "let (n, epoch) = (h.number, x.epoch);\n        if h.timestamp > now {", "let (n, epoch) = (h.number, x.epoch);\n        if false {"),
@@ -37,7 +33,7 @@ const MUTANTS: &[(&str, &str, &str)] = &[
     ("verify/header.rs", "if checkpoint && !h.coinbase.is_zero() {", "if false {"),
     ("verify/header.rs", "if h.difficulty != U256::from(1) {", "if false {"),
     ("verify/header.rs", "if h.gas_used > h.gas_limit {", "if false {"),
-    ("verify/header.rs", "if h.validators.is_empty() {\n                return Err(HeaderError::EmptyEpochSwitchValidators);", "if false {\n                return Err(HeaderError::EmptyEpochSwitchValidators);"),
+    ("verify/header.rs", "let (mut masternodes, mut penalties) = (ctx.masternodes.clone(), ctx.penalties.clone());\n        if epoch_switch {\n            if h.nonce.0 != [0u8; 8] {\n                return Err(HeaderError::InvalidCheckpointVote);\n            }\n            if h.validators.is_empty() {", "let (mut masternodes, mut penalties) = (ctx.masternodes.clone(), ctx.penalties.clone());\n        if epoch_switch {\n            if h.nonce.0 != [0u8; 8] {\n                return Err(HeaderError::InvalidCheckpointVote);\n            }\n            if false {"),
     // ---- crate::v1: each rule of the module, caught by v1_negative or v1_vectors
     ("v1/checkpoint.rs", "if !same_set(listed, expected) {", "if false {"),
     ("v1/checkpoint.rs", "if listed != expected {", "if false {"),
@@ -58,8 +54,8 @@ const MUTANTS: &[(&str, &str, &str)] = &[
     ("verify/header.rs", "crate::v1::check_timestamp(parent.timestamp, h.timestamp, x.period)?;", "crate::v1::check_timestamp(parent.timestamp, h.timestamp, 2)?;"),
     ("verify/body.rs", "if header.tx_root != computed {", "if false {"),
     ("verify/body.rs", "if header.receipt_root != computed {", "if false {"),
-    ("verify/body.rs", "if bloom != header.bloom {", "if false {"),
-    ("verify/body.rs", "if header.uncle_hash != computed {", "if false {"),
+    ("verify/body.rs", "let bloom = decoded.iter().fold(Bloom::ZERO, |acc, r| acc | r.bloom());\n        if bloom != header.bloom {", "let bloom = decoded.iter().fold(Bloom::ZERO, |acc, r| acc | r.bloom());\n        if false {"),
+    ("verify/body.rs", "let computed = keccak256([alloy_rlp::EMPTY_LIST_CODE]);\n            if header.uncle_hash != computed {", "let computed = keccak256([alloy_rlp::EMPTY_LIST_CODE]);\n            if false {"),
 ];
 
 /// The tests that must catch a mutant of `file`: the V1 rules by their own vectors, the rest by the corpus.
@@ -81,6 +77,23 @@ impl Drop for Restore {
     fn drop(&mut self) {
         fs::write(&self.0, &self.1).unwrap();
     }
+}
+
+/// Every row names text that occurs once in its file, so the slow run below does not stop at a
+/// stale row. Reads the sources only; no build.
+#[test]
+fn every_row_names_text_that_occurs_once() {
+    let mut stale = vec![];
+    for (i, (file, from, _)) in MUTANTS.iter().enumerate() {
+        let n = fs::read_to_string(crate_dir().join("src").join(file))
+            .unwrap()
+            .matches(from)
+            .count();
+        if n != 1 {
+            stale.push(format!("mutant {i}: `{from}` occurs {n} times in {file}"));
+        }
+    }
+    assert!(stale.is_empty(), "stale rows:\n{}", stale.join("\n"));
 }
 
 #[test]

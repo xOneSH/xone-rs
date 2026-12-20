@@ -1,4 +1,4 @@
-//! snap/1, xpre/1 and xpre/2 served from the node's retained state window (`spec/snap/`).
+//! snap/1 and xpre/1 served from the node's retained state window (`spec/snap/`).
 //!
 //! A request names a state root. The node answers it when the root is the state root of a canonical
 //! block inside its retained window. Ranges, proofs and trie nodes are read from paged table walks
@@ -11,15 +11,13 @@
 
 use std::{sync::Arc, time::Instant};
 
-use alloy_primitives::{Bytes, B256, B512};
+use alloy_primitives::{Bytes, B256};
 use tokio::sync::mpsc::Receiver;
 use xone_net::{eth::Message as Eth, peers::Peers, rlpx::PeerId, rlpx::Sub};
 use xone_snap::{
     codec::Message,
-    les,
     preimage::{self, Preimages},
-    server::{byte_codes_from, empty_reply, Handled, Limits, Reject},
-    witness,
+    server::{byte_codes_from, empty_reply, Admission, Handled, Limits},
 };
 use xone_sync::mdbx::{rowsnap, snapserve};
 use xone_sync::store::Store;
@@ -29,65 +27,13 @@ use super::core::Core;
 pub struct SnapServer {
     core: Arc<Core>,
     peers: Peers,
-    limits: Limits,
-    active: Vec<B512>,
-    tokens: i128,
-    last_ms: u64,
-    strikes: Strikes,
+    admission: Admission,
     start: Instant,
-    wit: witness::Server,
-    les: les::Server,
     /// `--p2p.maxupload`: snap answers count against it.
     budget: Option<Arc<super::upload_budget::UploadBudget>>,
-}
-
-/// Entries kept in the strike map before old ones go.
-const MAX_STRIKE_PEERS: usize = 1024;
-/// A strike older than this is forgotten when the map is full.
-const STRIKE_TTL_MS: u64 = 60_000;
-
-/// Refused requests per peer, with the time of the last one. Bounded: a peer that was refused
-/// and left does not keep its entry for the life of the process.
-#[derive(Default)]
-struct Strikes(std::collections::HashMap<B512, (u32, u64)>);
-
-impl Strikes {
-    /// Counts one refusal of `peer` and returns its count.
-    fn hit(&mut self, peer: B512, now_ms: u64) -> u32 {
-        if !self.0.contains_key(&peer) && self.0.len() >= MAX_STRIKE_PEERS {
-            self.0
-                .retain(|_, (_, last)| now_ms.saturating_sub(*last) < STRIKE_TTL_MS);
-            if self.0.len() >= MAX_STRIKE_PEERS {
-                if let Some(old) = self.0.iter().min_by_key(|(_, (_, l))| *l).map(|(k, _)| *k) {
-                    self.0.remove(&old);
-                }
-            }
-        }
-        let e = self.0.entry(peer).or_insert((0, now_ms));
-        e.0 += 1;
-        e.1 = now_ms;
-        e.0
-    }
-
-    fn clear(&mut self, peer: &B512) {
-        self.0.remove(peer);
-    }
-}
-
-/// one second of serving time costs this many seconds of the byte rate, so the serving
-/// task is busy at most about 1 / (1 + WORK_WEIGHT) of the time on answers that send little.
-const WORK_WEIGHT: i128 = 4;
-
-/// Rate tokens one answer costs: its bytes, or [`WORK_WEIGHT`] times the byte rate for the time it
-/// took, whichever is larger.
-fn cost(sent: usize, took: std::time::Duration, bytes_per_sec: u64) -> i128 {
-    let bytes = i128::try_from(sent).unwrap_or(i128::MAX);
-    let work = i128::try_from(took.as_millis())
-        .unwrap_or(i128::MAX)
-        .saturating_mul(i128::from(bytes_per_sec))
-        .saturating_mul(WORK_WEIGHT)
-        / 1000;
-    bytes.max(work)
+    /// A peer refused more than [`Limits::strikes`] times in a row: its session is closed once
+    /// the empty answer of that request is sent ([`Self::run`]).
+    close: Option<PeerId>,
 }
 
 /// Blocks below the head a node on disk state serves snap/1 for: a mainnet pivot stays in
@@ -108,19 +54,13 @@ fn root_of(m: &Message) -> Option<B256> {
 
 impl SnapServer {
     pub fn new(core: Arc<Core>, peers: Peers) -> Self {
-        let limits = Limits::default();
         Self {
             core,
             peers,
-            tokens: i128::from(limits.bytes_per_sec),
-            limits,
-            active: Vec::new(),
-            last_ms: 0,
-            strikes: Strikes::default(),
+            admission: Admission::new(Limits::default()),
             start: Instant::now(),
-            wit: witness::Server::new(),
-            les: les::Server::new(),
             budget: None,
+            close: None,
         }
     }
 
@@ -163,54 +103,6 @@ impl SnapServer {
         Some(x.hash())
     }
 
-    fn admit(&mut self, peer: B512, now_ms: u64) -> Result<(), Reject> {
-        let cap = i128::from(self.limits.bytes_per_sec);
-        let gained = i128::from(now_ms.saturating_sub(self.last_ms)) * cap / 1000;
-        self.tokens = (self.tokens + gained).min(cap);
-        self.last_ms = self.last_ms.max(now_ms);
-        let mine = self.active.iter().filter(|p| **p == peer).count();
-        if mine >= self.limits.per_peer {
-            Err(Reject::PerPeer)
-        } else if self.active.len() >= self.limits.sessions {
-            Err(Reject::Sessions)
-        } else if self.tokens <= 0 {
-            Err(Reject::Rate)
-        } else {
-            self.active.push(peer);
-            Ok(())
-        }
-    }
-
-    /// Ends one admitted request. The rate budget pays for the bytes sent or for the serving time,
-    /// whichever is larger: an answer that is small but took long to compute (a whole
-    /// state copied and hashed for an empty reply) costs [`WORK_WEIGHT`] times its share of a second
-    /// of the byte rate, so a peer cannot keep the one serving task busy for free.
-    fn release(&mut self, peer: B512, sent: usize, took: std::time::Duration) {
-        if let Some(i) = self.active.iter().position(|p| *p == peer) {
-            self.active.swap_remove(i);
-        }
-        self.tokens = self
-            .tokens
-            .saturating_sub(cost(sent, took, self.limits.bytes_per_sec));
-    }
-
-    fn admit_handle(&mut self, peer: B512, now_ms: u64, msg: &Message) -> Option<Handled> {
-        let Some(empty) = empty_reply(msg) else {
-            return Some(Handled::Disconnect);
-        };
-        if let Err(why) = self.admit(peer, now_ms) {
-            let n = self.strikes.hit(peer, now_ms);
-            return Some(if n > self.limits.strikes {
-                self.strikes.clear(&peer);
-                Handled::Disconnect
-            } else {
-                Handled::RateExceeded { reply: empty, why }
-            });
-        }
-        self.strikes.clear(&peer);
-        None
-    }
-
     /// `--p2p.maxupload`.
     pub fn with_budget(mut self, b: Option<Arc<super::upload_budget::UploadBudget>>) -> Self {
         self.budget = b;
@@ -241,10 +133,15 @@ impl SnapServer {
                         body: empty.encode().into(),
                     });
                 }
-                if let Some(h) = self.admit_handle(peer, now, &msg) {
+                if let Some(h) = self.admission.check(peer, now, &msg) {
                     let m = match h {
                         Handled::Reply(m) | Handled::RateExceeded { reply: m, .. } => m,
-                        Handled::Disconnect => return None,
+                        // ADR-007 Q15: repeated refusals disconnect; the empty answer still goes
+                        // first, so the peer moves on at once
+                        Handled::Disconnect => {
+                            self.close = Some(peer);
+                            empty
+                        }
                     };
                     return Some(Eth::Sub {
                         sub,
@@ -257,7 +154,7 @@ impl SnapServer {
                     let t0 = Instant::now();
                     let reply = Message::ByteCodes(byte_codes_from(r, |h| self.core.code(*h)));
                     let body = reply.encode();
-                    self.release(peer, body.len(), t0.elapsed());
+                    self.admission.release(peer, body.len(), t0.elapsed());
                     super::upload_budget::charge(self.budget.as_deref(), body.len());
                     return Some(Eth::Sub {
                         sub,
@@ -296,17 +193,17 @@ impl SnapServer {
                         .await;
                         match answer {
                             Ok(Ok(m)) => {
-                                self.release(peer, m.encode().len(), t0.elapsed());
+                                self.admission.release(peer, m.encode().len(), t0.elapsed());
                                 m
                             }
                             _ => {
-                                self.release(peer, 0, t0.elapsed());
+                                self.admission.release(peer, 0, t0.elapsed());
                                 empty
                             }
                         }
                     }
                     None => {
-                        self.release(peer, 0, t0.elapsed());
+                        self.admission.release(peer, 0, t0.elapsed());
                         empty
                     }
                 };
@@ -314,56 +211,34 @@ impl SnapServer {
                 super::upload_budget::charge(self.budget.as_deref(), body.len());
                 (reply.code(), body)
             }
-            Sub::Les => {
-                let les::Message::Get(req) = les::Message::decode(code, body).ok()? else {
+            Sub::Xpre => {
+                let preimage::Message::Get(req) = preimage::Message::decode(code, body).ok()?
+                else {
                     return None;
                 };
-                let reply = self.les.serve(&req).ok()?;
-                let m = les::Message::Answer(reply);
-                (m.code(), m.encode())
-            }
-            Sub::Xpre | Sub::Xpre2 => {
-                if code == witness::GET_BLOCK_WITNESS_HASHES {
-                    let witness::Message::Get(req) = witness::Message::decode(code, body).ok()?
-                    else {
-                        return None;
-                    };
-                    let now = self.start.elapsed().as_millis() as u64;
-                    let peer_key = peer.0[0..8]
-                        .iter()
-                        .fold(0u64, |a, b| a.rotate_left(8) | u64::from(*b));
-                    let reply = self.wit.serve(peer_key, now, &req).ok()?;
-                    let m = witness::Message::Answer(reply);
-                    (m.code(), m.encode())
-                } else {
-                    let preimage::Message::Get(req) = preimage::Message::decode(code, body).ok()?
-                    else {
-                        return None;
-                    };
-                    // preimage lookups pay the snap rate budget and the upload budget;
-                    // over either the request is dropped
-                    if !super::upload_budget::allows(self.budget.as_deref())
-                        || self.admit(peer, now).is_err()
-                    {
-                        return None;
-                    }
-                    let t0 = Instant::now();
-                    let reply = Preimages {
-                        id: req.id,
-                        preimages: self.core.chain.with_store(|st| {
-                            req.hashes
-                                .iter()
-                                .take(preimage::MAX_PREIMAGES)
-                                .filter_map(|h| st.preimage(*h))
-                                .collect()
-                        }),
-                    };
-                    let m = preimage::Message::Answer(reply);
-                    let body = m.encode();
-                    self.release(peer, body.len(), t0.elapsed());
-                    super::upload_budget::charge(self.budget.as_deref(), body.len());
-                    (m.code(), body)
+                // preimage lookups pay the snap rate budget and the upload budget;
+                // over either the request is dropped
+                if !super::upload_budget::allows(self.budget.as_deref())
+                    || self.admission.admit(peer, now).is_err()
+                {
+                    return None;
                 }
+                let t0 = Instant::now();
+                let reply = Preimages {
+                    id: req.id,
+                    preimages: self.core.chain.with_store(|st| {
+                        req.hashes
+                            .iter()
+                            .take(preimage::MAX_PREIMAGES)
+                            .filter_map(|h| st.preimage(*h))
+                            .collect()
+                    }),
+                };
+                let m = preimage::Message::Answer(reply);
+                let body = m.encode();
+                self.admission.release(peer, body.len(), t0.elapsed());
+                super::upload_budget::charge(self.budget.as_deref(), body.len());
+                (m.code(), body)
             }
         };
         Some(Eth::Sub {
@@ -377,6 +252,11 @@ impl SnapServer {
         while let Some((peer, sub, code, body)) = rx.recv().await {
             if let Some(reply) = self.answer(peer, sub, code, &body).await {
                 let _ = self.peers.send(&peer, reply);
+            }
+            if let Some(p) = self.close.take() {
+                let _ = self
+                    .peers
+                    .disconnect(&p, xone_net::rlpx::DisconnectReason::UselessPeer);
             }
         }
     }
@@ -400,61 +280,10 @@ impl SnapAnswer {
 }
 
 #[cfg(test)]
-mod work_tests {
-    use super::{cost, WORK_WEIGHT};
-    use std::time::Duration;
-
-    /// an empty answer that took a second costs WORK_WEIGHT seconds of the byte rate; a
-    /// fast answer of many bytes costs its bytes; a fast empty answer costs almost nothing.
-    #[test]
-    fn audit_sec1295_slow_small_answers_pay_for_serving_time() {
-        let rate = 16 * 1024 * 1024u64;
-        let r = i128::from(rate);
-        assert_eq!(cost(10, Duration::from_secs(1), rate), r * WORK_WEIGHT);
-        assert_eq!(
-            cost(0, Duration::from_millis(250), rate),
-            r * WORK_WEIGHT / 4
-        );
-        assert_eq!(cost(1_000_000, Duration::ZERO, rate), 1_000_000);
-        assert_eq!(cost(0, Duration::ZERO, rate), 0);
-        // the full budget of one second refills in one second, so one second of work locks the
-        // server out of new requests for WORK_WEIGHT seconds less the one it already holds
-        assert!(cost(0, Duration::from_secs(1), rate) > r);
-        assert!(cost(usize::MAX, Duration::MAX, u64::MAX) > 0);
-    }
-}
-
-#[cfg(test)]
-mod strike_tests {
-    use super::{Strikes, MAX_STRIKE_PEERS, STRIKE_TTL_MS};
-    use alloy_primitives::B512;
-
-    /// peers refused once and gone do not grow the map without bound; counts still add up.
-    #[test]
-    fn strikes_count_and_stay_bounded() {
-        let mut s = Strikes::default();
-        let a = B512::repeat_byte(1);
-        assert_eq!(s.hit(a, 0), 1);
-        assert_eq!(s.hit(a, 1), 2);
-        s.clear(&a);
-        assert_eq!(s.hit(a, 2), 1);
-        for i in 0..5000u64 {
-            let mut k = [0u8; 64];
-            k[..8].copy_from_slice(&i.to_be_bytes());
-            s.hit(B512::from(k), 10 + i);
-            assert!(s.0.len() <= MAX_STRIKE_PEERS);
-        }
-        // a later peer after the TTL still fits
-        s.hit(B512::repeat_byte(9), 10_000 + STRIKE_TTL_MS);
-        assert!(s.0.len() <= MAX_STRIKE_PEERS);
-    }
-}
-
-#[cfg(test)]
 mod budget_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use alloy_primitives::{keccak256, KECCAK256_EMPTY};
+    use alloy_primitives::{keccak256, B512, KECCAK256_EMPTY};
     use xone_snap::{codec::GetByteCodes, preimage::GetPreimages};
 
     fn server(tag: &str) -> (SnapServer, std::path::PathBuf) {
@@ -465,7 +294,7 @@ mod budget_tests {
         let core = Arc::new(Core::open(spec, &g, &d.join("xone"), 0).unwrap());
         let peers = Peers::new(
             xone_net::peers::Config::new("snap-budget", core.spec.chain_id, core.genesis),
-            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+            secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap(),
         )
         .0;
         (SnapServer::new(core, peers), d)
@@ -489,7 +318,7 @@ mod budget_tests {
             .unwrap();
         let (mut s, d) = server("rate");
         let peer = B512::repeat_byte(3);
-        let full = s.tokens;
+        let full = s.admission.tokens();
         let req = codes(4);
         let ask = |s: &mut SnapServer, m: &Message| {
             rt.block_on(s.answer(peer, Sub::Snap, m.code(), &m.encode()))
@@ -502,9 +331,12 @@ mod budget_tests {
             Message::ByteCodes(b) => assert_eq!(b.codes.len(), 4),
             m => panic!("{m:?}"),
         }
-        assert!(s.tokens < full, "a served bytecode answer is charged");
+        assert!(
+            s.admission.tokens() < full,
+            "a served bytecode answer is charged"
+        );
         // far below zero, so the refill between two calls does not lift it
-        s.tokens = -(1 << 50);
+        s.admission.set_tokens(-(1 << 50));
         match reply(ask(&mut s, &req)) {
             Message::ByteCodes(b) => assert!(b.codes.is_empty(), "over the budget: empty"),
             m => panic!("{m:?}"),
@@ -517,9 +349,42 @@ mod budget_tests {
         let ask_pre =
             |s: &mut SnapServer| rt.block_on(s.answer(peer, Sub::Xpre, pre.code(), &pre.encode()));
         assert!(ask_pre(&mut s).is_none());
-        s.tokens = full;
+        s.admission.set_tokens(full);
         assert!(ask_pre(&mut s).is_some());
-        assert!(s.tokens < full, "a served preimage answer is charged");
+        assert!(
+            s.admission.tokens() < full,
+            "a served preimage answer is charged"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// a peer that spent the rate bucket and is refused more than `strikes` times in a row still
+    /// gets the empty answer, and the refusal that passes the limit closes its session.
+    #[test]
+    fn repeated_refusals_disconnect_the_peer() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut s, d) = server("strikes");
+        let peer = B512::repeat_byte(5);
+        let req = codes(1);
+        let mut silent = 0;
+        for _ in 0..4 {
+            s.admission
+                .release(peer, 1 << 50, std::time::Duration::ZERO);
+            if rt
+                .block_on(s.answer(peer, Sub::Snap, req.code(), &req.encode()))
+                .is_none()
+            {
+                silent += 1;
+            }
+        }
+        assert_eq!(
+            silent, 0,
+            "a refused request was dropped silently instead of answered empty"
+        );
+        assert_eq!(s.close, Some(peer), "the fourth refusal closes the session");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -9,13 +9,15 @@ Usage: xone rpc check [OPTIONS]
 
 Options:
       --rpc <url>
+          The node RPC: http:// or https:// (the certificate is checked against the built-in web roots; a self-signed certificate is not accepted)
+
           [default: http://127.0.0.1:8545]
 
       --chain-id <n>
 
 
       --network <network>
-          [possible values: mainnet, apothem, devnet, devnet551, net2040]
+          [possible values: mainnet, apothem, devnet, devnet551, net2040, qnet]
 
       --require <m1,m2>
           Methods the application needs (default: the usual read and send set)

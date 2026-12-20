@@ -5,20 +5,24 @@
 #![no_main]
 use alloy_primitives::keccak256;
 use libfuzzer_sys::fuzz_target;
-use secp256k1::{Message, SecretKey, SECP256K1};
+use secp256k1::{ecdsa::RecoverableSignature, Message, SecretKey};
 use xone_net::discv4;
 
 fuzz_target!(|data: &[u8]| {
     let _ = discv4::decode(data);
-    let Some((kind, body)) = data.split_first() else { return };
+    let Some((kind, body)) = data.split_first() else {
+        return;
+    };
     let mut typed = vec![*kind];
     typed.extend_from_slice(body);
-    let Ok(key) = SecretKey::from_slice(&[7u8; 32]) else { return };
+    let Ok(key) = SecretKey::from_secret_bytes([7u8; 32]) else {
+        return;
+    };
     let digest = Message::from_digest(keccak256(&typed).0);
-    let (rid, sig) = SECP256K1.sign_ecdsa_recoverable(&digest, &key).serialize_compact();
+    let (rid, sig) = RecoverableSignature::sign_ecdsa_recoverable(digest, &key).serialize_compact();
     let mut out = vec![0u8; 32];
     out.extend_from_slice(&sig);
-    out.push(u8::try_from(i32::from(rid)).unwrap_or(0));
+    out.push(u8::from(rid));
     out.extend_from_slice(&typed);
     let hash = keccak256(&out[32..]);
     out[..32].copy_from_slice(hash.as_slice());

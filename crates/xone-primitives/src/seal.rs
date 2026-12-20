@@ -2,12 +2,11 @@
 //! `encodeSigHeader`, `ecrecover`, and `engines/engine_v2/engine.go` `sigHash`,
 //! `ecrecover`).
 
-use alloy_primitives::{keccak256, Address, B256};
+use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_rlp::Encodable;
 use secp256k1::{
     ecdsa::{RecoverableSignature, RecoveryId},
-    ffi::types::AlignedType,
-    Message, Secp256k1, Verification,
+    Message,
 };
 use thiserror::Error;
 
@@ -35,32 +34,45 @@ pub fn ecrecover(hash: &B256, sig: &[u8]) -> Result<Address, SealError> {
     if sig.len() != EXTRA_SEAL || sig[64] > 3 {
         return Err(SealError::Invalid);
     }
-    // A verify context in a stack buffer: no allocation, no randomisation, no global. A library whose
-    // context does not fit gets an allocated one (`ctx_fits` keeps the buffer large enough).
-    let mut buf = [AlignedType::zeroed(); CTX_WORDS];
-    let out = match Secp256k1::preallocated_verification_only(&mut buf) {
-        Ok(ctx) => recover(&ctx, hash, sig),
-        Err(_) => recover(&Secp256k1::verification_only(), hash, sig),
-    };
-    out
-}
-
-/// Words of a libsecp256k1 verify context (13 in secp256k1 0.30).
-const CTX_WORDS: usize = 32;
-
-fn recover<C: Verification>(
-    ctx: &Secp256k1<C>,
-    hash: &B256,
-    sig: &[u8],
-) -> Result<Address, SealError> {
+    // secp256k1 0.33 recovers on its per-thread context: built once per thread, never randomised for
+    // verification, so a call allocates nothing.
     let id = RecoveryId::try_from(i32::from(sig[64])).map_err(|_| SealError::Invalid)?;
     let sig = RecoverableSignature::from_compact(&sig[..64], id).map_err(|_| SealError::Invalid)?;
-    let key = ctx
-        .recover_ecdsa(&Message::from_digest(hash.0), &sig)
+    let key = sig
+        .recover_ecdsa(Message::from_digest(hash.0))
         .map_err(|_| SealError::Invalid)?;
     Ok(Address::from_slice(
         &keccak256(&key.serialize_uncompressed()[1..])[12..],
     ))
+}
+
+/// secp256k1 N (geth `crypto.secp256k1N`), the curve order.
+pub const SECP256K1_N: U256 = U256::from_limbs([
+    0xbfd25e8cd0364141,
+    0xbaaedce6af48a03b,
+    0xfffffffffffffffe,
+    0xffffffffffffffff,
+]);
+
+/// secp256k1 N / 2 (geth `crypto.secp256k1halfN`): from Homestead (EIP-2) a transaction signature
+/// with a larger `s` is invalid.
+pub const SECP256K1_HALF_N: U256 = U256::from_limbs([
+    0xdfe92f46681b20a0,
+    0x5d576e7357a4501d,
+    0xffffffffffffffff,
+    0x7fffffffffffffff,
+]);
+
+/// The low-S form of a 65-byte `r || s || v` signature: `s` in `1..=N/2` and `v` in {0, 1}
+/// (EIP-2, as type 2 transactions). [`ecrecover`] does not check it: the `(r, N - s, v ^ 1)` twin
+/// recovers the same address, so a caller that must not accept two signatures for one message
+/// checks this first. `r` is left to [`ecrecover`].
+pub fn is_low_s(sig: &[u8]) -> bool {
+    if sig.len() != EXTRA_SEAL || sig[64] > 1 {
+        return false;
+    }
+    let s = U256::from_be_slice(&sig[32..64]);
+    !s.is_zero() && s <= SECP256K1_HALF_N
 }
 
 impl Header {
@@ -99,7 +111,7 @@ impl Header {
     /// `sigHashWith(header, bindBAL)`, xdc.24, F-2026-19601). `bind_bal` comes from the chain's
     /// `balSealBlock` (`V2::is_bal_seal`), never from the field being present.
     pub fn v2_sig_hash_with(&self, bind_bal: bool) -> B256 {
-        if self.subnet_layout {
+        if self.is_subnet_layout() {
             // Official XDC-Subnet engine_v2.sigHash (utils.go): the 15 standard
             // fields, then the validators list and the penalties list. The
             // validator signature and nextValidators are not in the digest.
@@ -191,6 +203,17 @@ pub mod signer_cache {
         )
     }
 
+    /// Empties the cache, so the next recovery of every signature is a real one; [`stats`] keeps
+    /// counting. Lab timing only (feature `pq-profiles-lab`): the verify-time record calls it before
+    /// each timed call.
+    #[cfg(feature = "pq-profiles-lab")]
+    pub fn clear() {
+        if let Some(g) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            g.cur.clear();
+            g.old.clear();
+        }
+    }
+
     /// [`ecrecover`] through the cache.
     pub fn recover(hash: &B256, sig: &[u8]) -> Result<Address, SealError> {
         let Ok(raw) = <[u8; EXTRA_SEAL]>::try_from(sig) else {
@@ -209,6 +232,15 @@ pub mod signer_cache {
         let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         insert(g.get_or_insert_with(Gens::default), key, a, CAPACITY);
         Ok(a)
+    }
+
+    /// The cached signer, or `None`: no recovery is done. A hit counts in [`stats`].
+    pub fn get(hash: &B256, sig: &[u8]) -> Option<Address> {
+        let key = (*hash, <[u8; EXTRA_SEAL]>::try_from(sig).ok()?);
+        let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let a = lookup(g.get_or_insert_with(Gens::default), &key, CAPACITY)?;
+        HITS.fetch_add(1, Ordering::Relaxed);
+        Some(a)
     }
 
     /// A hit in the current generation, or one in the old generation moved to the current one.
@@ -365,14 +397,13 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "libsecp256k1 is C, which miri cannot run")]
     fn signer_cache_reuses_recovery_and_never_caches_failure() {
-        let key = secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
-        let ctx = Secp256k1::new();
+        let key = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap();
         let hash = keccak256(b"490 header");
-        let (id, rs) = ctx
-            .sign_ecdsa_recoverable(&Message::from_digest(hash.0), &key)
-            .serialize_compact();
+        let (id, rs) =
+            RecoverableSignature::sign_ecdsa_recoverable(Message::from_digest(hash.0), &key)
+                .serialize_compact();
         let mut sig = rs.to_vec();
-        sig.push(u8::try_from(i32::from(id)).unwrap());
+        sig.push(u8::from(id));
         let want = ecrecover(&hash, &sig).unwrap();
         let (r0, _) = signer_cache::stats();
         for _ in 0..5 {
@@ -411,6 +442,27 @@ mod tests {
         high[32..64].copy_from_slice(&(n - s).to_be_bytes::<32>());
         high[64] ^= 1;
         assert_eq!(ecrecover(&hash, &high), Ok(want));
+    }
+
+    /// The constants are the curve order and its floor half; [`is_low_s`] takes `s` up to N/2 and
+    /// `v` 0 or 1 only.
+    #[test]
+    fn half_n_is_n_over_two_and_bounds_is_low_s() {
+        assert_eq!(SECP256K1_N, U256::from_be_slice(&hex_n()));
+        assert_eq!(SECP256K1_HALF_N, SECP256K1_N >> 1);
+        let with = |s: U256, v: u8| {
+            let mut sig = [1u8; 65];
+            sig[32..64].copy_from_slice(&s.to_be_bytes::<32>());
+            sig[64] = v;
+            sig
+        };
+        assert!(is_low_s(&with(SECP256K1_HALF_N, 0)));
+        assert!(is_low_s(&with(U256::from(1u8), 1)));
+        assert!(!is_low_s(&with(SECP256K1_HALF_N + U256::from(1u8), 0)));
+        assert!(!is_low_s(&with(U256::ZERO, 0)));
+        assert!(!is_low_s(&with(U256::from(1u8), 2)));
+        assert!(!is_low_s(&with(U256::from(1u8), 27)));
+        assert!(!is_low_s(&[1u8; 64]));
     }
 
     /// k256's own recovery (with its verify), the implementation before libsecp256k1, as the reference.
@@ -478,12 +530,6 @@ mod tests {
                 assert_eq!(ecrecover(&hash, &x).ok(), reference(&hash, &x), "{r} {v}");
             }
         }
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "libsecp256k1 is C, which miri cannot run")]
-    fn ctx_fits() {
-        assert!(Secp256k1::preallocate_verification_size() <= CTX_WORDS);
     }
 
     fn hex_n() -> [u8; 32] {

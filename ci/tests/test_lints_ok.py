@@ -15,8 +15,8 @@ class LintsOk(unittest.TestCase):
     def test_workspace_true_passes(self):
         self.assertIsNone(mod.check({"lints": {"workspace": True}}, WS))
 
-    def test_own_superset_passes_and_unsafe_may_be_deny(self):
-        c = {"lints": {"rust": {"unsafe_code": "deny"}, "clippy": {"unwrap_used": "deny", "expect_used": "deny", "x": "warn"}}}
+    def test_own_superset_passes(self):
+        c = {"lints": {"rust": {"unsafe_code": "forbid"}, "clippy": {"unwrap_used": "deny", "expect_used": "deny", "x": "warn"}}}
         self.assertIsNone(mod.check(c, WS))
 
     def test_missing_or_weaker_lint_fails(self):
@@ -24,6 +24,7 @@ class LintsOk(unittest.TestCase):
             {},
             {"lints": {"rust": {"unsafe_code": "deny"}, "clippy": {"unwrap_used": "deny"}}},
             {"lints": {"rust": {"unsafe_code": "deny"}, "clippy": {"unwrap_used": "warn", "expect_used": "deny"}}},
+            {"lints": {"rust": {"unsafe_code": "deny"}, "clippy": {"unwrap_used": "deny", "expect_used": "deny"}}},
             {"lints": {"rust": {"unsafe_code": "allow"}, "clippy": {"unwrap_used": "deny", "expect_used": "deny"}}},
             {"lints": {"rust": {}, "clippy": {"unwrap_used": "deny", "expect_used": "deny"}}},
         ):

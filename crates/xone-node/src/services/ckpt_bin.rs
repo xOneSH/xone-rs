@@ -8,8 +8,7 @@
 //! half read. Wide balances are the byte strings of [`Ckpt`] and pass unchanged.
 //!
 //! The file the node writes wraps that form: the magic `XCZ`, a version byte (1) and the gzip of the
-//! form above ([`encode_file`]). [`decode_file`] reads that and the plain form of the first
-//! build that wrote `.bin` files. The inner digest still covers the content; the gzip stream adds
+//! form above ([`encode_file`]); [`read_file`] refuses any other first bytes. The inner digest still covers the content; the gzip stream adds
 //! its own CRC. A reader inflates at most [`MAX_INFLATED`] bytes.
 
 use std::{
@@ -223,19 +222,7 @@ pub fn read_file(mut r: impl Read) -> Res<Ckpt> {
         }
         return decode(&inner);
     }
-    let mut plain = head[..filled].to_vec();
-    r.take(MAX_INFLATED + 1)
-        .read_to_end(&mut plain)
-        .map_err(|_| "io")?;
-    if plain.len() as u64 > MAX_INFLATED {
-        return Err("too large");
-    }
-    decode(&plain)
-}
-
-/// Reads a checkpoint file: the compressed form, or the plain form of [`encode`].
-pub fn decode_file(b: &[u8]) -> Res<Ckpt> {
-    read_file(b)
+    Err("not a checkpoint")
 }
 
 pub fn decode(b: &[u8]) -> Res<Ckpt> {

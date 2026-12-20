@@ -14,30 +14,11 @@ use xone_snap::{
         StorageData, StorageRanges, TrieNodes, MAX_LOOKUPS, SOFT_RESPONSE_LIMIT,
     },
     mpt::{self, from_compact, LeafProver},
+    server::{bound, dedup, hard_limit},
 };
 use xone_state::{trie::StateView, Missing};
 
 use crate::store::StateRows;
-
-fn hard_limit(bytes: u64) -> u64 {
-    bytes.saturating_add(bytes / 10)
-}
-
-fn bound(b: &Bytes, default: B256) -> Option<B256> {
-    match b.len() {
-        0 => Some(default),
-        32 => Some(B256::from_slice(b)),
-        _ => None,
-    }
-}
-
-fn dedup(nodes: Vec<Bytes>) -> Vec<Bytes> {
-    let mut seen = std::collections::HashSet::new();
-    nodes
-        .into_iter()
-        .filter(|n| seen.insert(n.clone()))
-        .collect()
-}
 
 /// Snap/1 answers from one shared [`StateView`] of one canonical state. The view (and the
 /// account trie, built on the first request that needs it) is shared by every request at this
@@ -102,7 +83,7 @@ impl RowSnap {
     fn node_from_trie(trie: &mpt::Trie, compact: &Bytes) -> Bytes {
         from_compact(compact)
             .and_then(|p| trie.node(&p).cloned())
-            .map_or_else(Bytes::new, std::convert::identity)
+            .unwrap_or_else(|| Bytes::from_static(&[]))
     }
 
     fn account_proof(&self, keys: &[B256]) -> Vec<Bytes> {
@@ -134,11 +115,10 @@ impl RowSnap {
         let (mut accounts, mut size, mut last) = (Vec::new(), 0u64, None);
         for (h, acc) in self.view.accounts().range(req.origin..) {
             let body = Bytes::from(acc.slim_rlp());
-            let past = last.is_some() && *h > req.limit;
             size = size.saturating_add(32 + u64::try_from(body.len()).unwrap_or(u64::MAX));
             last = Some(*h);
             accounts.push(AccountData { hash: *h, body });
-            if past || *h >= req.limit || size > budget {
+            if *h >= req.limit || size > budget {
                 break;
             }
         }

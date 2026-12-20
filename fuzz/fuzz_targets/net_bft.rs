@@ -2,16 +2,26 @@
 //! message re-encodes to the input; each accepted message is delivered once.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
+#[path = "../../crates/xone-primitives/tests/common/bounded_canonical.rs"]
+mod bounded_canonical;
 use alloy_primitives::B512;
+use bounded_canonical::assert_bounded_canonical;
 use xone_net::bft_gossip::{Gossip, Receive};
 use xone_net::eth::{codes, BftMessage};
 
 fuzz_target!(|data: &[u8]| {
-    let Some((sel, body)) = data.split_first() else { return };
+    let Some((sel, body)) = data.split_first() else {
+        return;
+    };
     let code = codes::VOTE + u64::from(sel % 3);
-    if let Ok(m) = BftMessage::decode_body(code, body) {
-        assert_eq!(m.encode_body(), body);
-    }
+    // one message per body, canonical RLP only
+    assert_bounded_canonical(
+        |b| BftMessage::decode_body(code, b),
+        |m: &BftMessage| m.encode_body(),
+        |_| 1,
+        1,
+        body,
+    );
     let peer = B512::repeat_byte(1);
     let mut g = Gossip::default();
     g.add_peer(peer);

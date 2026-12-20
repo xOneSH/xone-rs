@@ -27,7 +27,7 @@ impl BearerToken {
     /// First line of `path`, trimmed. Refused if the file is wider than 0600, empty, not
     /// printable ASCII, or shorter than [`MIN_TOKEN_LEN`].
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let raw = crate::secure_file::read_secret_file(path, None, MAX_TOKEN_FILE)
+        let raw = crate::secure_file::read_secret_file(path, MAX_TOKEN_FILE)
             .map_err(|e| format!("token file: {e}"))?;
         let line = raw
             .split(|b| *b == b'\n')

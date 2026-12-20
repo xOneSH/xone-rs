@@ -1,9 +1,10 @@
 //! x100 invariant audit: property searches over the V2 safety record (ADR-010).
 #![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
+use alloy_primitives::{Address, B256};
 use proptest::prelude::*;
 use xone_consensus::v2::interchange;
 use xone_consensus::v2::safety::{decide, BlockRef, Intent, Kind, SafetyRecord};
-use xone_db::{Address, Durability, B256};
+use xone_primitives::Durability;
 
 #[derive(Clone, Debug)]
 enum Op {

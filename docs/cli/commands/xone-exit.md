@@ -27,9 +27,12 @@ Options:
           [default: 1]
 
       --datadir <dir>
-          Datadir containing xone.ipc and xone.pid
+          Datadir containing xone.ipc (and xone.pid when --pidfile is not given)
 
           [default: xone-data]
+
+      --pidfile <file>
+          The node's --pidfile, read for the process id when the IPC reply has none (default: <datadir>/xone.pid)
 
       --ipcpath <path>
           IPC socket path (default: <datadir>/xone.ipc)

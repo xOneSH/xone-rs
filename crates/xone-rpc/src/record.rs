@@ -5,6 +5,10 @@
 //! Never written: HTTP headers (the recorder sits after the transport, so an `Authorization` or JWT
 //! never reaches it) and the methods of [`denied`] (`admin_*`, `personal_*`, `perm_*` and the
 //! signing calls). A full queue drops the line and counts it; a request never waits on the disk.
+//!
+//! `--debug.engine-record` uses the same writer for the Engine API: each `engine_*` call and its
+//! response (`t`, `ms`, `method`, `params`, `response`) go to `<datadir>/engine-record/`
+//! [`ENGINE_FILE`]. It sits after the JWT check, so the token and the headers are never written.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -15,15 +19,18 @@ use std::{
         mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{json, Value};
+
+use crate::unix_time_ms;
 
 /// Lines waiting for the writer thread.
 const QUEUE: usize = 4_096;
 /// The file name in the record directory.
 pub const FILE: &str = "rpc-record.jsonl";
+/// The Engine API record file (`--debug.engine-record`).
+pub const ENGINE_FILE: &str = "engine-record.jsonl";
 
 /// Methods that are never recorded: node administration and anything that signs or carries a
 /// password or key material.
@@ -32,6 +39,8 @@ pub fn denied(method: &str) -> bool {
         || method.starts_with("personal_")
         || method.starts_with("perm_")
         || method.starts_with("clique_")
+        // registered only to refuse; the parameters are a key or a password
+        || method.starts_with("parity_setEngineSigner")
         || matches!(
             method,
             "eth_sign"
@@ -52,8 +61,13 @@ pub struct Recorder {
 impl Recorder {
     /// Opens `<dir>/rpc-record.jsonl` for append; rotates at `max_bytes`, keeps `files` files.
     pub fn open(dir: &Path, max_bytes: u64, files: usize) -> io::Result<Self> {
+        Self::open_file(dir, FILE, max_bytes, files)
+    }
+
+    /// Opens `<dir>/<name>` for append; rotates at `max_bytes`, keeps `files` files.
+    pub fn open_file(dir: &Path, name: &str, max_bytes: u64, files: usize) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let path = dir.join(FILE);
+        let path = dir.join(name);
         let f = open_append(&path)?;
         let size = f.metadata()?.len();
         let (tx, rx) = sync_channel(QUEUE);
@@ -74,14 +88,38 @@ impl Recorder {
         if denied(method) {
             return;
         }
-        let t = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let line = json!({
-            "t": t, "transport": transport, "method": method,
+            "t": unix_time_ms(), "transport": transport, "method": method,
             "params": params.cloned().unwrap_or(Value::Null),
         })
         .to_string();
+        self.push(line);
+    }
+
+    /// Queues one Engine API exchange: the call, its encoded JSON-RPC `response` and the
+    /// handler time in ms; never blocks.
+    pub fn record_exchange(&self, method: &str, params: Option<&Value>, response: &[u8], ms: u64) {
+        let head = json!({
+            "t": unix_time_ms(), "ms": ms, "method": method,
+            "params": params.cloned().unwrap_or(Value::Null),
+        })
+        .to_string();
+        // the response is already JSON: append it as the last field instead of re-parsing it. A raw
+        // newline in valid JSON is only whitespace, so it becomes a space and the line stays one line.
+        let mut line = head[..head.len() - 1].to_owned();
+        line.push_str(",\"response\":");
+        line.extend(String::from_utf8_lossy(response).chars().map(|c| {
+            if c == '\n' || c == '\r' {
+                ' '
+            } else {
+                c
+            }
+        }));
+        line.push('}');
+        self.push(line);
+    }
+
+    fn push(&self, line: String) {
         match self.tx.try_send(line) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {

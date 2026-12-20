@@ -1,3 +1,6 @@
+// The pages describe the default build; `pq-devnet` adds the devnet-only `eth_getPqRoleKey`,
+// `eth_getPqAccount` and `eth_getPqPrecompiles`.
+#![cfg(not(feature = "pq-devnet"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test: a panic is the failure report
 //! `docs/rpc/methods.md` is generated from the registries of `policy::registry`, so it
 //! covers every served method and fails when one is added or removed
@@ -42,16 +45,8 @@ const NAMESPACES: &[(&str, &str)] = &[
         "Erigon extension methods explorers call: headers, blocks by timestamp, logs, receipts, balance changes, forks, node info (never enabled by default)",
     ),
     (
-        "reth",
-        "Reth extension method `reth_getBalanceChangesInBlock` (never enabled by default)",
-    ),
-    (
         "proof",
         "Nethermind `proof_*`: transactions, receipts, calls and account proofs with their Merkle-Patricia proofs",
-    ),
-    (
-        "mev",
-        "`mev_sendBundle`, refused: this node relays no bundles to a builder",
     ),
     (
         "flashbots",
@@ -64,10 +59,6 @@ const NAMESPACES: &[(&str, &str)] = &[
     (
         "miner",
         "block production knobs: start, stop, minimum tip, gas limit target (never enabled by default)",
-    ),
-    (
-        "parity",
-        "the `parity_` reads Nethermind and Erigon serve: block receipts, storage keys, pending transactions, peers, enode (never enabled by default)",
     ),
     (
         "personal",
@@ -325,6 +316,10 @@ Common errors: -32700 parse; -32600 invalid request; -32601 method not found or 
             s += "- Result: `{state, codes, keys, headers}` as geth and reth serve it. On an XDC chain the answer also has an `xdpos` object: `masternodes` and `standbys` (block number to address list or null), `burns` (block number to hex amount or null), `wide` (address to big-endian hex balance above 2^256), `headers` (block hash to `{number, parentHash, miner, epochSwitch}`) and the sign transactions of the reward window as `signs` (block hash to `[{sender, signed, ok}]`). Under Ethereum rules the object is absent and the answer is unchanged. `xone_executor::stateless` reads it.\n";
         } else if n == "debug_getStatelessInput" {
             s += "- Result: hex of the EIP-8025 `StatelessInput` as schema-prefixed SSZ (schema id `0x1501`, Amsterdam revision 1; spec section \"SSZ encoding\" of EIP-8025). Ethereum rules and Amsterdam blocks only; the witness is the one `debug_executionWitness` serves. The `executionWitnesses` stream is not served yet.\n";
+        } else if n == "flashbots_validateBuilderSubmissionV6" {
+            s += "- Result: `null` when the block is valid and pays the proposer, as V5. V6 is the Gloas (EIP-7732) submission: the payload also carries `block_access_list` (EIP-7928; its keccak is the header commitment) and `slot_number` (EIP-7843), and `execution_requests` may carry the EIP-8282 `builder_deposits` (type 0x03) and `builder_exits` (type 0x04). Names as in ethereum/consensus-specs `4285d8aeeb2da9b19fa0eb2c80240671601be2ba`, `specs/gloas/beacon-chain.md`: lines 1002-1032 (`ExecutionPayload`), 466-475 (`BlockAccessList`), 1034-1048 (`ExecutionRequests`), 752-768 (`BuilderDepositRequest`, `BuilderExitRequest`), 2159-2178 (`get_execution_requests_list`).\n";
+        } else if n == "admin_quit" {
+            s += "- Result: `\"stopping\"`; once that reply (the whole batch reply in a batch) has been written and flushed, the node runs the clean stop of SIGTERM (every service in order, database flushed, unclean-stop record removed, exit 0). Served over IPC or to a JWT-authenticated HTTP/WS caller only (else `-32601`). `arg0` is an optional `force` bool: without it a validator inside its signing window (`xone_restartWindow` `idleSeconds` under 30) is refused with `-32000`. A repeated call answers the same. See [restart.md](../ops/restart.md).\n";
         } else {
             s += "- Result: JSON-RPC result for this method (shape is method-specific)\n";
         }
@@ -337,8 +332,32 @@ Common errors: -32700 parse; -32600 invalid request; -32601 method not found or 
     if ns == "trace" {
         s += TRACE_EXTRACTOR_NOTE;
     }
+    if ns == "eth" {
+        s += PENDING_BLOCK_NOTE;
+    }
     s
 }
+
+const PENDING_BLOCK_NOTE: &str = r#"
+## The `pending` tag (`--rpc.pending-block`)
+
+`--rpc.pending-block` (config `[limits] rpc_pending_block`) sets what a `pending` block tag
+answers. The default is `full`.
+
+| Request with `pending` | `full` (default) | `empty` | `none` |
+|---|---|---|---|
+| `eth_getBlockByNumber` and the other block reads | the head's next block with the executable pool transactions, run; `hash`, `nonce` and `miner` are `null` | the head's next header (number, time, base fee) with no transactions, nothing run: the head's state root, the empty transaction and receipt roots and uncle hash, gas used 0; `hash`, `nonce` and `miner` are `null` | `null` |
+| `eth_getBalance`, `eth_getCode`, `eth_getStorageAt` | the head state after the pending block's transactions | the head state | the head state (as `latest`) |
+| `eth_getTransactionCount` | the pool's next nonce of the sender, else the pending state's nonce | the head state's nonce | the head state's nonce (as `latest`) |
+| `eth_call`, `eth_estimateGas`, `eth_createAccessList` | on the pending state, under the pending header | on the head state, under the pending header (next number, time and base fee) | on the head state, under the head header (as `latest`) |
+| GraphQL `pending { transactionCount transactions }` | the pool's pending transactions | `0` and `[]` | `0` and `[]` |
+| GraphQL `pending { account call estimateGas }` | the head state | the head state | the head state |
+| `eth_newPendingTransactionFilter`, `eth_subscribe` `newPendingTransactions` | installs; each transaction the pool makes executable, as a hash (or an object when asked) | installs; `eth_getFilterChanges` returns `[]` and the subscription sends nothing | installs; `eth_getFilterChanges` returns `[]` and the subscription sends nothing |
+| `eth_newFilter`, `eth_getLogs` with `pending` as `fromBlock` or `toBlock` | `-32602` `pending logs are not supported` | `-32602` `pending logs are not supported` | `-32602` `pending logs are not supported` |
+
+`full` builds the block on the first `pending` request after a new head or a new pool admission
+and reuses it for at most one second. `empty` and `none` never read or run pool transactions.
+"#;
 
 const TRACE_EXTRACTOR_NOTE: &str = r#"
 ## Extractor compatibility (cryo)
@@ -364,7 +383,8 @@ fn render_rpc_readme() -> String {
         "# JSON-RPC reference\n\n\
 Generated index of the served methods. The currency tests in `crates/xone-rpc/tests/rpc_doc.rs` fail when a method is added or removed.\n\n\
 - [All methods](methods.md)\n\
-- [OpenRPC document](openrpc.json)\n\n\
+- [OpenRPC document](openrpc.json)\n\
+- [Post-quantum methods](pq.md)\n\n\
 ## Namespaces\n\n",
     );
     for (ns, what) in NAMESPACES {

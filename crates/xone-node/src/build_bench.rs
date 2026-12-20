@@ -16,7 +16,7 @@ use std::{
 
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::Encodable;
-use secp256k1::{Message, SecretKey, SECP256K1};
+use secp256k1::{Message, SecretKey};
 use xone_builder::{
     producer::build::{select, Cand, Commit, Params},
     txpool::{special::Authority, Config as PoolCfg, Pool},
@@ -175,10 +175,10 @@ fn key(i: usize) -> (SecretKey, Address) {
     let mut seed = [0u8; 32];
     seed[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
     seed[8..16].copy_from_slice(b"xonebnch");
-    let k = SecretKey::from_slice(&keccak256(seed).0).unwrap_or_else(|_| {
-        SecretKey::from_slice(&[7; 32]).unwrap_or_else(|_| unreachable!("constant key"))
+    let k = SecretKey::from_secret_bytes(keccak256(seed).0).unwrap_or_else(|_| {
+        SecretKey::from_secret_bytes([7; 32]).unwrap_or_else(|_| unreachable!("constant key"))
     });
-    let pk = k.public_key(SECP256K1).serialize_uncompressed();
+    let pk = k.public_key().serialize_uncompressed();
     (k, Address::from_slice(&keccak256(&pk[1..])[12..]))
 }
 
@@ -222,10 +222,13 @@ pub fn sign(
     };
     let value = U256::from(1u64);
     let rs = |digest: B256| {
-        let sig = SECP256K1.sign_ecdsa_recoverable(&Message::from_digest(digest.0), k);
+        let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+            Message::from_digest(digest.0),
+            k,
+        );
         let (id, rs) = sig.serialize_compact();
         (
-            u64::try_from(i32::from(id)).unwrap_or(0),
+            u64::from(u8::from(id)),
             U256::from_be_slice(&rs[..32]),
             U256::from_be_slice(&rs[32..]),
         )
@@ -317,7 +320,7 @@ pub fn run(core: &Core, o: &Opts) -> Result<Report, String> {
         .map(|(_, a)| (*a, U256::from(10u64).pow(U256::from(30u64))))
         .collect();
     let price = base_fee.unwrap_or(0).max(1) * 2 + 1_000_000_000;
-    let tip = Some(1_000_000_000u128).filter(|_| base_fee.is_some());
+    let tip = base_fee.is_some().then_some(1_000_000_000u128);
     let code = init_code();
     let mut raws: Vec<Vec<u8>> = Vec::with_capacity(o.txs);
     let mut pool_cfg = PoolCfg::default();
@@ -336,11 +339,12 @@ pub fn run(core: &Core, o: &Opts) -> Result<Report, String> {
     .map_err(|e| e.to_string())?;
     pool.start_at(parent.timestamp, base_fee)
         .map_err(|e| e.to_string())?;
-    let hist = core.hist.read();
     let mut out: Result<Report, String> = Err("bench build: no head state".into());
     core.chain
         .reader()
         .with_state(parent_hash, &mut |s| {
+            // store first, then history: the fixed lock order
+            let hist = core.hist.read();
             let fs = Funded {
                 inner: &Dyn(s),
                 funded: &funded,

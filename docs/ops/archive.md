@@ -20,7 +20,7 @@ Not served from the history yet: `eth_getProof` below the window, snap/1 at old 
 
 ## Growth
 
-Measured on net2040 (`xone-rs-net2040-archive-follow`, full sync from genesis to 832,598 on 2026-11-14, build `fa3edb8e`), sampled every 5 minutes:
+Measured on net2040 (`xone-rs-net2040-archive-follow`, full sync from genesis to 832,598 on 2026-11-14, a development build of that week), sampled every 5 minutes:
 
 | range | `chain.mdbx` (state, changesets, history, indexes) | whole datadir (with the header, body and receipt segments) |
 |---|---|---|

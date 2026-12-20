@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Offline stand-in for curl, used by notes-watch.sh tests. Maps a notes URL to a file in $FAKE_NOTES:
+# .../overview -> list.json, .../<slug>/download -> <slug>.txt. <slug>.code holds a status to return instead of 200.
+# Every call is appended to $FAKE_NOTES/calls.log. Reads no network, no config.
+out="" url=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o) out=$2; shift ;;
+    -A|--max-time|-w) shift ;;
+    -*) ;;
+    *) url=$1 ;;
+  esac
+  shift
+done
+echo "$url" >> "$FAKE_NOTES/calls.log"
+case $url in
+  */overview) f=list.json; c=$FAKE_NOTES/list.code ;;
+  */download) s=${url%/download}; s=${s##*/}; f=$s.txt; c=$FAKE_NOTES/$s.code ;;
+  *) f=none; c=/nonexistent ;;
+esac
+code=200; [ -f "$c" ] && code=$(cat "$c")
+[ -f "$FAKE_NOTES/$f" ] || [ "$code" != 200 ] || code=404
+if [ "$code" = 200 ]; then cat "$FAKE_NOTES/$f" > "$out"; else : > "$out"; fi
+printf '%s' "$code"

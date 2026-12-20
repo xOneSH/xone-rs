@@ -23,7 +23,6 @@ use crate::e2store::{entries, unsnappy};
 pub const VERSION: u16 = 0x3265;
 pub const COMPRESSED_SIGNED_BEACON_BLOCK: u16 = 0x0001;
 pub const COMPRESSED_BEACON_STATE: u16 = 0x0002;
-pub const SLOT_INDEX: u16 = 0x3269;
 pub const FILE_EXTENSION: &str = "era";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -222,7 +221,7 @@ pub fn execution_block(ssz: &[u8]) -> Result<Option<EraBlock>, String> {
         excess_blob_gas: deneb.then(|| u64_at(p, 520)).transpose()?,
         parent_beacon_root: deneb.then_some(parent_root),
         requests_hash,
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         ..Header::default()
     };
     let got = header.hash();
@@ -417,7 +416,7 @@ pub(crate) mod tests {
             blob_gas_used: Some(0),
             excess_blob_gas: Some(0),
             parent_beacon_root: Some(beacon_parent),
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             ..Header::default()
         }
     }

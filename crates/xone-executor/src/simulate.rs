@@ -22,7 +22,7 @@ use crate::{
     live::{LiveHooks, LiveTxOutcome},
     trace::{TraceKind, TxTrace},
     tx::{self, Tx},
-    Env,
+    Env, FACTORY_7997,
 };
 use xone_consensus::chain::{BlockReader, HeaderView, SignTx};
 use xone_primitives::WideBalance;
@@ -48,6 +48,10 @@ impl<'a, V: StateRead> Fork<'a, V> {
     }
 
     pub fn apply(&mut self, diff: StateDiff, codes: BTreeMap<B256, Bytes>) {
+        if !diff.wiped.is_empty() {
+            self.storage.retain(|(a, _), _| !diff.wiped.contains(a));
+        }
+        self.wiped.extend(diff.wiped);
         for (a, acc) in diff.accounts {
             if acc.is_none() {
                 self.wiped.insert(a);
@@ -97,11 +101,12 @@ impl<V: StateRead> StateRead for Fork<'_, V> {
             }
             merged.accounts.insert(*a, acc.clone());
         }
+        if !diff.wiped.is_empty() {
+            merged.storage.retain(|(a, _), _| !diff.wiped.contains(a));
+        }
+        merged.wiped.extend(diff.wiped.iter().copied());
         for (k, v) in &diff.storage {
             merged.storage.insert(*k, *v);
-        }
-        for a in &diff.wiped {
-            merged.wiped.insert(*a);
         }
         self.base.root_with(&merged)
     }
@@ -500,6 +505,7 @@ fn unsigned_tx(spec: &ChainSpec, m: &crate::call::CallMsg, nonce: u64, base_fee:
         },
         blob_hashes: m.blob_hashes.clone(),
         authorizations: m.authorizations.clone(),
+        authorities: vec![],
         frame: None,
     }
 }
@@ -556,9 +562,42 @@ pub fn simulate_full<V: StateRead, E: Env>(
     let mut budget = if gas_cap == 0 { u64::MAX } else { gas_cap };
     let mut out = Vec::with_capacity(blocks.len());
     let london = |n: u64| spec.london.is_active(n) || spec.is_eip1559(n);
+    // An earlier override carries into the first block where the factory install runs.
+    let first_factory_install = blocks
+        .iter()
+        .find(|b| {
+            !spec.ethereum_rules
+                && b.header.number != 0
+                && spec.is_prague_at(b.header.number, b.header.timestamp)
+                && spec.is_eip7997_install_at(b.header.number)
+        })
+        .map(|b| b.header.number);
     for b in blocks {
         if cancel.load(Ordering::Relaxed) {
             return Err(crate::ExecError::Unsupported("request cancelled"));
+        }
+        if let (Some(first_install), Some(account)) = (
+            first_factory_install,
+            b.overrides.accounts.get(&FACTORY_7997),
+        ) {
+            let field = if account.code.is_some() {
+                Some("code")
+            } else if account.nonce == Some(0)
+                && fork
+                    .account(FACTORY_7997)
+                    .is_none_or(|a| a.code_hash == alloy_primitives::KECCAK256_EMPTY)
+            {
+                Some("the nonce")
+            } else {
+                None
+            };
+            if let Some(field) = field {
+                return Err(crate::ExecError::FactoryStateOverride {
+                    address: FACTORY_7997,
+                    field,
+                    block: b.header.number.max(first_install),
+                });
+            }
         }
         apply_overrides(&mut fork, &b.overrides, spec.ethereum_rules).map_err(|e| {
             crate::ExecError::Execution {
@@ -942,11 +981,7 @@ pub fn simulate_full<V: StateRead, E: Env>(
         extra_hashes.insert(header.number, hash);
         let mut calls = Vec::with_capacity(outcome.receipts.len());
         for (i, rec) in outcome.receipts.iter().enumerate() {
-            let output = outcome
-                .outputs
-                .get(i)
-                .cloned()
-                .map_or_else(Bytes::new, std::convert::identity);
+            let output = outcome.outputs.get(i).cloned().unwrap_or_else(Bytes::new);
             let max = outcome
                 .max_used
                 .get(i)
@@ -1029,57 +1064,67 @@ impl<E: Env> Env for HashEnv<'_, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use alloy_primitives::address;
     use xone_primitives::Header;
 
     const ALICE: Address = address!("00000000000000000000000000000000000000a1");
     const BOB: Address = address!("00000000000000000000000000000000000000b2");
 
-    #[derive(Default)]
-    struct Mem {
-        accounts: BTreeMap<Address, Account>,
-        codes: BTreeMap<B256, Bytes>,
-    }
+    use crate::test_env::MemEnv as Mem;
 
-    impl StateRead for Mem {
-        fn account(&self, a: Address) -> Option<Account> {
-            self.accounts.get(&a).cloned()
-        }
-        fn storage(&self, _: Address, _: B256) -> U256 {
-            U256::ZERO
-        }
-        fn root_with(&self, _: &StateDiff) -> Result<B256, xone_state::Missing> {
-            // No trie here: the tests compare block hashes built from the same placeholder.
-            Ok(B256::ZERO)
-        }
-    }
-    impl BlockReader for Mem {
-        fn header(&self, _: B256, _: u64) -> Option<HeaderView> {
-            None
-        }
-        fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<SignTx>> {
-            None
-        }
-    }
-    impl Env for Mem {
-        fn hash_of(&self, _: u64) -> Option<B256> {
-            None
-        }
-        fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
-            vec![]
-        }
-        fn code(&self, h: B256) -> Option<Bytes> {
-            self.codes.get(&h).cloned()
-        }
-        fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn burn(&self, _: u64) -> Option<U256> {
-            None
-        }
+    #[test]
+    fn fork_apply_honours_the_wipe_of_a_recreated_account() {
+        let (s1, s2, s3) = (
+            B256::with_last_byte(1),
+            B256::with_last_byte(2),
+            B256::with_last_byte(3),
+        );
+        let mut mem = Mem::default();
+        mem.accounts.insert(
+            BOB,
+            Account {
+                nonce: 1,
+                ..Account::default()
+            },
+        );
+        mem.slots.insert((BOB, s1), U256::from(11u64));
+        let mut fork = Fork::new(&mem);
+        // an earlier simulated block wrote a slot of the incarnation that is about to be destroyed
+        fork.apply(
+            StateDiff {
+                storage: [((BOB, s2), U256::from(22u64))].into(),
+                ..StateDiff::default()
+            },
+            BTreeMap::new(),
+        );
+        assert_eq!(fork.storage(BOB, s2), U256::from(22u64));
+        // the diff Overlay::take returns for a block that self-destructs BOB (pre-Cancun) and
+        // re-creates it: Some(new) plus BOB in `wiped`
+        let diff = StateDiff {
+            accounts: [(
+                BOB,
+                Some(Account {
+                    nonce: 1,
+                    ..Account::default()
+                }),
+            )]
+            .into(),
+            storage: [((BOB, s3), U256::from(33u64))].into(),
+            wiped: [BOB].into(),
+        };
+        fork.apply(diff, BTreeMap::new());
+        assert_eq!(fork.storage(BOB, s3), U256::from(33u64));
+        assert_eq!(
+            fork.storage(BOB, s1),
+            U256::ZERO,
+            "the next simulated block reads the destroyed incarnation's slot"
+        );
+        assert_eq!(
+            fork.storage(BOB, s2),
+            U256::ZERO,
+            "the next simulated block reads a slot an earlier simulated block wrote"
+        );
     }
 
     /// a JS tracer on simulated blocks: one outcome per call across blocks, the hooks reset
@@ -1513,6 +1558,92 @@ mod tests {
     }
 
     #[test]
+    fn simulate_full_refuses_overrides_of_fields_owned_by_the_xdc_factory_install() {
+        let mut spec = xone_chainspec::Network::Mainnet.spec();
+        spec.prague = xone_chainspec::ForkBlock::At(10);
+        spec.eip7997_factory = Some(xone_chainspec::ForkBlock::At(12));
+        let mut mem = Mem::default();
+        let parent = Header {
+            number: 10,
+            gas_limit: 30_000_000,
+            ..Header::default()
+        };
+        let simulate_override = |spec: &ChainSpec, mem: &Mem, numbers: &[u64], account| {
+            let mut overrides = Overrides::default();
+            overrides.accounts.insert(crate::FACTORY_7997, account);
+            let blocks = numbers
+                .iter()
+                .enumerate()
+                .map(|(i, &number)| SimFullBlock {
+                    header: Header {
+                        number,
+                        ..parent.clone()
+                    },
+                    calls: Vec::new(),
+                    overrides: if i == 0 {
+                        overrides.clone()
+                    } else {
+                        Overrides::default()
+                    },
+                })
+                .collect::<Vec<_>>();
+            simulate_full(
+                spec,
+                mem,
+                mem,
+                &parent,
+                &blocks,
+                0,
+                false,
+                &AtomicBool::new(false),
+            )
+        };
+        let code = || crate::call::AccountOverride {
+            code: Some(Bytes::new()),
+            ..Default::default()
+        };
+        assert!(simulate_override(&spec, &mem, &[11], code()).is_ok());
+        for numbers in [&[12][..], &[11, 12][..]] {
+            let err = simulate_override(&spec, &mem, numbers, code()).unwrap_err();
+            assert!(matches!(
+                err,
+                crate::ExecError::FactoryStateOverride {
+                    field: "code",
+                    block: 12,
+                    ..
+                }
+            ));
+        }
+        let nonce = |n| crate::call::AccountOverride {
+            nonce: Some(n),
+            ..Default::default()
+        };
+        let err = simulate_override(&spec, &mem, &[12], nonce(0)).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::ExecError::FactoryStateOverride {
+                field: "the nonce",
+                block: 12,
+                ..
+            }
+        ));
+        assert!(simulate_override(&spec, &mem, &[12], nonce(2)).is_ok());
+
+        let canonical = Bytes::from_static(&crate::FACTORY_7997_CODE);
+        let code_hash = alloy_primitives::keccak256(&canonical);
+        mem.accounts.insert(
+            crate::FACTORY_7997,
+            Account {
+                nonce: 1,
+                code_hash,
+                ..Default::default()
+            },
+        );
+        mem.codes.insert(code_hash, canonical);
+        assert!(simulate_override(&spec, &mem, &[12], nonce(0)).is_ok());
+    }
+
+    #[test]
     fn xdc_rules_keep_the_precompile_under_a_code_override() {
         let mut o = Overrides::default();
         o.accounts
@@ -1561,6 +1692,7 @@ mod tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         };
         assert_eq!(
@@ -1584,6 +1716,7 @@ mod tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         };
         assert_eq!(
@@ -1591,308 +1724,6 @@ mod tests {
             alloy_primitives::b256!(
                 "d11045d2bb31034b28488cf157866971e3104cfe44dd2b5f7cbbadead4892e0f"
             )
-        );
-    }
-    fn signer_key() -> k256::ecdsa::SigningKey {
-        k256::ecdsa::SigningKey::from_slice(&[7u8; 32]).expect("nonzero key")
-    }
-
-    fn signer_address() -> Address {
-        let p = signer_key().verifying_key().to_encoded_point(false);
-        Address::from_slice(&alloy_primitives::keccak256(&p.as_bytes()[1..])[12..])
-    }
-
-    fn sign_hash(hash: B256) -> (u8, U256, U256) {
-        let (sig, id) = signer_key()
-            .sign_prehash_recoverable(hash.as_slice())
-            .expect("sign");
-        let b = sig.to_bytes();
-        (
-            id.to_byte(),
-            U256::from_be_slice(&b[..32]),
-            U256::from_be_slice(&b[32..]),
-        )
-    }
-
-    /// EIP-155 legacy transfer signed by [`signer_address`].
-    fn signed_legacy_transfer(
-        spec: &ChainSpec,
-        nonce: u64,
-        gas: u64,
-        to: Address,
-        value: U256,
-    ) -> Bytes {
-        use alloy_primitives::TxKind;
-        use alloy_rlp::RlpEncodable;
-
-        #[derive(RlpEncodable)]
-        struct Unsigned {
-            nonce: u64,
-            gas_price: u128,
-            gas: u64,
-            to: TxKind,
-            value: U256,
-            data: Bytes,
-            chain: u64,
-            r: u8,
-            s: u8,
-        }
-        #[derive(RlpEncodable)]
-        struct Eip155 {
-            nonce: u64,
-            gas_price: u128,
-            gas: u64,
-            to: TxKind,
-            value: U256,
-            data: Bytes,
-            v: U256,
-            r: U256,
-            s: U256,
-        }
-        let to = TxKind::Call(to);
-        let chain = spec.chain_id;
-        let gas_price = 1u128;
-        let h = alloy_primitives::keccak256(alloy_rlp::encode(&Unsigned {
-            nonce,
-            gas_price,
-            gas,
-            to,
-            value,
-            data: Bytes::new(),
-            chain,
-            r: 0,
-            s: 0,
-        }));
-        let (y, r, s) = sign_hash(h);
-        alloy_rlp::encode(&Eip155 {
-            nonce,
-            gas_price,
-            gas,
-            to,
-            value,
-            data: Bytes::new(),
-            v: U256::from(35 + 2 * chain + u64::from(y)),
-            r,
-            s,
-        })
-        .into()
-    }
-
-    #[test]
-    fn a_bundle_run_stops_before_a_transaction_whose_gas_limit_exceeds_the_gas_left() {
-        let spec = xone_chainspec::apothem();
-        let from = signer_address();
-        let mut mem = Mem::default();
-        mem.accounts.insert(
-            from,
-            Account {
-                balance: WideBalance::from(U256::from(10u128.pow(18))),
-                ..Account::default()
-            },
-        );
-        let parent = Header {
-            number: 999,
-            gas_limit: 50_000,
-            timestamp: 1_600_000_000,
-            ..Header::default()
-        };
-        let header = Header {
-            number: 1_000,
-            gas_limit: 50_000,
-            timestamp: 1_600_000_002,
-            ..Header::default()
-        };
-        // Each transfer uses 21 000 gas but asks for 30 000: after the first, 29 000 is left,
-        // so the second does not fit even though it would use less than that.
-        let raws: Vec<Bytes> = (0..3)
-            .map(|nonce| signed_legacy_transfer(&spec, nonce, 30_000, BOB, U256::from(1u64)))
-            .collect();
-        let run = balances_after_each(
-            &spec,
-            &mem,
-            &parent,
-            &header,
-            &mem,
-            &raws,
-            None,
-            header.gas_limit,
-            &AtomicBool::new(false),
-        )
-        .expect("bundle run");
-        assert!(
-            !run.txs.is_empty() && !run.txs[0].0.failed(),
-            "the first transfer should run: {:?}",
-            run.txs.first().map(|(r, _)| r)
-        );
-        assert_eq!(
-            run.txs.len(),
-            1,
-            "a transaction whose gas limit exceeds the gas left must not run (gas used: {:?})",
-            run.txs.iter().map(|(r, _)| r.gas_used).collect::<Vec<_>>()
-        );
-        assert_eq!(run.txs[0].0.gas_used, 21_000);
-    }
-
-    #[test]
-    fn a_bundle_run_stops_when_the_gas_limit_is_exactly_consumed() {
-        let spec = xone_chainspec::apothem();
-        let from = signer_address();
-        let mut mem = Mem::default();
-        mem.accounts.insert(
-            from,
-            Account {
-                balance: WideBalance::from(U256::from(10u128.pow(18))),
-                ..Account::default()
-            },
-        );
-        let parent = Header {
-            number: 999,
-            gas_limit: 21_000,
-            timestamp: 1_600_000_000,
-            ..Header::default()
-        };
-        let header = Header {
-            number: 1_000,
-            gas_limit: 21_000,
-            timestamp: 1_600_000_002,
-            ..Header::default()
-        };
-        let raws: Vec<Bytes> = (0..3)
-            .map(|nonce| signed_legacy_transfer(&spec, nonce, 21_000, BOB, U256::from(1u64)))
-            .collect();
-        let run = balances_after_each(
-            &spec,
-            &mem,
-            &parent,
-            &header,
-            &mem,
-            &raws,
-            None,
-            header.gas_limit,
-            &AtomicBool::new(false),
-        )
-        .expect("bundle run");
-        assert!(
-            !run.txs.is_empty() && !run.txs[0].0.failed(),
-            "the first transfer should run: {:?}",
-            run.txs.first().map(|(r, _)| r)
-        );
-        assert_eq!(
-            run.txs.len(),
-            1,
-            "once the limit is exactly consumed, later transactions must not run (gas used: {:?})",
-            run.txs.iter().map(|(r, _)| r.gas_used).collect::<Vec<_>>()
-        );
-        assert_eq!(run.txs[0].0.gas_used, 21_000);
-    }
-
-    #[test]
-    fn a_bundle_that_exactly_fills_the_gas_limit_runs_every_transaction() {
-        let spec = xone_chainspec::apothem();
-        let mut mem = Mem::default();
-        mem.accounts.insert(
-            signer_address(),
-            Account {
-                balance: WideBalance::from(U256::from(10u128.pow(18))),
-                ..Account::default()
-            },
-        );
-        let parent = Header {
-            number: 999,
-            gas_limit: 42_000,
-            timestamp: 1_600_000_000,
-            ..Header::default()
-        };
-        let header = Header {
-            number: 1_000,
-            gas_limit: 42_000,
-            timestamp: 1_600_000_002,
-            ..Header::default()
-        };
-        let raws: Vec<Bytes> = (0..2)
-            .map(|nonce| signed_legacy_transfer(&spec, nonce, 21_000, BOB, U256::from(1u64)))
-            .collect();
-        let run = balances_after_each(
-            &spec,
-            &mem,
-            &parent,
-            &header,
-            &mem,
-            &raws,
-            None,
-            header.gas_limit,
-            &AtomicBool::new(false),
-        )
-        .expect("bundle run");
-        assert_eq!(run.txs.len(), raws.len());
-        assert!(run
-            .txs
-            .iter()
-            .all(|(r, _)| !r.failed() && r.gas_used == 21_000));
-    }
-
-    #[test]
-    fn a_gas_pool_below_the_header_limit_keeps_gaslimit_at_the_header_value() {
-        let spec = xone_chainspec::apothem();
-        let mut mem = Mem::default();
-        mem.accounts.insert(
-            signer_address(),
-            Account {
-                balance: WideBalance::from(U256::from(10u128.pow(18))),
-                ..Account::default()
-            },
-        );
-        // GASLIMIT PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
-        let probe_code = Bytes::from_static(&[0x45, 0x60, 0, 0x52, 0x60, 0x20, 0x60, 0, 0xf3]);
-        let code_hash = alloy_primitives::keccak256(&probe_code);
-        mem.codes.insert(code_hash, probe_code);
-        let probe = Address::with_last_byte(0xc0);
-        mem.accounts.insert(
-            probe,
-            Account {
-                code_hash,
-                ..Account::default()
-            },
-        );
-        let parent = Header {
-            number: 999,
-            gas_limit: 100_000,
-            timestamp: 1_600_000_000,
-            ..Header::default()
-        };
-        let header = Header {
-            number: 1_000,
-            gas_limit: 100_000,
-            timestamp: 1_600_000_002,
-            ..Header::default()
-        };
-        let raws: Vec<Bytes> = (0..2)
-            .map(|nonce| signed_legacy_transfer(&spec, nonce, 30_000, probe, U256::ZERO))
-            .collect();
-        // The pool is smaller than the header gas limit, as when a node caps simulation gas.
-        let run = balances_after_each(
-            &spec,
-            &mem,
-            &parent,
-            &header,
-            &mem,
-            &raws,
-            None,
-            30_000,
-            &AtomicBool::new(false),
-        )
-        .expect("bundle run");
-        assert_eq!(
-            run.txs.len(),
-            1,
-            "the pool still bounds the bundle: the second transaction does not fit"
-        );
-        let (first, _) = &run.txs[0];
-        assert!(!first.failed(), "the probe call should succeed: {first:?}");
-        assert_eq!(
-            U256::from_be_slice(&first.output),
-            U256::from(header.gas_limit),
-            "GASLIMIT must read the header gas limit, not the pool"
         );
     }
 }
@@ -1913,6 +1744,7 @@ pub struct SeqOut {
 
 fn tx_to_msg(t: &Tx) -> CallMsg {
     CallMsg {
+        pq: None,
         from: t.from,
         to: t.to,
         gas: t.gas,
@@ -1931,6 +1763,21 @@ fn tx_to_msg(t: &Tx) -> CallMsg {
         blob_hashes: t.blob_hashes.clone(),
         authorizations: t.authorizations.clone(),
     }
+}
+
+/// The message call a signed transaction of a call sequence runs as. It is decoded under the
+/// frame-transaction profile of `header`'s rules, as the block would decode it. A frame
+/// transaction has no single message call, so it is refused instead of running as an empty one.
+fn raw_msg(spec: &ChainSpec, header: &Header, raw: &[u8]) -> Result<CallMsg, CallError> {
+    let profile = xone_evm::spec::frame_profile(spec, header.number, header.timestamp);
+    let t = tx::decode_in(raw, spec.chain_id, None, true, profile)
+        .map_err(|e| CallError::Invalid(e.to_string()))?;
+    if t.frame.is_some() {
+        return Err(CallError::Invalid(
+            "a frame transaction does not run as a single message call".into(),
+        ));
+    }
+    Ok(tx_to_msg(&t))
 }
 
 /// Sequential calls and signed transactions on a throw-away overlay of `view`.
@@ -1958,11 +1805,7 @@ pub fn trace_sequence<V: StateRead, E: Env>(
         }
         let (msg, signed) = match item {
             SeqItem::Call(m) => ((**m).clone(), false),
-            SeqItem::RawTx(raw) => {
-                let t = tx::decode(raw, spec.chain_id)
-                    .map_err(|e| CallError::Invalid(e.to_string()))?;
-                (tx_to_msg(&t), true)
-            }
+            SeqItem::RawTx(raw) => (raw_msg(spec, header, raw)?, true),
         };
         let env2 = CodeEnv {
             inner: env,
@@ -2011,11 +1854,7 @@ pub fn trace_sequence_live<V: StateRead, E: Env>(
         }
         let msg = match item {
             SeqItem::Call(m) => (**m).clone(),
-            SeqItem::RawTx(raw) => {
-                let t = tx::decode(raw, spec.chain_id)
-                    .map_err(|e| CallError::Invalid(e.to_string()))?;
-                tx_to_msg(&t)
-            }
+            SeqItem::RawTx(raw) => raw_msg(spec, header, raw)?,
         };
         let env2 = CodeEnv {
             inner: env,
@@ -2040,89 +1879,6 @@ pub fn trace_sequence_live<V: StateRead, E: Env>(
     Ok(())
 }
 
-/// The fee recipient `mev_simBundle` measures, with its balance before the first transaction and
-/// after each one.
-#[derive(Debug, Clone)]
-pub struct BundleRun {
-    pub recipient: Address,
-    pub start: U256,
-    pub txs: Vec<(CallResult, U256)>,
-}
-
-/// Signed transactions applied in order on a throw-away overlay of `view` under `header`
-/// (`mev_simBundle`). A failed transaction's state is kept, as in a block. The measured
-/// account is the one the fee is credited to: the author (`coinbase` when given, else the sealer of
-/// `parent`, the block `view` is the state after), or the owner of its masternode once TIPTRC21Fee is active.
-/// `gas_pool` bounds the gas the bundle may use in total. It is separate from `header.gas_limit`,
-/// which is what the GASLIMIT opcode reads.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a bundle run needs independent view, header, environment, coinbase and cancellation inputs"
-)]
-pub fn balances_after_each<V: StateRead, E: Env>(
-    spec: &ChainSpec,
-    view: &V,
-    parent: &Header,
-    header: &Header,
-    env: &E,
-    raws: &[Bytes],
-    coinbase: Option<Address>,
-    gas_pool: u64,
-    cancel: &AtomicBool,
-) -> Result<BundleRun, CallError> {
-    // the next block's sealer is not known; the parent's stands in for it
-    let author = coinbase
-        .unwrap_or_else(|| xone_evm::fees::block_author(spec, parent).unwrap_or(parent.coinbase));
-    let rules = xone_evm::spec::rules_at(spec, header.number, header.timestamp, header.difficulty)
-        .map_err(|e| CallError::Invalid(e.to_string()))?;
-    // ponytail: the measured recipient is the owner before the bundle. Each transaction's fee
-    // goes to the owner of the state it runs on (`run_msg` reads it per call), so with
-    // `coinbaseOwnerPerTxBlock` (Apothem from 83,600,000) a bundle that changes the owner
-    // is measured on the old one; known limit of the RPC, block execution is per transaction.
-    let who = if rules.fee_to_owner {
-        xone_state::system_contracts::validator_0x88::candidate_owner(view, author)
-            .unwrap_or(author)
-    } else {
-        author
-    };
-    let bal = |f: &Fork<'_, V>| {
-        f.account(who)
-            .and_then(|a| a.balance.to_u256())
-            .unwrap_or(U256::ZERO)
-    };
-    let mut fork = Fork::new(view);
-    let start = bal(&fork);
-    let mut remaining = gas_pool;
-    let mut out = Vec::with_capacity(raws.len());
-    for raw in raws {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(CallError::Aborted);
-        }
-        let t = tx::decode(raw, spec.chain_id).map_err(|e| CallError::Invalid(e.to_string()))?;
-        let env2 = CodeEnv {
-            inner: env,
-            extra: fork.codes.clone(),
-        };
-        let mut msg = tx_to_msg(&t);
-        // A block's gas pool admits a transaction only when its gas limit fits in the gas
-        // left. Stop before a transaction that does not fit, so it never runs; the caller
-        // reports the limit error when the returned list is shorter than the bundle.
-        if msg.gas > remaining {
-            break;
-        }
-        msg.overrides.block.coinbase = Some(author);
-        let (result, diff, codes) = call_with_state(spec, &fork, header, &env2, &msg, cancel)?;
-        fork.apply(diff, codes);
-        remaining = remaining.saturating_sub(result.gas_used);
-        out.push((result, bal(&fork)));
-    }
-    Ok(BundleRun {
-        recipient: who,
-        start,
-        txs: out,
-    })
-}
-
 /// Account as it stands after applying `items` on a throw-away overlay of `view` (helper).
 pub fn account_after_sequence<V: StateRead, E: Env>(
     spec: &ChainSpec,
@@ -2140,11 +1896,7 @@ pub fn account_after_sequence<V: StateRead, E: Env>(
         }
         let msg = match item {
             SeqItem::Call(m) => (**m).clone(),
-            SeqItem::RawTx(raw) => {
-                let t = tx::decode(raw, spec.chain_id)
-                    .map_err(|e| CallError::Invalid(e.to_string()))?;
-                tx_to_msg(&t)
-            }
+            SeqItem::RawTx(raw) => raw_msg(spec, header, raw)?,
         };
         let env2 = CodeEnv {
             inner: env,

@@ -10,7 +10,7 @@ use crate::{
     subscriptions::LogFilter,
     types::{Params, RpcError, R},
 };
-use alloy_primitives::{keccak256, Bytes};
+use alloy_primitives::Bytes;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use xone_sync::bootstrap::retention::Class;
@@ -32,7 +32,7 @@ fn call_constructor(c: &Ctx, p: &Params) -> R {
         return Ok(Value::Null);
     };
     // a contract made by a factory has no init code of its own to re-run
-    let Ok(t) = xone_executor::tx::decode(&raw, c.be.chain.spec().chain_id) else {
+    let Ok(t) = xone_executor::tx::decode_stored(&raw, c.be.chain.spec().chain_id, None) else {
         return Ok(Value::Null);
     };
     if t.to.is_some() || t.from.create(t.nonce) != who {
@@ -62,7 +62,7 @@ fn call_constructor(c: &Ctx, p: &Params) -> R {
 /// `eth_getLogs` block-span and result caps.
 fn get_logs(c: &Ctx, p: &Params) -> R {
     let o = p.obj(0)?;
-    let filter = LogFilter::parse(o)?;
+    let filter = LogFilter::parse_with(o, c.limits.log_query_limit)?;
     let overrides = crate::overrides::state(p.opt(1), 1, false)?;
     let (_, blocks) = log_blocks(c, o, &filter)?;
     let spans: Vec<Option<u64>> = blocks.iter().map(|(n, _)| *n).collect();
@@ -87,11 +87,17 @@ fn get_logs(c: &Ctx, p: &Params) -> R {
             let tx = b
                 .txs
                 .get(i)
-                .map(keccak256)
+                .map(|t| xone_executor::tx::tx_hash(t))
                 .ok_or_else(|| RpcError::internal("logs without transaction"))?;
-            for lg in tx_logs {
+            for (j, lg) in tx_logs.iter().enumerate() {
                 if filter.matches(lg.address, lg.data.topics()) {
-                    out.push(log_json(lg, &l, tx, l.index, idx, false));
+                    let at = crate::json::log_index(
+                        c.be.chain.spec(),
+                        l.time,
+                        idx,
+                        u64::try_from(j).unwrap_or(u64::MAX),
+                    );
+                    out.push(log_json(lg, &l, tx, l.index, at, false));
                 }
                 idx += 1;
             }

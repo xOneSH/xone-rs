@@ -1,26 +1,12 @@
 use crate::{
     case::Case,
-    db::{addr, bytes, code_hash, u256, CaseDb, DbError},
+    db::{addr, bytes, code_hash, u256, CaseDb, DbError, MissLog, Misses},
 };
 use alloy_primitives::{Address, B256, U256};
-use revm::{
-    context::{
-        either::Either,
-        result::EVMError,
-        transaction::{Authorization, RecoveredAuthority, RecoveredAuthorization},
-        ContextSetters, TxEnv,
-    },
-    context_interface::{
-        result::{ExecutionResult, Output},
-        JournalTr,
-    },
-    handler::Handler,
-    primitives::{TxKind, KECCAK_EMPTY},
-};
 use std::{collections::BTreeMap, str::FromStr};
 use xone_chainspec::Network;
 use xone_evm::{
-    handler::{build_evm_with_rules, XdcHandler},
+    api::{run_tx_routed, Auth, Engine, ExecError, TxInput},
     route::Route,
     spec::{XdcBlock, XdcRules},
 };
@@ -46,7 +32,7 @@ pub struct Fin {
     pub slots: BTreeMap<U256, U256>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub gas_used: u64,
     /// EIP-8037 execution-gas (`block_regular_gas_used`). Equal to `gas_used` before Amsterdam.
@@ -65,6 +51,46 @@ pub fn replay(c: &Case) -> Result<Outcome, ReplayError> {
 
 /// Replay with `tweak` applied to the rules first: how a mutant is run.
 pub fn replay_with(c: &Case, tweak: &dyn Fn(&mut XdcRules)) -> Result<Outcome, ReplayError> {
+    replay_on(Engine::Revm, c, tweak)
+}
+
+/// [`replay_with`] on `engine`. A sign or XDCx empty transaction never reaches an engine, so it
+/// replays the same on both.
+pub fn replay_on(
+    engine: Engine,
+    c: &Case,
+    tweak: &dyn Fn(&mut XdcRules),
+) -> Result<Outcome, ReplayError> {
+    replay_routed(engine, c, tweak, &mut None)
+}
+
+/// [`replay_on`], setting `fallback` when evm2 handed the transaction to revm (the wide-balance
+/// guard).
+pub fn replay_routed(
+    engine: Engine,
+    c: &Case,
+    tweak: &dyn Fn(&mut XdcRules),
+    fallback: &mut Option<xone_evm::wide_guard::WideTrigger>,
+) -> Result<Outcome, ReplayError> {
+    replay_logged(engine, c, tweak, fallback, None)
+}
+
+/// [`replay`] on revm, with the accounts and slots it read that the case does not hold. The reads
+/// of a replay that ended in an error are kept.
+pub fn replay_recording(c: &Case) -> (Result<Outcome, ReplayError>, Misses) {
+    let log = MissLog::default();
+    let r = replay_logged(Engine::Revm, c, &|_| {}, &mut None, Some(log.clone()));
+    let m = log.lock().unwrap().clone();
+    (r, m)
+}
+
+fn replay_logged(
+    engine: Engine,
+    c: &Case,
+    tweak: &dyn Fn(&mut XdcRules),
+    fallback: &mut Option<xone_evm::wide_guard::WideTrigger>,
+    log: Option<MissLog>,
+) -> Result<Outcome, ReplayError> {
     let net = Network::from_str(&c.network).map_err(|e| ReplayError::Unsupported(e.to_string()))?;
     let spec = net.spec();
     let b = &c.block;
@@ -93,139 +119,91 @@ pub fn replay_with(c: &Case, tweak: &dyn Fn(&mut XdcRules)) -> Result<Outcome, R
         Route::SignTx | Route::XdcxEmpty => return replay_non_evm(c, &spec, &rules, to),
         Route::RandomizeTx | Route::Evm => {}
     }
-    let mut evm = build_evm_with_rules(CaseDb::new(c), &spec, rules, &block, owner);
-
     let t = &c.tx;
-    let mut access_list = Vec::new();
-    for (a, keys) in &t.access_list {
-        access_list.push(revm::context::transaction::AccessListItem {
-            address: addr(a),
-            storage_keys: keys
-                .iter()
-                .map(|k| B256::from_str(k).unwrap_or_default())
-                .collect(),
-        });
-    }
+    let access_list = t
+        .access_list
+        .iter()
+        .map(|(a, keys)| {
+            let keys = keys.iter().map(|k| B256::from_str(k).unwrap_or_default());
+            (addr(a), keys.collect())
+        })
+        .collect();
     let dynamic = t.ty == 2 || t.ty == 4;
-    for (a, acct) in &c.pre {
-        if let Some(w) = acct.wide_balance.as_deref() {
-            let raw = crate::db::bytes(w);
-            evm.ctx
-                .journaled_state
-                .side
-                .insert(addr(a), xone_primitives::WideBalance::from_be_bytes(&raw));
-        }
-    }
+    let wide = c.pre.iter().filter_map(|(a, acct)| {
+        let w = acct.wide_balance.as_deref()?;
+        let raw = crate::db::bytes(w);
+        Some((addr(a), xone_primitives::WideBalance::from_be_bytes(&raw)))
+    });
     let mut gas_price = u256(&t.gas_price).saturating_to::<u128>();
     if c.token_fee.is_some() {
         gas_price = xone_evm::fees::trc21_gas_price(&spec, b.number);
     }
-    let authorization_list = t
-        .authorization_list
-        .iter()
-        .map(|a| {
-            Either::Right(RecoveredAuthorization::new_unchecked(
-                Authorization {
-                    chain_id: u256(&a.chain_id),
-                    address: addr(&a.address),
-                    nonce: a.nonce,
-                },
-                RecoveredAuthority::Valid(addr(&a.authority)),
-            ))
-        })
-        .collect();
-    evm.ctx.set_tx(TxEnv {
-        tx_type: t.ty,
+    let tx = TxInput {
+        ty: t.ty,
         caller: addr(&t.from),
+        to: t.to.as_deref().map(addr),
+        value: u256(&t.value),
+        data: bytes(&t.input),
+        nonce: t.nonce,
         gas_limit: t.gas,
         gas_price,
-        gas_priority_fee: dynamic.then_some(if c.token_fee.is_some() {
+        priority_fee: dynamic.then_some(if c.token_fee.is_some() {
             gas_price
         } else {
             u256(t.max_priority_fee.as_deref().unwrap_or("0x0")).saturating_to::<u128>()
         }),
-        kind: t
-            .to
-            .as_deref()
-            .map_or(TxKind::Create, |a| TxKind::Call(addr(a))),
-        value: u256(&t.value),
-        data: bytes(&t.input),
-        nonce: t.nonce,
         // revm wants the chain id on typed transactions; the archive accepted them, so it matches.
         chain_id: (t.ty >= 1).then_some(spec.chain_id),
-        access_list: access_list.into(),
-        authorization_list,
+        access_list,
+        authorizations: t
+            .authorization_list
+            .iter()
+            .map(|a| Auth {
+                chain_id: u256(&a.chain_id),
+                address: addr(&a.address),
+                nonce: a.nonce,
+                authority: Some(addr(&a.authority)),
+            })
+            .collect(),
+        token_fee: c.token_fee.as_deref().map(u256),
         ..Default::default()
-    });
-    if let Some(cap) = c.token_fee.as_deref() {
-        evm.ctx.chain.token_fee = Some(u256(cap));
-    }
-
-    let result = XdcHandler::<CaseDb>::default()
-        .run(&mut evm)
-        .map_err(|e| match e {
-            EVMError::Database(DbError::MissingBlockHash(n)) => ReplayError::MissingBlockHash(n),
-            EVMError::Custom(m) if m.contains("not implemented") => ReplayError::Unsupported(m),
-            other => ReplayError::Rejected(format!("{other}")),
-        })?;
-    let (gas_used, execution_gas, state_gas, success, logs, created) = match &result {
-        ExecutionResult::Success {
-            gas, logs, output, ..
-        } => (
-            gas.tx_gas_used(),
-            gas.block_regular_gas_used(),
-            gas.block_state_gas_used(),
-            true,
-            logs.clone(),
-            match output {
-                Output::Create(_, a) => *a,
-                Output::Call(_) => None,
-            },
-        ),
-        ExecutionResult::Revert { gas, .. } => (
-            gas.tx_gas_used(),
-            gas.block_regular_gas_used(),
-            gas.block_state_gas_used(),
-            false,
-            vec![],
-            None,
-        ),
-        ExecutionResult::Halt { gas, .. } => (
-            gas.tx_gas_used(),
-            gas.block_regular_gas_used(),
-            gas.block_state_gas_used(),
-            false,
-            vec![],
-            None,
-        ),
     };
-    let logs = logs
+    let routed = run_tx_routed(
+        engine,
+        CaseDb::logged(c, log),
+        &spec,
+        rules,
+        &block,
+        owner,
+        wide,
+        &tx,
+    );
+    *fallback = routed.fallback;
+    let (res, state) = routed.result.map_err(|e| match e {
+        ExecError::Database(DbError::MissingBlockHash(n)) => ReplayError::MissingBlockHash(n),
+        ExecError::Unsupported(m) => ReplayError::Unsupported(m),
+        ExecError::Rejected(m) => ReplayError::Rejected(m),
+    })?;
+    let logs = res
+        .logs
         .into_iter()
         .map(|l| (l.address, l.data.topics().to_vec(), l.data.data.to_vec()))
         .collect();
-
-    let state = evm.ctx.journaled_state.finalize();
-    let mut accounts = BTreeMap::new();
-    for (a, acct) in state {
-        let deleted = acct.is_selfdestructed()
-            || ((acct.is_touched() || acct.is_created()) && acct.is_empty());
-        let slots = acct
-            .storage
-            .iter()
-            .filter(|(_, s)| s.is_changed())
-            .map(|(k, s)| (*k, s.present_value))
-            .collect();
-        accounts.insert(
-            a,
-            Fin {
-                deleted,
-                balance: acct.info.balance,
-                nonce: acct.info.nonce,
-                code_hash: acct.info.code_hash,
-                slots,
-            },
-        );
-    }
+    let accounts = state
+        .into_iter()
+        .map(|(a, d)| {
+            let f = Fin {
+                deleted: d.deleted,
+                balance: d.balance,
+                nonce: d.nonce,
+                code_hash: d.code_hash,
+                slots: d.slots,
+            };
+            (a, f)
+        })
+        .collect();
+    let (gas_used, execution_gas, state_gas) = (res.gas_used, res.execution_gas, res.state_gas);
+    let (success, created) = (res.success, res.created);
     Ok(Outcome {
         gas_used,
         execution_gas,
@@ -290,7 +268,7 @@ fn replay_non_evm(
 type Norm = (U256, u64, B256);
 
 fn empty() -> Norm {
-    (U256::ZERO, 0, KECCAK_EMPTY)
+    (U256::ZERO, 0, alloy_primitives::KECCAK256_EMPTY)
 }
 
 /// The archive's view of every account the transaction changed.
@@ -472,6 +450,11 @@ pub fn compare(c: &Case, o: &Outcome) -> Option<String> {
             return Some(format!("log {i} data differs"));
         }
     }
+    // A case read over RPC (`rpcfetch`) carries no state diff, only the receipt: every executed
+    // transaction moves the sender's nonce, so an archive case never has an empty `diff_post`.
+    if c.diff_pre.is_empty() && c.diff_post.is_empty() {
+        return None;
+    }
     let (mut mine, theirs) = (changed(c, &o.accounts), changed(c, &archive(c)));
     // The coinbase owner is not in `prestateTracer`'s lookups (it traces the coinbase), so its fee
     // credit is not in the diff. Check it against the receipt instead of skipping it.
@@ -548,6 +531,50 @@ pub fn compare(c: &Case, o: &Outcome) -> Option<String> {
             if x != y {
                 return Some(format!("slot {k:#x} of {a}: xone-evm {x:?}, archive {y:?}"));
             }
+        }
+    }
+    None
+}
+
+/// The first field in which two engines' outcomes of the same case differ, or `None` when they
+/// agree on everything [`Outcome`] holds: gas (total, execution, state), status, created address,
+/// every log, and every changed account with its slots.
+pub fn engine_diff(a: &Outcome, b: &Outcome) -> Option<String> {
+    let scalar = [
+        ("gasUsed", a.gas_used, b.gas_used),
+        ("executionGas", a.execution_gas, b.execution_gas),
+        ("stateGas", a.state_gas, b.state_gas),
+    ];
+    for (f, x, y) in scalar {
+        if x != y {
+            return Some(format!("{f}: revm {x}, evm2 {y}"));
+        }
+    }
+    if a.success != b.success {
+        return Some(format!("status: revm {}, evm2 {}", a.success, b.success));
+    }
+    if a.created != b.created {
+        return Some(format!(
+            "created: revm {:?}, evm2 {:?}",
+            a.created, b.created
+        ));
+    }
+    if a.logs != b.logs {
+        return Some(format!(
+            "logs: revm {} log(s), evm2 {}; first differing index {}",
+            a.logs.len(),
+            b.logs.len(),
+            a.logs
+                .iter()
+                .zip(&b.logs)
+                .take_while(|(x, y)| x == y)
+                .count()
+        ));
+    }
+    for who in a.accounts.keys().chain(b.accounts.keys()) {
+        let (x, y) = (a.accounts.get(who), b.accounts.get(who));
+        if x != y {
+            return Some(format!("account {who}: revm {x:?}, evm2 {y:?}"));
         }
     }
     None

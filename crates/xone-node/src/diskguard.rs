@@ -310,6 +310,8 @@ pub struct PruneTrigger {
 pub struct DiskGuard {
     prune: Option<PruneTrigger>,
     path: PathBuf,
+    /// [`space`] in the node; a test gives a fixed reading, so it does not depend on the host's disk.
+    read: fn(&Path) -> io::Result<(u64, u64)>,
     limits: Limits,
     gate: GateSlot,
     name: String,
@@ -325,6 +327,7 @@ impl DiskGuard {
         Self {
             prune: None,
             path,
+            read: space,
             limits,
             gate: gate.slot(0),
             name: "disk-guard".into(),
@@ -350,6 +353,12 @@ impl DiskGuard {
         self
     }
 
+    #[cfg(test)]
+    fn reading(mut self, read: fn(&Path) -> io::Result<(u64, u64)>) -> Self {
+        self.read = read;
+        self
+    }
+
     /// Whether the guard asked the node to exit for lack of space.
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::Relaxed)
@@ -362,7 +371,7 @@ impl Service for DiskGuard {
     }
 
     fn start(&mut self) -> Result<(), ServiceError> {
-        let (total, free) = space(&self.path)
+        let (total, free) = (self.read)(&self.path)
             .map_err(|e| ServiceError(format!("cannot read free space of the datadir: {e}")))?;
         let wm = DiskWatermark::from_limits(total, &self.limits).ok_or_else(|| {
             ServiceError(
@@ -375,7 +384,7 @@ impl Service for DiskGuard {
             self.exited.store(true, Ordering::Relaxed);
             self.exit.request();
         }
-        let limits = self.limits.clone();
+        let (limits, read) = (self.limits.clone(), self.read);
         let (path, gate, exit, exited) = (
             self.path.clone(),
             self.gate.clone(),
@@ -398,8 +407,9 @@ impl Service for DiskGuard {
                 let mut last_prune: Option<std::time::Instant> = None;
                 // the prune runs on its own thread, one at a time, so sampling goes on meanwhile
                 let pruning = Arc::new(AtomicBool::new(false));
+                let mut in_flight: Option<JoinHandle<()>> = None;
                 loop {
-                    match space(&path) {
+                    match read(&path) {
                         Ok((total, free)) => {
                             // an online resize moves the lines: they are percentages of the size
                             if total != total_seen {
@@ -420,7 +430,7 @@ impl Service for DiskGuard {
                             if apply(g.sample(free), free, &wm, &gate) {
                                 exited.store(true, Ordering::Relaxed);
                                 exit.request();
-                                return;
+                                break;
                             }
                             if let Some(t) = &prune {
                                 if should_prune(free, t.below, false, last_prune.map(|i| i.elapsed()), t.cooldown)
@@ -431,12 +441,23 @@ impl Service for DiskGuard {
                                     eprintln!("xone-node: prune_triggered free={free} below={}; one bounded prune", t.below);
                                     let (run, done) = (t.run.clone(), pruning.clone());
                                     let spawned = thread::Builder::new().name("disk-prune".into()).spawn(move || {
-                                        run();
+                                        // a panicking prune must not leave the flag set for the rest of the process
+                                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run())).is_err() {
+                                            eprintln!("xone-node: triggered prune panicked");
+                                        }
                                         done.store(false, Ordering::Release);
                                     });
-                                    if let Err(e) = spawned {
-                                        pruning.store(false, Ordering::Release);
-                                        eprintln!("xone-node: triggered prune not started: {e}");
+                                    match spawned {
+                                        // the previous one has cleared the flag, so this join does not wait
+                                        Ok(h) => {
+                                            if let Some(old) = in_flight.replace(h) {
+                                                let _ = old.join();
+                                            }
+                                        }
+                                        Err(e) => {
+                                            pruning.store(false, Ordering::Release);
+                                            eprintln!("xone-node: triggered prune not started: {e}");
+                                        }
                                     }
                                 }
                             }
@@ -452,8 +473,13 @@ impl Service for DiskGuard {
                         }
                     }
                     if rx.recv_timeout(every) != Err(mpsc::RecvTimeoutError::Timeout) {
-                        return;
+                        break;
                     }
+                }
+                // stop() returns only after a running prune is done: it writes the database, which
+                // closes after the guard stops. The prune is one budgeted step, so this is short.
+                if let Some(h) = in_flight {
+                    let _ = h.join();
                 }
             })
             .map(Some)
@@ -594,7 +620,18 @@ mod tests {
 
     #[test]
     fn admit_reads_this_filesystem() {
-        assert!(admit(Path::new("."), &Limits::default()).is_ok());
+        // a stop line of one byte: admitted on any filesystem with space left, so the test does not
+        // depend on how full the test host is (the default stop line is 2 GiB)
+        let low = Limits {
+            disk_exit_pct: 0,
+            disk_exit_min_bytes: 0,
+            disk_stop_pct: 0,
+            disk_stop_min_bytes: 1,
+            disk_resume_pct: 0,
+            disk_resume_min_bytes: 2,
+            ..Limits::default()
+        };
+        assert!(admit(Path::new("."), &low).is_ok());
         // a stop line above any disk: refused
         let l = Limits {
             disk_stop_pct: 99,
@@ -668,14 +705,14 @@ mod tests {
         assert!(again, "readings run again after the hung one returns");
     }
 
-    /// A long triggered prune runs off the sampling thread, so the guard keeps
-    /// sampling and stops at once.
-    #[test]
-    fn a_long_prune_does_not_hold_the_sampler() {
-        let (started_tx, started) = mpsc::channel::<()>();
-        let (release_tx, release) = mpsc::channel::<()>();
-        let (started_tx, release) = (Mutex::new(started_tx), Mutex::new(release));
-        let mut guard = DiskGuard::new(
+    /// 100 GiB with 50 GiB free: above the default stop and exit lines on any host. The real
+    /// reading of the temp dir made both prune tests fail on a nearly full test host.
+    fn half_free(_: &Path) -> io::Result<(u64, u64)> {
+        Ok((100 << 30, 50 << 30))
+    }
+
+    fn prune_guard(run: impl Fn() + Send + Sync + 'static) -> DiskGuard {
+        DiskGuard::new(
             std::env::temp_dir(),
             Limits {
                 disk_sample_secs: 1,
@@ -684,13 +721,24 @@ mod tests {
             ImportGate::default(),
             Shutdown::default(),
         )
+        .reading(half_free)
         .with_prune(PruneTrigger {
             below: u64::MAX,
             cooldown: Duration::ZERO,
-            run: Arc::new(move || {
-                let _ = started_tx.lock().unwrap().send(());
-                let _ = release.lock().unwrap().recv();
-            }),
+            run: Arc::new(run),
+        })
+    }
+
+    /// A long triggered prune runs off the sampling thread, one at a time, and `stop()`
+    /// returns only once it is done: it writes the database, which closes after the guard.
+    #[test]
+    fn a_long_prune_does_not_hold_the_sampler() {
+        let (started_tx, started) = mpsc::channel::<()>();
+        let (release_tx, release) = mpsc::channel::<()>();
+        let (started_tx, release) = (Mutex::new(started_tx), Mutex::new(release));
+        let mut guard = prune_guard(move || {
+            let _ = started_tx.lock().unwrap().send(());
+            let _ = release.lock().unwrap().recv();
         });
         guard.start().unwrap();
         started.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -699,12 +747,38 @@ mod tests {
             guard.stop();
             let _ = stopped_tx.send(());
         });
-        let r = stopped.recv_timeout(Duration::from_secs(5));
-        drop(release_tx);
-        assert!(r.is_ok(), "the guard stopped while the prune ran");
+        // longer than one sample period: the sampler went round and did not start a second prune
         assert!(
-            started.recv_timeout(Duration::from_millis(100)).is_err(),
-            "one prune at a time"
+            stopped.recv_timeout(Duration::from_millis(1500)).is_err(),
+            "stop() waits for the running prune"
+        );
+        assert!(started.try_recv().is_err(), "one prune at a time");
+        drop(release_tx);
+        assert!(
+            stopped.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the guard stopped once the prune finished"
+        );
+    }
+
+    /// A panic in the prune clears the in-flight flag, so the next trigger runs again.
+    #[test]
+    fn a_panicked_prune_does_not_block_the_next_one() {
+        let runs = Arc::new(AtomicU32::new(0));
+        let r = runs.clone();
+        let mut guard = prune_guard(move || {
+            if r.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("first prune fails");
+            }
+        });
+        guard.start().unwrap();
+        let t = std::time::Instant::now();
+        while runs.load(Ordering::SeqCst) < 2 && t.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        guard.stop();
+        assert!(
+            runs.load(Ordering::SeqCst) >= 2,
+            "a prune ran after the panic"
         );
     }
 

@@ -1,36 +1,24 @@
-//! Lab prototype of the hybrid handshake: hybrid session key from secp256k1 ECDH AND ML-KEM-768, and the ML-KEM
-//! timings for the PQ benchmarks. Research only, never linked by a shipping crate (`tests/no_ship.rs`).
+//! Lab prototype of the hybrid RLPx handshake and the ML-KEM timings for the PQ benchmarks.
+//! Research only, never linked by a shipping crate (`tests/no_ship.rs`).
 //!
-//! Combiner: the SP 800-56C Rev. 2 one-step KDF (section 4.1, option 1, H = SHA-256) over the
-//! concatenated secret `Z = Z_ecdh || K_mlkem`, the hybrid form SP 800-227 section 4.6 and SP
-//! 800-56C section 2 allow. `FixedInfo` is the label plus the transcript hash, so a stripped or
-//! substituted component changes the key. The key stays secret if either ECDH or ML-KEM holds.
+//! Since 6 Dec 2026 the lab follows BSC's draft BEP-708 RLPx v5 (`rlpx_v5.rs`, design in
+//! `docs/pq/hybrid-kem.md`): secp256k1 ECDH `Z_c`, X25519 `Z_x` and ML-KEM-768 `Z_pq` go into
+//! HKDF-SHA256, and the key is bound to `keccak256(auth || ack)`, which carries both ephemeral
+//! keys, `ek`, `ct`, the versions and the group. No caller passes a transcript: `handshake` builds
+//! it from the messages it exchanges. The earlier one-step combiner
+//! (`xone-rlpx-hybrid-v1`, caller-supplied transcript) is gone.
 
 use std::hint::black_box;
 use std::time::Instant;
 
-use fips203::ml_kem_768::{self, CipherText, EncapsKey};
+use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use k256::{PublicKey, SecretKey};
-use sha2::{Digest, Sha256};
 
-/// Domain label of the hybrid RLPx session key; the version is part of the label.
-pub const LABEL: &[u8] = b"xone-rlpx-hybrid-v1";
+use crate::rlpx_v5::{self as v5, AckBody, AuthBody, Kem, Secrets};
 
-/// SP 800-56C one-step KDF, one SHA-256 block: `H(counter=1 || Z_ecdh || K_mlkem || LABEL ||
-/// transcript)`.
-pub fn combine(z_ecdh: &[u8; 32], k_mlkem: &[u8; 32], transcript: &[u8; 32]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(1u32.to_be_bytes());
-    h.update(z_ecdh);
-    h.update(k_mlkem);
-    h.update(LABEL);
-    h.update(transcript);
-    h.finalize().into()
-}
-
-/// x coordinate of `sk * pk`, the RLPx ECDH output.
+/// x coordinate of `sk * pk`, the RLPx ECDH output (`Z_c`).
 pub fn ecdh(sk: &SecretKey, pk: &PublicKey) -> [u8; 32] {
     let p = (pk.to_projective() * *sk.to_nonzero_scalar()).to_affine();
     let e = p.to_encoded_point(false);
@@ -39,55 +27,71 @@ pub fn ecdh(sk: &SecretKey, pk: &PublicKey) -> [u8; 32] {
     x
 }
 
-/// Initiator side, after it has sent its ephemeral secp256k1 key and its ML-KEM encapsulation key
-/// and received the responder's ephemeral key and the ciphertext.
-pub struct Initiator {
-    pub eph: SecretKey,
-    pub dk: ml_kem_768::DecapsKey,
-    pub ek: [u8; ml_kem_768::EK_LEN],
+fn pubk(sk: &SecretKey) -> [u8; 64] {
+    sk.public_key().to_encoded_point(false).as_bytes()[1..]
+        .try_into()
+        .unwrap()
 }
 
-impl Initiator {
-    pub fn new(seed: u8) -> Self {
-        let (ek, dk) = ml_kem_768::KG::try_keygen().expect("rng");
-        Initiator {
-            eph: SecretKey::from_slice(&[seed; 32]).expect("valid scalar"),
-            dk,
-            ek: ek.into_bytes(),
-        }
-    }
-
-    /// The session key, or `None` when the ciphertext does not parse.
-    pub fn finish(&self, peer: &PublicKey, ct: &[u8], transcript: &[u8; 32]) -> Option<[u8; 32]> {
-        let ct = CipherText::try_from_bytes(ct.try_into().ok()?).ok()?;
-        let k = self.dk.try_decaps(&ct).ok()?.into_bytes();
-        Some(combine(&ecdh(&self.eph, peer), &k, transcript))
-    }
-}
-
-/// Responder side: encapsulates to the initiator's key; returns its session key and the
-/// ciphertext it sends back.
-pub fn respond(
-    eph: &SecretKey,
-    initiator: &PublicKey,
-    ek: &[u8],
-    transcript: &[u8; 32],
-) -> Option<([u8; 32], Vec<u8>)> {
-    let ek = EncapsKey::try_from_bytes(ek.try_into().ok()?).ok()?;
-    let (k, ct) = ek.try_encaps().ok()?;
-    let key = combine(&ecdh(eph, initiator), &k.into_bytes(), transcript);
-    Some((key, ct.into_bytes().to_vec()))
+/// Both sides of one v5 handshake in one process: auth and ack bodies with the v5 tail, the
+/// sized messages, and each side's secrets. `sig` is a stand-in (the lab does not model the v4
+/// signature or ECIES), so the initiator's ephemeral key is passed directly.
+pub fn handshake(
+    init_eph: &SecretKey,
+    resp_eph: &SecretKey,
+    kem: &v5::InitiatorKem,
+    nonces: ([u8; 32], [u8; 32]),
+    resp_seeds: Option<([u8; 32], [u8; 32])>,
+) -> Result<(Secrets, Secrets, Vec<u8>, Vec<u8>), v5::Abort> {
+    let auth = AuthBody {
+        sig: [0x5a; 65],
+        initiator_pubk: pubk(init_eph),
+        nonce: nonces.0,
+        vsn: v5::VSN_V5,
+        kem: Some(Kem {
+            group: v5::X25519MLKEM768,
+            share: kem.share(),
+        }),
+    };
+    let auth_wire = v5::sized(&auth.encode());
+    // Recipient: decode, (verify sig: not modelled), then and only then the PQ work (section 5).
+    let got = AuthBody::decode(&auth_wire[2..])?;
+    assert_eq!(v5::recipient_reply(v5::Mode::On, &got)?, v5::Reply::V5);
+    let resp = v5::respond(&got.kem.as_ref().unwrap().share, resp_seeds)?;
+    let ack = AckBody {
+        ephemeral_pubk: pubk(resp_eph),
+        nonce: nonces.1,
+        vsn: v5::VSN_V5,
+        kem: Some(Kem {
+            group: v5::X25519MLKEM768,
+            share: resp.share,
+        }),
+    };
+    let ack_wire = v5::sized(&ack.encode());
+    let r_c = ecdh(resp_eph, &init_eph.public_key());
+    let tr = v5::transcript(&auth_wire, &ack_wire);
+    let r = v5::derive(&resp.z_pq, &resp.z_x, &r_c, &got.nonce, &ack.nonce, &tr);
+    // Initiator.
+    let got_ack = AckBody::decode(&ack_wire[2..])?;
+    assert!(v5::initiator_outcome(v5::Mode::On, true, &got_ack)?);
+    let (i_pq, i_x) = kem.finish(&got_ack.kem.as_ref().unwrap().share)?;
+    let i_c = ecdh(init_eph, &resp_eph.public_key());
+    let tr = v5::transcript(&auth_wire, &ack_wire);
+    let i = v5::derive(&i_pq, &i_x, &i_c, &auth.nonce, &got_ack.nonce, &tr);
+    Ok((i, r, auth_wire, ack_wire))
 }
 
 fn pct(v: &[u64], per_mille: usize) -> u64 {
     v[(v.len() * per_mille / 1000).min(v.len() - 1)]
 }
 
-/// `--kem N`: N timed rounds of each ML-KEM-768 step, of the combiner, and of one whole hybrid
-/// key agreement (both sides: two ECDH, keygen, encaps, decaps, two combines), one JSON line each.
+/// `--kem N`: N timed rounds of each ML-KEM-768 step, of the v5 key schedule, and of one whole v5
+/// hybrid handshake (both sides: two secp256k1 ECDH, two X25519, keygen, encaps, decaps, RLP
+/// encode/decode, two transcripts, two HKDF schedules), one JSON line each.
 pub fn bench(n: usize) {
     let mut t: [Vec<u64>; 5] = Default::default();
-    let responder = SecretKey::from_slice(&[5; 32]).expect("valid scalar");
+    let init_eph = SecretKey::from_slice(&[3; 32]).expect("valid scalar");
+    let resp_eph = SecretKey::from_slice(&[5; 32]).expect("valid scalar");
     let tr = [0x33; 32];
     for _ in 0..n.max(1) {
         let s = Instant::now();
@@ -101,18 +105,31 @@ pub fn bench(n: usize) {
         t[2].push(ns(s));
         assert_eq!(k, k2);
         let s = Instant::now();
-        black_box(combine(&[0x44; 32], &k.into_bytes(), &tr));
+        black_box(v5::derive(
+            &k.into_bytes(),
+            &[0x44; 32],
+            &[0x55; 32],
+            &[1; 32],
+            &[2; 32],
+            &tr,
+        ));
         t[3].push(ns(s));
         let s = Instant::now();
-        let i = Initiator::new(3);
-        let (kr, ct) = respond(&responder, &i.eph.public_key(), &i.ek, &tr).expect("respond");
-        let ki = i.finish(&responder.public_key(), &ct, &tr);
+        let kem = v5::InitiatorKem::generate();
+        let (i, r, _, _) =
+            handshake(&init_eph, &resp_eph, &kem, ([1; 32], [2; 32]), None).expect("handshake");
         t[4].push(ns(s));
-        assert_eq!(ki, Some(kr));
+        assert_eq!(i, r);
     }
-    for (name, v) in ["keygen", "encaps", "decaps", "combine", "hybrid_handshake"]
-        .iter()
-        .zip(t.iter_mut())
+    for (name, v) in [
+        "keygen",
+        "encaps",
+        "decaps",
+        "v5_key_schedule",
+        "v5_hybrid_handshake",
+    ]
+    .iter()
+    .zip(t.iter_mut())
     {
         v.sort_unstable();
         println!(
@@ -131,50 +148,33 @@ fn ns(s: Instant) -> u64 {
 mod tests {
     use super::*;
 
-    fn keys() -> (Initiator, SecretKey) {
-        (Initiator::new(3), SecretKey::from_slice(&[5; 32]).unwrap())
+    fn eph() -> (SecretKey, SecretKey) {
+        (
+            SecretKey::from_slice(&[3; 32]).unwrap(),
+            SecretKey::from_slice(&[5; 32]).unwrap(),
+        )
     }
 
     #[test]
-    fn both_sides_derive_the_same_key() {
-        let (i, r) = keys();
-        let tr = [9; 32];
-        let (kr, ct) = respond(&r, &i.eph.public_key(), &i.ek, &tr).unwrap();
-        assert_eq!(i.finish(&r.public_key(), &ct, &tr), Some(kr));
-        assert_eq!(
-            (i.ek.len(), ct.len()),
-            (1_184, 1_088),
-            "FIPS 203 Table 3, ML-KEM-768"
-        );
-    }
-
-    /// Changing any input changes the key, so a downgrade or a substituted component fails the
-    /// first MAC instead of yielding a classical-only session.
-    #[test]
-    fn every_component_and_the_transcript_bind_the_key() {
-        let (i, r) = keys();
-        let tr = [9; 32];
-        let (kr, mut ct) = respond(&r, &i.eph.public_key(), &i.ek, &tr).unwrap();
-        assert_ne!(
-            i.finish(&r.public_key(), &ct, &[8; 32]),
-            Some(kr),
-            "transcript"
-        );
-        let other = SecretKey::from_slice(&[6; 32]).unwrap();
-        assert_ne!(
-            i.finish(&other.public_key(), &ct, &tr),
-            Some(kr),
-            "ECDH part"
-        );
-        ct[0] ^= 1; // ML-KEM implicit rejection: a different, unrelated secret
-        assert_ne!(i.finish(&r.public_key(), &ct, &tr), Some(kr), "ML-KEM part");
-        assert_eq!(
-            i.finish(&r.public_key(), &ct[1..], &tr),
-            None,
-            "short ciphertext"
-        );
-        let classical_only = combine(&ecdh(&r, &i.eph.public_key()), &[0; 32], &tr);
-        assert_ne!(classical_only, kr);
+    fn both_sides_derive_the_same_secrets() {
+        let (a, b) = eph();
+        let kem = v5::InitiatorKem::generate();
+        let (i, r, auth, ack) = handshake(&a, &b, &kem, ([1; 32], [2; 32]), None).unwrap();
+        assert_eq!(i, r);
+        assert_ne!(i.aes, i.mac);
+        // BEP-708 section 3.3 adds 1,223 B to auth and 1,127 B to ack (RLP overhead included).
+        let v4_auth = AuthBody {
+            kem: None,
+            vsn: v5::VSN_V4,
+            ..AuthBody::decode(&auth[2..]).unwrap()
+        };
+        let v4_ack = AckBody {
+            kem: None,
+            vsn: v5::VSN_V4,
+            ..AckBody::decode(&ack[2..]).unwrap()
+        };
+        assert_eq!(auth.len() - 2 - v4_auth.encode().len(), 1_223);
+        assert_eq!(ack.len() - 2 - v4_ack.encode().len(), 1_127);
     }
 
     #[test]

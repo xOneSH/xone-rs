@@ -68,6 +68,14 @@ pub struct XdcChain {
     pub defer_fee: bool,
     /// The credit [`Self::defer_fee`] held back: who receives what.
     pub fee_out: Option<(Address, U256)>,
+    /// pq-devnet type 0x50: the regular intrinsic gas of the hybrid signature and the 0x5050
+    /// registry work, added to the execution intrinsic gas and the EIP-7623 floor. The executor
+    /// sets it per transaction; 0 for every other transaction.
+    pub pq_gas: u64,
+    /// pq-devnet type 0x50 from Amsterdam: the EIP-8037 state gas of the registry words it
+    /// creates, added to the intrinsic state gas (not to the floor, which binds regular gas only).
+    /// 0 before Amsterdam and for every other transaction.
+    pub pq_state_gas: u64,
 }
 
 pub type XdcCtx<DB> = Context<BlockEnv, TxEnv, CfgEnv, DB, WideJournal<DB>, XdcChain>;
@@ -191,44 +199,69 @@ pub fn instructions<DB: Database + StorageProbe>(
             5,
         );
     }
+    if r.eip7709 {
+        // EIP-7709 (devnet row): BLOCKHASH is an SLOAD of the EIP-2935 history contract
+        i.insert_instruction(
+            revm::bytecode::opcode::BLOCKHASH,
+            revm::interpreter::Instruction::new(crate::eip7709::blockhash::<DB>),
+            20,
+        );
+    }
+    if r.set_self_delegate {
+        // the XDC devnet row and Bogota: EIP-7851 `SETSELFDELEGATE`, and the CALL opcodes resolving an
+        // `0xef0101` delegation; the wrappers keep the static gas of the opcode they wrap
+        use crate::self_delegate as d;
+        use revm::bytecode::opcode::{CALL, CALLCODE, DELEGATECALL, STATICCALL};
+        use revm::interpreter::Instruction as In;
+        i.insert_instruction(
+            d::SETSELFDELEGATE,
+            In::new(d::setselfdelegate::<DB>),
+            d::ACCESS_GAS,
+        );
+        let t = i.instruction_table_mut();
+        t[usize::from(CALL)] = In::new(d::call::<CALL, DB>);
+        t[usize::from(CALLCODE)] = In::new(d::call::<CALLCODE, DB>);
+        t[usize::from(DELEGATECALL)] = In::new(d::call::<DELEGATECALL, DB>);
+        t[usize::from(STATICCALL)] = In::new(d::call::<STATICCALL, DB>);
+    }
     if r.bogota {
-        use revm::bytecode::opcode::SELFDESTRUCT;
-        i.insert_instruction(
-            SELFDESTRUCT,
-            revm::interpreter::Instruction::new(crate::frame_ops::sendall::<DB>),
-            0,
-        );
-        i.insert_instruction(
-            0xA7,
-            revm::interpreter::Instruction::new(crate::bogota::setcodefrom::<DB>),
-            0,
-        );
-        i.insert_instruction(
-            revm::bytecode::opcode::RETURN,
-            revm::interpreter::Instruction::new(crate::bogota::ret::<DB>),
-            0,
-        );
+        // 0xFF stays Amsterdam's SELFDESTRUCT: EELS 58942c65 dropped EIP-4758 SENDALL and EIP-8298
+        // SETCODEFROM, so no Bogota opcode replaces it.
         // EIP-8141 frame opcodes, and the state-gas charging ones without spill in frames
         use crate::frame_ops as f;
-        use revm::bytecode::opcode::{CALL, CREATE, CREATE2, SSTORE};
+        use revm::bytecode::opcode::{CREATE, CREATE2, SSTORE};
         use revm::interpreter::Instruction as In;
         // wrappers keep the static gas of the opcode they wrap
         let t = i.instruction_table_mut();
         t[usize::from(SSTORE)] = In::new(f::sstore::<DB>);
-        t[usize::from(CALL)] = In::new(f::call::<DB>);
+        // CALL: `self_delegate::call` runs `f::call` under Bogota
         t[usize::from(CREATE)] = In::new(f::create::<DB>);
         t[usize::from(CREATE2)] = In::new(f::create2::<DB>);
         i.insert_instruction(0xAA, In::new(f::approve::<DB>), 0);
-        i.insert_instruction(0xB0, In::new(f::txparam::<DB>), 0);
-        i.insert_instruction(0xB1, In::new(f::framedataload::<DB>), 0);
-        i.insert_instruction(0xB2, In::new(f::framedatacopy::<DB>), 0);
-        i.insert_instruction(0xB3, In::new(f::frameparam::<DB>), 0);
-        i.insert_instruction(0xB4, In::new(f::sigparam::<DB>), 0);
-        i.insert_instruction(0xB5, In::new(f::sigdatacopy::<DB>), 0);
-        i.insert_instruction(0xB6, In::new(f::txtrace::<DB>), 0);
-        i.insert_instruction(0xB7, In::new(f::eventdatacopy::<DB>), 0);
+        for (op, func) in frame_opcodes::<DB>() {
+            i.insert_instruction(op, func.map_or_else(In::unknown, In::new), 0);
+        }
     }
     i
+}
+
+/// An opcode function of the frame opcodes.
+pub type FrameOp<DB> = fn(
+    revm::interpreter::InstructionContext<'_, XdcCtx<DB>, EthInterpreter>,
+) -> InstructionExecResult;
+
+/// The frame opcodes 0xB0 to 0xB5 of a Bogota table: `TXPARAM`, `FRAMEDATALOAD`,
+/// `FRAMEDATACOPY`, `FRAMEPARAM`, `HASCLAIM` and nothing (`None`, an undefined opcode) at 0xB5.
+pub fn frame_opcodes<DB: Database + StorageProbe>() -> [(u8, Option<FrameOp<DB>>); 6] {
+    use crate::frame_ops as f;
+    [
+        (0xB0, Some(f::txparam::<DB>)),
+        (0xB1, Some(f::framedataload::<DB>)),
+        (0xB2, Some(f::framedatacopy::<DB>)),
+        (0xB3, Some(f::frameparam::<DB>)),
+        (0xB4, Some(f::hasclaim::<DB>)),
+        (0xB5, None),
+    ]
 }
 
 /// An EVM for `block` of `spec` over `db`.
@@ -257,7 +290,9 @@ pub fn build_evm_with_rules<DB: Database + StorageProbe>(
     ctx.block = r.block_env(block);
     ctx.journaled_state.eip7610 = r.ethereum_rules;
     ctx.journaled_state.wide_balance_fix = r.wide_balance_fix;
-    let precompiles = XdcPrecompiles::new(&crate::precompiles::row(spec, &r, block.number));
+    let precompiles = XdcPrecompiles::new(&crate::precompiles::row(spec, &r, block.number))
+        .with_claim_only(r.proof_frames)
+        .with_claim_profile(r.frame_profile());
     let instr = instructions::<DB>(&r);
     let ctx = ctx.with_chain(XdcChain {
         rules: r,
@@ -265,6 +300,8 @@ pub fn build_evm_with_rules<DB: Database + StorageProbe>(
         token_fee: None,
         defer_fee: false,
         fee_out: None,
+        pq_gas: 0,
+        pq_state_gas: 0,
     });
     Evm::new(ctx, instr, precompiles)
 }
@@ -324,6 +361,8 @@ where
                 ItemOrResult::Result(r) => r,
             };
             if let Some(r) = evm.frame_return_result(result)? {
+                // EIP-7851: the transaction's frame ended; write its pending indicators
+                crate::self_delegate::write_pending(evm.ctx().journal_mut(), &r)?;
                 return Ok(r);
             }
         }
@@ -334,6 +373,42 @@ impl<DB: Database + StorageProbe, I> Handler for XdcHandler<DB, I> {
     type Evm = XdcEvm<DB, I>;
     type Error = XdcError<DB>;
     type HaltReason = HaltReason;
+
+    /// The stock first frame; on the XDC devnet row EIP-7851, a recipient whose own code is
+    /// `0xef0101 || delegate` runs the delegate's code ([`crate::self_delegate::resolve_first_frame`]).
+    fn first_frame_input(
+        &mut self,
+        evm: &mut Self::Evm,
+        gas: &mut revm::interpreter::gas::GasTracker,
+    ) -> Result<Option<FrameInit>, Self::Error> {
+        let ctx = evm.ctx_mut();
+        let mut memory = revm::interpreter::SharedMemory::new_with_buffer(
+            revm::context_interface::LocalContextTr::shared_memory_buffer(ctx.local()).clone(),
+        );
+        memory.set_memory_limit(ctx.cfg().memory_limit());
+        // a delegation stored at a protocol verifier is not followed (hegota-devnet-0)
+        let hidden = match ctx.tx().kind() {
+            revm::primitives::TxKind::Call(to) => crate::self_delegate::hide_code_of(ctx, to),
+            _ => None,
+        };
+        let skip_delegate = hidden.is_some();
+        let init = revm::handler::execution::create_init_frame(ctx, gas);
+        crate::self_delegate::restore_code(ctx, hidden);
+        let Some(mut frame_input) = init? else {
+            return Ok(None);
+        };
+        if ctx.chain().rules.set_self_delegate
+            && !skip_delegate
+            && !crate::self_delegate::resolve_first_frame(ctx, &mut frame_input, gas)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(FrameInit {
+            depth: 0,
+            memory,
+            frame_input,
+        }))
+    }
 
     /// A special transaction (to 0x89 or 0x90) is exempt from the fee-cap floor: it is minted with
     /// a zero fee cap and geth skips `ErrFeeCapTooLow` for it (`core/state_transition.go:684`). revm's
@@ -401,11 +476,30 @@ impl<DB: Database + StorageProbe, I> Handler for XdcHandler<DB, I> {
                 .initial_tx_gas_for_tx(tx, info)
                 .floor_gas(),
         );
-        // EIP-8037, Ethereum rules only: `tx.gas` itself is capped at 2^32-1, and
-        // max(execution intrinsic, calldata floor) must fit the EIP-7825 cap.
-        // State gas is not part of that cap. XDC is unchanged.
-        let eip8037 = r.ethereum_rules
-            && revm::context_interface::Cfg::is_amsterdam_eip8037_enabled(ctx.cfg());
+        // EIP-8131 (devnet row): the authorizations and blob versioned hashes join the floor
+        let extra = gas::eip8131_floor_extra(
+            r,
+            u64::try_from(tx.authorization_list_len()).unwrap_or(u64::MAX),
+            u64::try_from(tx.blob_versioned_hashes().len()).unwrap_or(u64::MAX),
+        );
+        if extra != 0 {
+            g.set_floor_gas(g.floor_gas().saturating_add(extra));
+        }
+        // pq-devnet type 0x50: the regular part on both sides, so the EIP-7623 floor never drops
+        // it; the state part is intrinsic state gas, as the floor binds regular gas only
+        let (pq_gas, pq_state_gas) = (ctx.chain().pq_gas, ctx.chain().pq_state_gas);
+        if pq_gas != 0 {
+            g.set_initial_regular_gas(g.initial_regular_gas().saturating_add(pq_gas));
+            g.set_floor_gas(g.floor_gas().saturating_add(pq_gas));
+        }
+        if pq_state_gas != 0 {
+            g.set_initial_state_gas(g.initial_state_gas_final().saturating_add(pq_state_gas));
+        }
+        // EIP-8037: `tx.gas` itself is capped at 2^32-1 on both rule sets (XDPoSChain #3136
+        // `CheckGasLimitCap`). From Amsterdam max(execution intrinsic, calldata floor) must also
+        // fit the EIP-7825 cap on both rule sets, as canonical XDPoSChain and XDC geth check it
+        // on XDC too; state gas is not part of that cap.
+        let eip8037 = revm::context_interface::Cfg::is_amsterdam_eip8037_enabled(ctx.cfg());
         if eip8037 && tx.gas_limit() > gas::TX_MAX_TOTAL_GAS_LIMIT {
             return Err(InvalidTransaction::TxGasLimitGreaterThanCap {
                 gas_limit: tx.gas_limit(),
@@ -536,6 +630,8 @@ impl<DB: Database + StorageProbe, I> Handler for XdcHandler<DB, I> {
                 ItemOrResult::Result(r) => r,
             };
             if let Some(r) = evm.frame_return_result(result)? {
+                // EIP-7851: the transaction's frame ended; write its pending indicators
+                crate::self_delegate::write_pending(evm.ctx().journal_mut(), &r)?;
                 return Ok(r);
             }
         }

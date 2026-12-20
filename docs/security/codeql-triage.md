@@ -4,7 +4,7 @@
 
 A row is keyed on rule, path and fingerprint: the SARIF `partialFingerprints.primaryLocationLineHash` (a hash of the flagged line's text and its neighbours, then `:` and an occurrence index). Moving code up or down a file keeps the fingerprint; changing the flagged line or its neighbours changes it, and the result comes back as open. A result without that fingerprint is keyed on `text:` and 16 hex digits of the sha256 of its stripped source line. The line in Location is where the result was when it was last reviewed; it is not matched. Several results on one line (different columns) share one row.
 
-Only error-level results gate. On the main-1201 run that is 57 error-level results dismissed (56 log-injection, 1 unsafe-deserialization), and 517 warnings triaged (77 cleartext-logging, 440 hard-coded-cryptographic-value): 574 results in 556 rows.
+Only error-level results gate. On the main-1201 run that is 57 error-level results dismissed (56 log-injection, 1 unsafe-deserialization), and 517 warnings triaged (77 cleartext-logging, 440 hard-coded-cryptographic-value): 574 results in 556 rows. Rows of files deleted since that run are removed: the 14 of `crates/xone-sync/tests/follow.rs`.
 
 Result groups: log-injection (all test code, no production log line takes a peer or client value unescaped); cleartext-logging (name match on "account", counts, hashes and error text; the one JWT line logs a path); hard-coded-cryptographic-value (test vectors, account nonces, lab benchmark key). No non-test secret is hard-coded or logged.
 
@@ -486,20 +486,6 @@ Result groups: log-injection (all test code, no production log line takes a peer
 | rust/hard-coded-cryptographic-value | crates/xone-sync/src/mdbx/mod.rs:5430 | 98d4dfb7ebbdd68c:1 | test vector or fixture in test code |
 | rust/hard-coded-cryptographic-value | crates/xone-sync/src/mdbx/mod.rs:5434 | e86475d12268629a:1 | test vector or fixture in test code |
 | rust/hard-coded-cryptographic-value | crates/xone-sync/src/mdbx/mod.rs:5440 | 6901d21306c79727:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:236 | 6d99460bf848370f:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:255 | 6d99460bf848370f:2 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:280 | cbe610b6d625a635:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:301 | 498da32aaa5c8939:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:330 | 14d8e2efde19386e:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:359 | 4260cccabe63b02c:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:370 | 57fd2072fd638b11:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:380 | 438bc480abfe7b3c:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:404 | ded972146e4498be:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:444 | 2d93f3b053d7441a:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:445 | a912bc1fe186ed41:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:460 | 54247a51c465cca7:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:504 | a0dcd37acf8b0ea6:1 | test vector or fixture in test code |
-| rust/hard-coded-cryptographic-value | crates/xone-sync/tests/follow.rs:527 | 9c75ec9d25170ed2:1 | test vector or fixture in test code |
 | rust/hard-coded-cryptographic-value | labs/pq/src/main.rs:21 | c2ef3392ae1e6e39:1 | benchmark key and salt in the post-quantum lab; never a real key |
 | rust/hard-coded-cryptographic-value | labs/pq/src/pcbench.rs:37 | 88cfa0c4e1b76c89:1 | benchmark key and salt in the post-quantum lab; never a real key |
 | rust/hard-coded-cryptographic-value | labs/pq/src/pcbench.rs:183 | 3224b54e2eaa9693:1 | benchmark key and salt in the post-quantum lab; never a real key |

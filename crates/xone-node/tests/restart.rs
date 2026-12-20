@@ -56,18 +56,22 @@ fn head_and_blocks_come_back() {
     let core = open(&dir, Network::Apothem, 5).unwrap();
     assert_eq!(core.head(), (N as u64, want));
     {
+        // read the store first, then take the history guard (lock order)
+        let stored: Vec<_> = (1..=N as u64)
+            .map(|n| {
+                core.chain
+                    .with_store(|s| s.canonical_block(n))
+                    .unwrap()
+                    .unwrap()
+                    .2
+            })
+            .collect();
         let h = core.hist.read();
         assert_eq!(h.blocks.len(), N + 1);
         assert_eq!(h.tip().receipts, receipts);
         // the receipts segment gives back what was imported (the RPC reads old blocks from it)
-        for b in h.blocks.iter().skip(1) {
-            let n = b.header.number;
-            let (_, _, stored) = core
-                .chain
-                .with_store(|s| s.canonical_block(n))
-                .unwrap()
-                .unwrap();
-            assert_eq!(stored, b.receipts);
+        for (b, stored) in h.blocks.iter().skip(1).zip(&stored) {
+            assert_eq!(stored, &b.receipts);
         }
         assert_eq!(
             h.blocks

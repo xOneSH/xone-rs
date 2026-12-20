@@ -24,8 +24,11 @@ struct Gauge {
 
 static G: Gauge = Gauge::new();
 
-/// Phase names in the order of [`crate::client::sync`]; the gauge is the 1-based index, 0 is idle.
-pub const PHASES: [&str; 7] = [
+/// Phase names; the gauge is the 1-based index, 0 is idle. 1 to 7 are in the order of
+/// [`crate::client::sync`]. 8, the snap/2 access-list catch-up, runs before the accounts phase and
+/// is outside that order: it is shown, but it does not raise the furthest phase and marks nothing
+/// (see [`phase_marks`]), so the accounts phase after it still starts the counters.
+pub const PHASES: [&str; 8] = [
     "accounts",
     "reconcile",
     "storage",
@@ -33,7 +36,11 @@ pub const PHASES: [&str; 7] = [
     "heal",
     "codes after heal",
     "verify",
+    "access lists",
 ];
+
+/// The gauge value of the last phase in the order of [`crate::client::sync`] ("verify").
+const LAST_ORDERED: u64 = 7;
 
 /// What the exporter prints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -87,13 +94,21 @@ impl Gauge {
     }
 
     fn phase(&self, name: &str) {
-        if let Some(i) = PHASES.iter().position(|p| *p == name) {
-            let next = wide(i).saturating_add(1);
-            self.phase.store(next, Relaxed);
+        let found = PHASES.iter().position(|p| *p == name);
+        debug_assert!(
+            found.is_some(),
+            "snap gauge: phase {name:?} is not in PHASES"
+        );
+        let Some(i) = found else {
+            return;
+        };
+        let next = wide(i).saturating_add(1);
+        self.phase.store(next, Relaxed);
+        if next <= LAST_ORDERED {
             let high = self.high.fetch_max(next, Relaxed);
             self.mark(phase_marks(high, next));
-            self.touch();
         }
+        self.touch();
     }
 
     fn fresh(&self) {
@@ -169,7 +184,8 @@ impl Gauge {
     }
 }
 
-/// A phase of the run begins; a name outside [`PHASES`] (progress lines) is ignored. A phase this
+/// A phase of the run begins; the name must be in [`PHASES`] (a debug build asserts it, a release
+/// build ignores another name). A phase this
 /// download reaches for the first time marks the counters it starts (see [`phase_marks`]).
 pub fn phase(name: &str) {
     G.phase(name);
@@ -266,8 +282,8 @@ fn progress_of(s: &Snapshot, base: [u64; 4]) -> Progress {
         accounts: s.accounts.saturating_sub(base[0]),
         slots: s.slots.saturating_sub(base[1]),
         codes: s.codes.saturating_sub(base[2]),
-        // heal, codes after heal, verify
-        heal_nodes: if s.phase >= 5 {
+        // heal, codes after heal, verify (not the access-list catch-up, 8)
+        heal_nodes: if (5..=LAST_ORDERED).contains(&s.phase) {
             s.heal_nodes.saturating_sub(base[3])
         } else {
             0
@@ -294,7 +310,6 @@ mod tests {
         pivot(200);
         moved();
         phase("storage");
-        phase("codes progress: 1 fetched");
         let s = snapshot();
         assert_eq!(s.accounts - before.accounts, 3);
         assert_eq!(s.slots - before.slots, 5);
@@ -359,6 +374,54 @@ mod tests {
         // a run after a move goes through the earlier phases again
         assert_eq!(phase_marks(3, 1), [false; 4]);
         assert_eq!(phase_marks(7, 3), [false; 4]);
+    }
+
+    /// The access-list catch-up shows as phase 8 and marks nothing; the accounts phase after it
+    /// still marks every counter and the later phases keep their marks.
+    #[test]
+    fn the_access_list_catch_up_is_shown_and_the_accounts_phase_still_marks() {
+        let g = Gauge::new();
+        g.pivot(1000);
+        g.fresh();
+        g.add(&g.accounts, 9); // rows a previous run left in the store
+        g.add(&g.heal_nodes, 4);
+        let before = g.snapshot().progress_at;
+        g.phase("access lists");
+        assert_eq!(g.snapshot().phase, 8);
+        assert_eq!(
+            g.high.load(Relaxed),
+            0,
+            "the catch-up is not a step of the ordered run"
+        );
+        assert!(g.snapshot().progress_at >= before && g.snapshot().progress_at > 0);
+        // no healed nodes are reported outside the heal phases
+        assert_eq!(g.progress().heal_nodes, 0);
+        run_to_codes(&g, [10, 5, 2]);
+        assert_eq!(
+            g.progress(),
+            Progress {
+                accounts: 10,
+                slots: 5,
+                codes: 2,
+                heal_nodes: 0
+            },
+            "the accounts phase after the catch-up reset the baselines"
+        );
+        assert_eq!(g.snapshot().phase, 4);
+        assert_eq!(g.high.load(Relaxed), 4);
+    }
+
+    /// Every name the client sets is a known phase.
+    #[test]
+    fn every_phase_the_client_sets_is_known() {
+        let src = include_str!("client.rs");
+        let mut n = 0;
+        for part in src.split("crate::gauge::phase(\"").skip(1) {
+            let name = &part[..part.find('"').unwrap_or(0)];
+            assert!(PHASES.contains(&name), "{name:?} is not in PHASES");
+            n += 1;
+        }
+        assert_eq!(n, PHASES.len());
     }
 
     /// The run of `client::sync` up to the codes phase, storing as it goes.

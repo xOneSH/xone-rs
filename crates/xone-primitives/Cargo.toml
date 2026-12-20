@@ -12,15 +12,26 @@ workspace = true
 [dependencies]
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
-num-bigint.workspace = true
 secp256k1.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+num-bigint.workspace = true
 k256.workspace = true
 proptest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# pins the sha256 of the embedded PQ role-key registry runtime (pq_registry tests)
+sha2.workspace = true
+
+[features]
+default = []
+# Lets the node activate PQ-sized limits (`pq_limits::activate`) for a `pq_devnet` chain
+# spec. Default off, not enabled by bin/xone; no dependency.
+pq-devnet = []
+# Lab only, off by default, never with `pq-devnet`: lets a chain with a post-quantum signature profile row
+# set the certificate limits of its pair (`pq_limits::activate_profile`). No dependency.
+pq-profiles-lab = []
 
 # the signer cache lock model, built only with RUSTFLAGS="--cfg loom".
 [target.'cfg(loom)'.dev-dependencies]

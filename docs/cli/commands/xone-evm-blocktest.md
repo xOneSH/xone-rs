@@ -21,6 +21,15 @@ Options:
       --exec.parallel
           Run each block that has a blockAccessList on the BAL-scheduled parallel path; a mismatch falls back to serial.
 
+      --exec.diff
+          Run each case on revm and on evm2 and fail the cases whose outcome differs (one passes, or the failure text differs); prints DIVERGENCE with both. Needs `--features evm2-backend`; --exec.backend is ignored.
+
+      --exec.backend <revm|evm2>
+          Engine of the block executor's transactions. revm (default) as before; evm2 runs each plain EVM transaction on evm2 1.0.0 (needs a build with `--features evm2-backend`, a startup error otherwise). System calls, EIP-8141 frame transactions, traced runs and transactions evm2 refuses stay on revm; the counts go to stderr.
+
+          [default: revm]
+          [possible values: revm, evm2]
+
   -h, --help
           Print help
 ```

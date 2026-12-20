@@ -53,7 +53,7 @@ fn child_writer() {
     let mut s = FileSafety::open(Path::new(&dir)).unwrap();
     assert_eq!(s.load().unwrap(), None);
     let out = std::io::stdout();
-    for i in 1.. {
+    for i in 1..=u64::MAX {
         s.persist_intent(b"intent", &record(i)).unwrap();
         writeln!(out.lock(), "ack {i}").unwrap();
         out.lock().flush().unwrap();
@@ -251,4 +251,141 @@ fn a_missing_record_with_a_producer_history_is_refused() {
     drop(s);
     let mut s = FileSafety::open_checked(&dir, true).unwrap();
     assert_eq!(s.load().unwrap().map(|l| l.record), Some(b"r".to_vec()));
+}
+
+// P4: through the real chain store and the real record file, the highest round the unit signed
+// (a V2 round, or a V1 height: the seal sightings of our own key) never goes down, whatever happens on the
+// chain side: import, SetHead, restart, restore of older chain files, and a record that is lost and put back.
+// A lost record is refused at open, never made again at 0, and a round at or below the signed one is refused.
+mod highest_round {
+    use super::*;
+    use alloy_primitives::B256;
+    use proptest::prelude::*;
+    use std::sync::OnceLock;
+    use xone_consensus::{
+        unit::{SafetyUnit, Sealer},
+        v2::safety::{Intent, Kind},
+    };
+    use xone_signer::LocalSigner;
+
+    const KINDS: [Kind; 3] = [Kind::Vote, Kind::Propose, Kind::SealV1];
+    const N: usize = 12;
+
+    fn open_core(chain: &Path) -> Core {
+        Core::open(
+            Network::Apothem.spec(),
+            &Network::Apothem.genesis().unwrap(),
+            chain,
+            4,
+        )
+        .unwrap()
+    }
+
+    fn open_unit(
+        safety: &Path,
+        history: bool,
+    ) -> Result<SafetyUnit<FileSafety, LocalSigner>, StoreError> {
+        let store = FileSafety::open_checked(safety, history)?;
+        let key = LocalSigner::from_dev_seed("p4-highest").unwrap();
+        Ok(SafetyUnit::open_or_init(store, key, 0).unwrap())
+    }
+
+    fn blocks() -> &'static Vec<xone_net::eth::Block> {
+        static B: OnceLock<Vec<xone_net::eth::Block>> = OnceLock::new();
+        B.get_or_init(|| vectors(N))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100))]
+        #[test]
+        fn never_goes_down_across_sethead_restart_and_stale_restore(
+            ops in proptest::collection::vec((0u8..8, 0u8..3, 1u64..40), 1..16),
+        ) {
+            let dir = scratch("p4-highest");
+            let chain = dir.join("xone");
+            let safety = chain.join("safety");
+            let backup = scratch("p4-highest-backup");
+            let mut have_backup = false;
+            let mut model = [0u64; 3];
+            let mut core = Some(open_core(&chain));
+            let mut unit = Some(open_unit(&safety, false).unwrap());
+            let mut next = 1usize;
+            let mut step = 0u8;
+            for (op, ki, round) in ops {
+                match op {
+                    0..=2 => {
+                        let kind = KINDS[usize::from(ki)];
+                        let u = unit.as_mut().unwrap();
+                        // a new digest every time: the same digest at the same round is a repeat, which is allowed
+                        step += 1;
+                        let digest = B256::repeat_byte(step);
+                        let ok = u.sign(Intent::new(kind, round, digest)).is_ok();
+                        prop_assert_eq!(ok, round > model[usize::from(ki)], "sign {:?} {} over {}", kind, round, model[usize::from(ki)]);
+                        if ok { model[usize::from(ki)] = round; }
+                    }
+                    3 => {
+                        if let Some(b) = blocks().get(next) {
+                            let (h, body) = parts(b);
+                            if core.as_ref().unwrap().import(h, body, now()).is_ok() { next += 1; }
+                        }
+                    }
+                    4 => {
+                        // SetHead / unwind to a lower block (an unwind below the committed block is refused)
+                        let to = round % (u64::try_from(next).unwrap());
+                        let c = core.as_ref().unwrap();
+                        if c.unwind_to(to).is_ok() { next = usize::try_from(to).unwrap() + 1; }
+                    }
+                    5 => {
+                        drop(unit.take());
+                        drop(core.take());
+                        core = Some(open_core(&chain));
+                        next = usize::try_from(core.as_ref().unwrap().head().0).unwrap() + 1;
+                        unit = Some(open_unit(&safety, true).unwrap());
+                    }
+                    6 => {
+                        // a copy of the chain files now, and a restore of an older copy over the live ones
+                        if have_backup {
+                            drop(unit.take());
+                            drop(core.take());
+                            for e in std::fs::read_dir(&chain).unwrap() {
+                                let p = e.unwrap().path();
+                                if p != safety {
+                                    if p.is_dir() { std::fs::remove_dir_all(&p).unwrap(); } else { std::fs::remove_file(&p).unwrap(); }
+                                }
+                            }
+                            copy_chain(&backup, &chain);
+                            core = Some(open_core(&chain));
+                            next = usize::try_from(core.as_ref().unwrap().head().0).unwrap() + 1;
+                            unit = Some(open_unit(&safety, true).unwrap());
+                        } else {
+                            let _ = std::fs::remove_dir_all(&backup);
+                            drop(core.take());
+                            copy_chain(&chain, &backup);
+                            core = Some(open_core(&chain));
+                            have_backup = true;
+                        }
+                    }
+                    _ => {
+                        // the record is lost: refused at open (never made again at 0), then put back
+                        drop(unit.take());
+                        let f = safety.join("safety.rec");
+                        let bytes = std::fs::read(&f).unwrap();
+                        std::fs::remove_file(&f).unwrap();
+                        prop_assert!(matches!(FileSafety::open_checked(&safety, true), Err(StoreError::Missing)));
+                        std::fs::write(&f, b"").unwrap();
+                        prop_assert!(matches!(FileSafety::open_checked(&safety, true), Err(StoreError::Missing)));
+                        std::fs::write(&f, bytes).unwrap();
+                        unit = Some(open_unit(&safety, true).unwrap());
+                    }
+                }
+                let u = unit.as_ref().unwrap();
+                for (j, kind) in KINDS.iter().enumerate() {
+                    prop_assert!(u.signed_up_to(*kind) >= model[j], "{:?}: record at {} below signed {}", kind, u.signed_up_to(*kind), model[j]);
+                }
+            }
+            drop((unit, core));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+    }
 }

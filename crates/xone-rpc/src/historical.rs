@@ -14,6 +14,22 @@ use std::sync::{
 /// The archive side: one JSON-RPC call, the whole response object back (`result` or `error`).
 pub trait Forward: Send + Sync {
     fn forward(&self, method: &str, params: &Value) -> Result<Value, String>;
+
+    /// [`forward`](Self::forward) for a write: the error says whether the request body may have
+    /// reached the upstream. The default is `Unknown` (never retried), the safe answer.
+    fn forward_tx(&self, method: &str, params: &Value) -> Result<Value, TxError> {
+        self.forward(method, params).map_err(TxError::Unknown)
+    }
+}
+
+/// Why a forwarded write failed in transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxError {
+    /// The body was never written (connect failure, endpoint busy): a retry cannot duplicate it.
+    NotSent(String),
+    /// The body may have been written (write or read failure, timeout): a retry could send the
+    /// transaction twice.
+    Unknown(String),
 }
 
 /// Calls forwarded, for `xone_rpc_historical_forward_total`.
@@ -21,20 +37,23 @@ pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
 /// Forwards that failed in transport (the local error was returned).
 pub static FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// The reads that may be forwarded: blocks, transactions, receipts, logs, state and traces.
+/// The reads that may be forwarded: blocks, transactions by position, receipts, logs, state and
+/// traces. `eth_getTransactionReceipt` stays: its lookup reaches the history floor and answers the
+/// below-floor error, which is forwarded. The by-hash transaction reads (`eth_getTransactionByHash`,
+/// `eth_getRawTransactionByHash`) are not here: a pruned or unknown hash answers `null`, not a
+/// below-floor error, so they would never match (and a null for a pending hash is normal, so
+/// forwarding every null would flood the archive).
 pub const FORWARDABLE: &[&str] = &[
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
     "eth_getHeaderByNumber",
     "eth_getHeaderByHash",
     "eth_getBlockReceipts",
+    "eth_getTransactionReceipt",
     "eth_getBlockTransactionCountByNumber",
     "eth_getBlockTransactionCountByHash",
-    "eth_getTransactionByHash",
     "eth_getTransactionByBlockNumberAndIndex",
     "eth_getTransactionByBlockHashAndIndex",
-    "eth_getRawTransactionByHash",
-    "eth_getTransactionReceipt",
     "eth_getLogs",
     "eth_getBalance",
     "eth_getCode",
@@ -161,6 +180,22 @@ mod tests {
             .unwrap(),
             json!("0x2a")
         );
+        // the two by-hash tx reads answer null when pruned, never a below-floor error: not forwardable
+        for m in ["eth_getTransactionByHash", "eth_getRawTransactionByHash"] {
+            assert!(!FORWARDABLE.contains(&m));
+            assert!(h.retry(m, None, &pruned()).is_none());
+        }
+        // a receipt read with pruned receipts answers 4444, so it is forwarded
+        assert_eq!(
+            h.retry(
+                "eth_getTransactionReceipt",
+                None,
+                &RpcError::new(4444, "Pruned history unavailable")
+            )
+            .unwrap()
+            .unwrap(),
+            json!("0x2a")
+        );
         // a write, an admin call and any other error stay local
         assert!(h.retry("eth_sendRawTransaction", None, &pruned()).is_none());
         assert!(h.retry("admin_addPeer", None, &pruned()).is_none());
@@ -171,7 +206,7 @@ mod tests {
                 &RpcError::new(-32000, "header not found")
             )
             .is_none());
-        assert_eq!(stub.0.lock().unwrap().len(), 2);
+        assert_eq!(stub.0.lock().unwrap().len(), 3);
         assert!(Historical::default()
             .retry("eth_getBalance", None, &pruned())
             .is_none());

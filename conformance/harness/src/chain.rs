@@ -206,6 +206,7 @@ impl Chain {
             penalties,
             next_validators: Vec::new(),
             parent_epoch_switch: start,
+            pq_keys: Default::default(),
         }))
     }
 

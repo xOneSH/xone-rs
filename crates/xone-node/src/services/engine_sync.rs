@@ -308,7 +308,11 @@ async fn run(
     stop: &mut watch::Receiver<bool>,
     era: Option<EraOrigin>,
 ) {
-    let mut known: HashMap<PeerId, Peer> = HashMap::new();
+    // `start` subscribed before this runs, so a peer that connects from here on arrives as an
+    // event; the ones already connected are read from the table. Hive: the net service
+    // dials its bootnode before this service subscribes, the only peer's `Connected` event went
+    // to no one, and the walk waited with no peer to ask until the test timed out.
+    let mut known = connected(&peers);
     let mut next_id = ID_BASE;
     let (mut journal, mut job, era) = {
         let core = core.clone();
@@ -477,17 +481,22 @@ fn resume(core: &Core, journal: &mut Journal) -> Option<Job> {
     Some(Job::resumed(r))
 }
 
+/// The peers connected now, as a fresh backfill view of each.
+fn connected(peers: &Peers) -> HashMap<PeerId, Peer> {
+    peers
+        .snapshot()
+        .into_iter()
+        .map(|p| (p.id, Peer::new(p.eth_version)))
+        .collect()
+}
+
 /// A new event stream after the old one closed, with the connected peers it would have announced.
 /// `Peers::fanout` drops a watcher whose queue is full: on a Hoodi test sync a run of slow block
 /// commits filled it, the stream closed, and the backfill task returned, so import stopped for
 /// 50 minutes until a restart. The peers connected meanwhile are taken from the peer table.
 fn resubscribe(peers: &Peers, known: &mut HashMap<PeerId, Peer>) -> mpsc::Receiver<Event> {
     let events = peers.subscribe();
-    *known = peers
-        .snapshot()
-        .into_iter()
-        .map(|p| (p.id, Peer::new(p.eth_version)))
-        .collect();
+    *known = connected(peers);
     eprintln!(
         "engine-sync: peer event stream closed (queue full); subscribed again with {} peers",
         known.len()
@@ -1366,7 +1375,7 @@ async fn wait_msg<T>(
             ev = events.recv() => {
                 let Some(ev) = ev else { return Err("peer event stream closed".into()); };
                 match ev {
-                    Event::Message { peer: p, msg } if p == *peer => {
+                    Event::Message { peer: p, msg, .. } if p == *peer => {
                         if msg_id(&msg) == Some(id) {
                             if let Some(v) = take(&msg) {
                                 return Ok(v);
@@ -1626,6 +1635,20 @@ mod tests {
         HashMap<B256, Header>,
         Header,
     ) {
+        walked_n(name, 20)
+    }
+
+    /// `walked` with a walk of `n` headers.
+    fn walked_n(
+        name: &str,
+        n: u64,
+    ) -> (
+        std::path::PathBuf,
+        Core,
+        Journal,
+        HashMap<B256, Header>,
+        Header,
+    ) {
         let net = xone_chainspec::EthereumNetwork::Hoodi;
         let dir =
             std::env::temp_dir().join(format!("xone-engine-sync-{name}-{}", std::process::id()));
@@ -1641,7 +1664,7 @@ mod tests {
         let mut prev = core.head().1;
         let mut chain = HashMap::new();
         let mut newest_first = Vec::new();
-        for i in 1..=20u64 {
+        for i in 1..=n {
             let h = hdr(i, prev, i);
             prev = h.hash();
             chain.insert(prev, h.clone());
@@ -1650,7 +1673,7 @@ mod tests {
         let mut journal = Journal::new(&dir);
         journal.start(prev).unwrap();
         journal.append(&newest_first).unwrap();
-        let head = hdr(21, prev, 21);
+        let head = hdr(n + 1, prev, n + 1);
         chain.insert(head.hash(), head.clone());
         (dir, core, journal, chain, head)
     }
@@ -1783,6 +1806,75 @@ mod tests {
         );
         assert!(!run.contains(&old));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+
+        /// Property: for any walk length and any in-RAM cap, a spill keeps the map at the
+        /// cap (apart from the entries the live walk pins) and the sidecar still resolves every
+        /// parent and every header, so the walk is never bound by the cap.
+        #[test]
+        fn prop_a_spilled_walk_still_resolves_every_link(n in 6u64..60, cap in 0usize..40) {
+            let dir = std::env::temp_dir()
+                .join(format!("xone-engine-sync-prop-spill-{}-{n}-{cap}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let genesis = B256::from([1; 32]);
+            let (mut prev, mut chain) = (genesis, Vec::new());
+            for i in 1..=n {
+                let h = hdr(i, prev, i);
+                prev = h.hash();
+                chain.push(h);
+            }
+            let tip = prev;
+            let mut journal = Journal::new(&dir);
+            journal.start(tip).unwrap();
+            journal.append(&chain.iter().rev().cloned().collect::<Vec<_>>()).unwrap();
+            journal.rebuild_sort().unwrap();
+            let r = journal.load().unwrap();
+            let mut job = Job::new(r.target);
+            job.keep_journaled(r.headers);
+            job.spill(cap);
+            // target and cursor are pinned (both are the tip here)
+            proptest::prop_assert!(job.headers.len() <= cap.max(1), "ram {} cap {cap}", job.headers.len());
+            for h in &chain {
+                proptest::prop_assert_eq!(job.parent_of(h.hash(), &journal), Some(h.parent_hash));
+                proptest::prop_assert_eq!(job.header(h.hash(), &journal).unwrap().hash(), h.hash());
+            }
+            let path = path_to_known(tip, |h| job.parent_of(h, &journal), |h| h == genesis, n as usize)
+                .expect("connected through the sidecar");
+            proptest::prop_assert_eq!(path.len(), n as usize);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Property: for any journaled walk, a restart (resume) or a spill that evicted the
+        /// previous target, the next head links to the journaled walk with one header request and
+        /// no re-walk.
+        #[test]
+        fn prop_a_new_head_never_rewalks_the_journaled_chain(n in 3u64..40, restart in proptest::bool::ANY) {
+            let (dir, core, mut journal, chain, head) =
+                walked_n(&format!("prop-tip-{n}-{restart}"), n);
+            let mut job = if restart {
+                resume(&core, &mut journal)
+            } else {
+                let r = journal.load().unwrap();
+                let mut j = Job::new(r.target);
+                j.keep_journaled(r.headers);
+                Some(j)
+            };
+            proptest::prop_assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "B");
+            core.engine_request_backfill(head.hash());
+            let before = journal.index_len();
+            if !restart {
+                // the previous target is evicted from the map, as `spill` may do on a long walk
+                let j = job.as_mut().unwrap();
+                j.headers.remove(&head.parent_hash);
+            }
+            proptest::prop_assert_eq!(until_bodies(&core, &mut job, &mut journal, &chain), "HB");
+            proptest::prop_assert_eq!(journal.index_len(), before + 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -1943,7 +2035,7 @@ mod tests {
         assert!(!core.spec.ethereum_rules);
         let peers = Peers::new(
             xone_net::peers::Config::new("engine-sync-xdc", core.spec.chain_id, core.genesis),
-            secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
+            secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap(),
         )
         .0;
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2049,6 +2141,52 @@ mod tests {
         assert_eq!(path, vec![b.hash(), c.hash()]);
     }
 
+    proptest::proptest! {
+        /// Property: for any descending batch, stored position (or none, or only the
+        /// parent) and local head, the cut keeps the headers above the first stored block, and
+        /// with no stored hit it refuses a batch that reaches the local head's height.
+        #[test]
+        fn prop_cut_at_stored_with_floor_follows_the_model(
+            top in 8u64..1000,
+            len in 1usize..8,
+            stored_at in proptest::option::of(0usize..9),
+            local_head in 0u64..1010,
+        ) {
+            let mut batch: Vec<Header> = Vec::new();
+            let mut parent_of_next = B256::ZERO;
+            for k in (0..len).rev() {
+                // build oldest first so each header links to the previous one
+                let h = hdr(top - k as u64, parent_of_next, k as u64 + 1);
+                parent_of_next = h.hash();
+                batch.push(h);
+            }
+            batch.reverse();
+            let stored_hash = stored_at.map(|i| match batch.get(i) {
+                Some(h) => h.hash(),
+                None => batch[len - 1].parent_hash,
+            });
+            let got = cut_at_stored_with_floor(batch.clone(), local_head, |h| Some(h) == stored_hash);
+            let want = match stored_at {
+                Some(i) if i < len => CutOutcome::Continue {
+                    kept: batch[..i].to_vec(),
+                    next: Some(batch[i].hash()),
+                },
+                Some(_) => CutOutcome::Continue {
+                    kept: batch.clone(),
+                    next: Some(batch[len - 1].parent_hash),
+                },
+                None => match batch.iter().find(|h| h.number <= local_head) {
+                    Some(c) => CutOutcome::ForkBelowHead { number: c.number, hash: c.hash() },
+                    None => CutOutcome::Continue {
+                        kept: batch.clone(),
+                        next: Some(batch[len - 1].parent_hash),
+                    },
+                },
+            };
+            proptest::prop_assert_eq!(got, want);
+        }
+    }
+
     #[test]
     fn cut_at_stored_with_floor_stops_on_fork_at_or_below_local_head() {
         let g = hdr(100, B256::ZERO, 1);
@@ -2134,7 +2272,7 @@ mod tests {
                 parent_beacon_root: Some(B256::ZERO),
                 // Hoodi is before Prague at these times: no requestsHash
                 requests_hash: None,
-                ethereum_layout: true,
+                layout: xone_primitives::HeaderLayout::Ethereum,
                 ..Header::default()
             };
             prev = h.hash();
@@ -2211,7 +2349,7 @@ mod tests {
                 parent_beacon_root: Some(B256::ZERO),
                 // Hoodi is before Prague at these times: no requestsHash
                 requests_hash: None,
-                ethereum_layout: true,
+                layout: xone_primitives::HeaderLayout::Ethereum,
                 ..Header::default()
             };
             let hash = h.hash();
@@ -2282,5 +2420,114 @@ mod tests {
 
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Hive `Sync after 128 blocks`: the only peer connected before the service
+    /// subscribed to peer events. The backfill must still ask it for the missing headers instead
+    /// of waiting forever with no peer to pick.
+    #[test]
+    fn a_peer_connected_before_the_service_started_is_asked_for_headers() {
+        use alloy_primitives::U256;
+        use xone_net::eth::{codes, Status62};
+        use xone_net::rlpx::{Cap, Conn, LocalHello};
+
+        let net = xone_chainspec::EthereumNetwork::Hoodi;
+        let dir = std::env::temp_dir().join(format!(
+            "xone-engine-sync-early-peer-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = std::sync::Arc::new(
+            Core::open(
+                net.spec().unwrap(),
+                &net.genesis().unwrap(),
+                &dir.join("xone"),
+                0,
+            )
+            .unwrap(),
+        );
+        assert!(core.spec.ethereum_rules);
+        let (network_id, genesis) = (core.spec.chain_id, core.genesis);
+        let peers = Peers::new(
+            xone_net::peers::Config::new("engine-sync-early-peer", network_id, genesis),
+            secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap(),
+        )
+        .0;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // the peer connects first, as the bootnode does at node start; `probe` sees its
+        // `Connected` event go out before the service subscribes
+        let mut probe = peers.subscribe();
+        let fake_key = secp256k1::SecretKey::from_secret_bytes([2; 32]).unwrap();
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let node_id = peers.id();
+        let (attached, fake) = rt.block_on(async {
+            tokio::join!(peers.attach(a, None), async move {
+                let mut conn = Conn::connect(
+                    b,
+                    fake_key,
+                    node_id,
+                    &LocalHello {
+                        name: "fake".into(),
+                        caps: vec![Cap::eth(101), Cap::eth(100)],
+                    },
+                )
+                .await?;
+                let status = alloy_rlp::encode(Status62 {
+                    version: u32::try_from(conn.eth_version).unwrap(),
+                    network_id,
+                    td: U256::from(5),
+                    head: genesis,
+                    genesis,
+                });
+                conn.send(codes::STATUS, &status).await?;
+                let (code, _) = conn.recv().await?;
+                assert_eq!(code, codes::STATUS);
+                Ok::<_, xone_net::NetError>(conn)
+            })
+        });
+        attached.unwrap();
+        let mut fake = fake.unwrap();
+        assert_eq!(peers.snapshot().len(), 1);
+        let connected_sent = rt.block_on(async {
+            timeout(Duration::from_secs(10), async {
+                while let Some(ev) = probe.recv().await {
+                    if matches!(ev, Event::Connected { .. }) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+        });
+        assert_eq!(connected_sent, Ok(true));
+
+        // then the service starts and the CL names a head this node does not have
+        let mut svc = EngineSyncService::new(core.clone(), peers, rt.handle().clone());
+        svc.start().unwrap();
+        core.engine_request_backfill(B256::repeat_byte(0x77));
+
+        let asked = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match timeout(left, fake.recv()).await {
+                    Ok(Ok((code, _))) if code == codes::GET_BLOCK_HEADERS => return true,
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => return false,
+                }
+            }
+        });
+        svc.stop();
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            asked,
+            "the backfill never asked the peer that connected before it subscribed"
+        );
     }
 }

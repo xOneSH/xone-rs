@@ -167,51 +167,10 @@ fn applied(store: &impl Store, wanted: Keep) -> Keep {
 }
 
 /// Deletes below the floor once the floor has moved at least `slack` blocks past what is held
-/// (`slack` 0: at every move). Returns what was kept, when something was deleted.
-pub fn prune<S: Store>(
-    spec: &ChainSpec,
-    store: &mut S,
-    committed: Option<u64>,
-    slack: u64,
-) -> Result<Option<Keep>, MinimalError> {
-    prune_with(spec, store, committed, None, slack)
-}
-
-/// [`prune`] that also keeps what a restart from block `restart` (a state checkpoint at or below the
-/// head: the store goes back to it and replays) needs at that block, which is longer than the head's.
-pub fn prune_with<S: Store>(
-    spec: &ChainSpec,
-    store: &mut S,
-    committed: Option<u64>,
-    restart: Option<u64>,
-    slack: u64,
-) -> Result<Option<Keep>, MinimalError> {
-    let (head, _) = store.head();
-    let mut keep = keep_from(spec, head, committed)?;
-    if let Some(r) = restart.filter(|r| *r < head) {
-        let k = keep_from(spec, r, committed)?;
-        keep.headers_from = keep.headers_from.min(k.headers_from);
-        keep.bodies_from = keep.bodies_from.min(k.bodies_from);
-        keep.receipts_from = keep.receipts_from.min(k.receipts_from);
-    }
-    let (h, b, r) = firsts(store).ok_or(MinimalError::NoManifest)?;
-    if keep.headers_from <= h.saturating_add(slack)
-        && keep.bodies_from <= b.saturating_add(slack)
-        && keep.receipts_from <= r.saturating_add(slack)
-        || (keep.headers_from <= h && keep.bodies_from <= b && keep.receipts_from <= r)
-    {
-        return Ok(None);
-    }
-    let keep = make_keep(
-        keep.headers_from.max(h),
-        keep.bodies_from.max(b),
-        keep.receipts_from.max(r),
-    );
-    store.prune_parts(keep.headers_from, keep.bodies_from, keep.receipts_from)?;
-    Ok(Some(applied(store, keep)))
-}
-
-/// [`prune_with`] using operator history windows.
+/// (`slack` 0: at every move), using operator history windows. A restart from block `restart` (a
+/// state checkpoint at or below the head: the store goes back to it and replays) keeps what it
+/// needs at that block, which is longer than the head's. Returns what was kept, when something
+/// was deleted.
 #[allow(
     clippy::too_many_arguments,
     reason = "the store, the chain floors, the slack, the windows, the mode and the extension hold of one pruning pass; one caller"
@@ -239,7 +198,6 @@ pub fn prune_history<S: Store>(
     if keep.headers_from <= h.saturating_add(slack)
         && keep.bodies_from <= b.saturating_add(slack)
         && keep.receipts_from <= r.saturating_add(slack)
-        || (keep.headers_from <= h && keep.bodies_from <= b && keep.receipts_from <= r)
     {
         return Ok(None);
     }

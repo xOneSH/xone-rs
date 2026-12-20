@@ -240,6 +240,7 @@ pub fn key_range(under: &Nibbles) -> (B256, B256) {
 
 /// The root of the trie of `leaves` (sorted, every key under one path of `depth` nibbles) with the
 /// keys cut to the nibbles after that path: the hash of the node at the path.
+#[cfg(any(test, feature = "testkit"))]
 pub fn suffix_root(depth: usize, leaves: impl Iterator<Item = (B256, Vec<u8>)>) -> B256 {
     let mut hb = HashBuilder::default();
     for (k, v) in leaves {
@@ -252,6 +253,7 @@ pub fn suffix_root(depth: usize, leaves: impl Iterator<Item = (B256, Vec<u8>)>) 
 /// (path after `depth`, hash of the node at that path) for each hashed branch node and each hashed
 /// leaf node at most `levels` nibbles below. A heal check of such a path takes its hash from here
 /// instead of hashing its leaves again. An extension node and an inline node are not listed.
+#[cfg(any(test, feature = "testkit"))]
 pub fn suffix_root_below(
     depth: usize,
     levels: usize,

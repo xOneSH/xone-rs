@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 00773698c93e2d6f4e9b347cb3cf9bcb4e8b714439ab21032fb74d1e6c4f6d52 # shrinks to ops = [Block([], [(1, 0, 7, 0, 1)]), Block([(1, 0, 7, Some(1))], [])]
+cc 914b2ef1706df2906af50fdfb73874a3892595bc94481a28fa7bc87f4ee4596d # shrinks to first = {(1, 0, 0): 1, (1, 0, 1): 1, (1, 1, 0): 1, (1, 2, 0): 1, (5, 0, 0): 1}, second = {}, plant = [Index(0)]

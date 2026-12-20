@@ -22,6 +22,8 @@ pub(super) const MAX_BODY: usize = 64 << 20;
 
 /// Open connections; a consensus client uses one or two.
 pub(super) const MAX_CONNS: usize = 64;
+/// Open connections from one remote address, so one peer cannot take every slot of [`MAX_CONNS`].
+pub(super) const MAX_PER_PEER: usize = 8;
 /// One request or header line.
 pub(super) const MAX_LINE: usize = 8 << 10;
 /// Header lines in one request.
@@ -95,6 +97,50 @@ pub(super) fn accept_backoff(failures: u32) -> Duration {
         .min(ACCEPT_BACKOFF_MAX)
 }
 
+/// Open connections per remote address; a [`PeerSlot`] gives its count back on drop.
+#[derive(Clone, Default)]
+pub(super) struct PeerSlots(
+    Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+);
+
+pub(super) struct PeerSlot(PeerSlots, std::net::IpAddr);
+
+impl PeerSlots {
+    /// A slot for `ip`, or `None` when it already holds [`MAX_PER_PEER`].
+    pub(super) fn try_acquire(&self, ip: std::net::IpAddr) -> Option<PeerSlot> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(ip).or_insert(0);
+        if *n >= MAX_PER_PEER {
+            return None;
+        }
+        *n += 1;
+        Some(PeerSlot(self.clone(), ip))
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut m = (self.0).0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Both limits for a fresh connection: its address's slot, then a global one; `None` is a 503.
+pub(super) fn admit(
+    sock: &TcpStream,
+    peers: &PeerSlots,
+    slots: &Arc<Semaphore>,
+) -> Option<(PeerSlot, tokio::sync::OwnedSemaphorePermit)> {
+    let ip = sock.peer_addr().ok()?.ip();
+    let peer = peers.try_acquire(ip)?;
+    Some((peer, slots.clone().try_acquire_owned().ok()?))
+}
+
 /// The 503 of a connection over [`MAX_CONNS`], never waited for: the accept loop goes on (both snap-sync stubs).
 pub(super) fn busy(sock: &TcpStream) {
     let _ = sock.try_write(BUSY);
@@ -103,6 +149,7 @@ pub(super) fn busy(sock: &TcpStream) {
 /// Serves until the returned task is aborted.
 pub(crate) async fn serve(listener: TcpListener, secret: [u8; 32], chain_id: u64, stamp: String) {
     let slots = Arc::new(Semaphore::new(MAX_CONNS));
+    let peers = PeerSlots::default();
     let mut failures = 0u32;
     loop {
         let sock = match listener.accept().await {
@@ -116,7 +163,7 @@ pub(crate) async fn serve(listener: TcpListener, secret: [u8; 32], chain_id: u64
                 continue;
             }
         };
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
+        let Some(slot) = admit(&sock, &peers, &slots) else {
             busy(&sock);
             drop(sock);
             continue;
@@ -253,6 +300,14 @@ async fn conn(
 
 #[cfg(test)]
 mod tests {
+    /// Connection `i` from its own loopback address, so the per-address limit does not hide the
+    /// global one: every [`MAX_PER_PEER`] connections use the next address.
+    async fn connect_from(at: std::net::SocketAddr, i: usize) -> TcpStream {
+        let src = std::net::Ipv4Addr::new(127, 0, 1, 1 + (i / MAX_PER_PEER) as u8);
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind((src, 0).into()).unwrap();
+        sock.connect(at).await.unwrap()
+    }
     use super::*;
 
     #[test]
@@ -335,8 +390,8 @@ mod tests {
         drop(c);
 
         let mut held = Vec::new();
-        for _ in 0..MAX_CONNS {
-            held.push(TcpStream::connect(at).await.unwrap());
+        for i in 0..MAX_CONNS {
+            held.push(connect_from(at, i).await);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         let mut extra = TcpStream::connect(at).await.unwrap();
@@ -352,6 +407,36 @@ mod tests {
         task.abort();
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(3))]
+        /// Property: with every slot held, any number of further connections is
+        /// answered 503 or closed at once and never served.
+        #[test]
+        fn prop_connections_over_the_cap_are_never_served(extra in 1usize..6) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let at = l.local_addr().unwrap();
+                let task = tokio::spawn(serve(l, [7; 32], 1, "s".into()));
+                let mut held = Vec::new();
+                for i in 0..MAX_CONNS {
+                    held.push(connect_from(at, i).await);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                for _ in 0..extra {
+                    let mut c = TcpStream::connect(at).await.unwrap();
+                    let mut got = Vec::new();
+                    let r = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut got)).await;
+                    proptest::prop_assert!(r.is_ok(), "an extra connection must be closed");
+                    proptest::prop_assert!(got.is_empty() || got.starts_with(b"HTTP/1.1 503"));
+                }
+                drop(held);
+                task.abort();
+                Ok(())
+            })?;
+        }
+    }
+
     /// Over [`MAX_CONNS`] the Engine API stub answers a new connection 503 at once and closes it,
     /// as the HTTP sync-status stub does, while the held connections stay.
     #[tokio::test]
@@ -360,8 +445,8 @@ mod tests {
         let at = l.local_addr().unwrap();
         let task = tokio::spawn(serve(l, [7; 32], 1, "s".into()));
         let mut held = Vec::new();
-        for _ in 0..MAX_CONNS {
-            held.push(TcpStream::connect(at).await.unwrap());
+        for i in 0..MAX_CONNS {
+            held.push(connect_from(at, i).await);
         }
         let mut extra = TcpStream::connect(at).await.unwrap();
         let mut got = Vec::new();
@@ -389,8 +474,8 @@ mod tests {
         );
         let t = std::time::Instant::now();
         let mut conns = Vec::new();
-        for _ in 0..MAX_CONNS {
-            let mut c = TcpStream::connect(at).await.unwrap();
+        for i in 0..MAX_CONNS {
+            let mut c = connect_from(at, i).await;
             c.write_all(req.as_bytes()).await.unwrap();
             conns.push(c);
         }
@@ -448,6 +533,71 @@ mod tests {
             .unwrap();
         let got = String::from_utf8_lossy(&got);
         assert!(got.starts_with("HTTP/1.1 501"), "{got}");
+        task.abort();
+    }
+
+    /// Per-address slots (P7): for any script of acquires and releases from a few addresses, an
+    /// address never holds more than [`MAX_PER_PEER`] slots, a refusal happens exactly at the limit,
+    /// one address's load never refuses another, and with every slot dropped the map is empty.
+    #[test]
+    fn peer_slots_never_exceed_the_limit_and_always_release() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let mut runner = TestRunner::new(Config::with_cases(1_000));
+        // (address, true = acquire, false = release the oldest held slot of that address)
+        runner
+            .run(
+                &proptest::collection::vec((0u8..3, any::<bool>()), 1..120),
+                |script| {
+                    let peers = PeerSlots::default();
+                    let mut held: Vec<Vec<PeerSlot>> = (0..3).map(|_| Vec::new()).collect();
+                    for (a, acquire) in script {
+                        let ip = std::net::IpAddr::from([10, 0, 0, a]);
+                        let mine = &mut held[a as usize];
+                        if acquire {
+                            let got = peers.try_acquire(ip);
+                            prop_assert_eq!(got.is_some(), mine.len() < MAX_PER_PEER);
+                            mine.extend(got);
+                        } else if !mine.is_empty() {
+                            mine.remove(0);
+                        }
+                        prop_assert!(mine.len() <= MAX_PER_PEER);
+                    }
+                    held.clear();
+                    prop_assert!(peers.0.lock().unwrap().is_empty());
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    /// One address cannot take every connection slot: it is refused at [`MAX_PER_PEER`] with a 503
+    /// while another address is still served.
+    #[tokio::test]
+    async fn one_address_cannot_fill_the_connection_slots() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let task = tokio::spawn(serve(l, [7; 32], 1, "s".into()));
+        let mut held = Vec::new();
+        for _ in 0..MAX_PER_PEER {
+            held.push(connect_from(at, 0).await);
+        }
+        let mut extra = connect_from(at, 0).await;
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), extra.read_to_end(&mut got))
+            .await
+            .expect("answered and closed")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&got).starts_with("HTTP/1.1 503"));
+        let mut other = connect_from(at, MAX_PER_PEER).await;
+        let mut buf = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), other.read(&mut buf))
+                .await
+                .is_err(),
+            "another address is held open, not refused"
+        );
+        drop(held);
         task.abort();
     }
 }

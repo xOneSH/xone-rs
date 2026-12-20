@@ -12,30 +12,29 @@ use std::{
     collections::{BTreeMap, HashMap},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     time::Instant,
 };
 
 use alloy_primitives::{Address, Bytes, B256, U256};
-use revm::{
+use xone_chainspec::ChainSpec;
+use xone_evm::backend::{
     context::{result::EVMError, ContextSetters, TxEnv},
-    context_interface::result::{
-        ExecutionResult, HaltReason, InvalidTransaction, OutOfGasError, Output,
-    },
-    context_interface::{ContextTr, JournalTr},
+    context_interface::result::{ExecutionResult, HaltReason, InvalidTransaction, Output},
+    context_interface::JournalTr,
     handler::Handler,
     inspector::{Inspector, InspectorHandler, NoOpInspector},
     interpreter::interpreter::EthInterpreter,
     primitives::TxKind,
 };
-use xone_chainspec::ChainSpec;
+use xone_evm::hooks::Hooked;
 use xone_evm::{
     fees::block_author,
     handler::{build_evm_inspected, XdcCtx, XdcEvm, XdcHandler, XdcTxError},
     journal::account_true_balance,
-    spec::{rules_at, XdcBlock},
+    spec::{rules_at, XdcBlock, XdcRules},
 };
 use xone_primitives::Header;
 use xone_state::{system_contracts::validator_0x88, StateDiff, StateRead};
@@ -54,6 +53,16 @@ const CALL_STIPEND: u64 = 2_300;
 /// geth `estimateGasErrorRatio` (`internal/ethapi/api.go`): 0.015, as a fraction.
 const ERROR_RATIO_NUM: u128 = 15;
 const ERROR_RATIO_DEN: u128 = 1000;
+
+/// Bytes of EVM memory one call message may use (`--rpc.evm-memory-limit`); 0 adds no cap.
+/// Set once at start by the RPC service; every call, estimate and trace of the process reads it.
+static CALL_MEMORY_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+/// Caps the EVM memory of each later call message at `bytes` (0 removes the cap). A message that
+/// needs more halts like an out-of-gas run (revm `MemoryLimitOOG`).
+pub fn set_call_memory_limit(bytes: u64) {
+    CALL_MEMORY_LIMIT.store(bytes, Ordering::Relaxed);
+}
 
 /// The message of an `eth_call` (geth `TransactionArgs.ToMessage` input).
 #[derive(Debug, Clone, Default)]
@@ -76,6 +85,20 @@ pub struct CallMsg {
     pub blob_hashes: Vec<B256>,
     /// EIP-7702 authorization list of the message.
     pub authorizations: Vec<crate::tx::Auth>,
+    /// The message stands for a type `0x50` of this mode and algorithm, and is charged its
+    /// PQ intrinsic gas on top ([`PqCall`]).
+    pub pq: Option<PqCall>,
+}
+
+/// A call message priced as a type `0x50` (`pq-devnet` builds, from `pqTxBlock`): the
+/// `mode` and `pqAlg` of the call object. The message runs as its type 2 twin and is charged the
+/// PQ intrinsic gas the block charges such a transaction (`pq_devnet::message_gas`): an `auth` of
+/// the fixed size of `pq_alg`, the mode 0 key at its FIPS size, the PQ verify and the registry
+/// words. Without the feature, or before the row, the message is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PqCall {
+    pub mode: u8,
+    pub pq_alg: u16,
 }
 
 /// geth `override.OverrideAccount`: the fields to replace in one account for one call.
@@ -235,27 +258,53 @@ pub(crate) fn revert_reason(data: &[u8]) -> Option<String> {
 }
 
 /// The opcode and stack depth of the last EVM step: the detail geth puts in the text of an
-/// invalid-opcode or stack halt, which revm's `HaltReason` does not carry.
+/// invalid-opcode or stack halt, which revm's `HaltReason` does not carry. On the neutral hooks,
+/// so either engine can feed it.
 #[derive(Default)]
-struct LastStep(Option<(u8, usize)>);
+struct LastStep(Option<HaltStep>);
 
-impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for LastStep {
-    fn step(&mut self, interp: &mut revm::interpreter::Interpreter<EthInterpreter>, _: &mut CTX) {
-        use revm::interpreter::interpreter_types::Jumps;
-        self.0 = Some((interp.bytecode.opcode(), interp.stack.len()));
+impl xone_evm::hooks::Tracer for LastStep {
+    const FRAMES: bool = false;
+    fn step(&mut self, s: &xone_evm::hooks::Step<'_>) {
+        self.0 = Some(halt_step(s));
     }
 }
 
-/// Halts every frame at its next step once `cancel` is set (geth `evm.Cancel` on context end).
-/// One relaxed load per step; the halted result is discarded by the caller.
+/// Halts every frame at its next step once `cancel` is set (geth `evm.Cancel` on context end),
+/// on the neutral hooks, so on either engine ([`Tracer::stops`]). One relaxed load per step; the
+/// halted result is discarded by the caller.
 struct CancelStep<'c>(&'c AtomicBool);
 
-impl<CTX: ContextTr> Inspector<CTX, EthInterpreter> for CancelStep<'_> {
-    fn step(&mut self, interp: &mut revm::interpreter::Interpreter<EthInterpreter>, _: &mut CTX) {
-        if self.0.load(Ordering::Relaxed) {
-            interp.halt(revm::interpreter::InstructionResult::OutOfGas);
-        }
+impl xone_evm::hooks::Tracer for CancelStep<'_> {
+    const FRAMES: bool = false;
+    #[inline]
+    fn stops(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
+}
+
+/// The opcode of a step, its stack depth and the stack items it needs: what geth's text of an
+/// invalid-opcode or stack halt names.
+pub(crate) type HaltStep = (u8, usize, usize);
+
+/// [`HaltStep`] of step `s`. The EIP-8024 ops take their depth from the immediate (geth
+/// `decodeSingle`, `decodePair`); the others need their fixed inputs.
+pub(crate) fn halt_step(s: &xone_evm::hooks::Step<'_>) -> HaltStep {
+    let op = s.op();
+    let need = match op {
+        0xe6 | 0xe7 => (usize::from(s.imm()) + 145) % 256 + usize::from(op == 0xe7),
+        0xe8 => {
+            let k = usize::from(s.imm() ^ 143);
+            let (q, r) = (k / 16, k % 16);
+            if q < r {
+                r + 2
+            } else {
+                30 - q
+            }
+        }
+        _ => xone_evm::backend::bytecode::OpCode::new(op).map_or(0, |o| usize::from(o.inputs())),
+    };
+    (op, s.stack_len(), need)
 }
 
 /// Whether geth's text of halt `h` names the opcode or the stack depth.
@@ -267,21 +316,33 @@ fn needs_step(h: &HaltReason) -> bool {
             | HaltReason::InvalidFEOpcode
             | HaltReason::StackUnderflow
             | HaltReason::StackOverflow
+            | HaltReason::StateChangeDuringStaticCall
     )
 }
 
 /// geth `core/vm/errors.go` text of halt `h`, with the opcode and stack depth of the halting step
 /// when known: `invalid opcode: <OP>`, `stack underflow (<len> <=> <pops>)`,
 /// `stack limit reached <len> (<1024 + pops - pushes>)` (geth `minStack` / `maxStack`).
-pub(crate) fn halt_text_at(h: &HaltReason, step: Option<(u8, usize)>) -> String {
-    let Some((op, len)) = step.filter(|_| needs_step(h)) else {
+pub(crate) fn halt_text_at(h: &HaltReason, step: Option<HaltStep>) -> String {
+    let Some((op, len, need)) = step.filter(|_| needs_step(h)) else {
         return halt_text(h);
     };
-    let (pops, pushes) = revm::bytecode::OpCode::new(op).map_or((0, 0), |o| {
+    let (pops, pushes) = xone_evm::backend::bytecode::OpCode::new(op).map_or((0, 0), |o| {
         (usize::from(o.inputs()), usize::from(o.outputs()))
     });
     match h {
-        HaltReason::StackUnderflow => format!("stack underflow ({len} <=> {pops})"),
+        // geth checks the stack before it runs an op, so a short stack is the error even where
+        // revm reports a write in a static call first (TSTORE, SSTORE, LOG, CALL with value) or
+        // halts a DUP, SWAP, DUPN, SWAPN or EXCHANGE with StackOverflow
+        HaltReason::StackUnderflow
+        | HaltReason::StackOverflow
+        | HaltReason::StateChangeDuringStaticCall
+            if len < need =>
+        {
+            format!("stack underflow ({len} <=> {need})")
+        }
+        HaltReason::StackUnderflow => format!("stack underflow ({len} <=> {need})"),
+        HaltReason::StateChangeDuringStaticCall => halt_text(h),
         HaltReason::StackOverflow => {
             format!("stack limit reached {len} ({})", 1024 + pops - pushes)
         }
@@ -292,6 +353,20 @@ pub(crate) fn halt_text_at(h: &HaltReason, step: Option<(u8, usize)>) -> String 
 /// geth `core/vm/contracts.go` text of a direct call to the blake2F precompile (0x09) that it
 /// refuses: `errBlake2FInvalidInputLength`, `errBlake2FInvalidFinalFlag`. revm reports any
 /// precompile failure as one halt, so the text is read from the input.
+/// The text of a message's halt: geth's, with the step for the halts that name it
+/// ([`needs_step`]), or the blake2f precompile's own.
+fn halt_status_text(reason: &HaltReason, step: Option<HaltStep>, m: &CallMsg) -> String {
+    Some(reason)
+        .filter(|r| {
+            matches!(
+                r,
+                HaltReason::PrecompileError | HaltReason::PrecompileErrorWithContext(_)
+            )
+        })
+        .and_then(|_| blake2f_text(m))
+        .map_or_else(|| halt_text_at(reason, step), str::to_owned)
+}
+
 fn blake2f_text(m: &CallMsg) -> Option<&'static str> {
     if m.to != Some(Address::with_last_byte(9)) {
         return None;
@@ -303,36 +378,62 @@ fn blake2f_text(m: &CallMsg) -> Option<&'static str> {
     }
 }
 
-/// geth `core/vm/errors.go` text of a halt, without the detail of [`halt_text_at`].
-pub(crate) fn halt_text(h: &HaltReason) -> String {
-    match h {
-        HaltReason::OutOfGas(OutOfGasError::InvalidOperand) => "gas uint64 overflow".to_owned(),
-        HaltReason::OutOfGas(_) => "out of gas".to_owned(),
-        HaltReason::OpcodeNotFound | HaltReason::NotActivated | HaltReason::InvalidFEOpcode => {
-            "invalid opcode".to_owned()
+/// geth `core/vm/contracts.go` text of a failed modexp (0x05) frame given `gas`. geth prices
+/// the input before it checks it, so lengths past the EIP-7823 limit of 1024 bytes are out of gas
+/// unless the frame can pay for them; revm checks the limit first and reports a precompile error.
+/// revm only refuses lengths on Osaka (over 1024) or when base or modulus does not fit a usize,
+/// where every fork's price is far past any gas, so the EIP-7883 price decides on all forks.
+pub(crate) fn modexp_text(input: &[u8], gas: u64) -> &'static str {
+    use xone_evm::backend::primitives::U256;
+    let word = |i: usize| {
+        let mut b = [0u8; 32];
+        if let Some(s) = input.get(i..) {
+            let n = s.len().min(32);
+            b[..n].copy_from_slice(&s[..n]);
         }
-        HaltReason::InvalidJump => "invalid jump destination".to_owned(),
-        HaltReason::StackUnderflow => "stack underflow".to_owned(),
-        HaltReason::StackOverflow => "stack limit reached 1024".to_owned(),
-        HaltReason::OutOfOffset => "return data out of bounds".to_owned(),
-        HaltReason::CreateCollision => "contract address collision".to_owned(),
-        HaltReason::NonceOverflow => "nonce uint64 overflow".to_owned(),
-        HaltReason::CreateContractSizeLimit => "max code size exceeded".to_owned(),
-        HaltReason::CreateContractStartingWithEF => {
-            "invalid code: must not begin with 0xef".to_owned()
+        U256::from_be_bytes(b)
+    };
+    let len = |i| u64::try_from(word(i)).unwrap_or(u64::MAX);
+    let (base, exp, modl) = (len(0), len(32), len(64));
+    // geth `expHead`: the exponent's first 32 bytes (at most its length), when the input has any
+    let rest = input.get(96..).unwrap_or(&[]);
+    let head = match usize::try_from(base) {
+        Ok(b) if rest.len() > b => {
+            let n = usize::try_from(exp.min(32)).unwrap_or(32);
+            let mut v = [0u8; 32];
+            for (k, x) in v[32 - n..].iter_mut().enumerate() {
+                *x = rest.get(b + k).copied().unwrap_or(0);
+            }
+            U256::from_be_bytes(v)
         }
-        HaltReason::CreateInitCodeSizeLimit => "max initcode size exceeded".to_owned(),
-        HaltReason::StateChangeDuringStaticCall | HaltReason::CallNotAllowedInsideStatic => {
-            "write protection".to_owned()
-        }
-        HaltReason::OutOfFunds => "insufficient balance for transfer".to_owned(),
-        HaltReason::CallTooDeep => "max call depth exceeded".to_owned(),
-        HaltReason::PrecompileError | HaltReason::PrecompileErrorWithContext(_) => {
-            "precompiled contract failed".to_owned()
-        }
-        other => other.to_string(),
+        _ => U256::ZERO,
+    };
+    let max_len = base.max(modl);
+    let mult = if max_len <= 32 {
+        U256::from(16)
+    } else {
+        let w = U256::from(max_len.div_ceil(8));
+        w * w * U256::from(2)
+    };
+    let bits = u64::try_from(head.bit_len()).unwrap_or(256);
+    let iters = if exp <= 32 {
+        bits.saturating_sub(1)
+    } else {
+        16u64
+            .saturating_mul(exp - 32)
+            .saturating_add(bits.max(1) - 1)
+    }
+    .max(1);
+    let price = mult.saturating_mul(U256::from(iters));
+    if price.max(U256::from(500)) > U256::from(gas) {
+        "out of gas"
+    } else {
+        "one or more of base/exponent/modulus length exceeded 1024 bytes"
     }
 }
+
+/// geth `core/vm/errors.go` text of a halt, without the detail of [`halt_text_at`].
+pub(crate) use xone_evm::engine::halt_text;
 
 /// geth `core/error.go` text of a message refused before execution.
 fn invalid(e: &InvalidTransaction, m: &CallMsg) -> CallError {
@@ -400,6 +501,7 @@ fn unsigned_hash(
         blob_fee_cap: None,
         blob_hashes: vec![],
         authorizations: vec![],
+        authorities: vec![],
         frame: None,
     }
     .unsigned_hash()
@@ -430,9 +532,26 @@ fn price_of(m: &CallMsg, base_fee: Option<U256>) -> U256 {
     }
 }
 
+/// Effective nonce of `m.from` after `m.overrides`, capped below `u64::MAX` so an overridden
+/// `u64::MAX` nonce does not trip `NonceOverflowInTransaction` under `disable_nonce_check`.
+fn caller_nonce<V: StateRead>(view: &V, m: &CallMsg) -> u64 {
+    let n = m
+        .overrides
+        .accounts
+        .get(&m.from)
+        .and_then(|x| x.nonce)
+        .unwrap_or_else(|| view.account(m.from).map_or(0, |a| a.nonce));
+    if n == u64::MAX {
+        0
+    } else {
+        n
+    }
+}
+
 fn tx_env(
     spec: &ChainSpec,
     m: &CallMsg,
+    nonce: u64,
     base_fee: Option<U256>,
     acl: bool,
 ) -> Result<TxEnv, CallError> {
@@ -459,9 +578,9 @@ fn tx_env(
         .authorizations
         .iter()
         .map(|a| {
-            revm::context_interface::either::Either::Left(
-                revm::context_interface::transaction::SignedAuthorization::new_unchecked(
-                    revm::context_interface::transaction::Authorization {
+            xone_evm::backend::context_interface::either::Either::Left(
+                xone_evm::backend::context_interface::transaction::SignedAuthorization::new_unchecked(
+                    xone_evm::backend::context_interface::transaction::Authorization {
                         chain_id: a.chain_id,
                         address: a.address,
                         nonce: a.nonce,
@@ -482,12 +601,12 @@ fn tx_env(
         kind: m.to.map_or(TxKind::Create, TxKind::Call),
         value: m.value,
         data: m.data.clone(),
-        nonce: 0,
+        nonce,
         chain_id: (tx_type >= 1).then_some(spec.chain_id),
         access_list: list
             .iter()
             .map(
-                |(address, keys)| revm::context::transaction::AccessListItem {
+                |(address, keys)| xone_evm::backend::context::transaction::AccessListItem {
                     address: *address,
                     storage_keys: keys.clone(),
                 },
@@ -572,13 +691,13 @@ pub fn create_access_list<V: StateRead, E: Env>(
             access_list: list.clone(),
             ..m.clone()
         };
-        let tracer = AccessListTracer::new(excl.clone(), &list);
+        let tracer = Hooked::new(AccessListTracer::new(excl.clone(), &list));
         let (res, evm) = run_msg(spec, view, header, env, &msg, tracer, true, false)
             .map_err(|e| failed(&list, e))?;
-        if evm.inspector == prev {
+        if evm.inspector.0 == prev {
             return Ok((list, res));
         }
-        prev = evm.inspector;
+        prev = evm.inspector.0;
     }
     Err(CallError::Invalid(
         "the access list did not settle".to_owned(),
@@ -610,8 +729,17 @@ pub fn call_cancellable<V: StateRead, E: Env>(
     if cancel.load(Ordering::Relaxed) {
         return Err(CallError::Aborted);
     }
-    let r =
-        run_msg(spec, view, header, env, m, CancelStep(cancel), true, false).map(|(res, _)| res);
+    let r = run_msg(
+        spec,
+        view,
+        header,
+        env,
+        m,
+        Hooked::new(CancelStep(cancel)),
+        true,
+        false,
+    )
+    .map(|(res, _)| res);
     if cancel.load(Ordering::Relaxed) {
         return Err(CallError::Aborted);
     }
@@ -630,7 +758,16 @@ pub fn call_with_state<V: StateRead, E: Env>(
     if cancel.load(Ordering::Relaxed) {
         return Err(CallError::Aborted);
     }
-    let (res, mut evm) = run_msg(spec, view, header, env, m, CancelStep(cancel), true, false)?;
+    let (res, mut evm) = run_msg(
+        spec,
+        view,
+        header,
+        env,
+        m,
+        Hooked::new(CancelStep(cancel)),
+        true,
+        false,
+    )?;
     if cancel.load(Ordering::Relaxed) {
         return Err(CallError::Aborted);
     }
@@ -676,18 +813,61 @@ pub fn call_traced_live<V: StateRead, E: Env>(
     if cancel.load(Ordering::Relaxed) {
         return Err(CallError::Aborted);
     }
-    let tracer = TxTracer::new(None).with_live(hook, budget, deadline);
+    let mut tracer = TxTracer::new(None).with_live(hook, budget, deadline);
+    // `--exec.backend evm2`: the hook runs on the neutral hooks, so on evm2
+    if let Some(done) = live_on_evm2(spec, view, header, env, m, &mut tracer, |res, coinbase| {
+        live_outcome(spec, m, header, res, coinbase)
+    })? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CallError::Aborted);
+        }
+        return Ok(done);
+    }
     let inspect = tracer.inspects();
     let (res, mut evm) = run_msg(spec, view, header, env, m, tracer, inspect, false)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(CallError::Aborted);
     }
+    let outcome = live_outcome(spec, m, header, &res, evm.ctx.block.beneficiary);
+    let out = evm
+        .inspector
+        .live_finish(&mut evm.ctx, outcome)
+        .map_err(CallError::Invalid)?;
+    Ok((res, out))
+}
+
+fn msg_intrinsic(spec: &ChainSpec, header: &Header, m: &CallMsg) -> u64 {
+    let slots = (m.access_list.iter()).fold(0u64, |a, (_, k)| {
+        a.saturating_add(u64::try_from(k.len()).unwrap_or(0))
+    });
+    crate::intrinsic_of_parts(
+        spec,
+        header,
+        &m.data,
+        m.to.is_none(),
+        (
+            u64::try_from(m.access_list.len()).unwrap_or(u64::MAX),
+            slots,
+        ),
+        m.value,
+        m.to == Some(m.from),
+    )
+}
+
+/// The transaction context of a live-traced message (JS `result(ctx, db)`).
+fn live_outcome(
+    spec: &ChainSpec,
+    m: &CallMsg,
+    header: &Header,
+    res: &CallResult,
+    coinbase: Address,
+) -> LiveTxOutcome {
     let error = match &res.status {
         CallStatus::Success => None,
         CallStatus::Revert => Some("execution reverted".to_owned()),
         CallStatus::Halt(s) => Some(s.clone()),
     };
-    let outcome = LiveTxOutcome {
+    LiveTxOutcome {
         typ: if m.to.is_none() { "CREATE" } else { "CALL" },
         from: m.from,
         to: m.to,
@@ -699,18 +879,13 @@ pub fn call_traced_live<V: StateRead, E: Env>(
         block: header.number,
         output: res.output.clone(),
         error,
-        intrinsic_gas: 21_000,
+        intrinsic_gas: msg_intrinsic(spec, header, m),
         block_hash: header.hash(),
         tx_index: 0,
         tx_hash: B256::ZERO,
-        coinbase: evm.ctx.block.beneficiary,
+        coinbase,
         result: serde_json::Value::Null,
-    };
-    let out = evm
-        .inspector
-        .live_finish(&mut evm.ctx, outcome)
-        .map_err(CallError::Invalid)?;
-    Ok((res, out))
+    }
 }
 
 /// Like [`call_traced_live`], but also returns the state diff so a sequence can apply it and
@@ -756,7 +931,7 @@ pub fn call_traced_live_with_state<V: StateRead, E: Env>(
         block: header.number,
         output: res.output.clone(),
         error,
-        intrinsic_gas: 21_000,
+        intrinsic_gas: msg_intrinsic(spec, header, m),
         block_hash: header.hash(),
         tx_index: 0,
         tx_hash: B256::ZERO,
@@ -802,9 +977,19 @@ pub fn call_traced<V: StateRead, E: Env>(
     m: &CallMsg,
     kind: TraceKind,
 ) -> Result<(CallResult, TxTrace), CallError> {
-    let tracer = TxTracer::new(Some(kind));
+    let mut tracer = TxTracer::new(Some(kind));
+    if let Some((r, pre)) = traced_on_evm2(spec, view, header, env, m, kind, &mut tracer)? {
+        let trace = match pre {
+            Some(t) => t,
+            None => tracer
+                .finish(m.gas, r.gas_used, r.failed(), r.output.clone())
+                .ok_or_else(|| CallError::Invalid("a call trace without a frame".to_owned()))?,
+        };
+        return Ok((r, trace));
+    }
     let inspect = tracer.inspects();
     let (res, mut evm) = run_msg(spec, view, header, env, m, tracer, inspect, false)?;
+    halt_top(spec, view, header, m, &res, &mut evm)?;
     let trace = match kind {
         TraceKind::Call { .. }
         | TraceKind::Struct(_)
@@ -849,6 +1034,7 @@ pub fn call_traced_with_state<V: StateRead, E: Env>(
     if cancel.load(Ordering::Relaxed) {
         return Err(CallError::Aborted);
     }
+    halt_top(spec, view, header, m, &res, &mut evm)?;
     let trace = match kind {
         TraceKind::Call { .. }
         | TraceKind::Struct(_)
@@ -920,24 +1106,360 @@ pub fn call_traced_with_state<V: StateRead, E: Env>(
     Ok((res, trace, diff, codes))
 }
 
-type MsgEvm<'a, V, E, I> = XdcEvm<Overlay<'a, V, E>, I>;
-
-/// The body of [`call`] with inspector `insp`, called when `inspect`; the EVM is returned with
-/// the message's changes still in its journal.
-#[allow(clippy::too_many_arguments)]
-fn run_msg<'a, V: StateRead, E: Env, I>(
+/// `debug_traceCall` on evm2 (`--exec.backend evm2`) when `tracer` runs on the neutral hooks: the
+/// message runs as on revm ([`msg_setup`], [`tx_env`], the state overrides) with evm2's message
+/// mode, `tracer` fed. `None` sends it to revm, with `tracer` untouched: another tracer, a
+/// message this path does not take (an access list XDC prices apart, authorizations, moved
+/// precompiles), the wide-balance guard, or evm2 refused it (revm gives the verdict and its text).
+#[cfg(feature = "evm2-backend")]
+fn traced_on_evm2<V: StateRead, E: Env>(
     spec: &ChainSpec,
-    view: &'a V,
+    view: &V,
     header: &Header,
-    env: &'a E,
+    env: &E,
     m: &CallMsg,
-    insp: I,
-    inspect: bool,
-    rerun: bool,
-) -> Result<(CallResult, MsgEvm<'a, V, E, I>), CallError>
-where
-    I: Inspector<XdcCtx<Overlay<'a, V, E>>, EthInterpreter>,
-{
+    kind: TraceKind,
+    tracer: &mut TxTracer,
+) -> Result<Option<(CallResult, Option<TxTrace>)>, CallError> {
+    use xone_evm::api::DbState;
+    // the prestateTracer runs on the neutral hooks in place of `tracer`
+    let prestate = match kind {
+        TraceKind::Prestate(cfg) => Some(cfg),
+        _ => None,
+    };
+    if prestate.is_none() && !tracer.neutral() {
+        if crate::engine2::backend() == xone_evm::api::Engine::Evm2 {
+            crate::engine2::on_revm("a traced message on revm's interpreter (XDC struct log)");
+        }
+        return Ok(None);
+    }
+    msg_on_evm2(
+        spec,
+        view,
+        header,
+        env,
+        m,
+        prestate.is_some(),
+        tracer,
+        |overlay, r, _, _, pre, _| match (pre, prestate) {
+            // the earlier values from the state before the message (nothing was committed)
+            (Some(p), Some(cfg)) => p
+                .finish(&mut DbState(overlay), &r.diff, cfg)
+                .map(Some)
+                .map_err(|e| CallError::State(e.to_string())),
+            _ => Ok(None),
+        },
+    )
+}
+
+/// A live (JS) hook's message on evm2 (`--exec.backend evm2`): the result and the hook's
+/// `result(ctx, db)`, read from the message's changes over the state it ran on. `None` sends it
+/// to revm, as [`traced_on_evm2`].
+#[cfg(feature = "evm2-backend")]
+fn live_on_evm2<V: StateRead, E: Env>(
+    spec: &ChainSpec,
+    view: &V,
+    header: &Header,
+    env: &E,
+    m: &CallMsg,
+    tracer: &mut TxTracer,
+    outcome: impl FnOnce(&CallResult, Address) -> LiveTxOutcome,
+) -> Result<Option<(CallResult, LiveTxOutcome)>, CallError> {
+    use xone_evm::api::{DbState, DiffPeek};
+    if !tracer.neutral_live() {
+        return Ok(None);
+    }
+    let got = msg_on_evm2(
+        spec,
+        view,
+        header,
+        env,
+        m,
+        false,
+        tracer,
+        |overlay, r, res, coinbase, _, tracer| {
+            // evm2 names a halt its own way: the text revm gives, from the top frame's end
+            let mut res = res.clone();
+            if let (CallStatus::Halt(_), Some((top, step))) = (&res.status, tracer.live_top_halt())
+            {
+                use xone_evm::backend::interpreter::SuccessOrHalt;
+                if let SuccessOrHalt::Halt(reason) = SuccessOrHalt::<HaltReason>::from(top) {
+                    let step = step.filter(|_| needs_step(&reason));
+                    res.status = CallStatus::Halt(halt_status_text(&reason, step, m));
+                }
+            }
+            let o = outcome(&res, coinbase);
+            let mut db = DiffPeek {
+                state: DbState(overlay),
+                diff: &r.diff,
+            };
+            let o = tracer
+                .live_finish_with(&mut db, o)
+                .map_err(CallError::Invalid)?;
+            Ok((res, o))
+        },
+    )?;
+    Ok(got.map(|(_, done)| done))
+}
+
+/// A message on evm2 with `tracer` (or, with `prestate`, the prestateTracer in its place); `then`
+/// reads what the tracer needs of the run (its diff over the state it ran on) before the state
+/// is dropped. `None` sends it to revm, with `tracer` untouched: a message this path does not take
+/// (an access list XDC prices apart, authorizations, moved precompiles), the wide-balance guard,
+/// or evm2 refused it (revm gives the verdict and its text).
+#[cfg(feature = "evm2-backend")]
+#[allow(clippy::too_many_arguments)]
+fn msg_on_evm2<V: StateRead, E: Env, R>(
+    spec: &ChainSpec,
+    view: &V,
+    header: &Header,
+    env: &E,
+    m: &CallMsg,
+    prestate: bool,
+    tracer: &mut TxTracer,
+    then: impl FnOnce(
+        &mut Overlay<'_, V, E>,
+        &xone_evm::api::BlockTxRun,
+        &CallResult,
+        Address,
+        Option<crate::prestate::PrestateTracer>,
+        &mut TxTracer,
+    ) -> Result<R, CallError>,
+) -> Result<Option<(CallResult, R)>, CallError> {
+    use crate::engine2::on_revm;
+    use xone_evm::api::{self, DbState, Engine, ExecError};
+    if crate::engine2::backend() != Engine::Evm2 {
+        return Ok(None);
+    }
+    let s = msg_setup(spec, view, header, m)?;
+    if CALL_MEMORY_LIMIT.load(Ordering::Relaxed) > 0 {
+        // the memory cap is enforced on revm only
+        on_revm("a traced message under --rpc.evm-memory-limit");
+        return Ok(None);
+    }
+    if s.r.proof_frames {
+        // the EIP-8141 claim-only verifier addresses are a revm handler rule; evm2 has none
+        on_revm("a traced message under proofFramesTime");
+        return Ok(None);
+    }
+    if s.list_gas > 0
+        || s.m.pq.is_some()
+        || !s.m.authorizations.is_empty()
+        || !crate::simulate::sim_precompile_moves(spec.ethereum_rules, &s.m.overrides).is_empty()
+    {
+        on_revm("a traced message evm2 does not take here (list priced apart, a type 0x50, authorizations, moved precompiles)");
+        return Ok(None);
+    }
+    let mut overlay = Overlay::new(view, env);
+    overlay.hash_limit = header.number;
+    overlay.pre_prague =
+        !s.r.spec_id
+            .is_enabled_in(xone_evm::backend::primitives::hardfork::SpecId::PRAGUE);
+    s.m.overrides.apply(&mut overlay)?;
+    let mut block = s.block;
+    // geth `applyMessage`: "Lower the basefee to 0 to avoid breaking EVM invariants"
+    if s.price.is_zero() && s.header_fee {
+        block.base_fee = Some(0);
+    }
+    let t = tx_env(
+        spec,
+        &s.m,
+        caller_nonce(view, &s.m),
+        s.header.base_fee.filter(|_| s.header_fee),
+        s.acl,
+    )?;
+    let input = input_of(t);
+    // the accounts above 2^256; an overridden balance replaces the true balance
+    let wide = env
+        .wide_balances()
+        .into_iter()
+        .filter(|(a, w)| {
+            w.is_wide()
+                && s.m
+                    .overrides
+                    .accounts
+                    .get(a)
+                    .is_none_or(|x| x.balance.is_none())
+        })
+        .map(|(a, _)| a)
+        .collect();
+    let mut pre =
+        prestate.then(|| crate::prestate::PrestateTracer::new(&input, block.beneficiary, &s.r));
+    if pre.is_none() {
+        tracer.live_rules(&s.r);
+    }
+    let run = match pre.as_mut() {
+        Some(p) => api::evm2_call_tx(
+            DbState(&mut overlay),
+            spec,
+            s.r,
+            &block,
+            s.owner,
+            &wide,
+            &input,
+            Some(p),
+        ),
+        None => api::evm2_call_tx(
+            DbState(&mut overlay),
+            spec,
+            s.r,
+            &block,
+            s.owner,
+            &wide,
+            &input,
+            Some(&mut *tracer),
+        ),
+    };
+    Ok(match run {
+        // a halt carries evm2's name for it, not revm's text: `debug_traceCall` reads only the
+        // trace, whose frames name the error
+        Ok(Ok(r)) => {
+            crate::engine2::on_evm2();
+            let res = CallResult {
+                output: if r.halt.is_some() {
+                    Bytes::new()
+                } else {
+                    r.output.clone()
+                },
+                gas_used: r.result.gas_used,
+                max_used: r.total_gas_spent,
+                status: match &r.halt {
+                    Some(h) => CallStatus::Halt(h.clone()),
+                    None if r.result.success => CallStatus::Success,
+                    None => CallStatus::Revert,
+                },
+                logs: r.result.logs.clone(),
+            };
+            let extra = then(&mut overlay, &r, &res, block.beneficiary, pre, tracer)?;
+            Some((res, extra))
+        }
+        Ok(Err(_)) => {
+            on_revm("a traced message flagged by the wide-balance guard");
+            None
+        }
+        Err(ExecError::Database(e)) => return Err(CallError::State(e.to_string())),
+        Err(_) => {
+            on_revm("a traced message evm2 refused; revm gives the verdict");
+            None
+        }
+    })
+}
+
+/// Without the evm2 backend every message runs on revm.
+#[cfg(not(feature = "evm2-backend"))]
+fn live_on_evm2<V: StateRead, E: Env>(
+    _: &ChainSpec,
+    _: &V,
+    _: &Header,
+    _: &E,
+    _: &CallMsg,
+    _: &mut TxTracer,
+    _: impl FnOnce(&CallResult, Address) -> LiveTxOutcome,
+) -> Result<Option<(CallResult, LiveTxOutcome)>, CallError> {
+    Ok(None)
+}
+
+/// Without the evm2 backend every message runs on revm.
+#[cfg(not(feature = "evm2-backend"))]
+fn traced_on_evm2<V: StateRead, E: Env>(
+    _: &ChainSpec,
+    _: &V,
+    _: &Header,
+    _: &E,
+    _: &CallMsg,
+    _: TraceKind,
+    _: &mut TxTracer,
+) -> Result<Option<(CallResult, Option<TxTrace>)>, CallError> {
+    Ok(None)
+}
+
+/// The neutral input of a message's revm environment. An EIP-7702 authorization keeps only its
+/// tuple (the authority is left zero): the input serves the evm2 run, which takes no
+/// authorizations here, and the top-frame synthesis, which reads only their count.
+pub(crate) fn input_of(t: TxEnv) -> xone_evm::api::TxInput {
+    use xone_evm::backend::context_interface::either::Either;
+    xone_evm::api::TxInput {
+        ty: t.tx_type,
+        caller: t.caller,
+        to: t.kind.to().copied(),
+        value: t.value,
+        data: t.data,
+        nonce: t.nonce,
+        gas_limit: t.gas_limit,
+        gas_price: t.gas_price,
+        priority_fee: t.gas_priority_fee,
+        chain_id: t.chain_id,
+        access_list: t
+            .access_list
+            .iter()
+            .map(|i| (i.address, i.storage_keys.clone()))
+            .collect(),
+        authorizations: t
+            .authorization_list
+            .iter()
+            .map(|a| {
+                let (chain_id, address, nonce) = match a {
+                    Either::Left(s) => (s.chain_id, s.address, s.nonce),
+                    Either::Right(r) => (*r.chain_id(), *r.address(), r.nonce()),
+                };
+                xone_evm::api::Auth {
+                    chain_id,
+                    address,
+                    nonce,
+                    authority: Some(Address::ZERO),
+                }
+            })
+            .collect(),
+        token_fee: None,
+        blob_hashes: t.blob_hashes,
+        max_fee_per_blob_gas: t.max_fee_per_blob_gas,
+    }
+}
+
+/// geth `haltTopFrame` on the revm call path: a halted message that entered no frame still
+/// reports its top frame ([`TxTracer::halt_top_frame`]).
+fn halt_top<'a, V: StateRead, E: Env>(
+    spec: &ChainSpec,
+    view: &V,
+    header: &Header,
+    m: &CallMsg,
+    res: &CallResult,
+    evm: &mut MsgEvm<'a, V, E, TxTracer>,
+) -> Result<(), CallError> {
+    use xone_evm::backend::context_interface::Cfg;
+    if matches!(res.status, CallStatus::Halt(_)) {
+        let r = msg_setup(spec, view, header, m)?.r;
+        let cap = evm.ctx.cfg.tx_gas_limit_cap();
+        let input = input_of(evm.ctx.tx.clone());
+        evm.inspector.halt_top_frame(&r, cap, &input);
+    }
+    Ok(())
+}
+
+/// What a message runs under (geth `NewEVMBlockContext`, `BlockOverrides.Apply`, `preCheck`), the
+/// same for either engine.
+struct MsgSetup {
+    r: XdcRules,
+    /// The header with the block overrides applied.
+    header: Header,
+    block: XdcBlock,
+    owner: Option<Address>,
+    price: U256,
+    header_fee: bool,
+    /// The price of an access list XDC charges where revm does not (held out of the gas).
+    list_gas: u64,
+    given_gas: u64,
+    acl: bool,
+    /// The message, its gas lowered by `list_gas`.
+    m: CallMsg,
+}
+
+fn msg_setup<V: StateRead>(
+    spec: &ChainSpec,
+    view: &V,
+    header: &Header,
+    m: &CallMsg,
+) -> Result<MsgSetup, CallError> {
     let given = header;
     // geth `NewEVMBlockContext`: the coinbase is the engine's author of the header.
     let author = match block_author(spec, header) {
@@ -949,7 +1471,7 @@ where
     // geth `BlockOverrides.Apply`: the rules follow the overridden number
     let b = &m.overrides.block;
     let author = b.coinbase.unwrap_or(author);
-    let header = &Header {
+    let header = Header {
         number: b.number.unwrap_or(header.number),
         difficulty: b.difficulty.unwrap_or(header.difficulty),
         timestamp: b.time.unwrap_or(header.timestamp),
@@ -996,7 +1518,8 @@ where
     // list; geth `IntrinsicGas` still charges it, so the list's price is held out of the gas limit
     // and added to the gas used. ponytail: the refund cap sees the lower gas used; no refunding
     // message is known to carry a list in that window.
-    let list_gas = if berlin && r.spec_id < revm::primitives::hardfork::SpecId::BERLIN {
+    let list_gas = if berlin && r.spec_id < xone_evm::backend::primitives::hardfork::SpecId::BERLIN
+    {
         m.access_list
             .iter()
             .map(|(_, k)| u64::try_from(k.len()).map_or(u64::MAX, |n| n.saturating_mul(1900)))
@@ -1005,34 +1528,147 @@ where
         0
     };
     let given_gas = m.gas;
-    let shifted;
     let m = if list_gas > 0 {
-        shifted = CallMsg {
+        CallMsg {
             gas: m.gas.saturating_sub(list_gas),
             access_list: vec![],
             ..m.clone()
-        };
-        &shifted
+        }
     } else {
-        m
+        m.clone()
     };
-    let acl = berlin;
+    Ok(MsgSetup {
+        r,
+        header,
+        block,
+        owner,
+        price,
+        header_fee,
+        list_gas,
+        given_gas,
+        acl: berlin,
+        m,
+    })
+}
+
+/// The PQ intrinsic gas of message `m` as a type `0x50` ([`PqCall`]) under the rules `r` of its
+/// block, with the sender's nonce of `view`, the gas limit `gas` and the registry of `view`.
+#[cfg(feature = "pq-devnet")]
+fn pq_call_gas<V: StateRead>(
+    spec: &ChainSpec,
+    view: &V,
+    r: &XdcRules,
+    m: &CallMsg,
+    pq: PqCall,
+    gas: u64,
+) -> Result<(u64, u64), CallError> {
+    use xone_primitives::pq_tx::{PqAccessItem, PqTx, PQ_REGISTRY_ADDRESS};
+    let t = PqTx {
+        chain_id: spec.chain_id,
+        nonce: view.account(m.from).map_or(0, |a| a.nonce),
+        max_priority_fee: m.max_priority_fee.unwrap_or(U256::ZERO),
+        max_fee: m.max_fee.or(m.gas_price).unwrap_or(U256::ZERO),
+        gas,
+        to: m.to.map_or(TxKind::Create, TxKind::Call),
+        value: m.value,
+        data: m.data.clone(),
+        access_list: m
+            .access_list
+            .iter()
+            .map(|(address, keys)| PqAccessItem {
+                address: *address,
+                keys: keys.clone(),
+            })
+            .collect(),
+        mode: pq.mode,
+        pq_alg: pq.pq_alg,
+        pq_public_key: Bytes::new(),
+        auth: Bytes::new(),
+    };
+    crate::pq_devnet::message_gas(t, m.from, r, |s| view.storage(PQ_REGISTRY_ADDRESS, s))
+        .map(|g| (g.regular, g.state))
+        .map_err(CallError::Invalid)
+}
+
+/// Without the `pq-devnet` feature a type `0x50` message is refused, as its transaction is.
+#[cfg(not(feature = "pq-devnet"))]
+fn pq_call_gas<V: StateRead>(
+    _: &ChainSpec,
+    _: &V,
+    _: &XdcRules,
+    _: &CallMsg,
+    _: PqCall,
+    _: u64,
+) -> Result<(u64, u64), CallError> {
+    Err(CallError::Invalid(
+        "transaction type not supported: type 0x50 is not built into this node".to_owned(),
+    ))
+}
+
+type MsgEvm<'a, V, E, I> = XdcEvm<Overlay<'a, V, E>, I>;
+
+/// The body of [`call`] with inspector `insp`, called when `inspect`; the EVM is returned with
+/// the message's changes still in its journal.
+#[allow(clippy::too_many_arguments)]
+fn run_msg<'a, V: StateRead, E: Env, I>(
+    spec: &ChainSpec,
+    view: &'a V,
+    header: &Header,
+    env: &'a E,
+    m: &CallMsg,
+    insp: I,
+    inspect: bool,
+    rerun: bool,
+) -> Result<(CallResult, MsgEvm<'a, V, E, I>), CallError>
+where
+    I: Inspector<XdcCtx<Overlay<'a, V, E>>, EthInterpreter>,
+{
+    let given = header;
+    let MsgSetup {
+        r,
+        header,
+        block,
+        owner,
+        price,
+        header_fee,
+        list_gas,
+        given_gas,
+        acl,
+        m,
+    } = msg_setup(spec, view, header, m)?;
+    let header = &header;
+    let m = &m;
     let mut overlay = Overlay::new(view, env);
     overlay.hash_limit = given.number;
+    overlay.pre_prague = !r
+        .spec_id
+        .is_enabled_in(xone_evm::backend::primitives::hardfork::SpecId::PRAGUE);
     m.overrides.apply(&mut overlay)?;
+    // regular and state part, as the block splits them (from Amsterdam the registry words are
+    // state gas)
+    let (pq_gas, pq_state_gas) = match m.pq {
+        Some(pq) => pq_call_gas(spec, view, &r, m, pq, given_gas)?,
+        None => (0, 0),
+    };
     let mut evm = build_evm_inspected(overlay, spec, r, &block, owner, insp);
+    evm.ctx.chain.pq_gas = pq_gas;
+    evm.ctx.chain.pq_state_gas = pq_state_gas;
     // geth `StateOverride.Apply` on the precompile set: an overridden precompile address stops
     // being a precompile, `movePrecompileToAddress` moves it (Ethereum rules; XDC keeps only explicit moves)
     let moves = crate::simulate::sim_precompile_moves(spec.ethereum_rules, &m.overrides);
     if !moves.is_empty() {
         evm.precompiles.apply_moves(&moves);
     }
+    let mem_cap = CALL_MEMORY_LIMIT.load(Ordering::Relaxed);
+    if mem_cap > 0 {
+        evm.ctx.cfg.memory_limit = mem_cap;
+    }
     // geth `SkipNonceChecks`, `SkipTransactionChecks`, the caller's gas pool instead of the
     // block's, `SkipExecutionGasCapCheck` (EIP-7825 only: from EIP-8037 the cap splits the gas).
     evm.ctx.cfg.disable_nonce_check = true;
     evm.ctx.cfg.disable_eip3607 = true;
     evm.ctx.cfg.disable_block_gas_limit = true;
-    if !revm::context_interface::Cfg::is_amsterdam_eip8037_enabled(&evm.ctx.cfg) {
+    if !xone_evm::backend::context_interface::Cfg::is_amsterdam_eip8037_enabled(&evm.ctx.cfg) {
         evm.ctx.cfg.tx_gas_limit_cap = Some(u64::MAX);
     }
     // geth `applyMessage`: "Lower the basefee to 0 to avoid breaking EVM invariants".
@@ -1051,6 +1687,7 @@ where
     evm.ctx.set_tx(tx_env(
         spec,
         m,
+        caller_nonce(view, m),
         header.base_fee.filter(|_| header_fee),
         acl,
     )?);
@@ -1098,8 +1735,9 @@ where
         ExecutionResult::Halt { gas, reason, .. } => {
             // the rare halt whose text names the step: run the message again to see it
             let step = if needs_step(&reason) && !rerun {
-                let (_, e) = run_msg(spec, view, given, env, m, LastStep::default(), true, true)?;
-                e.inspector.0
+                let hooks = xone_evm::hooks::Hooked::new(LastStep::default());
+                let (_, e) = run_msg(spec, view, given, env, m, hooks, true, true)?;
+                e.inspector.0 .0
             } else {
                 None
             };
@@ -1107,18 +1745,7 @@ where
                 output: Bytes::new(),
                 gas_used: gas.tx_gas_used() + list_gas,
                 max_used: gas.total_gas_spent() + list_gas,
-                status: CallStatus::Halt(
-                    Some(&reason)
-                        .filter(|r| {
-                            matches!(
-                                r,
-                                HaltReason::PrecompileError
-                                    | HaltReason::PrecompileErrorWithContext(_)
-                            )
-                        })
-                        .and_then(|_| blake2f_text(m))
-                        .map_or_else(|| halt_text_at(&reason, step), str::to_owned),
-                ),
+                status: CallStatus::Halt(halt_status_text(&reason, step, m)),
                 logs: vec![],
             }
         }
@@ -1188,6 +1815,22 @@ impl<V: StateRead> StateRead for ReadCache<'_, V> {
     }
 }
 
+/// The estimator's first upper bound (geth `gasestimator.Estimate`, XDPoSChain #3136): the
+/// caller's gas, else the block's; EIP-7825's cap on Osaka-only heads, none from Amsterdam.
+fn estimate_upper_bound(spec: &ChainSpec, header: &Header, m: &CallMsg) -> u64 {
+    let hi = if m.gas >= TX_GAS {
+        m.gas
+    } else {
+        header.gas_limit
+    };
+    if spec.is_osaka_at(header.number, header.timestamp)
+        && !spec.is_amsterdam_at(header.number, header.timestamp)
+    {
+        return hi.min(1 << 24);
+    }
+    hi
+}
+
 pub fn estimate_gas<V: StateRead, E: Env>(
     spec: &ChainSpec,
     view: &V,
@@ -1237,6 +1880,11 @@ pub fn estimate_gas_exact<V: StateRead, E: Env>(
     )
 }
 
+/// The most the PQ verify gas of a type `0x50` message changes with its gas limit: the RLP of a
+/// `u64` is 1 to 9 bytes, so `M'` changes by at most 8 bytes, one 32-byte word at 6 gas
+/// (`xone_evm::precompiles::pq_devnet_verify_gas`).
+const PQ_GAS_FIELD_SLACK: u64 = 6;
+
 /// The caller's choices of one estimate: the gas cap (0: none) and the error ratio numerator over
 /// [`ERROR_RATIO_DEN`] at which the search stops (0: the lowest limit that succeeds).
 #[derive(Clone, Copy)]
@@ -1255,16 +1903,7 @@ fn estimate_over<V: StateRead, E: Env>(
     cancel: &AtomicBool,
 ) -> Result<u64, EstimateError> {
     let EstimateOpts { gas_cap, ratio_num } = opts;
-    let mut hi = if m.gas >= TX_GAS {
-        m.gas
-    } else {
-        header.gas_limit
-    };
-    if spec.is_osaka_at(header.number, header.timestamp)
-        && !spec.is_amsterdam_at(header.number, header.timestamp)
-    {
-        hi = hi.min(1 << 24);
-    }
+    let mut hi = estimate_upper_bound(spec, header, m);
     let fee_cap = m.max_fee.or(m.gas_price).unwrap_or(U256::ZERO);
     if !fee_cap.is_zero() {
         let over = m.overrides.accounts.get(&m.from).and_then(|x| x.balance);
@@ -1319,7 +1958,7 @@ fn estimate_over<V: StateRead, E: Env>(
         if let Some(to) = m.to {
             let no_code = view
                 .account(to)
-                .is_none_or(|a| a.code_hash == revm::primitives::KECCAK_EMPTY);
+                .is_none_or(|a| a.code_hash == xone_evm::backend::primitives::KECCAK_EMPTY);
             if no_code {
                 // geth `Estimate` ignores an error of this first try: the run at `hi` reports it
                 if let Ok((false, Some(res))) = run(TX_GAS) {
@@ -1347,9 +1986,16 @@ fn estimate_over<V: StateRead, E: Env>(
             )));
         }
     };
-    let mut lo = res.gas_used.saturating_sub(1);
+    // the verify gas of a type 0x50 message grows with the length of its own gas field: the gas
+    // used at the upper bound can be one 32-byte word of `M'` (6 gas) above the answer
+    let pq_slack = if m.pq.is_some() {
+        PQ_GAS_FIELD_SLACK
+    } else {
+        0
+    };
+    let mut lo = res.gas_used.saturating_sub(1 + pq_slack);
     let optimistic = (res.max_used + CALL_STIPEND) * 64 / 63;
-    if optimistic < hi {
+    if optimistic > lo && optimistic < hi {
         if run(optimistic)?.0 {
             lo = optimistic;
         } else {
@@ -1374,6 +2020,51 @@ fn estimate_over<V: StateRead, E: Env>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// XDPoSChain #3136 `TestEstimateGasCapAcrossAmsterdam`: the first bound is EIP-7825's 2^24 on
+    /// an Osaka-only head and the caller's own gas from Amsterdam.
+    #[test]
+    fn estimate_upper_bound_drops_the_7825_cap_from_amsterdam() {
+        let mut spec = xone_chainspec::apothem();
+        spec.osaka = xone_chainspec::ForkBlock::At(5);
+        spec.amsterdam = xone_chainspec::ForkBlock::At(10);
+        let m = CallMsg {
+            gas: (1 << 24) + 100_000,
+            ..CallMsg::default()
+        };
+        let at = |number| Header {
+            number,
+            ..Header::default()
+        };
+        assert_eq!(estimate_upper_bound(&spec, &at(5), &m), 1 << 24);
+        assert_eq!(estimate_upper_bound(&spec, &at(10), &m), m.gas);
+    }
+
+    /// The live tracer's `intrinsic_gas` of a call counts the calldata, not a flat 21,000.
+    #[test]
+    fn live_tracer_intrinsic_gas_counts_calldata() {
+        let spec = xone_chainspec::apothem();
+        let h = Header::default();
+        let m = CallMsg {
+            to: Some(Address::with_last_byte(2)),
+            data: vec![1u8, 0].into(),
+            ..CallMsg::default()
+        };
+        let res = CallResult {
+            output: Bytes::new(),
+            gas_used: 0,
+            max_used: 0,
+            status: CallStatus::Success,
+            logs: vec![],
+        };
+        let of = |m: &CallMsg| live_outcome(&spec, m, &h, &res, Address::ZERO).intrinsic_gas;
+        assert!(of(&m) > 21_000);
+        let empty = CallMsg {
+            data: Bytes::new(),
+            ..m
+        };
+        assert_eq!(of(&empty), 21_000);
+    }
 
     /// a direct call to blake2F (0x09) that the precompile refuses says why, as geth does.
     #[test]
@@ -1402,8 +2093,6 @@ mod tests {
 
     use crate::trace::PrestateConfig;
     use alloy_primitives::{address, keccak256, B256};
-    use std::collections::BTreeMap;
-    use xone_consensus::chain::{BlockReader, HeaderView, SignTx};
     use xone_primitives::WideBalance;
     use xone_state::Account;
 
@@ -1411,11 +2100,7 @@ mod tests {
     const REVERT: Address = address!("00000000000000000000000000000000000000bb");
     const RICH: Address = address!("00000000000000000000000000000000000000cc");
 
-    #[derive(Default)]
-    struct Mem {
-        accounts: BTreeMap<Address, Account>,
-        codes: BTreeMap<B256, Bytes>,
-    }
+    use crate::test_env::MemEnv as Mem;
 
     impl Mem {
         fn contract(&mut self, a: Address, code: &[u8]) {
@@ -1428,43 +2113,6 @@ mod tests {
                     ..Account::default()
                 },
             );
-        }
-    }
-
-    impl StateRead for Mem {
-        fn account(&self, a: Address) -> Option<Account> {
-            self.accounts.get(&a).cloned()
-        }
-        fn storage(&self, _: Address, _: B256) -> U256 {
-            U256::ZERO
-        }
-    }
-    impl BlockReader for Mem {
-        fn header(&self, _: B256, _: u64) -> Option<HeaderView> {
-            None
-        }
-        fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<SignTx>> {
-            None
-        }
-    }
-    impl Env for Mem {
-        fn hash_of(&self, _: u64) -> Option<B256> {
-            None
-        }
-        fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
-            vec![]
-        }
-        fn code(&self, h: B256) -> Option<Bytes> {
-            self.codes.get(&h).cloned()
-        }
-        fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn burn(&self, _: u64) -> Option<U256> {
-            None
         }
     }
 
@@ -1834,15 +2482,56 @@ mod tests {
     }
 
     #[test]
+    fn a_modexp_past_the_length_limit_is_out_of_gas_unless_it_is_paid_for() {
+        let head = |b: u64, e: u64, m: u64| {
+            let mut v = vec![0u8; 96];
+            v[24..32].copy_from_slice(&b.to_be_bytes());
+            v[56..64].copy_from_slice(&e.to_be_bytes());
+            v[88..96].copy_from_slice(&m.to_be_bytes());
+            v
+        };
+        let mut huge = vec![0u8; 96];
+        huge[32..64].fill(0xff);
+        assert_eq!(modexp_text(&huge, 2_000_000), "out of gas");
+        assert_eq!(
+            modexp_text(&head(0, 4_294_967_296, 1), 2_000_000),
+            "out of gas"
+        );
+        // 1025-byte base, 1-byte zero exponent: 2 * 129^2 = 33,282 gas
+        let limit = "one or more of base/exponent/modulus length exceeded 1024 bytes";
+        assert_eq!(modexp_text(&head(1025, 1, 1), 33_282), limit);
+        assert_eq!(modexp_text(&head(1025, 1, 1), 33_281), "out of gas");
+    }
+
+    #[test]
+    fn a_short_stack_is_the_error_before_a_write_in_a_static_call() {
+        let h = HaltReason::StateChangeDuringStaticCall;
+        assert_eq!(
+            halt_text_at(&h, Some((0x5d, 1, 2))),
+            "stack underflow (1 <=> 2)"
+        );
+        assert_eq!(halt_text_at(&h, Some((0x5d, 2, 2))), "write protection");
+        // DUPN with immediate 0 needs 145 items (EIP-8024 decodeSingle)
+        let h = HaltReason::StackOverflow;
+        assert_eq!(
+            halt_text_at(&h, Some((0xe6, 16, 145))),
+            "stack underflow (16 <=> 145)"
+        );
+    }
+
+    #[test]
     fn a_halt_names_the_opcode_and_stack_depth_as_geth() {
         let (spec, mut m, h) = setup();
         let mut overflow = vec![0x30u8; 1025]; // ADDRESS 1025 times
         overflow.push(0x00);
-        let cases: [(&[u8], &str); 4] = [
+        let cases: [(&[u8], &str); 6] = [
             (&[0xfe], "invalid opcode: INVALID"),
             (&[0xef], "invalid opcode: opcode 0xef not defined"),
             (&[0x60, 0x01, 0x01], "stack underflow (1 <=> 2)"),
             (&overflow, "stack limit reached 1024 (1023)"),
+            // DUP9 and SWAP3 that find too few items (revm halts both as an overflow)
+            (&[0x60, 0x01, 0x88], "stack underflow (1 <=> 9)"),
+            (&[0x60, 0x01, 0x60, 0x01, 0x92], "stack underflow (2 <=> 4)"),
         ];
         for ((code, want), b) in cases.into_iter().zip(0xc0u8..) {
             let a = Address::with_last_byte(b);
@@ -1878,6 +2567,69 @@ mod tests {
             };
             assert_eq!(f.error.as_deref(), Some(want));
         }
+    }
+
+    /// A halted child reports gasUsed equal to the gas given to that frame
+    /// (execution-apis callTracer, as Hive checks), not the leftover gas.
+    #[test]
+    fn call_tracer_halted_child_uses_all_its_gas() {
+        let (spec, mut m, h) = setup();
+        let child = Address::with_last_byte(0xe1);
+        let parent = Address::with_last_byte(0xe0);
+        // INVALID: an exceptional halt, not a REVERT
+        m.contract(child, &[0xfe]);
+        // CALL(0x4000, child, 0, 0, 0, 0, 0); STOP
+        let mut code = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+        code.extend_from_slice(child.as_slice());
+        code.extend_from_slice(&[0x61, 0x40, 0x00, 0xf1, 0x00]);
+        m.contract(parent, &code);
+        let kind = TraceKind::Call {
+            only_top_call: false,
+            with_log: false,
+        };
+        let (_, t) = call_traced(&spec, &m, &h, &m, &msg(parent), kind).unwrap();
+        let TxTrace::Call(f) = t else {
+            panic!("not a call trace")
+        };
+        assert_eq!(f.calls.len(), 1, "one child CALL");
+        let c = &f.calls[0];
+        assert_eq!(c.kind, "CALL");
+        assert_eq!(c.to, Some(child));
+        assert_eq!(c.error.as_deref(), Some("invalid opcode: INVALID"));
+        assert_eq!(
+            c.gas_used, c.gas,
+            "halted child gasUsed must be the gas given to the frame, not leftover"
+        );
+        assert!(c.gas > 0);
+    }
+
+    /// A value CALL the caller cannot fund fails before any code runs; geth
+    /// reports gasUsed 0 for that frame, so the halt override must not apply.
+    #[test]
+    fn call_tracer_unfunded_child_uses_no_gas() {
+        let (spec, mut m, h) = setup();
+        let child = Address::with_last_byte(0xe3);
+        let parent = Address::with_last_byte(0xe2);
+        m.contract(child, &[0x00]);
+        // CALL(0x4000, child, value 1, 0, 0, 0, 0); STOP (parent has no balance)
+        let mut code = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 1, 0x73];
+        code.extend_from_slice(child.as_slice());
+        code.extend_from_slice(&[0x61, 0x40, 0x00, 0xf1, 0x00]);
+        m.contract(parent, &code);
+        let kind = TraceKind::Call {
+            only_top_call: false,
+            with_log: false,
+        };
+        let (_, t) = call_traced(&spec, &m, &h, &m, &msg(parent), kind).unwrap();
+        let TxTrace::Call(f) = t else {
+            panic!("not a call trace")
+        };
+        let c = &f.calls[0];
+        assert_eq!(
+            c.error.as_deref(),
+            Some("insufficient balance for transfer")
+        );
+        assert_eq!(c.gas_used, 0);
     }
 
     #[test]
@@ -1922,6 +2674,573 @@ mod tests {
         assert_eq!(r.logs[0].stack.as_deref(), Some(&[][..]));
         assert_eq!(r.logs[1].stack.as_deref(), Some(&[U256::from(42u64)][..]));
         assert!(r.logs[0].memory.is_none());
+    }
+
+    /// The step that halts a child frame is the frame's last one: it carries the error, a
+    /// `gasCost` of 0 and no `storage`; the steps before it and the parent's call step keep
+    /// their cost and have no error (execution-apis `debug_traceCall` halt fixtures). This is the
+    /// Ethereum rules, the default config; the XDC rules are pinned below.
+    #[test]
+    fn struct_logger_halting_step_has_error_zero_cost_no_storage() {
+        let (spec, mut m, h) = setup();
+        let parent = Address::with_last_byte(0xf0);
+        let cases: [(&[u8], &str); 4] = [
+            // PUSH1 1; PUSH1 0; SSTORE with less gas than a fresh slot costs
+            (&[0x60, 1, 0x60, 0, 0x55], "out of gas"),
+            // PUSH1 1; JUMP to a byte that is not a JUMPDEST
+            (&[0x60, 1, 0x56], "invalid jump destination"),
+            // 0xfe
+            (&[0xfe], "invalid opcode: INVALID"),
+            // ADD on an empty stack
+            (&[0x01], "stack underflow (0 <=> 2)"),
+        ];
+        for ((code, want), b) in cases.into_iter().zip(0xe0u8..) {
+            let child = Address::with_last_byte(b);
+            m.contract(child, code);
+            // CALL(0x4000, child, 0, 0, 0, 0, 0); POP; STOP
+            let mut caller = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+            caller.extend_from_slice(child.as_slice());
+            caller.extend_from_slice(&[0x61, 0x40, 0x00, 0xf1, 0x50, 0x00]);
+            m.contract(parent, &caller);
+            let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+            let (_, t) = call_traced(&spec, &m, &h, &m, &msg(parent), kind).unwrap();
+            let TxTrace::Struct(r) = t else {
+                panic!("not a struct trace")
+            };
+            let child_steps: Vec<_> = r.logs.iter().filter(|l| l.depth == 2).collect();
+            let (last, before) = child_steps.split_last().unwrap();
+            assert_eq!(last.error.as_deref(), Some(want), "code {code:02x?}");
+            assert_eq!(last.gas_cost, 0, "code {code:02x?}");
+            // vmTrace cost: the static cost for an invalid jump (JUMP = 8); a fresh slot's cost
+            // (SSTORE_SET, no cold charge before Berlin) for the SSTORE; 0 for the other halts
+            let req = match code.last() {
+                Some(0x56) => 8,
+                Some(0x55) => 20_000,
+                _ => 0,
+            };
+            assert_eq!(last.required_cost, req, "code {code:02x?}");
+            assert!(last.storage.is_none(), "code {code:02x?}");
+            assert!(before
+                .iter()
+                .all(|l| l.error.is_none() && l.gas_cost == 3 && l.storage.is_none()));
+            // the parent's CALL step is not the failing step
+            let call = r.logs.iter().find(|l| l.op == 0xf1).unwrap();
+            assert!(call.error.is_none() && call.depth == 1);
+        }
+    }
+
+    /// XDC rules (XDPoSChain `core/vm/logger.go`): of the halts of a child frame only a stack
+    /// underflow, a stack overflow or out of gas mark the step; it keeps its `gasCost` (the cost
+    /// the op needed for out of gas) and its `storage`. An invalid or undefined opcode, an
+    /// invalid jump and a write in a static call leave the step as logged: no error.
+    #[test]
+    fn struct_logger_xdc_marks_only_pre_step_faults_and_keeps_gas_cost() {
+        let (spec, mut m, h) = setup();
+        let parent = Address::with_last_byte(0xf0);
+        // code, the error of the halting step, its gasCost
+        let cases: [(&[u8], Option<&str>, u64); 6] = [
+            // 0xfe: INVALID is logged, then fails: no error, cost 0
+            (&[0xfe], None, 0),
+            // 0x0c is not an opcode
+            (&[0x0c], None, 0),
+            // PUSH1 1; JUMP to a byte that is not a JUMPDEST: the logged JUMP keeps its cost 8
+            (&[0x60, 1, 0x56], None, 8),
+            // PUSH1 1; ADD with one item: the cost of ADD stays 3
+            (&[0x60, 1, 0x01], Some("stack underflow (1 <=> 2)"), 3),
+            // ADD on an empty stack
+            (&[0x01], Some("stack underflow (0 <=> 2)"), 3),
+            // PUSH1 1; PUSH1 0; SSTORE with less gas than a fresh slot costs: the attempted cost
+            (&[0x60, 1, 0x60, 0, 0x55], Some("out of gas"), 20_000),
+        ];
+        for ((code, want, cost), b) in cases.into_iter().zip(0xe0u8..) {
+            let child = Address::with_last_byte(b);
+            m.contract(child, code);
+            // CALL(0x4000, child, 0, 0, 0, 0, 0); POP; STOP
+            let mut caller = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+            caller.extend_from_slice(child.as_slice());
+            caller.extend_from_slice(&[0x61, 0x40, 0x00, 0xf1, 0x50, 0x00]);
+            m.contract(parent, &caller);
+            let kind = TraceKind::Struct(crate::trace::StructConfig {
+                xdc_fault_marking: true,
+                ..crate::trace::StructConfig::default()
+            });
+            let (_, t) = call_traced(&spec, &m, &h, &m, &msg(parent), kind).unwrap();
+            let TxTrace::Struct(r) = t else {
+                panic!("not a struct trace")
+            };
+            let child_steps: Vec<_> = r.logs.iter().filter(|l| l.depth == 2).collect();
+            let (last, before) = child_steps.split_last().unwrap();
+            assert_eq!(last.error.as_deref(), want, "code {code:02x?}");
+            assert_eq!(last.gas_cost, cost, "code {code:02x?}");
+            if code.last() == Some(&0x55) {
+                let slot = BTreeMap::from([(B256::ZERO, B256::from(U256::from(1u64)))]);
+                assert_eq!(last.storage.as_ref(), Some(&slot), "code {code:02x?}");
+            }
+            assert!(before
+                .iter()
+                .all(|l| l.error.is_none() && l.gas_cost == 3 && l.storage.is_none()));
+        }
+    }
+
+    /// vmTrace `cost` of an op that ran out of gas is the gas the op needed, static and dynamic
+    /// (memory expansion, EXP bytes, cold access, SSTORE, hash and log words, call and create
+    /// costs), while `gasCost` stays 0.
+    #[test]
+    fn struct_logger_out_of_gas_step_reports_the_needed_cost() {
+        let (spec, mut m, mut h) = setup();
+        // Berlin rules: cold access costs apply
+        if let xone_chainspec::ForkBlock::At(n) = spec.eip1559 {
+            h.number = n;
+        }
+        let parent = Address::with_last_byte(0xf0);
+        let who = [0xaau8; 20];
+        let push = |v: &[u8]| {
+            let mut c = vec![0x5f + u8::try_from(v.len()).unwrap()];
+            c.extend_from_slice(v);
+            c
+        };
+        let cat = |parts: &[Vec<u8>]| parts.concat();
+        // MSTORE at 0x100000: 3 + 3 per word + words^2 / 512 over 32769 words
+        let w = 0x10_0020u64 / 32;
+        let mstore = 3 + 3 * w + w * w / 512;
+        // (what it tests, code, gas the child has, cost the last op needs)
+        let cases: Vec<(&str, Vec<u8>, u16, u64)> = vec![
+            ("static", cat(&[push(&[1]), push(&[1]), vec![0x01]]), 7, 3),
+            (
+                "memory",
+                cat(&[push(&[1]), push(&[0x10, 0, 0]), vec![0x52]]),
+                5000,
+                mstore,
+            ),
+            (
+                "exp",
+                cat(&[push(&[0xff; 32]), push(&[2]), vec![0x0a]]),
+                100,
+                10 + 50 * 32,
+            ),
+            ("cold sload", cat(&[push(&[0]), vec![0x54]]), 50, 2100),
+            (
+                "sstore",
+                cat(&[push(&[1]), push(&[0]), vec![0x55]]),
+                16_000,
+                22_100,
+            ),
+            ("cold balance", cat(&[push(&who), vec![0x31]]), 50, 2600),
+            (
+                "keccak",
+                cat(&[push(&[0x10, 0]), push(&[0]), vec![0x20]]),
+                100,
+                // 30 + 6 per word of 128, + memory for 128 words
+                30 + 6 * 128 + 3 * 128 + 128 * 128 / 512,
+            ),
+            (
+                "log",
+                cat(&[push(&[0x40]), push(&[0]), vec![0xa0]]),
+                100,
+                // 375 + 8 per byte of 64, + memory for 2 words
+                375 + 8 * 64 + 6,
+            ),
+            (
+                "call",
+                cat(&[
+                    push(&[0]),
+                    push(&[0]),
+                    push(&[0]),
+                    push(&[0]),
+                    push(&[0]),
+                    push(&who),
+                    push(&[0xff, 0xff]),
+                    vec![0xf1],
+                ]),
+                1000,
+                // 2600 cold (warm 100 + 2500) + the 0xffff gas asked for (nothing is left to cap it)
+                2600 + 0xffff,
+            ),
+            (
+                "create",
+                cat(&[push(&[0]), push(&[0]), push(&[0]), vec![0xf0]]),
+                100,
+                32_000,
+            ),
+            (
+                "selfdestruct",
+                cat(&[push(&who), vec![0xff]]),
+                100,
+                5000 + 2600,
+            ),
+        ];
+        for ((name, code, gas, want), b) in cases.into_iter().zip(0xe0u8..) {
+            let child = Address::with_last_byte(b);
+            m.contract(child, &code);
+            // CALL(gas, child, 0, 0, 0, 0, 0); POP; STOP
+            let mut caller = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+            caller.extend_from_slice(child.as_slice());
+            caller.extend_from_slice(&[0x61]);
+            caller.extend_from_slice(&gas.to_be_bytes());
+            caller.extend_from_slice(&[0xf1, 0x50, 0x00]);
+            m.contract(parent, &caller);
+            let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+            let (_, t) = call_traced(&spec, &m, &h, &m, &msg(parent), kind).unwrap();
+            let TxTrace::Struct(r) = t else {
+                panic!("not a struct trace")
+            };
+            let last = r.logs.iter().rfind(|l| l.depth == 2).unwrap();
+            assert_eq!(last.error.as_deref(), Some("out of gas"), "{name}");
+            assert_eq!(last.gas_cost, 0, "{name}");
+            assert_eq!(last.required_cost, want, "{name}");
+        }
+    }
+
+    /// an out-of-gas op's cost counts what the journal has not loaded: precompile and
+    /// access-list targets are warm, an SSTORE over a live database slot is priced from that
+    /// value, and a value CALL to an account not in the state pays the new-account cost.
+    #[test]
+    fn struct_logger_out_of_gas_cost_reads_warm_set_and_database() {
+        let (spec, mut m, mut h) = setup();
+        if let xone_chainspec::ForkBlock::At(n) = spec.eip1559 {
+            h.number = n;
+        }
+        let parent = Address::with_last_byte(0xf0);
+        let who = [0xaau8; 20];
+        let fresh = [0xbbu8; 20];
+        let push = |v: &[u8]| {
+            let mut c = vec![0x5f + u8::try_from(v.len()).unwrap()];
+            c.extend_from_slice(v);
+            c
+        };
+        let z = push(&[0]);
+        let sc = |to: &[u8], value: &[u8], op: u8| {
+            [
+                z.clone(),
+                z.clone(),
+                z.clone(),
+                z.clone(),
+                push(value),
+                push(to),
+                push(&[0xff, 0xff]),
+                vec![op],
+            ]
+            .concat()
+        };
+        let sstore = [push(&[1]), z.clone(), vec![0x55]].concat();
+        let sload = [z.clone(), vec![0x54]].concat();
+        let balance = [push(&who), vec![0x31]].concat();
+        let staticcall = [
+            z.clone(),
+            z.clone(),
+            z.clone(),
+            z.clone(),
+            push(&[1]),
+            push(&[0xff, 0xff]),
+            vec![0xfa],
+        ]
+        .concat();
+        let call = sc(&fresh, &[1], 0xf1);
+        // (what it tests, code, gas the child has, access list, cost the last op needs)
+        let cases: Vec<(&str, Vec<u8>, u16, bool, u64)> = vec![
+            ("precompile", staticcall, 50, false, 100 + 0xffff),
+            ("access-list address", balance, 50, true, 100),
+            ("access-list slot", sload, 50, true, 100),
+            ("sstore over a live slot", sstore, 3000, false, 5000),
+            (
+                "value call to a new account",
+                call,
+                1000,
+                false,
+                2600 + 9000 + 25_000 + 0xffff,
+            ),
+        ];
+        for ((name, code, gas, acl, want), b) in cases.into_iter().zip(0xd0u8..) {
+            let child = Address::with_last_byte(b);
+            m.contract(child, &code);
+            m.slots.insert((child, B256::ZERO), U256::from(7));
+            let mut caller = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+            caller.extend_from_slice(child.as_slice());
+            caller.extend_from_slice(&[0x61]);
+            caller.extend_from_slice(&gas.to_be_bytes());
+            caller.extend_from_slice(&[0xf1, 0x50, 0x00]);
+            m.contract(parent, &caller);
+            let access_list = if acl {
+                vec![(Address::from(who), vec![]), (child, vec![B256::ZERO])]
+            } else {
+                vec![]
+            };
+            let msg = CallMsg {
+                access_list,
+                ..msg(parent)
+            };
+            let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+            let (_, t) = call_traced(&spec, &m, &h, &m, &msg, kind).unwrap();
+            let TxTrace::Struct(r) = t else {
+                panic!("not a struct trace")
+            };
+            let last = r.logs.iter().rfind(|l| l.depth == 2).unwrap();
+            assert_eq!(last.error.as_deref(), Some("out of gas"), "{name}");
+            assert_eq!(last.required_cost, want, "{name}");
+        }
+    }
+
+    /// An out-of-gas op's required cost is not saturated, and an op stopped
+    /// before it is priced (EIP-2200 sentry) is not given the full SSTORE cost.
+    #[test]
+    fn oog_required_cost_not_saturated_nor_priced_past_sentry() {
+        let (spec, mut m, mut h) = setup();
+        if let xone_chainspec::ForkBlock::At(n) = spec.eip1559 {
+            h.number = n;
+        }
+        let parent = Address::with_last_byte(0xf0);
+        let cases: Vec<(&str, Vec<u8>, u16, u64)> = vec![
+            (
+                "mstore 2^40",
+                vec![0x60, 1, 0x65, 1, 0, 0, 0, 0, 0, 0x52],
+                5000,
+                2_305_843_112_427_126_790,
+            ),
+            ("sstore sentry", vec![0x60, 1, 0x60, 0, 0x55], 2000, 0),
+        ];
+        for ((name, code, gas, want), b) in cases.into_iter().zip(0xe0u8..) {
+            let child = Address::with_last_byte(b);
+            m.contract(child, &code);
+            let mut caller = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+            caller.extend_from_slice(child.as_slice());
+            caller.push(0x61);
+            caller.extend_from_slice(&gas.to_be_bytes());
+            caller.extend_from_slice(&[0xf1, 0x50, 0x00]);
+            m.contract(parent, &caller);
+            let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+            let (_, t) = call_traced(&spec, &m, &h, &m, &msg(parent), kind).unwrap();
+            let TxTrace::Struct(r) = t else {
+                panic!("not a struct trace")
+            };
+            let last = r.logs.iter().rfind(|l| l.depth == 2).unwrap();
+            assert_eq!(last.error.as_deref(), Some("out of gas"), "{name}");
+            assert_eq!(last.required_cost, want, "{name}");
+        }
+    }
+
+    /// A halted SLOAD leaves no slot in the logger's running storage.
+    #[test]
+    fn struct_logger_halted_sload_is_dropped_from_later_storage() {
+        let (spec, mut m, h) = setup();
+        let (parent, child) = (Address::with_last_byte(0xf3), Address::with_last_byte(0xea));
+        m.contract(child, &[0x60, 7, 0x54]);
+        let mut code = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+        code.extend_from_slice(child.as_slice());
+        code.extend_from_slice(&[0x61, 0x00, 0x10, 0xf4, 0x50, 0x60, 1, 0x60, 1, 0x55, 0x00]);
+        m.contract(parent, &code);
+        let logs = struct_trace(&m, &h, &spec, parent);
+        let halted = logs
+            .iter()
+            .find(|l| l.depth == 2 && l.op == 0x54)
+            .expect("child SLOAD step");
+        let later = logs
+            .iter()
+            .find(|l| l.depth == 1 && l.op == 0x55)
+            .expect("parent SSTORE step");
+        let slots: Vec<_> = later.storage.as_ref().unwrap().iter().collect();
+        assert_eq!(halted.error.as_deref(), Some("out of gas"));
+        assert_eq!(
+            slots.len(),
+            1,
+            "a halted SLOAD left a slot in the running storage: {slots:?}"
+        );
+    }
+
+    /// XDC logger (no `err` guard): the halted SLOAD keeps its slot in the running storage,
+    /// valued from state (zero here), so the parent's SSTORE later shows both slots.
+    #[test]
+    fn struct_logger_xdc_halted_sload_keeps_its_slot() {
+        let (spec, mut m, h) = setup();
+        let (parent, child) = (Address::with_last_byte(0xf3), Address::with_last_byte(0xea));
+        m.contract(child, &[0x60, 7, 0x54]);
+        let mut code = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+        code.extend_from_slice(child.as_slice());
+        code.extend_from_slice(&[0x61, 0x00, 0x10, 0xf4, 0x50, 0x60, 1, 0x60, 1, 0x55, 0x00]);
+        m.contract(parent, &code);
+        let kind = TraceKind::Struct(crate::trace::StructConfig {
+            xdc_fault_marking: true,
+            ..crate::trace::StructConfig::default()
+        });
+        let msg = CallMsg {
+            gas: 1_000_000,
+            ..msg(parent)
+        };
+        let (_, t) = call_traced(&spec, &m, &h, &m, &msg, kind).unwrap();
+        let TxTrace::Struct(r) = t else {
+            panic!("not a struct trace")
+        };
+        let halted = r
+            .logs
+            .iter()
+            .find(|l| l.depth == 2 && l.op == 0x54)
+            .unwrap();
+        let slot7 = B256::from(U256::from(7u64));
+        assert_eq!(halted.error.as_deref(), Some("out of gas"));
+        assert_eq!(
+            halted.storage.as_ref().map(|s| s.len()),
+            Some(1),
+            "{halted:?}"
+        );
+        let later = r
+            .logs
+            .iter()
+            .find(|l| l.depth == 1 && l.op == 0x55)
+            .unwrap();
+        assert!(
+            later.storage.as_ref().unwrap().contains_key(&slot7),
+            "{later:?}"
+        );
+    }
+
+    fn struct_trace(
+        m: &Mem,
+        h: &Header,
+        spec: &ChainSpec,
+        a: Address,
+    ) -> Vec<crate::trace::StructLog> {
+        let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+        let msg = CallMsg {
+            gas: 1_000_000,
+            ..msg(a)
+        };
+        let (_, t) = call_traced(spec, m, h, m, &msg, kind).unwrap();
+        let TxTrace::Struct(r) = t else {
+            panic!("not a struct trace")
+        };
+        r.logs
+    }
+
+    /// a CREATE whose init code returns too much for the code deposit fails after the init
+    /// code's RETURN ran (geth `initNewContract`): that step keeps its cost and has no error.
+    #[test]
+    fn struct_logger_create_deposit_oog_keeps_return_step() {
+        let (spec, mut m, h) = setup();
+        let a = Address::with_last_byte(0xf1);
+        // init = PUSH2 0x2000; PUSH1 0; RETURN; MSTORE it; CREATE(0, 26, 6); STOP
+        m.contract(
+            a,
+            &[
+                0x65, 0x61, 0x20, 0x00, 0x60, 0x00, 0xf3, 0x60, 0, 0x52, 0x60, 6, 0x60, 26, 0x60,
+                0, 0xf0, 0x00,
+            ],
+        );
+        let logs = struct_trace(&m, &h, &spec, a);
+        let ret = logs.iter().find(|l| l.depth == 2 && l.op == 0xf3).unwrap();
+        assert!(ret.error.is_none() && ret.gas_cost > 0, "{ret:?}");
+        let create = logs.iter().find(|l| l.op == 0xf0).unwrap();
+        assert!(create.error.is_none());
+    }
+
+    /// a halted SSTORE leaves no slot in the logger's running storage: a later step on the
+    /// same contract does not show it.
+    #[test]
+    fn struct_logger_halted_sstore_is_dropped_from_later_storage() {
+        let (spec, mut m, h) = setup();
+        let (parent, child) = (Address::with_last_byte(0xf2), Address::with_last_byte(0xe9));
+        // child: SSTORE(0, 1) with too little gas
+        m.contract(child, &[0x60, 1, 0x60, 0, 0x55]);
+        // DELEGATECALL(0x4000, child, 0, 0, 0, 0); POP; SSTORE(1, 1); STOP
+        let mut code = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+        code.extend_from_slice(child.as_slice());
+        code.extend_from_slice(&[0x61, 0x40, 0x00, 0xf4, 0x50, 0x60, 1, 0x60, 1, 0x55, 0x00]);
+        m.contract(parent, &code);
+        let logs = struct_trace(&m, &h, &spec, parent);
+        let halted = logs.iter().find(|l| l.depth == 2 && l.op == 0x55).unwrap();
+        assert_eq!(halted.error.as_deref(), Some("out of gas"));
+        let later = logs.iter().find(|l| l.depth == 1 && l.op == 0x55).unwrap();
+        let slots: Vec<_> = later.storage.as_ref().unwrap().keys().collect();
+        assert_eq!(slots, [&B256::with_last_byte(1)]);
+    }
+
+    /// The `gasCost` of a CREATE or CREATE2 step is the opcode's own cost, without the gas
+    /// handed to the child; a CALL step keeps the call gas in its cost (execution-apis
+    /// `debug_traceCall` create fixtures).
+    #[test]
+    fn struct_logger_create_step_gas_cost_excludes_child_gas() {
+        let (spec, mut m, h) = setup();
+        // CREATE2 is active
+        let h = Header {
+            number: 50_000_000,
+            ..h
+        };
+        let parent = Address::with_last_byte(0xf0);
+        let callee = Address::with_last_byte(0xe0);
+        m.contract(callee, &[0x00]);
+        let mut call = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+        call.extend_from_slice(callee.as_slice());
+        call.extend_from_slice(&[0x61, 0x40, 0x00, 0xf1, 0x50, 0x00]);
+        let cases: [(&str, u8, Vec<u8>); 3] = [
+            // CREATE(0, 0, 0): empty initcode
+            (
+                "CREATE",
+                0xf0,
+                vec![0x60, 0, 0x60, 0, 0x60, 0, 0xf0, 0x50, 0x00],
+            ),
+            // CREATE2(0, 0, 0, 0)
+            (
+                "CREATE2",
+                0xf5,
+                vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0xf5, 0x50, 0x00],
+            ),
+            ("CALL", 0xf1, call),
+        ];
+        for (name, op, code) in cases {
+            m.contract(parent, &code);
+            let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+            let (_, t) = call_traced(&spec, &m, &h, &m, &msg(parent), kind).unwrap();
+            let TxTrace::Struct(r) = t else {
+                panic!("not a struct trace")
+            };
+            let step = r.logs.iter().find(|l| l.op == op).unwrap();
+            if op == 0xf1 {
+                // CALL: the 0x4000 call gas is part of the cost
+                assert!(step.gas_cost > 0x4000, "{name}: {}", step.gas_cost);
+            } else {
+                assert_eq!(step.gas_cost, 32000, "{name}");
+            }
+            assert!(step.error.is_none(), "{name}");
+        }
+
+        // Non-empty CREATE2: one word (32 bytes) of initcode. MSTORE already
+        // expands memory to 32 bytes, so the CREATE2 step is only 32000 + 6
+        // keccak word cost (fork-constantinople-create2-at wants 32006).
+        m.contract(
+            parent,
+            &[
+                0x60, 0, 0x60, 0, 0x52, // MSTORE(0, 0)
+                0x60, 0, 0x60, 32, 0x60, 0, 0x60, 0, 0xf5, 0x50, 0x00,
+            ],
+        );
+        let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+        let (_, t) = call_traced(&spec, &m, &h, &m, &msg(parent), kind).unwrap();
+        let TxTrace::Struct(r) = t else {
+            panic!("not a struct trace")
+        };
+        let step = r.logs.iter().find(|l| l.op == 0xf5).unwrap();
+        assert_eq!(step.gas_cost, 32006, "CREATE2 one word");
+        assert!(step.error.is_none());
+
+        // fork-shanghai-initcode-limit-pre (execution-apis 32fae20): CREATE
+        // with 49153 (0xc001) bytes of initcode at a block before Shanghai.
+        // EIP-3860's 2 gas per initcode word is not charged; 49153 would also
+        // exceed the 49152 cap if Shanghai were on (the -at fixture). This
+        // header is below Apothem shanghai (76_321_000), same idea as the
+        // fixture's last pre-Shanghai block.
+        //   words  = ceil(49153 / 32) = 1537
+        //   memory = 3 * 1537 + 1537^2 / 512 = 4611 + 4614 = 9225
+        //   gasCost = 32000 + 9225 = 41225
+        m.contract(
+            parent,
+            &[0x61, 0xc0, 0x01, 0x60, 0, 0x60, 0, 0xf0, 0x50, 0x00],
+        );
+        let kind = TraceKind::Struct(crate::trace::StructConfig::default());
+        let (_, t) = call_traced(&spec, &m, &h, &m, &msg(parent), kind).unwrap();
+        let TxTrace::Struct(r) = t else {
+            panic!("not a struct trace")
+        };
+        let step = r.logs.iter().find(|l| l.op == 0xf0).unwrap();
+        assert_eq!(step.gas_cost, 41225, "CREATE 49153-byte initcode");
+        assert!(step.error.is_none());
     }
 
     /// a loop run under the struct logger records a bounded number of steps and says so.
@@ -2013,6 +3332,36 @@ mod tests {
         );
     }
 
+    /// a loop of KECCAK256 over 100 distinct 1 MiB windows keeps preimages only up to the byte
+    /// limit, and the root frame carries the error `trace limit`.
+    #[test]
+    fn the_erc7562_tracer_caps_keccak_preimages_at_the_byte_limit() {
+        let (spec, mut m, h) = setup();
+        let a = Address::with_last_byte(0x7d);
+        // c = 0; loop: MSTORE8(c, c); POP(KECCAK256(c, 1 MiB)); c += 1; while c < 100
+        m.contract(
+            a,
+            &[
+                0x60, 0, 0x5b, 0x80, 0x80, 0x53, 0x62, 0x10, 0, 0, 0x81, 0x20, 0x50, 0x60, 1, 0x01,
+                0x80, 0x60, 100, 0x11, 0x60, 2, 0x57, 0x00,
+            ],
+        );
+        let msg = CallMsg {
+            gas: 30_000_000,
+            ..msg(a)
+        };
+        let kind = TraceKind::Erc7562(Default::default());
+        let (r, t) = call_traced(&spec, &m, &h, &m, &msg, kind).unwrap();
+        assert_eq!(r.status, CallStatus::Success, "{r:?}");
+        let TxTrace::Erc7562(e) = t else {
+            panic!("not an erc7562 trace")
+        };
+        let kept: usize = e.keccak.iter().map(|p| p.len()).sum();
+        assert!(kept <= crate::trace::MAX_TRACE_BYTES + (1 << 20), "{kept}");
+        assert!(kept >= crate::trace::MAX_TRACE_BYTES, "{kept}");
+        assert_eq!(e.call.error.as_deref(), Some("trace limit"));
+    }
+
     /// the struct logger's `refund` is the transaction's counter (geth
     /// `StateDB.GetRefund`), so a child frame shows the refund its parent already earned.
     #[test]
@@ -2072,6 +3421,119 @@ mod tests {
         let last = r.logs.last().unwrap();
         assert_eq!(last.error.as_deref(), Some("trace step limit"));
         assert_eq!(r.logs.iter().filter(|l| l.error.is_some()).count(), 1);
+    }
+
+    /// `PUSH3 v`.
+    fn push3(code: &mut Vec<u8>, v: usize) {
+        code.push(0x62);
+        code.extend_from_slice(&u32::try_from(v).unwrap().to_be_bytes()[1..]);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(8))]
+
+        /// A loop over a stack of `depth` words and, with memory
+        /// recording on, `mem` bytes of memory, run with gas for about 100 MiB of struct log.
+        /// The kept steps stay within [`crate::trace::MAX_TRACE_BYTES`] plus one step, and the
+        /// last kept entry is the one `trace step limit` error.
+        #[test]
+        fn the_struct_logger_keeps_any_step_shape_within_the_byte_limit(
+            depth in 64usize..1_000,
+            mem in proptest::prop_oneof![proptest::strategy::Just(0usize), 1usize..65_536],
+            enable_memory in proptest::prelude::any::<bool>(),
+        ) {
+            let (spec, mut m, h) = setup();
+            let a = Address::with_last_byte(0x79);
+            let mut code = vec![];
+            if mem > 0 {
+                // MSTORE8(mem - 1, 1)
+                code.extend_from_slice(&[0x60, 1]);
+                push3(&mut code, mem - 1);
+                code.push(0x53);
+            }
+            code.extend_from_slice(&[0x60, 0].repeat(depth));
+            let top = code.len();
+            code.push(0x5b);
+            code.push(0x61);
+            code.extend_from_slice(&u16::try_from(top).unwrap().to_be_bytes());
+            code.push(0x56);
+            m.contract(a, &code);
+            let step = 64 + 32 * (depth + 1) + if enable_memory { mem.div_ceil(32) * 32 } else { 0 };
+            // a loop turn (JUMPDEST, PUSH2, JUMP) is three steps for 12 gas
+            let steps = (100usize << 20) / step + 1;
+            let words = mem.div_ceil(32);
+            let gas = u64::try_from(21_000 + 3 * words + words * words / 512 + 3 * depth + 4 * steps + 1_000).unwrap();
+            let kind = TraceKind::Struct(crate::trace::StructConfig {
+                enable_memory,
+                ..Default::default()
+            });
+            let (_, t) = call_traced(&spec, &m, &h, &m, &CallMsg { gas, ..msg(a) }, kind).unwrap();
+            let TxTrace::Struct(r) = t else {
+                panic!("not a struct trace")
+            };
+            let kept: usize = r
+                .logs
+                .iter()
+                .map(|l| {
+                    64 + l.stack.as_ref().map_or(0, |s| s.len() * 32)
+                        + l.memory.as_ref().map_or(0, |m| m.len())
+                })
+                .sum();
+            proptest::prop_assert!(
+                kept <= crate::trace::MAX_TRACE_BYTES + 2 * step,
+                "{} bytes kept, step {}", kept, step
+            );
+            proptest::prop_assert_eq!(r.logs.last().unwrap().error.as_deref(), Some("trace step limit"));
+            proptest::prop_assert_eq!(r.logs.iter().filter(|l| l.error.is_some()).count(), 1);
+        }
+
+        /// A loop of `CALL`s, each with `size` bytes of input, run with
+        /// gas for about 100 MiB of inputs, under `callTracer` or the erc7562 tracer. The kept
+        /// inputs stay within [`crate::trace::MAX_TRACE_BYTES`], and the last kept frame is the
+        /// one `trace limit` frame, with no input.
+        #[test]
+        fn the_call_tracers_keep_any_input_size_within_the_byte_limit(
+            size in 0x20000usize..0x80000,
+            erc7562 in proptest::prelude::any::<bool>(),
+        ) {
+            let (spec, mut m, h) = setup();
+            let a = Address::with_last_byte(0x7b);
+            // MSTORE8(size - 1, 1); loop: POP(CALL(GAS, 0xdead, 0, 0, size, 0, 0))
+            let mut code = vec![0x60, 1];
+            push3(&mut code, size - 1);
+            code.push(0x53);
+            let top = code.len();
+            code.extend_from_slice(&[0x5b, 0x60, 0, 0x60, 0]);
+            push3(&mut code, size);
+            code.extend_from_slice(&[0x60, 0, 0x60, 0, 0x61, 0xde, 0xad, 0x5a, 0xf1, 0x50, 0x60]);
+            code.push(u8::try_from(top).unwrap());
+            code.push(0x56);
+            m.contract(a, &code);
+            let words = u64::try_from(size.div_ceil(32)).unwrap();
+            let calls = u64::try_from((100usize << 20) / size + 1).unwrap();
+            // a CALL to an empty account (700 gas before Berlin) and the loop around it cost
+            // under 1,000 gas
+            let gas = 21_000 + 2_600 + calls * 1_000 + 3 * words + words * words / 512;
+            let msg = CallMsg { gas, ..msg(a) };
+            let kind = if erc7562 {
+                TraceKind::Erc7562(Default::default())
+            } else {
+                TraceKind::Call { only_top_call: false, with_log: false }
+            };
+            let (_, t) = call_traced(&spec, &m, &h, &m, &msg, kind).unwrap();
+            let frames: Vec<crate::trace::Frame> = match t {
+                TxTrace::Call(root) => root.calls,
+                TxTrace::Erc7562(e) => e.calls.into_iter().map(|f| f.call).collect(),
+                _ => panic!("not a call trace"),
+            };
+            let kept: usize = frames.iter().map(|f| f.input.len()).sum();
+            proptest::prop_assert!(kept <= crate::trace::MAX_TRACE_BYTES, "{} bytes kept", kept);
+            let last = frames.last().unwrap();
+            proptest::prop_assert_eq!(last.error.as_deref(), Some("trace limit"), "{} frames, {} bytes kept, gas {}", frames.len(), kept, gas);
+            proptest::prop_assert!(last.input.is_empty());
+            let errors: Vec<_> = frames.iter().enumerate().filter_map(|(i, f)| f.error.as_ref().map(|e| (i, e.clone()))).collect();
+            proptest::prop_assert_eq!(errors.len(), 1, "{:?} of {} frames", &errors[..errors.len().min(5)], frames.len());
+        }
     }
 
     /// the opcode summary equals a reduction of the struct log, nested and failed calls
@@ -2535,5 +3997,39 @@ mod tests {
             matches!(r_active.status, CallStatus::Halt(_)) || r_active.gas_used >= 100_000,
             "{r_active:?}"
         );
+    }
+
+    // An eth_call to 0x1e or 0x28 on any anchor block around TIPXDCXMinerDisable, with or without a
+    // block-number override on either side of it. The precompile runs only when both the anchor and the
+    // overridden number are below the fork; otherwise the call is a plain 21,000-gas transfer.
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        #[test]
+        fn a_block_number_override_never_turns_xdcx_precompiles_back_on(
+            anchor in -300i64..300,
+            over in proptest::option::of(-300i64..300),
+            bulletproof in proptest::prelude::any::<bool>(),
+        ) {
+            let (_, m, mut h) = setup();
+            let spec = xone_chainspec::mainnet();
+            let xone_chainspec::ForkBlock::At(disable) = spec.effective.tip_xdcx_miner_disable else {
+                panic!("mainnet must disable XDCx miner")
+            };
+            h.number = disable.checked_add_signed(anchor).unwrap();
+            let mut msg = msg(Address::with_last_byte(if bulletproof { 0x28 } else { 0x1e }));
+            msg.gas = 500_000;
+            msg.overrides.block.number = over.map(|o| disable.checked_add_signed(o).unwrap());
+            let r = call(&spec, &m, &h, &m, &msg).unwrap();
+            let runs = anchor < 0 && over.is_none_or(|o| o < 0);
+            if runs {
+                proptest::prop_assert!(
+                    matches!(r.status, CallStatus::Halt(_)) || r.gas_used >= 100_000,
+                    "{:?}", r
+                );
+            } else {
+                proptest::prop_assert_eq!(&r.status, &CallStatus::Success, "{:?}", r);
+                proptest::prop_assert_eq!(r.gas_used, 21_000);
+            }
+        }
     }
 }

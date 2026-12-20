@@ -61,3 +61,212 @@ tests:
       - eval_time: 20m
         alertname: XoneConsensusClientMissing
         exp_alerts: []
+  # Quiet and active targets, with a baseline scrape before any counter increase.
+  - interval: 1m
+    input_series:
+      - series: 'xone_p2p_peers_by_transport{instance="strict",job="xone",transport="legacy"}'
+        values: '0x2 1x22'
+      - series: 'xone_p2p_rlpx_mode{instance="strict",job="xone",mode="strict"}'
+        values: '1x25'
+      - series: 'xone_p2p_peers_by_transport{instance="compat",job="xone",transport="legacy"}'
+        values: '1x25'
+      - series: 'xone_p2p_rlpx_mode{instance="compat",job="xone",mode="strict"}'
+        values: '0x25'
+      - series: 'up{instance="lost",job="xone",pq_expected="true"}'
+        values: '1x25'
+      - series: 'xone_p2p_rlpx_mode{instance="lost",job="xone",mode="strict",pq_expected="true"}'
+        values: '1x10 0x14'
+      - series: 'up{instance="healthy",job="xone",pq_expected="true"}'
+        values: '1x25'
+      - series: 'xone_p2p_rlpx_mode{instance="healthy",job="xone",mode="strict",pq_expected="true"}'
+        values: '1x25'
+      - series: 'up{instance="unavailable",job="xone",pq_expected="true"}'
+        values: '0x25'
+      - series: 'xone_p2p_rlpx_handshakes_total{instance="failing",job="xone",kind="failed"}'
+        values: '0+2x25'
+      - series: 'xone_p2p_rlpx_handshakes_total{instance="failing",job="xone",kind="pq"}'
+        values: '0+7x25'
+      - series: 'xone_p2p_rlpx_handshakes_total{instance="failing",job="xone",kind="legacy"}'
+        values: '0+1x25'
+      - series: 'xone_p2p_rlpx_handshakes_total{instance="healthy",job="xone",kind="failed"}'
+        values: '0+1x25'
+      - series: 'xone_p2p_rlpx_handshakes_total{instance="healthy",job="xone",kind="pq"}'
+        values: '0+18x25'
+      - series: 'xone_p2p_rlpx_handshakes_total{instance="healthy",job="xone",kind="legacy"}'
+        values: '0+1x25'
+      - series: 'xone_p2p_rlpx_handshakes_total{instance="idle",job="xone",kind="failed"}'
+        values: '0+0x25'
+      - series: 'xone_p2p_rlpx_handshakes_total{instance="idle",job="xone",kind="pq"}'
+        values: '0+0x25'
+      - series: 'xone_p2p_rlpx_handshakes_total{instance="idle",job="xone",kind="legacy"}'
+        values: '0+0x25'
+      - series: 'xone_p2p_rlpx_refusals_total{instance="counters",job="xone",reason="pq_required"}'
+        values: '0x11 1x13'
+      - series: 'xone_p2p_rlpx_refusals_total{instance="quiet",job="xone",reason="pq_required"}'
+        values: '0x25'
+      - series: 'xone_p2p_rlpx_refusals_total{instance="counters",job="xone",reason="invalid_pq_extension"}'
+        values: '0x11 1x13'
+      - series: 'xone_p2p_rlpx_refusals_total{instance="quiet",job="xone",reason="invalid_pq_extension"}'
+        values: '0x25'
+      - series: 'xone_p2p_rlpx_downgrade_total{instance="counters",job="xone"}'
+        values: '0x11 1x13'
+      - series: 'xone_p2p_rlpx_downgrade_total{instance="quiet",job="xone"}'
+        values: '0x25'
+      - series: 'xone_tls_refusals_total{instance="counters",job="xone",endpoint="rpc listener",pq_tls_expected="true"}'
+        values: '0x11 1x13'
+      - series: 'xone_tls_refusals_total{instance="quiet",job="xone",endpoint="rpc listener",pq_tls_expected="true"}'
+        values: '0x25'
+      - series: 'xone_evm_pq_verify_total{instance="counters",job="xone",precompile="mldsa65",outcome="malformed"}'
+        values: '0x11 1x13'
+      - series: 'xone_evm_pq_verify_total{instance="quiet",job="xone",precompile="mldsa65",outcome="malformed"}'
+        values: '0x25'
+      - series: 'xone_evm_pq_verify_total{instance="counters",job="xone",precompile="slhdsa",outcome="out_of_gas"}'
+        values: '0x11 1x13'
+      - series: 'xone_evm_pq_verify_total{instance="quiet",job="xone",precompile="slhdsa",outcome="out_of_gas"}'
+        values: '0x25'
+      - series: 'xone_tls_refusals_total{instance="unlabelled",job="xone",endpoint="rpc listener"}'
+        values: '0x11 1x13'
+      - series: 'xone_p2p_rlpx_refusals_total{instance="ignored",job="xone",reason="hello"}'
+        values: '0x11 1x13'
+      - series: 'xone_evm_pq_verify_total{instance="ignored",job="xone",precompile="mldsa65",outcome="valid"}'
+        values: '0x11 1x13'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: XonePqLegacyPeersInStrictMode
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: XonePqLegacyPeersInStrictMode
+        exp_alerts:
+          - exp_labels: {"instance": "strict", "job": "xone", "severity": "warning", "transport": "legacy"}
+            exp_annotations:
+              summary: "strict: legacy peers connected in strict PQ mode"
+      - eval_time: 5m
+        alertname: XonePqStrictModeLost
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: XonePqStrictModeLost
+        exp_alerts:
+          - exp_labels: {"instance": "lost", "job": "xone", "severity": "critical", "pq_expected": "true", "mode": "strict"}
+            exp_annotations:
+              summary: "lost: expected strict PQ mode is disabled"
+      - eval_time: 5m
+        alertname: XonePqRlpxHandshakeFailureRatio
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: XonePqRlpxHandshakeFailureRatio
+        exp_alerts:
+          - exp_labels: {"instance": "failing", "job": "xone", "severity": "warning"}
+            exp_annotations:
+              summary: "failing: more than 10% of RLPx handshakes are failing"
+      - eval_time: 5m
+        alertname: XonePqRlpxRefusals
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: XonePqRlpxRefusals
+        exp_alerts:
+          - exp_labels: {"instance": "counters", "job": "xone", "severity": "warning", "reason": "pq_required"}
+            exp_annotations:
+              summary: "counters: RLPx PQ handshake refused (pq_required); check the rollout"
+          - exp_labels: {"instance": "counters", "job": "xone", "severity": "warning", "reason": "invalid_pq_extension"}
+            exp_annotations:
+              summary: "counters: RLPx PQ handshake refused (invalid_pq_extension); check the rollout"
+      - eval_time: 5m
+        alertname: XonePqRlpxDowngrades
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: XonePqRlpxDowngrades
+        exp_alerts:
+          - exp_labels: {"instance": "counters", "job": "xone", "severity": "warning"}
+            exp_annotations:
+              summary: "counters: an advertised PQ peer negotiated legacy RLPx"
+      - eval_time: 5m
+        alertname: XonePqTlsRefusals
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: XonePqTlsRefusals
+        exp_alerts:
+          - exp_labels: {"instance": "counters", "job": "xone", "severity": "warning", "endpoint": "rpc listener", "pq_tls_expected": "true"}
+            exp_annotations:
+              summary: "counters: TLS handshake refused on rpc listener; check the rollout"
+      - eval_time: 5m
+        alertname: XonePqVerifyErrors
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: XonePqVerifyErrors
+        exp_alerts:
+          - exp_labels: {"instance": "counters", "job": "xone", "severity": "warning", "precompile": "mldsa65", "outcome": "malformed"}
+            exp_annotations:
+              summary: "counters: PQ verifier mldsa65 returned malformed"
+          - exp_labels: {"instance": "counters", "job": "xone", "severity": "warning", "precompile": "slhdsa", "outcome": "out_of_gas"}
+            exp_annotations:
+              summary: "counters: PQ verifier slhdsa returned out_of_gas"
+  # A first event before the first scrape must still fire, and the alert must clear.
+  - interval: 1m
+    input_series:
+      - series: 'xone_p2p_rlpx_refusals_total{instance="first",job="xone",reason="pq_required"}'
+        values: '1x12'
+      - series: 'xone_p2p_rlpx_refusals_total{instance="first",job="xone",reason="invalid_pq_extension"}'
+        values: '1x12'
+      - series: 'xone_p2p_rlpx_downgrade_total{instance="first",job="xone"}'
+        values: '1x12'
+      - series: 'xone_tls_refusals_total{instance="first",job="xone",endpoint="rpc listener",pq_tls_expected="true"}'
+        values: '1x12'
+      - series: 'xone_evm_pq_verify_total{instance="first",job="xone",precompile="mldsa65",outcome="malformed"}'
+        values: '1x12'
+      - series: 'xone_evm_pq_verify_total{instance="first",job="xone",precompile="slhdsa",outcome="out_of_gas"}'
+        values: '1x12'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: XonePqRlpxRefusals
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: XonePqRlpxRefusals
+        exp_alerts:
+          - exp_labels: {"instance": "first", "job": "xone", "severity": "warning", "reason": "pq_required"}
+            exp_annotations:
+              summary: "first: RLPx PQ handshake refused (pq_required); check the rollout"
+          - exp_labels: {"instance": "first", "job": "xone", "severity": "warning", "reason": "invalid_pq_extension"}
+            exp_annotations:
+              summary: "first: RLPx PQ handshake refused (invalid_pq_extension); check the rollout"
+      - eval_time: 4m
+        alertname: XonePqRlpxRefusals
+        exp_alerts: []
+      - eval_time: 0m
+        alertname: XonePqRlpxDowngrades
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: XonePqRlpxDowngrades
+        exp_alerts:
+          - exp_labels: {"instance": "first", "job": "xone", "severity": "warning"}
+            exp_annotations:
+              summary: "first: an advertised PQ peer negotiated legacy RLPx"
+      - eval_time: 4m
+        alertname: XonePqRlpxDowngrades
+        exp_alerts: []
+      - eval_time: 0m
+        alertname: XonePqTlsRefusals
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: XonePqTlsRefusals
+        exp_alerts:
+          - exp_labels: {"instance": "first", "job": "xone", "severity": "warning", "endpoint": "rpc listener", "pq_tls_expected": "true"}
+            exp_annotations:
+              summary: "first: TLS handshake refused on rpc listener; check the rollout"
+      - eval_time: 4m
+        alertname: XonePqTlsRefusals
+        exp_alerts: []
+      - eval_time: 0m
+        alertname: XonePqVerifyErrors
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: XonePqVerifyErrors
+        exp_alerts:
+          - exp_labels: {"instance": "first", "job": "xone", "severity": "warning", "precompile": "mldsa65", "outcome": "malformed"}
+            exp_annotations:
+              summary: "first: PQ verifier mldsa65 returned malformed"
+          - exp_labels: {"instance": "first", "job": "xone", "severity": "warning", "precompile": "slhdsa", "outcome": "out_of_gas"}
+            exp_annotations:
+              summary: "first: PQ verifier slhdsa returned out_of_gas"
+      - eval_time: 4m
+        alertname: XonePqVerifyErrors
+        exp_alerts: []

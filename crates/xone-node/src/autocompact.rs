@@ -47,13 +47,13 @@ pub fn note_work(store: &Path) -> Result<(), String> {
     std::fs::write(&p, b"1").map_err(|e| format!("{}: {e}", p.display()))
 }
 
-pub fn take_work(store: &Path) -> bool {
-    let p = store.join("compact-work");
-    if !p.exists() {
-        return false;
-    }
-    let _ = std::fs::remove_file(&p);
-    true
+pub fn has_work(store: &Path) -> bool {
+    store.join("compact-work").exists()
+}
+
+/// Cleared only after a compaction has succeeded, so a failed rewrite keeps the work due.
+pub fn clear_work(store: &Path) {
+    let _ = std::fs::remove_file(store.join("compact-work"));
 }
 
 /// Present from just before the first swap rename until after the second: the compacted
@@ -109,6 +109,8 @@ pub fn run(store: &Path, keep_old: bool) -> Result<String, String> {
     if !src.exists() {
         return Err(format!("{}: no chain database", src.display()));
     }
+    // before anything is created or removed: a schema this build does not read is left as it is
+    mdbx::refuse_newer_schema(&src)?;
     let dst = store.join("chain.mdbx.compact");
     if dst.exists() {
         std::fs::remove_dir_all(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;
@@ -146,6 +148,83 @@ pub fn run(store: &Path, keep_old: bool) -> Result<String, String> {
     }
 }
 
+/// What [`after_import`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterImport {
+    /// `chain.mdbx` was rewritten and swapped in: its size in bytes before and after, and the
+    /// message of [`run`].
+    Compacted {
+        before: u64,
+        after: u64,
+        message: String,
+    },
+    /// Nothing was changed, and why.
+    Skipped(String),
+}
+
+/// Free pages below which a compaction after an import is not worth the rewrite (64 MiB).
+pub const MIN_RECLAIM_BYTES: u64 = 64 << 20;
+
+fn db_file_len(db: &Path) -> u64 {
+    std::fs::metadata(db.join("mdbx.dat")).map_or(0, |m| m.len())
+}
+
+/// Compacts `store/chain.mdbx` once a one-shot import has finished and its `Core` is dropped (so
+/// the last blocks are steady and the datadir lock is free). `free_bytes` is the free space of the
+/// volume. It swaps the database exactly as `xone db compact` does ([`run`]: marker, two renames,
+/// [`repair`] at the next start), so a stop at any point leaves the previous or the compacted
+/// database whole. A bulk import commits one block at a time, and the pages each commit rewrites
+/// stay as free pages until compaction; the datadir is then mostly free pages.
+///
+/// Skipped, with nothing changed, when fewer than `min_reclaim` bytes are free pages, or when the
+/// volume cannot hold the copy (the live rows, an eighth more, and one growth step) beside the
+/// old database. The old database is removed only after the compacted one is in place.
+pub fn after_import(
+    store: &Path,
+    free_bytes: u64,
+    min_reclaim: u64,
+) -> Result<AfterImport, String> {
+    use xone_db::mdbx;
+    if let Some(m) = repair(store)? {
+        eprintln!("db: {m}");
+    }
+    let db = store.join("chain.mdbx");
+    if !db.exists() {
+        return Ok(AfterImport::Skipped("no chain database".into()));
+    }
+    // exclusive: a running node holds this lock
+    let _lock = match xone_db::segments::OsDir::open(store) {
+        Ok(l) => l,
+        Err(e) => return Ok(AfterImport::Skipped(format!("datadir lock: {e}"))),
+    };
+    let (live, reclaim) = {
+        let env = mdbx::Env::open_read_only(&db).map_err(|e| e.to_string())?;
+        let (_, used) = env.size().map_err(|e| e.to_string())?;
+        let free = env.freelist_bytes().map_err(|e| e.to_string())?;
+        (used.saturating_sub(free), free)
+    };
+    if reclaim < min_reclaim {
+        return Ok(AfterImport::Skipped(format!(
+            "{reclaim} bytes of free pages, below {min_reclaim}"
+        )));
+    }
+    let need = live
+        .saturating_add(live / 8)
+        .saturating_add(mdbx::DEFAULT_GROWTH_STEP as u64);
+    if free_bytes < need {
+        return Ok(AfterImport::Skipped(format!(
+            "{free_bytes} bytes free, the copy needs about {need}"
+        )));
+    }
+    let before = db_file_len(&db);
+    let message = run(store, false)?;
+    Ok(AfterImport::Compacted {
+        before,
+        after: db_file_len(&db),
+        message,
+    })
+}
+
 /// At node start: if autocompact is on, work was noted, and the interval has passed,
 /// compact before the live environment is opened.
 pub fn maybe_at_start(
@@ -158,20 +237,25 @@ pub fn maybe_at_start(
     if !enabled {
         return Ok(repaired);
     }
-    let work = store.join("compact-work").exists();
-    if !is_due(store, interval_secs) {
-        return Ok(None);
+    // pending work and an elapsed interval are both required: the interval alone never rewrites
+    if !has_work(store) || !is_due(store, interval_secs) {
+        return Ok(repaired);
     }
-    if !work && last_compact_secs(store).is_some() {
-        // already compacted within the interval unless this is the first run with a database
-        // is_due already encodes that; reach here only when due.
-    }
-    let _ = take_work(store);
-    // lock is taken by the later Core open; compact at start is only safe if
-    // nothing else holds the datadir. Try the exclusive lock first.
+    // compact at start is only safe if nothing else holds the datadir: take the exclusive lock
     let _lock = xone_db::segments::OsDir::open(store)
         .map_err(|e| format!("automatic compaction skipped: datadir lock: {e}"))?;
-    run(store, false).map(Some)
+    // the same check again under the lock: another start may have compacted meanwhile
+    if !has_work(store) || !is_due(store, interval_secs) {
+        return Ok(repaired);
+    }
+    // a schema this build does not read is refused before anything is rewritten
+    let src = store.join("chain.mdbx");
+    if src.exists() {
+        xone_db::mdbx::refuse_newer_schema(&src)?;
+    }
+    let msg = run(store, false)?;
+    clear_work(store);
+    Ok(Some(msg))
 }
 
 #[cfg(test)]
@@ -241,8 +325,168 @@ mod tests {
         std::fs::write(stamp_path(&d), "1\n").unwrap();
         assert!(is_due(&d, 10));
         note_work(&d).unwrap();
-        assert!(take_work(&d));
-        assert!(!take_work(&d));
+        assert!(has_work(&d));
+        clear_work(&d);
+        assert!(!has_work(&d));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Automatic compaction needs pending work as well as an elapsed interval, and the work
+    /// note is cleared only once the rewrite has succeeded.
+    #[test]
+    fn autocompact_needs_work_and_keeps_the_note_on_failure() {
+        use xone_db::mdbx::{Env, T};
+        let store = scratch("at-start");
+        let db = store.join("chain.mdbx");
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        {
+            let env = Env::open(&db, &names).unwrap();
+            let w = env.write().unwrap();
+            w.put(T::SegIdx, &1u32.to_be_bytes(), b"row").unwrap();
+            w.commit().unwrap();
+        }
+        // due by interval (no stamp), but no work noted: untouched, no stamp written
+        assert_eq!(maybe_at_start(&store, true, 1).unwrap(), None);
+        assert!(!stamp_path(&store).exists());
+        assert!(!has_work(&store));
+        // a failed rewrite keeps the note: a leftover file blocks the replacement directory
+        note_work(&store).unwrap();
+        let blocker = store.join("chain.mdbx.compact");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert!(maybe_at_start(&store, true, 1).is_err());
+        assert!(has_work(&store));
+        std::fs::remove_file(&blocker).unwrap();
+        // work noted, due: compacted, and only then the note is cleared
+        let m = maybe_at_start(&store, true, 1).unwrap();
+        assert!(m.is_some());
+        assert!(!has_work(&store));
+        assert!(stamp_path(&store).exists());
+        // not due any more: a new note waits for the interval
+        note_work(&store).unwrap();
+        assert_eq!(maybe_at_start(&store, true, 10_000).unwrap(), None);
+        assert!(has_work(&store));
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// A database with free pages is compacted after an import; one that cannot hold the copy,
+    /// or has too little to reclaim, is left as it was.
+    #[test]
+    fn after_import_compacts_only_when_it_pays_and_fits() {
+        use xone_db::mdbx::{Env, T};
+        let store = scratch("after-import");
+        let db = store.join("chain.mdbx");
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        let val = vec![7u8; 4096];
+        {
+            let env = Env::open(&db, &names).unwrap();
+            // fill past one 64 MiB growth step (a copy is never allocated below one step),
+            // commit, then delete most of it: the freed pages stay in the file
+            for chunk in 0..24u32 {
+                let w = env.write().unwrap();
+                for i in 0..1024u32 {
+                    w.put(T::SegIdx, &(chunk * 1024 + i).to_be_bytes(), &val)
+                        .unwrap();
+                }
+                w.commit().unwrap();
+            }
+            let w = env.write().unwrap();
+            w.del_range(T::SegIdx, &[], Some(&(24000u32).to_be_bytes()))
+                .unwrap();
+            w.commit().unwrap();
+        }
+        // bytes allocated on disk: the file is sparse and its apparent size is a 64 MiB step
+        let len = |d: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(d.join("mdbx.dat")).unwrap().blocks() * 512
+        };
+        let before = len(&db);
+        // too little free space for the copy: untouched
+        let r = after_import(&store, 0, 0).unwrap();
+        assert!(matches!(r, AfterImport::Skipped(_)), "{r:?}");
+        assert_eq!(len(&db), before);
+        // too little to reclaim: untouched
+        let r = after_import(&store, u64::MAX, u64::MAX).unwrap();
+        assert!(matches!(r, AfterImport::Skipped(_)), "{r:?}");
+        assert_eq!(len(&db), before);
+        // compacted: the rows are all there, the file is smaller, nothing is left beside it
+        let r = after_import(&store, u64::MAX, 0).unwrap();
+        let AfterImport::Compacted { after, .. } = r else {
+            panic!("{r:?}")
+        };
+        assert!(after < before, "{after} >= {before}");
+        assert!(!store.join("chain.mdbx.old").exists());
+        assert!(!store.join("chain.mdbx.compact").exists());
+        assert!(!store.join(SWAP_MARKER).exists());
+        let env = Env::open(&db, &names).unwrap();
+        let rd = env.read().unwrap();
+        assert_eq!(
+            rd.get(T::SegIdx, &24000u32.to_be_bytes()).unwrap(),
+            Some(val.clone())
+        );
+        assert_eq!(rd.get(T::SegIdx, &23999u32.to_be_bytes()).unwrap(), None);
+        drop(rd);
+        drop(env);
+        // an interrupted swap is finished or undone first, never skipped over
+        let s2 = scratch("after-import-repair");
+        std::fs::create_dir_all(s2.join("chain.mdbx.old")).unwrap();
+        std::fs::write(s2.join("chain.mdbx.old").join("data"), "old").unwrap();
+        let _ = after_import(&s2, u64::MAX, 0);
+        assert!(s2.join("chain.mdbx").join("data").exists());
+        assert!(!s2.join("chain.mdbx.old").exists());
+        for x in [store, s2] {
+            let _ = std::fs::remove_dir_all(&x);
+        }
+    }
+
+    /// `run` (and so `xone db compact`) and autocompact at start refuse a schema
+    /// newer than this build reads, before anything is created, swapped or deleted.
+    #[test]
+    fn a_newer_schema_is_not_compacted() {
+        use xone_db::mdbx::{Env, KNOWN_SCHEMA, T};
+        let store = scratch("newer-schema");
+        let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
+        {
+            let env = Env::open(&store.join("chain.mdbx"), &names).unwrap();
+            let tx = env.write().unwrap();
+            tx.put(T::Meta, b"gen", &[1]).unwrap();
+            tx.put(T::Meta, b"schema", &(KNOWN_SCHEMA + 1).to_le_bytes())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let files = |d: &Path| {
+            let mut v: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = files(&store);
+        let e = run(&store, false).unwrap_err();
+        assert!(e.contains(&format!("schema {}", KNOWN_SCHEMA + 1)), "{e}");
+        assert_eq!(
+            files(&store),
+            before,
+            "nothing was created, swapped or removed"
+        );
+        // at start (it takes the datadir lock first, which may add a lock file); the compact-work
+        // note is not consumed, because the refusal comes before take_work
+        note_work(&store).unwrap();
+        let e = maybe_at_start(&store, true, 1).unwrap_err();
+        assert!(e.contains("newer than"), "{e}");
+        assert!(
+            store.join("compact-work").exists(),
+            "the work note is left in place"
+        );
+        for gone in [
+            "chain.mdbx.old",
+            "chain.mdbx.compact",
+            SWAP_MARKER,
+            "last-compact",
+        ] {
+            assert!(!store.join(gone).exists(), "{gone}");
+        }
+        assert!(store.join("chain.mdbx").exists());
+        let _ = std::fs::remove_dir_all(&store);
     }
 }

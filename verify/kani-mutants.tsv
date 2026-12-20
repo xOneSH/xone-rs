@@ -1,0 +1,5 @@
+# crate	file	from	to	harness that must fail
+xone-consensus	crates/xone-consensus/src/v2/epoch_switch.rs	Ok((qc.round < start, num))	Ok((qc.round <= start, num))	v2::epoch_switch::proofs::switch_is_qc_in_an_earlier_epoch_1_and_2
+xone-consensus	crates/xone-consensus/src/reward/tiered.rs	        .saturating_add(cap(cfg.max_observer_nodes))\n        .min(pool.len());	        .saturating_add(cap(cfg.max_observer_nodes));	reward::tiered::proofs::tiers_partition_a_prefix_of_the_pool
+xone-consensus	crates/xone-consensus/src/reward/mod.rs	if !reward.is_finite() || reward < 0.0 {	if !reward.is_finite() {	reward::proofs::tier_reward_is_total
+xone-consensus	crates/xone-consensus/src/verify/eth_header.rs	let mut d = pd.saturating_add(offset);	let mut d = pd + offset;	verify::eth_header::proofs::difficulty_never_overflows

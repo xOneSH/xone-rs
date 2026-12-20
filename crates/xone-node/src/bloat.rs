@@ -69,7 +69,7 @@ pub fn slot(p: &Plan, i: u64, j: u64) -> B256 {
 fn sender(p: &Plan) -> secp256k1::SecretKey {
     let mut k = h(&[b"sender", &p.seed.to_be_bytes()]);
     loop {
-        if let Ok(s) = secp256k1::SecretKey::from_slice(k.as_slice()) {
+        if let Ok(s) = secp256k1::SecretKey::from_secret_bytes(k.0) {
             return s;
         }
         k = keccak256(k);
@@ -83,7 +83,12 @@ pub fn genesis(p: &Plan) -> Result<(ChainSpec, Genesis), String> {
     }
     let key = sender(p);
     let from = crate::netgen::address_of(&key);
-    let (gjson, table) = crate::dev::chain_with(&[from], 2, crate::dev::CHAIN_ID)?;
+    let (gjson, table) = crate::dev::chain_with(
+        &[from],
+        2,
+        crate::dev::CHAIN_ID,
+        crate::dev::Upgrades::Devnet,
+    )?;
     let mut g = Genesis::from_json(&gjson).map_err(|e| e.to_string())?;
     g.gas_limit = p.gas_limit;
     g.alloc.insert(
@@ -229,12 +234,13 @@ pub fn cold_sload(datadir: &Path, blocks: u64) -> Result<ColdReport, String> {
             p.gas_limit
         ));
     }
-    let hist = core.hist.read();
     let mut out: Result<ColdReport, String> = Err("cold-sload: no head state".into());
     let mut cursor = 0u64; // the next unread slot, accounts after each other
     core.chain
         .reader()
         .with_state(parent_hash, &mut |s| {
+            // store first, then history: the fixed lock order
+            let hist = core.hist.read();
             let view = Dyn(s);
             let nonce0 = xone_state::StateRead::account(&view, from).map_or(0, |a| a.nonce);
             let mut rep = ColdReport {

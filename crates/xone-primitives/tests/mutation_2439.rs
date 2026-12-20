@@ -4,7 +4,7 @@
 
 use alloy_primitives::{Bytes, U256};
 use xone_primitives::limits::{BoundedQueue, Offence, Overflow, PeerBudget, PeerLimits};
-use xone_primitives::{Header, HeaderLayout, SealedHeader, WideBalance, HYBRID_FRAMING};
+use xone_primitives::{Header, HeaderLayout, WideBalance};
 
 #[test]
 fn wide_balance_subtracts_its_whole_value_and_converts_only_when_narrow() {
@@ -22,17 +22,11 @@ fn wide_balance_subtracts_its_whole_value_and_converts_only_when_narrow() {
     assert_eq!(wide.to_u256(), None);
 }
 
-#[test]
-fn hybrid_framing_is_version_two_ids_and_two_lengths() {
-    assert_eq!(HYBRID_FRAMING, 1 + 2 + 2 + 2 + 4);
-    assert_eq!(HYBRID_FRAMING, 11);
-}
-
 fn eth_header() -> Header {
     Header {
         number: 5,
         gas_limit: 30_000_000,
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         base_fee: Some(U256::from(7u64)),
         // a `None` before a later `Some` is encoded as the 0x80 placeholder
         withdrawals_hash: None,
@@ -48,7 +42,7 @@ fn a_hash_placeholder_decodes_to_none_and_trailing_bytes_are_left() {
     let mut raw = alloy_rlp::encode(&h);
     raw.extend_from_slice(&[0xc0, 0x01]);
     let mut buf = raw.as_slice();
-    let d = Header::decode_with_layout(&mut buf, true).unwrap();
+    let d = Header::decode_as(&mut buf, HeaderLayout::Ethereum).unwrap();
     assert_eq!(d, h);
     assert_eq!(buf, &[0xc0, 0x01]);
     let mut buf = raw.as_slice();
@@ -56,7 +50,7 @@ fn a_hash_placeholder_decodes_to_none_and_trailing_bytes_are_left() {
     assert_eq!(d.withdrawals_hash, None);
     assert_eq!(d.blob_gas_used, Some(0));
     assert!(
-        d.ethereum_layout,
+        d.is_ethereum_layout(),
         "a short extraData that decodes both ways is Ethereum"
     );
     assert_eq!(buf, &[0xc0, 0x01]);
@@ -71,7 +65,7 @@ fn subnet_header(n: u64) -> Header {
         number: n,
         gas_limit: 30_000_000,
         extra_data: Bytes::from(extra),
-        subnet_layout: true,
+        layout: xone_primitives::HeaderLayout::XdcSubnet,
         next_validators: Bytes::from(vec![0x11; 20]),
         ..Header::default()
     }
@@ -103,16 +97,7 @@ fn a_subnet_header_list_decodes_every_header_and_refuses_bad_framing() {
     // the plain path is not the subnet decoder
     let mut buf = raw.as_slice();
     let plain = Header::decode_list_spec(&mut buf, false);
-    assert!(plain.map_or(true, |l| l.iter().all(|h| !h.subnet_layout)));
-}
-
-#[test]
-fn sealed_header_gives_back_the_header_it_sealed() {
-    let h = eth_header();
-    let s = SealedHeader::seal(h.clone());
-    assert_eq!(s.header(), &h);
-    assert_eq!(s.hash(), h.hash());
-    assert_eq!(s.into_inner(), h);
+    assert!(plain.map_or(true, |l| l.iter().all(|h| !h.is_subnet_layout())));
 }
 
 #[test]

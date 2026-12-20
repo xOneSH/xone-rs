@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
 //! snap/1 decoding never panics on arbitrary bytes, and a message that decodes encodes back to
 //! the same bytes. Same body as `fuzz/fuzz_targets/snap_messages.rs`; this runs in `cargo test`.
 

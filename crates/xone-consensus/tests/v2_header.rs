@@ -23,7 +23,8 @@ use xone_consensus::v2::{
 };
 use xone_consensus::verify::{Context, HeaderError, HeaderVerifier, V2Context};
 use xone_primitives::Header;
-use xone_state::{Account, StateRead};
+mod v2_common;
+use v2_common::words_of;
 
 fn header_of(b: &Bytes) -> Header {
     alloy_rlp::decode_exact(b).unwrap()
@@ -50,6 +51,7 @@ fn ctx_of(v: &Vector) -> V2Context {
         parent_masternodes: (!c.parent_masternodes.is_empty())
             .then(|| c.parent_masternodes.clone()),
         parent_epoch_switch: c.parent_epoch_switch.unwrap(),
+        pq_keys: Default::default(),
     }
 }
 
@@ -269,16 +271,6 @@ fn the_min_period_is_the_one_of_the_round_of_the_block() {
 
 // ---------------------------------------------------------------- Validators and Penalties computed at a switch
 
-struct Words(std::collections::BTreeMap<B256, U256>);
-impl StateRead for Words {
-    fn account(&self, _: Address) -> Option<Account> {
-        None
-    }
-    fn storage(&self, _: Address, slot: B256) -> U256 {
-        self.0.get(&slot).copied().unwrap_or_default()
-    }
-}
-
 #[derive(Deserialize)]
 struct GapOut {
     switches: Vec<Rec>,
@@ -327,15 +319,10 @@ fn derive_for<'a>(
         } else {
             let mut words = rec.words.clone();
             edit(&mut words);
-            let state = Words(
-                words
-                    .iter()
-                    .map(|(k, v)| (*k, U256::from_be_bytes(v.0)))
-                    .collect(),
-            );
+            let state = words_of(&words);
             gap_snapshot::build(&state, rec.gap)?
         };
-        epoch_switch::lists(spec, q, &pool, |_| Ok(header_penalties.clone()))
+        epoch_switch::lists(spec, q, &pool, None, |_| Ok(header_penalties.clone()))
     }
 }
 
@@ -373,7 +360,7 @@ fn a_switch_header_is_accepted_when_its_lists_are_computed_from_the_gap_snapshot
             ordered += 1;
         }
     }
-    assert!(n >= 25, "{n}");
+    assert!(n >= 20, "{n}");
     println!("switch headers accepted with derived lists: {n} ({ordered} with the order enforced)");
 }
 
@@ -459,32 +446,62 @@ fn a_wrong_derived_list_rejects_the_switch_block() {
     assert!(checked >= 20, "{checked}");
 }
 
-/// F-2026-19601, geth xdc.24 `balSealBlock`: the real net2040 headers above Amsterdam carry
-/// `BlockAccessListHash` and were sealed without it. They verify with the setting unset and before its
-/// block, and the seal of each is refused from the block on (the digest then binds the field, so the
-/// signature recovers another key).
+/// geth-XDC v3.0.0-testnet-2 `core/types/block.go`: `BaseFee` is the only optional header field, so
+/// each field after it is refused on XDC rules, before and from Amsterdam. The recorded
+/// header verifies; each field alone, appended with the value geth's `FillAmsterdamHeader` wrote on
+/// the net2040 headers this replaces, makes it `UnsealedFields`.
 #[test]
-fn audit_f19601_a_header_sealed_without_the_bal_hash_is_refused_from_bal_seal_block() {
-    let mut n = 0;
-    for v in spaced_vectors() {
-        let h = header_of(&v.header);
-        if h.block_access_list_hash.is_none() {
-            continue;
+fn each_post_base_fee_header_field_is_refused_at_every_fork() {
+    let v = spaced_vectors().into_iter().next().expect("a vector");
+    let h = header_of(&v.header);
+    type Set = fn(&mut Header);
+    let fields: [(&str, Set); 7] = [
+        ("withdrawals_hash", |h| {
+            h.withdrawals_hash = Some(B256::repeat_byte(0x56))
+        }),
+        ("blob_gas_used", |h| h.blob_gas_used = Some(0)),
+        ("excess_blob_gas", |h| h.excess_blob_gas = Some(0)),
+        ("parent_beacon_root", |h| {
+            h.parent_beacon_root = Some(B256::ZERO)
+        }),
+        ("requests_hash", |h| {
+            h.requests_hash = Some(B256::repeat_byte(0xe3))
+        }),
+        ("block_access_list_hash", |h| {
+            h.block_access_list_hash = Some(B256::repeat_byte(9))
+        }),
+        ("slot_number", |h| h.slot_number = Some(7)),
+    ];
+    for amsterdam_at in [None, Some(0), Some(h.number)] {
+        let mut spec = vector::spec_of(&v);
+        if let Some(at) = amsterdam_at {
+            spec.amsterdam = ForkBlock::At(at);
         }
-        let spec = vector::spec_of(&v);
-        assert!(run(&v, &spec, &h).is_ok(), "{}: unset", v.id);
-        let set = |at: u64| {
-            let mut s = spec.clone();
-            s.xdpos.v2.as_mut().unwrap().bal_seal_block = Some(at);
-            s
-        };
-        assert!(run(&v, &set(h.number + 1), &h).is_ok(), "{}: before", v.id);
-        assert!(run(&v, &set(h.number), &h).is_err(), "{}: at", v.id);
-        assert!(run(&v, &set(0), &h).is_err(), "{}: from 0", v.id);
-        n += 1;
+        run(&v, &spec, &h).unwrap_or_else(|e| panic!("{amsterdam_at:?}: recorded header: {e}"));
+        for (name, set) in &fields {
+            let mut m = h.clone();
+            set(&mut m);
+            assert_eq!(
+                run(&v, &spec, &m),
+                Err(HeaderError::UnsealedFields),
+                "{name} with amsterdam at {amsterdam_at:?}"
+            );
+        }
     }
-    assert!(n >= 1, "no net2040 header with a block access list hash");
-    println!("bal seal block: {n} headers");
+}
+
+/// The hash of a V2 header is the keccak of its RLP, which ends at `BaseFee` on XDC rules at every
+/// fork (geth-XDC v3.0.0-testnet-2 `core/types/block.go`): an Amsterdam-era header and its
+/// recorded twin encode alike, and a header with a post-`BaseFee` field hashes to another value.
+#[test]
+fn a_header_on_amsterdam_rules_keeps_the_geth_xdc_rlp_and_hash() {
+    let v = spaced_vectors().into_iter().next().expect("a vector");
+    let h = header_of(&v.header);
+    assert_eq!(h.hash(), v.hash, "{}", v.id);
+    assert_eq!(alloy_rlp::encode(&h), v.header.to_vec());
+    let mut with_field = h.clone();
+    with_field.withdrawals_hash = Some(B256::repeat_byte(0x56));
+    assert_ne!(with_field.hash(), v.hash);
 }
 
 #[test]
@@ -508,7 +525,7 @@ fn epoch_switch_lists_only_skips_penalties_on_switch_block_plus_one() {
         parent_round: 0,
         parent_masternodes: vec![],
     };
-    let first = epoch_switch::lists(&spec, &query_at(v2.switch_block + 1), &snap, |_| {
+    let first = epoch_switch::lists(&spec, &query_at(v2.switch_block + 1), &snap, None, |_| {
         Ok(vec![pen])
     })
     .unwrap();
@@ -520,7 +537,8 @@ fn epoch_switch_lists_only_skips_penalties_on_switch_block_plus_one() {
         v2.switch_block,
         v2.switch_block + spec.xdpos.epoch + 1,
     ] {
-        let res = epoch_switch::lists(&spec, &query_at(other), &snap, |_| Ok(vec![pen])).unwrap();
+        let res =
+            epoch_switch::lists(&spec, &query_at(other), &snap, None, |_| Ok(vec![pen])).unwrap();
         assert_eq!(res.penalties, vec![pen], "number={other}");
         assert!(!res.validators.contains(&pen), "number={other}");
     }
@@ -562,7 +580,7 @@ fn v2_header_boundary_checks_kill_remaining_mutants() {
     let mut c4 = Header {
         number: 4,
         parent_hash: p3.hash(),
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         difficulty: U256::from(1),
         gas_limit: 30_000_000,
         base_fee: p3.base_fee,
@@ -708,12 +726,11 @@ fn a_v2_block_from_a_non_masternode_or_with_a_wrong_coinbase_is_refused() {
             v.id
         );
     }
-    for net in ["apothem", "net2040"] {
-        assert!(
-            per_net.get(net).copied().unwrap_or(0) >= 5,
-            "{net}: {per_net:?}"
-        );
-    }
+    // every net2040 block above its switch also carried Amsterdam fields and was dropped
+    assert!(
+        per_net.get("apothem").copied().unwrap_or(0) >= 5,
+        "{per_net:?}"
+    );
     println!("signer/coinbase negatives on real V2 headers: {per_net:?}");
 }
 

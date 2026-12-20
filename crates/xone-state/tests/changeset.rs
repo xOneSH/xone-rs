@@ -12,7 +12,7 @@ use proptest::prelude::*;
 use std::collections::BTreeMap;
 use xone_primitives::{WideBalance, WideBalanceError};
 use xone_state::{
-    trie::flat_root, Account, FlatRead, MemFlat, StateDiff, StateProvider, StateRead,
+    trie::flat_root, Account, FlatRead, FlatWrite, MemFlat, StateDiff, StateProvider, StateRead,
 };
 
 fn balance() -> impl Strategy<Value = WideBalance> {
@@ -170,6 +170,47 @@ proptest! {
             prop_assert_eq!(flat_root(p.flat()), flat_root(&snaps[k]));
         }
     }
+
+    /// A recording flat state names every account and slot that a block writes, on both
+    /// write paths (a diff applied to the flat state, a block committed through the provider). So a
+    /// checkpoint of the named rows, as the replay harness saves it, loads as the same state.
+    #[test]
+    fn a_checkpoint_of_the_named_rows_loads_as_the_written_state(base in diff(), diffs in prop::collection::vec(diff(), 1..6)) {
+        // a block writes a slot only of an account it leaves present (SSTORE touches the account)
+        let block = |mut d: StateDiff| {
+            d.storage.retain(|(x, _), _| !matches!(d.accounts.get(x), Some(None)));
+            for (x, _) in d.storage.keys() {
+                d.accounts.entry(*x).or_insert_with(|| Some(Account::default()));
+            }
+            d
+        };
+        let (base, diffs) = (block(base), diffs.into_iter().map(block).collect::<Vec<_>>());
+        let h = |k: usize| keccak256([k as u8]);
+        let mut flat = MemFlat::recording();
+        base.apply(&mut flat).unwrap();
+        let mut p = StateProvider::new(flat.clone(), 0, h(0), 16);
+        for (k, d) in diffs.iter().enumerate() {
+            d.apply(&mut flat).unwrap();
+            p.commit_block(h(k + 1), h(k), d).unwrap();
+        }
+        for (path, f) in [("apply", &flat), ("commit_block", p.flat())] {
+            let loaded = checkpoint_round_trip(f);
+            prop_assert_eq!(probe(&Flat(&loaded)), probe(&Flat(f)), "{}", path);
+            prop_assert_eq!(flat_root(&loaded), flat_root(f), "{}", path);
+        }
+    }
+}
+
+/// The flat state a checkpoint of `f` loads as: the accounts and slots `f` can name, written again.
+fn checkpoint_round_trip(f: &MemFlat) -> MemFlat {
+    let mut out = MemFlat::default();
+    for (a, acc) in f.accounts() {
+        out.set_account(a, Some(acc));
+        for (k, v) in f.slots(a) {
+            out.set_slot(a, k, v);
+        }
+    }
+    out
 }
 
 proptest! {
@@ -186,14 +227,12 @@ proptest! {
         mid.apply(&mut parent).unwrap();
         p.commit_block(h(2), h(1), &mid).unwrap();
         // A and B are both children of block 2; the head is block 2 too.
-        p.insert_side(h(10), h(2), da.clone()).unwrap();
-        p.insert_side(h(11), h(2), db.clone()).unwrap();
         let head_before = p.flat().clone();
         let (mut ma, mut mb) = (parent.clone(), parent.clone());
         da.apply(&mut ma).unwrap();
         db.apply(&mut mb).unwrap();
-        prop_assert_eq!(probe(&p.at(h(10)).unwrap()), probe(&Flat(&ma)));
-        prop_assert_eq!(probe(&p.at(h(11)).unwrap()), probe(&Flat(&mb)));
+        prop_assert_eq!(probe(&p.at(h(2)).unwrap().child(&da)), probe(&Flat(&ma)));
+        prop_assert_eq!(probe(&p.at(h(2)).unwrap().child(&db)), probe(&Flat(&mb)));
         prop_assert_eq!(probe(&p.at(h(2)).unwrap()), probe(&Flat(&parent)));
         prop_assert_eq!(p.flat(), &head_before);
         prop_assert_eq!(p.head().1, h(2));

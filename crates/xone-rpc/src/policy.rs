@@ -22,6 +22,9 @@ pub enum Refusal {
     UnknownNamespace(String),
 }
 
+/// Namespaces this client served before and removed (geth-XDC never had them).
+pub const REMOVED_NAMESPACES: &[&str] = &["parity", "reth", "mev"];
+
 /// The registry of one transport: only the handlers of `namespaces` (geth `--http.api`, `--ws.api`;
 /// `rpc/endpoints.go`, `node/rpcstack.go` `enableRPC`/`enableWS` with `rpc.Server.RegisterName`).
 /// `admin`, `debug`, `miner`, `perm` and `personal` are served only when the list names them, so the defaults (`eth`, `net`,
@@ -29,14 +32,28 @@ pub enum Refusal {
 /// (`[]`: this node holds no RPC accounts, as `eth_accounts`). There is no wildcard.
 pub fn registry(namespaces: &[String]) -> Result<Registry, Refusal> {
     let mut reg = Registry::default();
+    // Namespaces removed in this release: a WARN and skipped, so an old `--http.api` list still starts
+    // the listener (geth-XDC also only warns about modules it does not have).
+    let namespaces: Vec<String> = namespaces
+        .iter()
+        .filter(|ns| {
+            let removed = REMOVED_NAMESPACES.contains(&ns.to_ascii_lowercase().as_str());
+            if removed {
+                tracing::warn!(namespace = %ns, "API namespace removed in this release; ignored");
+            }
+            !removed
+        })
+        .cloned()
+        .collect();
+    let namespaces = namespaces.as_slice();
     for ns in namespaces {
         match ns.to_ascii_lowercase().as_str() {
             "eth" => {
                 crate::eth::register(&mut reg);
                 crate::xdc_ext::register(&mut reg);
+                crate::pq_json::register_eth(&mut reg);
                 crate::xdc::register_eth_heal(&mut reg);
                 crate::xdc_v3::register_eth(&mut reg);
-                crate::bundle_compat::register(&mut reg);
             }
             "engine" => crate::engine::register(&mut reg),
             "xdc" => crate::xdc::register(&mut reg),
@@ -48,26 +65,17 @@ pub fn registry(namespaces: &[String]) -> Result<Registry, Refusal> {
                 crate::debug::register(&mut reg);
                 crate::xdc_v3::register_debug(&mut reg);
             }
-            "xdpos" => crate::xdpos::register(&mut reg),
-            "erigon" => crate::erigon::register(&mut reg),
-            "reth" => {
-                crate::reth::register(&mut reg);
-                crate::db_maint::register_reth(&mut reg);
+            "xdpos" => {
+                crate::xdpos::register(&mut reg);
+                crate::pq_json::register_xdpos(&mut reg);
             }
+            "erigon" => crate::erigon::register(&mut reg),
             "ots" => crate::ots::register(&mut reg),
             // history re-run with replaced code, opt-in as in Erigon and Nethermind
             "overlay" => crate::overlay::register(&mut reg),
             "trace" => crate::trace::register(&mut reg),
-            "parity" => {
-                crate::parity::register(&mut reg);
-                crate::db_maint::register_parity(&mut reg);
-            }
             "miner" => crate::ops_compat::register_miner(&mut reg),
             "health" => crate::health::register(&mut reg),
-            "mev" => {
-                crate::bundle_compat::register_mev(&mut reg);
-                crate::mev_sim::register(&mut reg);
-            }
             "proof" => {
                 crate::proof_ns::register(&mut reg);
                 crate::proof_call::register(&mut reg);
@@ -208,13 +216,6 @@ pub struct Principal {
 
 thread_local! {
     static WHO: RefCell<Option<Principal>> = const { RefCell::new(None) };
-}
-
-/// Runs `f` with `who` bound as the authenticated principal of this request (batches and
-/// subscriptions included).
-pub fn with_principal<R>(who: Option<Principal>, f: impl FnOnce() -> R) -> R {
-    let _g = bind_principal(who);
-    f()
 }
 
 /// Binds `who` until the guard is dropped (HTTP and WebSocket request scope).
@@ -470,7 +471,7 @@ impl Policy {
         by_acl && by_claim
     }
 
-    /// The method ACL of the current request (set by [`with_principal`]).
+    /// The method ACL of the current request (set by [`bind_principal`]).
     pub fn allow_method(&self, method: &str) -> bool {
         self.allows(method, current_principal().as_ref())
     }

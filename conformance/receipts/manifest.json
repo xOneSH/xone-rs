@@ -1,0 +1,21 @@
+{
+  "profile": "fulu-mixed-xone-reference",
+  "fork": "fulu",
+  "genesis_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "note": "Placeholder digests. Replace every 64-zero digest with the real pin before a run; the checker rejects a run whose receipt images differ from this file, and rejects tags without a digest.",
+  "images": {
+    "el_a": "xone-el@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    "el_b": "reference-el@sha256:0000000000000000000000000000000000000000000000000000000000000002",
+    "cl_a": "cl-a@sha256:0000000000000000000000000000000000000000000000000000000000000003",
+    "cl_b": "cl-b@sha256:0000000000000000000000000000000000000000000000000000000000000004",
+    "assertoor": "assertoor@sha256:0000000000000000000000000000000000000000000000000000000000000005"
+  },
+  "test_script": "conformance/receipts/check-receipts.py",
+  "required_cases": [
+    "eip7702_tx",
+    "blob_tx",
+    "precompile_call",
+    "rejection_control"
+  ],
+  "required_flags": ["restart_acked"]
+}

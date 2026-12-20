@@ -51,8 +51,8 @@ pub fn dec_shard(v: &[u8]) -> Option<Vec<u64>> {
         return None;
     }
     let mut out = Vec::with_capacity(v.len() / 8);
-    for c in v.chunks_exact(8) {
-        out.push(u64::from_be_bytes(c.try_into().ok()?));
+    for c in v.as_chunks::<8>().0 {
+        out.push(u64::from_be_bytes(*c));
     }
     if out.windows(2).any(|w| w[0] >= w[1]) {
         return None;
@@ -206,7 +206,7 @@ pub fn changeset_value(rd: &Rd<'_>, sets: T, prefix: &[u8], m: u64) -> R<Option<
 pub fn idx_of(hist: T) -> Option<(T, T)> {
     match hist {
         T::AccountHistory | T::AccountHistIdx => Some((T::AccountHistIdx, T::AccountChangeSets)),
-        T::StorageHistory | T::StorageHistIdx => Some((T::StorageHistIdx, T::StorageChangeSets)),
+        T::StorageHistory | T::StorageHistIdx => Some((T::StorageHistIdx, super::slotcs::TABLE)),
         _ => None,
     }
 }
@@ -547,12 +547,110 @@ mod tests {
                 "account at {h}"
             );
             assert_eq!(
-                changeset_value(&rd, T::StorageChangeSets, &slot, *h).unwrap(),
+                changeset_value(&rd, crate::mdbx::slotcs::TABLE, &slot, *h).unwrap(),
                 Some(vec![tag(*h), 1]),
                 "slot at {h}"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As a property: a seeded generator makes a legacy archive of 1 to 3 accounts and slots
+    /// with random heights, changeset rows the node already wrote (they must stay), a random batch
+    /// size and migration steps that abort without a commit. After the migration every legacy value is
+    /// read from its changeset and the index names its height.
+    #[test]
+    fn random_legacy_archives_keep_every_old_value_readable() {
+        for seed in 0..12u64 {
+            // the generator state comes from the seed alone, so one seed reruns on its own
+            let mut z = 2050u64 ^ seed.wrapping_mul(0xD1B5_4A32_D192_ED03);
+            let mut next = move |n: u64| {
+                z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let x = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                ((x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB) >> 7) % n
+            };
+            let (dir, env) = env_at("legacy-prop");
+            let accts: Vec<[u8; 32]> = (0..1 + next(3)).map(|i| [tag(i) + 1; 32]).collect();
+            let slots: Vec<[u8; 64]> = (0..1 + next(3)).map(|i| [tag(i) + 9; 64]).collect();
+            let (mut a_rows, mut s_rows) = (vec![], vec![]);
+            let tx = env.write().unwrap();
+            for a in &accts {
+                let mut h = 0;
+                for _ in 0..1 + next(60) {
+                    h += 1 + next(9);
+                    a_rows.push((a, h));
+                    tx.put(
+                        T::AccountHistory,
+                        &[&a[..], &be(h)[..]].concat(),
+                        &[1, 0xc0, tag(h)],
+                    )
+                    .unwrap();
+                }
+            }
+            for k in &slots {
+                let mut h = 0;
+                for _ in 0..1 + next(60) {
+                    h += 1 + next(9);
+                    s_rows.push((k, h));
+                    tx.put(
+                        T::StorageHistory,
+                        &[&k[..], &be(h)[..]].concat(),
+                        &[tag(h), 1],
+                    )
+                    .unwrap();
+                }
+            }
+            // rows the node wrote itself: their value is kept
+            let kept: Vec<_> = a_rows.iter().filter(|_| next(4) == 0).copied().collect();
+            for (a, h) in &kept {
+                tx.put(
+                    T::AccountChangeSets,
+                    &[&be(*h)[..], &a[..]].concat(),
+                    &[2, 0xc1, 7],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            let batch = usize::try_from(1 + next(20)).unwrap();
+            loop {
+                let tx = env.write().unwrap();
+                let done = migrate_step(&tx, batch).unwrap();
+                if next(3) == 0 && !done {
+                    continue; // aborted step: dropped without a commit, the next one redoes it
+                }
+                tx.commit().unwrap();
+                if done {
+                    break;
+                }
+            }
+            let rd = env.read().unwrap();
+            assert!(published(&rd), "seed {seed}");
+            for (a, h) in &a_rows {
+                let want = if kept.contains(&(*a, *h)) {
+                    vec![2, 0xc1, 7]
+                } else {
+                    vec![1, 0xc0, tag(*h)]
+                };
+                assert_eq!(
+                    changeset_value(&rd, T::AccountChangeSets, &a[..], *h).unwrap(),
+                    Some(want),
+                    "seed {seed} account at {h}"
+                );
+                assert_eq!(
+                    first_height_above(&rd, T::AccountHistIdx, &a[..], h - 1).unwrap(),
+                    Some(*h)
+                );
+            }
+            for (k, h) in &s_rows {
+                assert_eq!(
+                    changeset_value(&rd, crate::mdbx::slotcs::TABLE, &k[..], *h).unwrap(),
+                    Some(vec![tag(*h), 1]),
+                    "seed {seed} slot at {h}"
+                );
+            }
+            drop(rd);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

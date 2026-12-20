@@ -15,6 +15,7 @@ use xone_snap::{
         StorageData, StorageRanges, TrieNodes, MAX_LOOKUPS, SOFT_RESPONSE_LIMIT,
     },
     mpt::{self, from_compact, LeafProver},
+    server::{bound, dedup, hard_limit},
 };
 use xone_state::{
     mpt::{Flush, NodeRows, Trie, ACCOUNT_PREFIX, STORAGE_PREFIX},
@@ -23,26 +24,6 @@ use xone_state::{
 
 use super::{dec_account, history, trierows, MdbxStore};
 use crate::store::Store;
-
-fn hard_limit(bytes: u64) -> u64 {
-    bytes.saturating_add(bytes / 10)
-}
-
-fn bound(b: &Bytes, default: B256) -> Option<B256> {
-    match b.len() {
-        0 => Some(default),
-        32 => Some(B256::from_slice(b)),
-        _ => None,
-    }
-}
-
-fn dedup(nodes: Vec<Bytes>) -> Vec<Bytes> {
-    let mut seen = std::collections::HashSet::new();
-    nodes
-        .into_iter()
-        .filter(|n| seen.insert(n.clone()))
-        .collect()
-}
 
 /// Changeset rows a window may hold; a longer window is refused (answered empty).
 const MAX_WINDOW_ROWS: usize = 4_000_000;
@@ -166,7 +147,7 @@ impl Window {
                 _ => None,
             },
         )?;
-        let slots = changes(rd, T::StorageChangeSets, number, 64, &mut rows, |v| {
+        let slots = changes(rd, crate::mdbx::slotcs::TABLE, number, 64, &mut rows, |v| {
             (v.len() <= 32).then(|| Some(U256::from_be_slice(v)).filter(|v| !v.is_zero()))
         })?;
         let rows: Arc<dyn NodeRows> = Arc::new(trierows::MdbxRows(env.clone()));
@@ -313,6 +294,28 @@ fn walk_over<V: Clone>(
     Ok(())
 }
 
+/// What a head commit changes: the manifest's head block and the head trie root. Both are written
+/// in the one write transaction that moves the head tables to the next block.
+#[derive(PartialEq, Eq)]
+struct Mark {
+    head: Option<(u64, B256)>,
+    trie_root: Option<Vec<u8>>,
+}
+
+impl Mark {
+    fn of(rd: &xone_db::mdbx::Rd<'_>) -> Result<Self, Missing> {
+        let head = rd
+            .get(T::Meta, xone_db::MANIFEST_KEY)
+            .map_err(|_| Missing::ReadFailed)?
+            .and_then(|b| xone_db::Manifest::decode(&b).ok())
+            .map(|m| (m.head_number, m.head_hash));
+        let trie_root = rd
+            .get(T::Meta, trierows::TRIEROOT_KEY)
+            .map_err(|_| Missing::ReadFailed)?;
+        Ok(Self { head, trie_root })
+    }
+}
+
 /// A snap/1 view of one canonical state. It holds an environment clone, not the chain lock.
 pub struct DiskSnap {
     env: Arc<Env>,
@@ -321,6 +324,9 @@ pub struct DiskSnap {
     root: B256,
     /// A block below the head of a node on disk state: served through a [`Window`].
     windowed: bool,
+    /// The head `open` saw (not for a window, which reads its own block over any head): an answer
+    /// whose read transaction sees another one is empty.
+    mark: Option<Mark>,
 }
 
 impl DiskSnap {
@@ -343,12 +349,19 @@ impl DiskSnap {
                 windowed = true;
             }
         }
+        let mark = if windowed {
+            None
+        } else {
+            let rd = store.env.read().map_err(|_| Missing::ReadFailed)?;
+            Some(Mark::of(&rd)?)
+        };
         Ok(Self {
             env: store.env.clone(),
             number: header.number,
             head,
             root: header.state_root,
             windowed,
+            mark,
         })
     }
 
@@ -358,6 +371,17 @@ impl DiskSnap {
 
     fn rd(&self) -> Result<xone_db::mdbx::Rd<'_>, Missing> {
         self.env.read().map_err(|_| Missing::ReadFailed)
+    }
+
+    /// The one read transaction of a whole answer. `None`: a head commit landed after `open`
+    /// (the caller drops the store lock before `handle`), so the head tables hold another block
+    /// than this view's root, and the answer is empty, as for a root not held.
+    fn answer_rd(&self) -> Result<Option<xone_db::mdbx::Rd<'_>>, Missing> {
+        let rd = self.rd()?;
+        match &self.mark {
+            Some(m) if Mark::of(&rd)? != *m => Ok(None),
+            _ => Ok(Some(rd)),
+        }
     }
 
     /// The window of this block over the head `rd` reads; `None` at the head and on an archive.
@@ -464,6 +488,60 @@ impl DiskSnap {
         Ok(found)
     }
 
+    /// Up to `max` accounts at or above `start`, each followed by its non-zero slots, in hashed-key
+    /// order, under one read transaction ([`Store::walk_state_page`]). One slot walk covers the
+    /// page. `Ok(Some(k))`: the page is full, the next starts at `k`.
+    pub fn walk_state_page(
+        &self,
+        start: B256,
+        max: usize,
+        f: &mut dyn FnMut(xone_state::StateRow) -> bool,
+    ) -> Result<Option<B256>, Missing> {
+        use xone_state::StateRow;
+        let rd = self.rd()?;
+        let mut accounts = Vec::new();
+        let mut next = None;
+        self.walk_accounts(&rd, start.as_slice(), |h, a| {
+            if accounts.len() == max {
+                next = Some(h);
+                return false;
+            }
+            accounts.push((h, a));
+            true
+        })?;
+        let Some(last) = accounts.last().map(|(h, _)| *h) else {
+            return Ok(None);
+        };
+        let mut pending = accounts.into_iter().peekable();
+        let (mut at, mut go) = (None, true);
+        self.walk_slots(&rd, start.as_slice(), |a, k, v| {
+            if a > last {
+                return false;
+            }
+            while let Some((h, acc)) = pending.next_if(|(h, _)| *h <= a) {
+                at = Some(h);
+                if !f(StateRow::Account(h, acc)) {
+                    go = false;
+                    return false;
+                }
+            }
+            if at == Some(a) && !f(StateRow::Slot(k, v)) {
+                go = false;
+                return false;
+            }
+            true
+        })?;
+        if !go {
+            return Ok(None);
+        }
+        for (h, acc) in pending {
+            if !f(StateRow::Account(h, acc)) {
+                return Ok(None);
+            }
+        }
+        Ok(next)
+    }
+
     /// The trie row at packed `key` of this block: the window's, else the head's.
     fn row(win: Option<&Window>, rd: &xone_db::mdbx::Rd<'_>, key: &[u8]) -> Option<Vec<u8>> {
         match win {
@@ -474,17 +552,16 @@ impl DiskSnap {
 
     /// Account trie of this snapshot, built from the flat state when the
     /// `TrieNodes` table is empty (a `chain.rlp` import does not fill it).
-    fn account_trie(&self) -> Result<mpt::Trie, Missing> {
+    fn account_trie(&self, rd: &xone_db::mdbx::Rd<'_>) -> Result<mpt::Trie, Missing> {
         note_rebuild();
-        let rd = self.rd()?;
         let mut leaves = BTreeMap::new();
         let mut failed: Option<Missing> = None;
-        self.walk_accounts(&rd, &[], |h, acc| {
+        self.walk_accounts(rd, &[], |h, acc| {
             if leaves.len() >= MAX_REBUILD_ROWS {
                 failed = Some(Missing::ReadFailed);
                 return false;
             }
-            let rlp = match self.with_storage_root(h, acc) {
+            let rlp = match self.with_storage_root(rd, h, acc) {
                 Ok(a) => a.rlp(),
                 Err(e) => {
                     // a failed read fails the answer; no trie without the account
@@ -501,15 +578,18 @@ impl DiskSnap {
         Ok(mpt::Trie::build(&leaves))
     }
 
-    fn storage_trie(&self, account: B256) -> Result<mpt::Trie, Missing> {
+    fn storage_trie(
+        &self,
+        rd: &xone_db::mdbx::Rd<'_>,
+        account: B256,
+    ) -> Result<mpt::Trie, Missing> {
         note_rebuild();
-        let rd = self.rd()?;
         let mut leaves = BTreeMap::new();
         let mut from = Vec::with_capacity(64);
         from.extend_from_slice(account.as_slice());
         from.extend_from_slice(&[0u8; 32]);
         let mut over = false;
-        self.walk_slots(&rd, &from, |ha, hs, v| {
+        self.walk_slots(rd, &from, |ha, hs, v| {
             if ha != account {
                 return false;
             }
@@ -528,13 +608,12 @@ impl DiskSnap {
         Ok(mpt::Trie::build(&leaves))
     }
 
-    fn has_slots(&self, account: B256) -> Result<bool, Missing> {
-        let rd = self.rd()?;
+    fn has_slots(&self, rd: &xone_db::mdbx::Rd<'_>, account: B256) -> Result<bool, Missing> {
         let mut from = Vec::with_capacity(64);
         from.extend_from_slice(account.as_slice());
         from.extend_from_slice(&[0u8; 32]);
         let mut any = false;
-        self.walk_slots(&rd, &from, |ha, _, v| {
+        self.walk_slots(rd, &from, |ha, _, v| {
             if ha != account {
                 return false;
             }
@@ -554,19 +633,19 @@ impl DiskSnap {
     /// `EMPTY_ROOT_HASH` and non-empty slots needs a rebuild.
     fn with_storage_root(
         &self,
+        rd: &xone_db::mdbx::Rd<'_>,
         account: B256,
         mut acc: xone_state::Account,
     ) -> Result<xone_state::Account, Missing> {
         if acc.code_hash == alloy_primitives::KECCAK256_EMPTY {
             return Ok(acc);
         }
-        let rd = self.rd()?;
-        let win = self.window(&rd)?;
-        if win.is_some() || self.trie_root_matches(&rd) {
+        let win = self.window(rd)?;
+        if win.is_some() || self.trie_root_matches(rd) {
             let row = |nibs: &[u8]| {
                 Self::row(
                     win.as_deref(),
-                    &rd,
+                    rd,
                     &pathpack::pack_key_nibs(&[ACCOUNT_PREFIX], nibs),
                 )
             };
@@ -582,10 +661,10 @@ impl DiskSnap {
         if acc.storage_root != alloy_trie::EMPTY_ROOT_HASH {
             return Ok(acc);
         }
-        if !self.has_slots(account)? {
+        if !self.has_slots(rd, account)? {
             return Ok(acc);
         }
-        acc.storage_root = self.storage_trie(account)?.root;
+        acc.storage_root = self.storage_trie(rd, account)?.root;
         Ok(acc)
     }
 
@@ -620,10 +699,13 @@ impl DiskSnap {
         }
     }
 
-    fn account_with_storage_root(&self, root: B256) -> Result<Option<B256>, Missing> {
-        let rd = self.rd()?;
+    fn account_with_storage_root(
+        &self,
+        rd: &xone_db::mdbx::Rd<'_>,
+        root: B256,
+    ) -> Result<Option<B256>, Missing> {
         let mut found = None;
-        history::walk_accounts_at(&rd, self.number, self.head, |h, acc| {
+        history::walk_accounts_at(rd, self.number, self.head, |h, acc| {
             if found.is_none() && acc.storage_root == root {
                 found = Some(h);
             }
@@ -633,9 +715,9 @@ impl DiskSnap {
             return Ok(found);
         }
         // An imported `chain.rlp` may leave `storage_root` at its default.
-        history::walk_accounts_at(&rd, self.number, self.head, |h, _| {
+        history::walk_accounts_at(rd, self.number, self.head, |h, _| {
             if found.is_none() {
-                if let Ok(t) = self.storage_trie(h) {
+                if let Ok(t) = self.storage_trie(rd, h) {
                     if t.root == root {
                         found = Some(h);
                     }
@@ -683,11 +765,13 @@ impl DiskSnap {
             return Ok(empty);
         }
         let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
-        let rd = self.rd()?;
+        let Some(rd) = self.answer_rd()? else {
+            return Ok(empty);
+        };
         let (mut accounts, mut size, mut last) = (Vec::new(), 0u64, None);
         let mut failed: Option<Missing> = None;
         self.walk_accounts(&rd, req.origin.as_slice(), |h, acc| {
-            let acc = match self.with_storage_root(h, acc) {
+            let acc = match self.with_storage_root(&rd, h, acc) {
                 Ok(a) => a,
                 Err(e) => {
                     // abort the walk and fail the answer, not a short range
@@ -698,11 +782,10 @@ impl DiskSnap {
             let body = Bytes::from(acc.slim_rlp());
             // geth includes the first account after `limit` (the next
             // available key) so the tester can prove the range end.
-            let past = last.is_some() && h > req.limit;
             size = size.saturating_add(32 + u64::try_from(body.len()).unwrap_or(u64::MAX));
             last = Some(h);
             accounts.push(AccountData { hash: h, body });
-            !(past || h >= req.limit || size > budget)
+            !(h >= req.limit || size > budget)
         })?;
         if let Some(e) = failed {
             return Err(e);
@@ -713,7 +796,7 @@ impl DiskSnap {
                 keys.push(l);
             }
         }
-        let proof = self.account_proof(&keys)?;
+        let proof = self.account_proof(&rd, &keys)?;
         Ok(AccountRange {
             id: req.id,
             accounts,
@@ -721,14 +804,17 @@ impl DiskSnap {
         })
     }
 
-    fn account_proof(&self, keys: &[B256]) -> Result<Vec<Bytes>, Missing> {
-        let rd = self.rd()?;
-        let win = self.window(&rd)?;
-        if win.is_some() || self.trie_root_matches(&rd) {
+    fn account_proof(
+        &self,
+        rd: &xone_db::mdbx::Rd<'_>,
+        keys: &[B256],
+    ) -> Result<Vec<Bytes>, Missing> {
+        let win = self.window(rd)?;
+        if win.is_some() || self.trie_root_matches(rd) {
             let row = |nibs: &[u8]| {
                 Self::row(
                     win.as_deref(),
-                    &rd,
+                    rd,
                     &pathpack::pack_key_nibs(&[ACCOUNT_PREFIX], nibs),
                 )
             };
@@ -759,11 +845,11 @@ impl DiskSnap {
         }
         let mut prover = LeafProver::new(keys);
         let mut failed: Option<Missing> = None;
-        history::walk_accounts_at(&rd, self.number, self.head, |h, acc| {
+        history::walk_accounts_at(rd, self.number, self.head, |h, acc| {
             if failed.is_some() {
                 return;
             }
-            let rlp = match self.with_storage_root(h, acc) {
+            let rlp = match self.with_storage_root(rd, h, acc) {
                 Ok(a) => a.rlp(),
                 Err(e) => {
                     // a failed read fails the answer; no trie without the account
@@ -797,7 +883,9 @@ impl DiskSnap {
         }
         let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
         let hard = hard_limit(budget);
-        let rd = self.rd()?;
+        let Some(rd) = self.answer_rd()? else {
+            return Ok(empty);
+        };
         let (mut sets, mut proof, mut size) = (Vec::new(), Vec::new(), 0u64);
         for account in req.accounts.iter().take(MAX_LOOKUPS) {
             if size >= budget {
@@ -843,7 +931,7 @@ impl DiskSnap {
                         keys.push(x);
                     }
                 }
-                proof.extend(self.storage_proof(*account, &keys)?);
+                proof.extend(self.storage_proof(&rd, *account, &keys)?);
                 break;
             }
         }
@@ -854,13 +942,17 @@ impl DiskSnap {
         })
     }
 
-    fn storage_proof(&self, account: B256, keys: &[B256]) -> Result<Vec<Bytes>, Missing> {
-        let rd = self.rd()?;
-        let win = self.window(&rd)?;
-        if win.is_some() || self.trie_root_matches(&rd) {
+    fn storage_proof(
+        &self,
+        rd: &xone_db::mdbx::Rd<'_>,
+        account: B256,
+        keys: &[B256],
+    ) -> Result<Vec<Bytes>, Missing> {
+        let win = self.window(rd)?;
+        if win.is_some() || self.trie_root_matches(rd) {
             if let Some(acc) = self
-                .account_at(&rd, account)?
-                .map(|a| self.with_storage_root(account, a))
+                .account_at(rd, account)?
+                .map(|a| self.with_storage_root(rd, account, a))
                 .transpose()?
             {
                 if acc.storage_root != alloy_trie::EMPTY_ROOT_HASH {
@@ -868,7 +960,7 @@ impl DiskSnap {
                     prefix.push(STORAGE_PREFIX);
                     prefix.extend_from_slice(account.as_slice());
                     let row = |nibs: &[u8]| {
-                        Self::row(win.as_deref(), &rd, &pathpack::pack_key_nibs(&prefix, nibs))
+                        Self::row(win.as_deref(), rd, &pathpack::pack_key_nibs(&prefix, nibs))
                     };
                     let mut nodes = Vec::new();
                     let mut ok = true;
@@ -899,7 +991,7 @@ impl DiskSnap {
         }
         let mut prover = LeafProver::new(keys);
         let from = [account.as_slice(), &[0u8; 32][..]].concat();
-        self.walk_slots(&rd, &from, |ha, hs, v| {
+        self.walk_slots(rd, &from, |ha, hs, v| {
             if ha != account {
                 return false;
             }
@@ -916,6 +1008,9 @@ impl DiskSnap {
             id: req.id,
             nodes: vec![],
         };
+        let Some(rd) = self.answer_rd()? else {
+            return Ok(out);
+        };
         // A request whose root is a storage trie of an account in this
         // snapshot is answered from that trie (Hive GetTrieNodes test 2).
         if req.root != self.root {
@@ -923,33 +1018,36 @@ impl DiskSnap {
             // builds storage tries) for one request, which on mainnet held the one serving task for
             // hours while every other peer timed out; a root it does not hold is answered
             // empty, as geth does
-            if self.trie_root_matches(&self.rd()?) {
+            if self.trie_root_matches(&rd) {
                 return Ok(out);
             }
-            return match self.account_with_storage_root(req.root)? {
-                Some(account) => Ok(self.trie_nodes_from(&self.storage_trie(account)?, req)),
+            return match self.account_with_storage_root(&rd, req.root)? {
+                Some(account) => Ok(self.trie_nodes_from(&self.storage_trie(&rd, account)?, req)),
                 None => Ok(out),
             };
         }
         if self.number == self.head || self.windowed {
-            return self.trie_nodes_head(req);
+            return self.trie_nodes_head(&rd, req);
         }
-        self.trie_nodes_historical(req)
+        self.trie_nodes_historical(&rd, req)
     }
 
-    fn trie_nodes_head(&self, req: &GetTrieNodes) -> Result<TrieNodes, Missing> {
+    fn trie_nodes_head(
+        &self,
+        rd: &xone_db::mdbx::Rd<'_>,
+        req: &GetTrieNodes,
+    ) -> Result<TrieNodes, Missing> {
         let mut out = TrieNodes {
             id: req.id,
             nodes: vec![],
         };
         let budget = req.bytes.min(SOFT_RESPONSE_LIMIT);
         let (mut size, mut loads) = (0u64, 0usize);
-        let rd = self.rd()?;
-        let win = self.window(&rd)?;
+        let win = self.window(rd)?;
         // with trie rows a miss is no node (an absent 64-nibble path at the head root rebuilt the
         // whole account or storage trie in memory for one empty answer); only a store without
         // them (a `chain.rlp` import) rebuilds, bounded by MAX_REBUILD_ROWS
-        let rebuild = !self.trie_rows_held(&rd, win.as_deref())?;
+        let rebuild = !self.trie_rows_held(rd, win.as_deref())?;
         let mut acc_trie: Option<mpt::Trie> = None;
         let mut storage: BTreeMap<B256, mpt::Trie> = BTreeMap::new();
         for set in &req.paths {
@@ -958,12 +1056,12 @@ impl DiskSnap {
             };
             if rest.is_empty() {
                 loads += 1;
-                let mut n = node_at(win.as_deref(), &rd, &[ACCOUNT_PREFIX], first);
+                let mut n = node_at(win.as_deref(), rd, &[ACCOUNT_PREFIX], first);
                 // a window's rows are the whole trie of the block: a miss is no node
                 if n.is_empty() && rebuild {
                     let trie = match acc_trie.as_ref() {
                         Some(t) => t,
-                        None => acc_trie.insert(self.account_trie()?),
+                        None => acc_trie.insert(self.account_trie(rd)?),
                     };
                     n = Self::node_from_trie(trie, first);
                 }
@@ -976,12 +1074,12 @@ impl DiskSnap {
                 prefix.extend_from_slice(first);
                 for path in rest {
                     loads += 1;
-                    let mut n = node_at(win.as_deref(), &rd, &prefix, path);
+                    let mut n = node_at(win.as_deref(), rd, &prefix, path);
                     if n.is_empty() && rebuild {
                         if let std::collections::btree_map::Entry::Vacant(e) =
                             storage.entry(account)
                         {
-                            e.insert(self.storage_trie(account)?);
+                            e.insert(self.storage_trie(rd, account)?);
                         }
                         n = Self::node_from_trie(&storage[&account], path);
                     }
@@ -999,7 +1097,11 @@ impl DiskSnap {
         Ok(out)
     }
 
-    fn trie_nodes_historical(&self, req: &GetTrieNodes) -> Result<TrieNodes, Missing> {
+    fn trie_nodes_historical(
+        &self,
+        rd: &xone_db::mdbx::Rd<'_>,
+        req: &GetTrieNodes,
+    ) -> Result<TrieNodes, Missing> {
         let mut out = TrieNodes {
             id: req.id,
             nodes: vec![],
@@ -1014,19 +1116,18 @@ impl DiskSnap {
         let acc_nodes = if paths.is_empty() {
             BTreeMap::new()
         } else {
-            let rd = self.rd()?;
             let mut prover = LeafProver::from_paths(paths);
             let mut failed: Option<Missing> = None;
             let mut rows = 0usize;
             note_rebuild();
             // a walk of the whole account history for one path set: bounded like a rebuild
-            history::walk_accounts_from(&rd, self.number, self.head, &[], |h, acc| {
+            history::walk_accounts_from(rd, self.number, self.head, &[], |h, acc| {
                 rows += 1;
                 if rows > MAX_REBUILD_ROWS {
                     failed = Some(Missing::ReadFailed);
                     return false;
                 }
-                let rlp = match self.with_storage_root(h, acc) {
+                let rlp = match self.with_storage_root(rd, h, acc) {
                     Ok(a) => a.rlp(),
                     Err(e) => {
                         // a failed read fails the answer; no trie without the account
@@ -1065,7 +1166,7 @@ impl DiskSnap {
                 loads += 2;
                 let account = B256::from_slice(first);
                 if let std::collections::btree_map::Entry::Vacant(e) = storage.entry(account) {
-                    e.insert(self.storage_trie(account)?);
+                    e.insert(self.storage_trie(rd, account)?);
                 }
                 let stor = &storage[&account];
                 for path in rest {
@@ -1136,6 +1237,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
     use super::*;
     use crate::mdbx::Config;
+    use alloy_primitives::B512;
     use xone_db::segments::OsDir;
 
     fn disk_store(tag: &str) -> (std::path::PathBuf, MdbxStore<OsDir>) {
@@ -1151,6 +1253,7 @@ mod tests {
             group_commit: None,
             disk_state: true,
             cache_mb: 0,
+            trie_cache_mb: 0,
             geometry: Default::default(),
         };
         let mut s =
@@ -1158,6 +1261,42 @@ mod tests {
         let (g, flat, _) = crate::xdc::genesis(xone_chainspec::Network::Apothem).unwrap();
         s.init_anchor(g, flat).unwrap();
         (dir, s)
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(12))]
+        /// Generated absent 64-nibble keys, asked as account paths or as storage paths of a real
+        /// contract, one to four per request: every one gets an empty node and none rebuilds a
+        /// trie in memory.
+        #[test]
+        fn generated_absent_paths_never_rebuild_a_trie(
+            keys in proptest::collection::vec(proptest::prelude::any::<[u8; 32]>(), 1..5),
+            storage in proptest::prelude::any::<bool>(),
+        ) {
+            let (_dir, s) = disk_store("absent-prop");
+            let (_, head) = s.head();
+            let root = Store::header(&s, head).unwrap().state_root;
+            let rd = s.env.read().unwrap();
+            let (slot_key, _) = rd.first(T::HashedStorages).unwrap().expect("a contract with slots");
+            drop(rd);
+            let contract = Bytes::copy_from_slice(&slot_key[..32]);
+            let set: Vec<Bytes> = storage
+                .then(|| contract.clone())
+                .into_iter()
+                .chain(keys.iter().map(|k| Bytes::copy_from_slice(&[&[0u8][..], k].concat())))
+                .collect();
+            REBUILDS.with(|c| c.set(0));
+            let Message::TrieNodes(got) = view(&s, head).unwrap().handle(&Message::GetTrieNodes(GetTrieNodes {
+                id: 7,
+                root,
+                paths: vec![set],
+                bytes: SOFT_RESPONSE_LIMIT,
+            })).unwrap() else {
+                panic!("not a TrieNodes answer");
+            };
+            proptest::prop_assert!(got.nodes.iter().all(|n| n.is_empty()), "{:?}", got.nodes);
+            proptest::prop_assert_eq!(REBUILDS.with(|c| c.get()), 0);
+        }
     }
 
     /// On a disk-state node with trie rows, GetTrieNodes at the head root that names an
@@ -1219,6 +1358,179 @@ mod tests {
             panic!("not a TrieNodes answer");
         };
         assert!(!got.nodes[0].is_empty(), "the root node is served");
+        drop((snap, s));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On disk state, the store's page walk (`debug_stateSize`) gives the genesis accounts,
+    /// each followed by its slots, in key order, whatever the page size.
+    #[test]
+    fn disk_state_page_walk_gives_the_genesis_rows() {
+        use xone_state::{flat::FlatRead, StateRow};
+        let (dir, s) = disk_store("state-page");
+        let (_, head) = s.head();
+        let (_, flat, _) = crate::xdc::genesis(xone_chainspec::Network::Apothem).unwrap();
+        let mut accounts: Vec<_> = flat.hashed_accounts().collect();
+        accounts.sort_unstable_by_key(|(h, _)| *h);
+        let mut want = Vec::new();
+        for (h, a) in &accounts {
+            want.push((*h, Some(a.nonce), None));
+            let mut slots: Vec<_> = flat.hashed_slots(*h).collect();
+            slots.sort_unstable_by_key(|(k, _)| *k);
+            want.extend(slots.into_iter().map(|(k, v)| (k, None, Some(v))));
+        }
+        assert!(want.len() > accounts.len(), "the genesis has slots");
+        for max in [1, 3, crate::store::STATE_SIZE_PAGE] {
+            let (mut got, mut start, mut seen) = (Vec::new(), B256::ZERO, 0);
+            loop {
+                let mut page = 0;
+                let next = Store::walk_state_page(&s, head, start, max, &mut |r| {
+                    got.push(match r {
+                        StateRow::Account(h, a) => {
+                            page += 1;
+                            (h, Some(a.nonce), None)
+                        }
+                        StateRow::Slot(k, v) => (k, None, Some(v)),
+                    });
+                    true
+                })
+                .unwrap();
+                assert!(page <= max, "a page of {page} accounts, max {max}");
+                seen += page;
+                match next {
+                    Some(k) => {
+                        assert_eq!(page, max, "a page that names a next one is full");
+                        assert_eq!(k, accounts[seen].0, "the next page starts after this one");
+                        start = k;
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(got, want, "pages of {max}");
+        }
+        let z = crate::store::state_size(&s, head, &|| false, &|_| Some(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(z.accounts, u64::try_from(accounts.len()).unwrap());
+        assert_eq!(
+            z.storages,
+            u64::try_from(want.len() - accounts.len()).unwrap()
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same bytes from the disk server, the row server and the testkit server for one state:
+    /// a range whose limit falls inside a run of accounts (geth also sends the first account past
+    /// it), and a storage range cut by a small byte budget.
+    #[test]
+    fn disk_rows_and_testkit_answer_the_same_bytes() {
+        use xone_snap::server::{Handled, Limits, Server, Snapshot};
+        use xone_state::flat::FlatRead;
+        let (dir, s) = disk_store("same-bytes");
+        let (_, head) = s.head();
+        let root = Store::header(&s, head).unwrap().state_root;
+        let (_, flat, _) = crate::xdc::genesis(xone_chainspec::Network::Apothem).unwrap();
+        let accounts: Vec<_> = flat.hashed_accounts().collect();
+        let storage: Vec<_> = accounts
+            .iter()
+            .flat_map(|(h, _)| flat.hashed_slots(*h).map(move |(k, v)| (*h, k, v)))
+            .collect();
+        let contract = storage.first().expect("a contract with slots").0;
+        let mut keys: Vec<B256> = accounts.iter().map(|(h, _)| *h).collect();
+        keys.sort();
+        assert!(keys.len() > 4);
+        let mut limit = U256::from_be_bytes(keys[2].0);
+        limit += U256::from(1);
+        let reqs = [
+            Message::GetAccountRange(GetAccountRange {
+                id: 1,
+                root,
+                origin: B256::ZERO,
+                limit: B256::from(limit.to_be_bytes()),
+                bytes: SOFT_RESPONSE_LIMIT,
+            }),
+            Message::GetStorageRanges(GetStorageRanges {
+                id: 2,
+                root,
+                accounts: vec![contract],
+                origin: Bytes::new(),
+                limit: Bytes::new(),
+                bytes: 1,
+            }),
+        ];
+        let disk = view(&s, head).unwrap();
+        let rows = super::super::rowsnap::RowSnap::new(
+            root,
+            crate::store::StateRows { accounts, storage },
+        );
+        let mut kit = Server::new(
+            Snapshot::from_flat(&flat, BTreeMap::new()),
+            Limits::default(),
+        );
+        for req in reqs {
+            let want = disk.handle(&req).unwrap();
+            if let Message::AccountRange(a) = &want {
+                assert_eq!(
+                    a.accounts.len(),
+                    4,
+                    "three below the limit and the first past it"
+                );
+            }
+            assert_eq!(rows.handle(&req).unwrap(), want, "{req:?}");
+            let Handled::Reply(got) = kit.handle(B512::ZERO, 0, &req) else {
+                panic!("no reply to {req:?}");
+            };
+            assert_eq!(got, want, "{req:?}");
+        }
+        drop((disk, s));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn h15_a_head_commit_during_handle_does_not_leak_the_next_state() {
+        let (dir, s) = disk_store("h15");
+        let (n, head) = s.head();
+        let root = Store::header(&s, head).unwrap().state_root;
+        // the store lock is dropped before `handle` (services/snap.rs)
+        let snap = view(&s, head).unwrap();
+        let rd = s.env.read().unwrap();
+        let mut eoa = None;
+        history::walk_accounts_at(&rd, n, n, |h, a| {
+            if eoa.is_none() && a.code_hash == alloy_primitives::KECCAK256_EMPTY {
+                eoa = Some(h);
+            }
+        })
+        .unwrap();
+        let v = rd
+            .get(T::HashedAccounts, eoa.unwrap().as_slice())
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        drop(rd);
+        // stand-in for the commit of block n+1: a new account row and a new trie root
+        let tx = s.env.write().unwrap();
+        let new = B256::repeat_byte(0xff);
+        tx.put(T::HashedAccounts, new.as_slice(), &v).unwrap();
+        tx.put(T::Meta, trierows::TRIEROOT_KEY, &[0x11; 32])
+            .unwrap();
+        tx.commit().unwrap();
+        let got = snap
+            .handle(&Message::GetAccountRange(GetAccountRange {
+                id: 1,
+                root,
+                origin: B256::ZERO,
+                limit: new,
+                bytes: SOFT_RESPONSE_LIMIT,
+            }))
+            .unwrap();
+        let Message::AccountRange(r) = got else {
+            panic!("not an account range: {got:?}");
+        };
+        assert!(
+            !r.accounts.iter().any(|a| a.hash == new),
+            "an account of block n+1 served for root n"
+        );
         drop((snap, s));
         let _ = std::fs::remove_dir_all(dir);
     }

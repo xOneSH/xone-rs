@@ -5,7 +5,8 @@
 //! Setup-only state lives in a versioned operator workspace, never in consensus storage
 //! (`<datadir>/xone`). Cancellation or a refused confirmation leaves any previous config
 //! unchanged. The flow always prepares a follower: `mining.mine` stays off, and a producer
-//! role is refused on every public profile so mainnet Gate D remains in force. Human output
+//! role is refused on every network (a producer is started by hand with `--mine`, and on mainnet
+//! `--mine.mainnet`). Human output
 //! is plain text; `NO_COLOR` and `--plain` never emit cursor controls.
 
 use std::{
@@ -70,7 +71,7 @@ fn catalog(lang: Lang) -> &'static [(&'static str, &'static str)] {
 }
 
 const EN: &[(&str, &str)] = &[
-    ("network", "Network (mainnet, apothem, devnet, net2040)"),
+    ("network", "Network (mainnet, apothem, devnet)"),
     ("role", "Role"),
     ("install", "Install method (bare, systemd, docker)"),
     ("datadir", "Datadir"),
@@ -87,7 +88,7 @@ const EN: &[(&str, &str)] = &[
 ];
 
 const HI: &[(&str, &str)] = &[
-    ("network", "नेटवर्क (mainnet, apothem, devnet, net2040)"),
+    ("network", "नेटवर्क (mainnet, apothem, devnet)"),
     ("role", "भूमिका"),
     ("install", "संस्थापन विधि (bare, systemd, docker)"),
     ("datadir", "डेटा निर्देशिका"),
@@ -101,7 +102,7 @@ const HI: &[(&str, &str)] = &[
 ];
 
 const MR: &[(&str, &str)] = &[
-    ("network", "नेटवर्क (mainnet, apothem, devnet, net2040)"),
+    ("network", "नेटवर्क (mainnet, apothem, devnet)"),
     ("role", "भूमिका"),
     ("install", "स्थापना पद्धत (bare, systemd, docker)"),
     ("datadir", "डेटा निर्देशिका"),
@@ -188,7 +189,7 @@ impl Role {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "follower" | "full" | "sync" => Ok(Self::Follower),
             "producer" | "miner" | "masternode" | "validator" => Err(
-                "xone setup only prepares a follower; a producer on a public network waits for Gate D"
+                "xone setup only prepares a follower; start a producer with --mine (and --mine.mainnet on XDC mainnet)"
                     .into(),
             ),
             other => Err(format!("role {other:?}: only follower is accepted")),
@@ -208,7 +209,7 @@ pub struct Answers {
     pub workspace: PathBuf,
     pub lang: Lang,
     /// `--accept-unqualified`: plan a follower on a network the support matrix marks
-    /// `not-qualified` (mainnet today). Off by default.
+    /// `not-qualified` (mainnet and the retired net2040 today). Off by default.
     pub accept_unqualified: bool,
 }
 
@@ -277,12 +278,9 @@ pub fn follower_config(a: &Answers) -> Result<Config, String> {
     c.dev.enabled = false;
     c.dev.mnemonic = None;
     c.validate().map_err(|e| e.to_string())?;
-    // Gate D: a follower plan must never enable production on mainnet.
+    // a follower plan never enables production, on any network
     if c.mining.mine {
-        return Err(
-            "--mine is refused on this setup: block production on a public network waits for Gate D"
-                .into(),
-        );
+        return Err("--mine is refused on this setup: xone setup only prepares a follower".into());
     }
     Ok(c)
 }
@@ -299,8 +297,10 @@ pub fn meta_path(workspace: &Path) -> PathBuf {
 /// Follow-role status from `docs/ops/support-matrix.md` (registry version 1).
 pub fn follow_status(network: Network) -> &'static str {
     match network {
-        Network::Mainnet => "not-qualified",
-        Network::Apothem | Network::Net2040 | Network::Devnet | Network::Devnet551 => "working",
+        // net2040 was retired on 2026-12-01 and has no public peers: setup must not offer it as a working follower.
+        Network::Mainnet | Network::Net2040 => "not-qualified",
+        // QNet is a devnet: the `private` row of the registry
+        Network::Apothem | Network::Devnet | Network::Devnet551 | Network::Qnet => "working",
     }
 }
 
@@ -313,8 +313,13 @@ pub fn check_qualified(a: &Answers) -> Result<(), String> {
     if status != "not-qualified" || a.accept_unqualified {
         return Ok(());
     }
+    let retired = if a.network == Network::Net2040 {
+        " net2040 was retired on 2026-12-01 and has no public peers."
+    } else {
+        ""
+    };
     Err(format!(
-        "{UNQUALIFIED_NETWORK}: {} {status}: {}",
+        "{UNQUALIFIED_NETWORK}: {} {status}: {}{retired}",
         a.network.name(),
         t(a.lang, "unqualified_network")
     ))
@@ -418,14 +423,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::fsutil::write_durable(path, data)
 }
 
 /// Apply the plan: write the config and workspace metadata atomically. The new config is
@@ -719,13 +717,15 @@ mod tests {
     use std::collections::HashMap;
 
     fn tmp() -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "xone-setup-{}-{}",
+            "xone-setup-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(&p).unwrap();
         p
@@ -905,7 +905,7 @@ mod tests {
         let mut p = script(&[("role", "producer")], true);
         let mut out = Vec::new();
         let err = run(&mut p, pref(&ws), Some(true), &mut out).unwrap_err();
-        assert!(err.contains("Gate D"), "{err}");
+        assert!(err.contains("only prepares a follower"), "{err}");
         assert!(!config_path(&ws).exists());
         fs::remove_dir_all(&ws).ok();
     }
@@ -1021,8 +1021,43 @@ mod tests {
         assert!(!a.accept_unqualified);
         assert_eq!(follow_status(Network::Mainnet), "not-qualified");
         assert_eq!(follow_status(Network::Apothem), "working");
+        assert_eq!(follow_status(Network::Net2040), "not-qualified");
         plan(a).unwrap();
         fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn net2040_is_refused_without_the_flag_and_planned_with_it() {
+        let ws = tmp();
+        let mut a = pref(&ws);
+        a.network = Network::Net2040;
+        let e = plan(a.clone()).unwrap_err();
+        assert!(e.starts_with(UNQUALIFIED_NETWORK), "{e}");
+        assert!(e.contains("retired on 2026-12-01"), "{e}");
+        a.accept_unqualified = true;
+        plan(a).unwrap();
+        fs::remove_dir_all(&ws).ok();
+    }
+
+    /// `follow_status` mirrors the follow column of `docs/ops/capabilities.json` (the source of the support matrix).
+    #[test]
+    fn follow_status_matches_the_support_registry() {
+        let reg: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/ops/capabilities.json")).unwrap();
+        for net in Network::ALL {
+            // exhaustive: a new network needs a registry row as well as a follow_status arm
+            let key = match net {
+                Network::Mainnet => "mainnet",
+                Network::Apothem => "apothem",
+                Network::Net2040 => "net2040",
+                Network::Devnet | Network::Devnet551 | Network::Qnet => "private",
+            };
+            assert_eq!(
+                reg["matrix"][key]["follow"][0].as_str().unwrap(),
+                follow_status(net),
+                "{key}"
+            );
+        }
     }
 
     #[test]

@@ -1,18 +1,16 @@
 //! Bounded state-root worker.
 //!
-//! A background thread warms persisted trie paths on an immutable parent
-//! [`NodeRows`] while the block executes. Hints are speculative: a full
-//! channel drops them, and mid-block reverts are never applied as updates.
-//! The authoritative root is always computed after every XDC transaction,
-//! reward, TRC21, deletion, recreation, and system change, by
-//! [`crate::StateRead::root_with`] on the complete diff. The worker is joined
-//! or cancelled before a block outcome is published; a failed spawn falls
-//! back to the serial path. Piped hints plus `root_with` and a serial
-//! `root_with` therefore produce the same root.
+//! A background thread receives speculative hints while the block executes and
+//! is joined before the block outcome is published. It does not read trie rows:
+//! a prefix probe loads keys that are not nodes, and [`crate::StateTrie`] loads
+//! a stub when the walk reaches it. The authoritative root is always computed
+//! after every XDC transaction, reward, TRC21, deletion, recreation, and system
+//! change, by [`crate::StateRead::root_with`] on the complete diff. A failed
+//! spawn falls back to the serial path.
 
-use crate::mpt::{prefetch_keys, NodeRows, PREFETCH_MAX_BYTES, PREFETCH_MAX_ROWS};
+use crate::mpt::NodeRows;
 use crate::StateDiff;
-use alloy_primitives::{keccak256, Address, B256};
+use alloy_primitives::{Address, B256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
@@ -22,14 +20,11 @@ use std::thread::{self, JoinHandle};
 const BOUND: usize = 64;
 
 enum Msg {
-    Hint {
-        accounts: Vec<B256>,
-        slots: Vec<(B256, B256)>,
-    },
+    Hint,
     Stop,
 }
 
-/// A background path-warming worker on an immutable parent view.
+/// Joined before the state root is computed. It does not read trie rows.
 pub struct RootTask {
     tx: Option<SyncSender<Msg>>,
     join: Option<JoinHandle<()>>,
@@ -37,9 +32,11 @@ pub struct RootTask {
 }
 
 impl RootTask {
-    /// Starts the worker over `rows`. A spawn failure leaves a no-op task
-    /// (serial `root_with` is unchanged).
+    /// Starts the worker. A spawn failure leaves a no-op task (serial `root_with`
+    /// is unchanged). `rows` is the parent view the hints were going to warm;
+    /// they are not warmed (see the module doc).
     pub fn spawn(rows: Arc<dyn NodeRows>) -> Self {
+        let _ = rows;
         let (tx, rx) = mpsc::sync_channel(BOUND);
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
@@ -52,13 +49,7 @@ impl RootTask {
                     }
                     match msg {
                         Msg::Stop => break,
-                        Msg::Hint { accounts, slots } => {
-                            if accounts.is_empty() && slots.is_empty() {
-                                continue;
-                            }
-                            let keys = prefetch_keys(accounts, slots, PREFETCH_MAX_ROWS);
-                            rows.warm(&keys, PREFETCH_MAX_ROWS, PREFETCH_MAX_BYTES);
-                        }
+                        Msg::Hint => {}
                     }
                 }
             })
@@ -70,21 +61,16 @@ impl RootTask {
         }
     }
 
-    /// Speculative hashed-key hints. A full channel drops the batch.
+    /// Records a hint. The worker does not read trie rows for it.
     pub fn hint(
         &self,
-        accounts: impl IntoIterator<Item = Address>,
-        slots: impl IntoIterator<Item = (Address, B256)>,
+        _accounts: impl IntoIterator<Item = Address>,
+        _slots: impl IntoIterator<Item = (Address, B256)>,
     ) {
         let Some(tx) = self.tx.as_ref() else {
             return;
         };
-        let accounts: Vec<B256> = accounts.into_iter().map(keccak256).collect();
-        let slots: Vec<(B256, B256)> = slots
-            .into_iter()
-            .map(|(a, s)| (keccak256(a), keccak256(s)))
-            .collect();
-        let _ = tx.try_send(Msg::Hint { accounts, slots });
+        let _ = tx.try_send(Msg::Hint);
     }
 
     /// Final hint of every account, wipe, and slot in the complete diff.
@@ -151,7 +137,7 @@ mod tests {
         let t = RootTask::spawn(rows.clone());
         t.hint([Address::ZERO], [(Address::ZERO, B256::ZERO)]);
         t.finish();
-        assert!(rows.n.load(Ordering::Relaxed) > 0);
+        assert_eq!(rows.n.load(Ordering::Relaxed), 0);
     }
 
     #[test]

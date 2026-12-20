@@ -73,18 +73,10 @@ fn commit_needs_the_head_as_parent_and_a_new_hash() {
         p.commit_block(h(2), h(2), &put(3)),
         Err(CommitError::Known(h(2)))
     );
-    assert_eq!(
-        p.insert_side(h(9), h(42), put(9)),
-        Err(CommitError::Missing(Missing::Block(h(42))))
-    );
-    assert_eq!(
-        p.insert_side(h(1), h(0), put(9)),
-        Err(CommitError::Known(h(1)))
-    );
 }
 
 #[test]
-fn side_branch_stacks_on_a_side_parent_and_head_does_not_move() {
+fn side_branch_stacks_children_on_a_canonical_parent_and_head_does_not_move() {
     let mut p = chain(8, 4);
     let head_before = p.flat().clone();
     // side chain S1 -> S2 on block 2 (the head is block 4)
@@ -98,10 +90,8 @@ fn side_branch_stacks_on_a_side_parent_and_head_does_not_move() {
             ..Default::default()
         }),
     );
-    p.insert_side(h(20), h(2), s1).unwrap();
-    p.insert_side(h(21), h(20), s2).unwrap();
     let (a1, slot) = (Address::with_last_byte(1), B256::with_last_byte(1));
-    let v2 = p.at(h(21)).unwrap();
+    let v2 = p.at(h(2)).unwrap().child(&s1).child(&s2);
     assert_eq!(v2.account(a1), None);
     assert_eq!(v2.storage(a1, slot), U256::ZERO);
     assert_eq!(v2.account(Address::with_last_byte(2)).unwrap().nonce, 5);
@@ -111,7 +101,7 @@ fn side_branch_stacks_on_a_side_parent_and_head_does_not_move() {
     assert_eq!(p.flat(), &head_before);
     // unwinding the canonical chain below the side base makes the side chain unopenable
     p.unwind_to(1).unwrap();
-    assert!(matches!(p.at(h(21)), Err(Missing::Block(x)) if x == h(2)));
+    assert!(matches!(p.at(h(2)), Err(Missing::Block(x)) if x == h(2)));
 }
 
 #[test]
@@ -162,6 +152,29 @@ fn root_with_on_the_parent_of_the_head_matches_an_unwind() {
     // a block below the retained window is still a typed missing
     let q = chain(3, 6);
     assert!(matches!(q.at(h(2)), Err(Missing::Block(_))));
+}
+
+// A chain of mixed blocks, then a sibling built on any retained ancestor of the head. The root
+// asked on that ancestor while the head is canonical is the root the same diff gives after an unwind to it.
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #[test]
+    fn root_with_on_a_retained_ancestor_matches_an_unwind(
+        blocks in 2u8..12,
+        back in 1u8..12,
+        diff in 0u64..100,
+    ) {
+        let mut p = StateProvider::new(MemFlat::default(), 0, h(0), 16);
+        for k in 1..=blocks {
+            p.commit_block(h(k), h(k - 1), &mixed(u64::from(k))).unwrap();
+        }
+        let base = blocks.saturating_sub(back).max(1);
+        let via_ancestor = p.at(h(base)).unwrap().root_with(&mixed(diff));
+        p.unwind_to(u64::from(base)).unwrap();
+        let after_unwind = p.at(h(base)).unwrap().root_with(&mixed(diff));
+        proptest::prop_assert!(after_unwind.is_ok());
+        proptest::prop_assert_eq!(via_ancestor, after_unwind);
+    }
 }
 
 /// Block `k` of a mixed run: balances and nonces of a few accounts, slots set and cleared, an account
@@ -240,4 +253,41 @@ fn root_over_an_uncommitted_parent_matches_the_sequential_roots() {
     }
     ov.commit_block(h(40), h(39), &mixed(40)).unwrap();
     assert_eq!(ov.root(), seq.root());
+}
+
+/// `proofs_at` at each block of the window (account and slot changes, deletes, wipes) equals the
+/// proof at the head of a chain that stops at that block, leaves the head root as it was, and
+/// refuses a cancelled call.
+#[test]
+fn proofs_at_each_window_block_match_a_chain_that_stops_there() {
+    use std::sync::atomic::AtomicBool;
+    let targets: Vec<(Address, Vec<B256>)> = (1..=7u8)
+        .map(|i| {
+            (
+                Address::with_last_byte(i),
+                (0..4u8).map(B256::with_last_byte).collect(),
+            )
+        })
+        .collect();
+    let go = AtomicBool::new(false);
+    let mut full = StateProvider::new(MemFlat::default(), 0, h(0), 64);
+    let mut want = vec![(
+        full.root(),
+        full.proofs_at(h(0), full.root(), &targets, &go),
+    )];
+    for k in 1..=12u8 {
+        full.commit_block(h(k), h(k - 1), &mixed(k.into())).unwrap();
+        let r = full.root();
+        want.push((r, full.proofs_at(h(k), r, &targets, &go)));
+    }
+    let head_root = full.root();
+    for (k, (root, at_head)) in want.iter().enumerate() {
+        let got = full.proofs_at(h(u8::try_from(k).unwrap()), *root, &targets, &go);
+        assert!(matches!(got, Ok(Some(_))), "block {k}: {got:?}");
+        assert_eq!(&got, at_head, "block {k}");
+        assert_eq!(full.root(), head_root);
+    }
+    assert_eq!(full.proofs_at(h(99), head_root, &targets, &go), Ok(None));
+    let stop = AtomicBool::new(true);
+    assert!(full.proofs_at(h(3), want[3].0, &targets, &stop).is_err());
 }

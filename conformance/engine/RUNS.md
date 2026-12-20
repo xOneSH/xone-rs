@@ -1,5 +1,52 @@
 # Engine API runs
 
+## 2026-12-08, Kurtosis proposer-path devnet
+
+One local devnet on one host, Docker on loopback only, no deposit, no public network, no Hoodi
+validator. Kurtosis CLI 1.15.2 (official .deb, not installed system-wide). Package:
+`ethpandaops/ethereum-package` at `6886eac7` (2026-11-12), the last commit before it needs a newer
+Kurtosis (later commits use `GpuConfig` and `PortSpec(host_ip=...)`, which 1.15.2 rejects).
+`ops/integrations/kurtosis/xone_launcher.star` ran unchanged after the three wiring edits listed in
+its README (`EL_TYPE.xone`, default image, dispatch in `el_launcher.star`); a stub of the unused
+`GpuConfig` argument in `zkboost_launcher.star` was needed to load the package. Local image
+`xone:latest` (not pushed): a release binary built from main on `debian:trixie-slim`.
+Image `sigp/lighthouse:latest` and `ethereum/client-go:latest` for the other pair.
+
+Shape: participant 1 = xone + Lighthouse BN + Lighthouse VC (validators 0-63), participant 2 =
+geth + Lighthouse BN + VC (validators 64-127), `supernode: true` (Fulu is on at epoch 0),
+6 s slots, assertoor `run_stability_check` and `run_block_proposal_check`, no transaction load.
+
+A first start set `port_publisher.nat_exit_ip: 127.0.0.1`. The two beacon nodes advertised an
+address the other could not reach, had 0 peers, built two forks and never finalised (assertoor
+"Check chain stability" failed on forks). That is the setup, not the EL; it was removed and the
+devnet recreated. Results below are the second start only.
+
+| Measure | Result |
+| --- | --- |
+| Duration | 418 slots (about 42 min), finalised epoch 11 at the end |
+| Proposals by the xone-backed validators, epochs 6-11 | 93 duties, 93 proposed, 0 missed, 0 by another proposer |
+| Attestations by the xone-backed validators, epochs 6-11 | 384 duties, 384 attested (target rewarded), 0 missed |
+| Head lag, 100 samples at 12 s (`validator_collect.py headlag`) | CL payload block number equals EL block number and the hash agrees in 100 of 100 |
+| Engine calls on xone over the run | `engine_getPayloadV5` 204 ok / 0 error, `engine_newPayloadV4` 417 ok / 0 error, `engine_forkchoiceUpdatedV3` 417 ok, `engine_forkchoiceUpdatedV4` 424 ok / 0 error |
+| `engine_getPayloadV5` latency | mean 0.05 ms (sum 11 ms over 204), every call under 1 ms |
+| `engine_newPayloadV4` latency | mean 0.6 ms |
+| `engine_forkchoiceUpdatedV4` latency | mean 68 ms (the calls that carry payload attributes build the payload) |
+| assertoor | "Every client pair proposed a block": success. "Check chain stability": success |
+
+Limits of this record. The devnet has no transactions or blobs (spamoor and the transaction checks
+were not run), so every payload is empty and the payload value is not measured; the 0.05 ms
+`getPayload` time is for an empty payload. V5 is the only `getPayload` version Lighthouse used
+(Fulu at epoch 0); older versions are covered by the Hive and unit runs below. Epochs 0-5 were not
+sampled: `validator_collect.py duties` needs the beacon state of the epoch, and Lighthouse had
+dropped it (404 "beacon state at slot ...") once the head was more than about two epochs ahead, so
+the collector has to run while the epoch is recent; it also raises on that 404 instead of
+printing an error row. No missed duty was caused by the execution client. No bug was filed. This
+is a devnet, not Hoodi: the support matrix cells stay `not-qualified` and the task stays open (Hoodi
+7-day attest and propose run, builder path with MEV-boost, Sepolia and mainnet are not done).
+
+Enclave, Kurtosis engine, reverse proxy and logs containers were removed afterwards; no ports in
+14300-14599 were used.
+
 ## 2026-11-29, rebased onto main of that day
 
 The 2026-11-27 change is rebased onto current main. The README Engine API

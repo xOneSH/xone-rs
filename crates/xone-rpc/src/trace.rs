@@ -12,7 +12,7 @@ use crate::{
     server::{Cost, Ctx, Registry},
     types::{parse_address, resolve_tag, BlockRef, Params, RpcError, R},
 };
-use alloy_primitives::{keccak256, Address, B256};
+use alloy_primitives::{Address, B256};
 use serde_json::{json, Map, Value};
 use xone_sync::bootstrap::retention::Class;
 
@@ -80,7 +80,7 @@ fn traces(
         let w = Where {
             block_hash: Some(hash),
             block_number: number,
-            tx_hash: txs.get(i).map(keccak256),
+            tx_hash: txs.get(i).map(|t| xone_executor::tx::tx_hash(t)),
             tx_index: u64::try_from(i).unwrap_or(u64::MAX),
         };
         all.extend(flat(f, Some(&pre), true, &w));
@@ -163,7 +163,7 @@ fn trace_get(c: &Ctx, p: &Params) -> R {
             .map(|v| {
                 v.as_str()
                     .and_then(|s| s.strip_prefix("0x"))
-                    .and_then(|s| u64::from_str_radix(s, 16).ok())
+                    .and_then(crate::types::hex_u64)
                     .ok_or_else(|| RpcError::invalid_params("invalid trace index"))
             })
             .collect::<Result<_, _>>()?,
@@ -240,7 +240,7 @@ fn count_of(o: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>
             .ok_or_else(|| RpcError::invalid_params(format!("invalid {key}"))),
         Some(Value::String(s)) => s
             .strip_prefix("0x")
-            .and_then(|h| u64::from_str_radix(h, 16).ok())
+            .and_then(crate::types::hex_u64)
             .map(Some)
             .ok_or_else(|| RpcError::invalid_params(format!("invalid {key}"))),
         Some(_) => Err(RpcError::invalid_params(format!("invalid {key}"))),
@@ -283,6 +283,9 @@ fn trace_filter(c: &Ctx, p: &Params) -> R {
         Some("union") => true,
         Some(_) => return Err(RpcError::invalid_params("invalid mode")),
     };
+    // the hashes are pinned before the index read and every read below is by hash, so a head commit mid-scan
+    // changes nothing; only a reorg of a scanned number does (checked per block)
+    let view = c.be.chain.chain_view(Some((from, to.min(head))));
     // the index gives a superset of the blocks with a matching trace; the filter below decides
     let indexed = if from_set.is_empty() && to_set.is_empty() {
         None
@@ -296,10 +299,6 @@ fn trace_filter(c: &Ctx, p: &Params) -> R {
     let mut out = Vec::new();
     // the reply is bounded while it is built, not after
     let mut bytes = 0usize;
-    let view = c.be.chain.chain_view(Some((from, to.min(head))));
-    if view.generation != tip.generation {
-        return Err(chain_changed());
-    }
     let mut hashes = view.hashes.into_iter();
     for n in from..=to.min(head) {
         if room == Some(0) {
@@ -310,16 +309,19 @@ fn trace_filter(c: &Ctx, p: &Params) -> R {
         }
         // a hole in the canonical range is an error, not a gap in a complete-looking reply
         c.be.chain.history(Class::Body, n)?;
-        let b = hashes
+        let (_, pinned) = hashes
             .next()
             .filter(|(m, _)| *m == n)
-            .and_then(|(_, h)| c.be.chain.block(h))
             .ok_or_else(|| RpcError::server(format!("block {n} not found")))?;
+        let b =
+            c.be.chain
+                .block(pinned)
+                .ok_or_else(|| RpcError::server(format!("block {n} not found")))?;
         let mut block_traces = match &indexed {
             Some(set) if !set.contains(&n) => Vec::new(),
             _ => traces(c, b.hash, n, &b.txs, None)?,
         };
-        if c.be.chain.generation() != tip.generation {
+        if c.be.chain.hash_by_number(n) != Some(pinned) {
             return Err(chain_changed());
         }
         block_traces.extend(reward_traces(c.be.chain.spec(), &b));
@@ -401,13 +403,9 @@ fn vm_trace_json(r: &xone_executor::trace::StructResult) -> Value {
 fn nest_ops(logs: &[xone_executor::trace::StructLog], depth: u64) -> (Vec<Value>, usize) {
     let mut ops = Vec::new();
     let mut i = 0usize;
-    let mut prev: Option<&xone_executor::trace::StructLog> = None;
     while i < logs.len() {
         let l = &logs[i];
-        if l.depth < depth {
-            break;
-        }
-        if l.depth > depth {
+        if l.depth != depth {
             break;
         }
         i += 1;
@@ -418,27 +416,33 @@ fn nest_ops(logs: &[xone_executor::trace::StructLog], depth: u64) -> (Vec<Value>
         } else {
             None
         };
-        ops.push(vm_op(l, prev, sub));
-        prev = Some(l);
+        // A log is a pre-state: what the op did shows in the next step of the same frame.
+        let next = logs.get(i).filter(|n| n.depth == depth);
+        ops.push(vm_op(l, next, sub));
     }
     (ops, i)
 }
 
 fn vm_op(
     l: &xone_executor::trace::StructLog,
-    prev: Option<&xone_executor::trace::StructLog>,
+    next: Option<&xone_executor::trace::StructLog>,
     sub: Option<Value>,
 ) -> Value {
-    let used = l.gas.saturating_sub(l.gas_cost);
-    let push = match (&l.stack, prev.and_then(|p| p.stack.as_ref())) {
-        (Some(cur), Some(old)) if cur.len() > old.len() => {
-            cur[old.len()..].iter().map(|v| qu(*v)).collect()
-        }
-        (Some(cur), None) => cur.iter().map(|v| qu(*v)).collect(),
-        _ => Vec::new(),
+    // Parity leaves `ex` null for an op that failed.
+    if l.error.is_some() {
+        return json!({"pc": l.pc, "cost": l.required_cost, "ex": Value::Null, "sub": sub});
+    }
+    let used = next.map_or_else(|| l.gas.saturating_sub(l.gas_cost), |n| n.gas);
+    let pushes = usize::from(xone_executor::trace::op_stack_io(l.op).1);
+    let push: Vec<Value> = match next.and_then(|n| n.stack.as_ref()) {
+        Some(st) => st[st.len().saturating_sub(pushes)..]
+            .iter()
+            .map(|v| qu(*v))
+            .collect(),
+        None => Vec::new(),
     };
-    let mem = match (&l.memory, prev.and_then(|p| p.memory.as_ref())) {
-        (Some(cur), Some(old)) if cur.as_ref() != old.as_ref() => {
+    let mem = match (&l.memory, next.and_then(|n| n.memory.as_ref())) {
+        (Some(old), Some(cur)) if cur.as_ref() != old.as_ref() => {
             let mut off = 0usize;
             let max = cur.len().min(old.len());
             while off < max && cur[off] == old[off] {
@@ -446,29 +450,16 @@ fn vm_op(
             }
             Some(json!({"off": off, "data": hex(&cur[off..])}))
         }
-        (Some(cur), None) if !cur.is_empty() => Some(json!({"off": 0, "data": hex(cur)})),
         _ => None,
     };
-    let store = match (&l.storage, prev.and_then(|p| p.storage.as_ref())) {
-        (Some(cur), Some(old)) => cur.iter().find_map(|(k, v)| {
-            if old.get(k) != Some(v) {
-                Some(json!({"key": h256(*k), "val": h256(*v)}))
-            } else {
-                None
-            }
-        }),
-        (Some(cur), None) => cur
-            .iter()
-            .next()
-            .map(|(k, v)| json!({"key": h256(*k), "val": h256(*v)})),
+    // Only SSTORE has a store: key is the stack top, value the one below it.
+    let store = match l.stack.as_deref() {
+        Some([.., v, k]) if l.op == 0x55 => {
+            Some(json!({"key": h256(B256::from(*k)), "val": h256(B256::from(*v))}))
+        }
         _ => None,
     };
-    // The failing step still has an `ex` when it ran; a step that never executed leaves `ex` null.
-    let ex = if l.error.is_some() && l.gas < l.gas_cost {
-        Value::Null
-    } else {
-        json!({"used": used, "push": push, "mem": mem, "store": store})
-    };
+    let ex = json!({"used": used, "push": push, "mem": mem, "store": store});
     json!({"pc": l.pc, "cost": l.gas_cost, "ex": ex, "sub": sub})
 }
 
@@ -610,7 +601,7 @@ fn replay_block(c: &Ctx, p: &Params) -> R {
                 let w = Where {
                     block_hash: Some(hash),
                     block_number: number,
-                    tx_hash: Some(keccak256(tx)),
+                    tx_hash: Some(xone_executor::tx::tx_hash(tx)),
                     tx_index: u64::try_from(i).unwrap_or(u64::MAX),
                 };
                 Value::Array(flat(f, pre.as_ref(), true, &w))
@@ -631,7 +622,10 @@ fn replay_block(c: &Ctx, p: &Params) -> R {
             },
         );
         // Erigon `ReplayBlockTransactions` sets `transactionHash`; Blockscout and Subsquid need it.
-        v.insert("transactionHash".into(), h256(keccak256(tx)));
+        v.insert(
+            "transactionHash".into(),
+            h256(xone_executor::tx::tx_hash(tx)),
+        );
         out.push(Value::Object(v));
     }
     Ok(Value::Array(out))
@@ -738,8 +732,8 @@ fn raw_transaction(c: &Ctx, p: &Params) -> R {
         .opt(0)
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params("rawTx must be hex"))?;
-    let raw = alloy_primitives::hex::decode(s.trim_start_matches("0x"))
-        .map_err(|e| RpcError::invalid_params(format!("rawTx: {e}")))?;
+    let raw = crate::types::parse_bytes(s)
+        .map_err(|e| RpcError::invalid_params(format!("rawTx: {}", e.message)))?;
     let kinds = [wanted(p, 1)?];
     let items = vec![xone_executor::simulate::SeqItem::RawTx(raw.into())];
     let mut out = sequence_traces(c, p.block_ref_or_latest(2)?, items, &kinds)?;
@@ -1072,5 +1066,116 @@ mod filter_tests {
         assert!(reward_traces(&spec, &view(16_000_000, a(1), &[], 0)).is_empty());
         let xdc = xone_chainspec::mainnet();
         assert!(reward_traces(&xdc, &view(1_000_000, a(1), &[(999_999, a(2))], 1)).is_empty());
+    }
+
+    /// vmTrace `ex.store` is the slot the SSTORE wrote (from its stack), and SLOAD has none.
+    #[test]
+    fn xor_hunt_vm_trace_store_is_the_written_slot() {
+        use alloy_primitives::U256;
+        use std::collections::BTreeMap;
+        let k = |b: u8| B256::with_last_byte(b);
+        let st = |m: &[(u8, u8)]| {
+            Some(
+                m.iter()
+                    .map(|(a, b)| (k(*a), k(*b)))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        };
+        let r = xone_executor::trace::StructResult {
+            gas: 0,
+            failed: false,
+            return_value: Default::default(),
+            logs: vec![
+                vm_log(0, 0x60, 100, 3, vec![], None),
+                xone_executor::trace::StructLog {
+                    storage: st(&[(0, 0x2a)]),
+                    ..vm_log(2, 0x54, 97, 3, vec![U256::ZERO], None)
+                },
+                vm_log(3, 0x50, 94, 2, vec![U256::from(0x2a)], None),
+                vm_log(4, 0x60, 92, 3, vec![], None),
+                vm_log(6, 0x60, 89, 3, vec![U256::from(7)], None),
+                xone_executor::trace::StructLog {
+                    storage: st(&[(0, 0x2a), (5, 7)]),
+                    ..vm_log(8, 0x55, 86, 20000, vec![U256::from(7), U256::from(5)], None)
+                },
+                vm_log(9, 0x00, 66, 0, vec![], None),
+            ],
+        };
+        let v = vm_trace_json(&r);
+        assert!(v["ops"][1]["ex"]["store"].is_null(), "{v}");
+        assert_eq!(
+            v["ops"][5]["ex"]["store"],
+            json!({"key": format!("{:#x}", k(5)), "val": format!("{:#x}", k(7))}),
+            "{v}"
+        );
+    }
+
+    fn vm_log(
+        pc: u64,
+        op: u8,
+        gas: u64,
+        gas_cost: u64,
+        stack: Vec<alloy_primitives::U256>,
+        error: Option<&str>,
+    ) -> xone_executor::trace::StructLog {
+        xone_executor::trace::StructLog {
+            pc,
+            op,
+            gas,
+            gas_cost,
+            depth: 1,
+            stack: Some(stack),
+            error: error.map(str::to_owned),
+            required_cost: if error.is_some() { 8 } else { 0 },
+            ..Default::default()
+        }
+    }
+
+    /// A failing step, as the logger records it (`gas_cost <= gas`), has a null vmTrace `ex`.
+    #[test]
+    fn vm_trace_failing_step_has_null_ex() {
+        use alloy_primitives::U256;
+        let r = xone_executor::trace::StructResult {
+            gas: 30,
+            failed: true,
+            return_value: Default::default(),
+            logs: vec![
+                vm_log(0, 0x60, 30, 3, vec![], None),
+                vm_log(2, 0x60, 27, 3, vec![U256::from(1)], None),
+                vm_log(
+                    4,
+                    0x55,
+                    24,
+                    0,
+                    vec![U256::from(1), U256::ZERO],
+                    Some("out of gas"),
+                ),
+            ],
+        };
+        let v = vm_trace_json(&r);
+        assert!(v["ops"][2]["ex"].is_null(), "{v}");
+        assert!(v["ops"][1]["ex"].is_object(), "{v}");
+        assert_eq!(v["ops"][2]["cost"], 8, "{v}");
+    }
+
+    /// vmTrace `ex.push` and `ex.used` of an op are read after the op runs.
+    #[test]
+    fn vm_trace_push_and_used_come_from_after_the_op() {
+        use alloy_primitives::U256;
+        let r = xone_executor::trace::StructResult {
+            gas: 6,
+            failed: false,
+            return_value: Default::default(),
+            logs: vec![
+                vm_log(0, 0x60, 100, 3, vec![], None),
+                vm_log(2, 0x60, 97, 3, vec![U256::from(0x2a)], None),
+                vm_log(4, 0x00, 94, 0, vec![U256::from(0x2a), U256::from(1)], None),
+            ],
+        };
+        let v = vm_trace_json(&r);
+        assert_eq!(v["ops"][0]["ex"]["push"], json!(["0x2a"]), "{v}");
+        assert_eq!(v["ops"][1]["ex"]["push"], json!(["0x1"]), "{v}");
+        assert_eq!(v["ops"][2]["ex"]["push"], json!([]), "{v}");
+        assert_eq!(v["ops"][0]["ex"]["used"], 97, "{v}");
     }
 }

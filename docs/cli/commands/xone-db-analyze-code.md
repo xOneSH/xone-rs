@@ -3,7 +3,7 @@
 Generated from the clap tree by the `command_pages_are_current` test; do not edit by hand.
 
 ```text
-Write or refresh persisted jumpdest analysis for every Bytecodes row, so a restart can load analysed code without repeating the scan. Damaged code rows are skipped. The node must not be running.
+Deprecated, does nothing: the node analyses code when it loads it and never read the stored jumpdest analysis. Still refuses a running node or a newer schema. Removed in a later release.
 
 Usage: xone db analyze-code [OPTIONS]
 

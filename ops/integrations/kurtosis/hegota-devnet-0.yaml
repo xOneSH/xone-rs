@@ -1,0 +1,82 @@
+# Hegota devnet-0 shape for ethpandaops/ethereum-package: the participants_matrix, fork epochs and services of
+# https://notes.ethereum.org/@ethpandaops/hegota-devnet-0 (Local Testing, read 14 Dec 2026), with xone added to
+# the execution clients and spamoor loaded with the Hegota scenarios. Run with a package checkout that has the
+# xone launcher (see README.md) and published hegota-devnet-0 images:
+#   kurtosis run <package checkout> --args-file ops/integrations/kurtosis/hegota-devnet-0.yaml
+# Not run here: the images are not published and this box has no Docker. The scenarios were run against one xone
+# node without Kurtosis: labs/pq/spamoor/run.py, receipt conformance/hegota-devnet-0/receipts/spamoor-xone.md.
+participants_matrix:
+  el:
+    - el_type: xone
+      el_image: xone:latest   # replace with a build that has Bogota
+    - el_type: geth
+      el_image: ethpandaops/geth:hegota-devnet-0
+    - el_type: besu
+      el_image: ethpandaops/besu:hegota-devnet-0
+    - el_type: nethermind
+      el_image: ethpandaops/nethermind:hegota-devnet-0
+    - el_type: reth
+      el_image: ethpandaops/reth:hegota-devnet-0
+    - el_type: erigon
+      el_image: ethpandaops/erigon:hegota-devnet-0
+    - el_type: ethrex
+      el_image: ethpandaops/ethrex:hegota-devnet-0
+  cl:
+    - cl_type: lighthouse
+      cl_image: ethpandaops/lighthouse:hegota-devnet-0
+    - cl_type: prysm
+      cl_image: ethpandaops/prysm:hegota-devnet-0
+    - cl_type: teku
+      cl_image: ethpandaops/teku:hegota-devnet-0
+    - cl_type: lodestar
+      cl_image: ethpandaops/lodestar:hegota-devnet-0
+    - cl_type: nimbus
+      cl_image: ethpandaops/nimbus-eth2:hegota-devnet-0
+    - cl_type: grandine
+      cl_image: ethpandaops/grandine:hegota-devnet-0
+
+network_params:
+  gloas_fork_epoch: 0
+  heze_fork_epoch: 1
+
+additional_services:
+  - dora
+  - spamoor
+
+# spamoor at the commit the receipt used (master-e6bc9fb, index digest read from Docker Hub on 14 Dec 2026).
+# frametx, frametx-lean and frametx-fuzz are in it; the selfdelegate scenario (ethpandaops/spamoor#331) is not: that
+# pull request was closed on 9 Dec 2026 and its scenario is to become a standalone plugin. EIP-7851
+# SETSELFDELEGATE is exercised by frametx-lean in account_mode migrate.
+spamoor_params:
+  image: ethpandaops/spamoor:master-e6bc9fb@sha256:aeb2818c0065885d6b6d5ca6d3d96dee766f0b49a89c887e013a2f18fb9d4be1
+  start_chainload: false
+  start_fuzzing: false
+  spammers:
+    - scenario: frametx
+      name: hegota-frametx
+      config:
+        throughput: 5
+        max_pending: 40
+        max_wallets: 8
+    - scenario: frametx-lean
+      name: hegota-frametx-lean
+      config:
+        throughput: 5
+        max_pending: 40
+        max_wallets: 8
+        account_mode: deploy
+    - scenario: frametx-lean
+      name: hegota-frametx-lean-migrate
+      config:
+        throughput: 5
+        max_pending: 40
+        max_wallets: 8
+        account_mode: migrate
+    - scenario: frametx-fuzz
+      name: hegota-frametx-fuzz
+      config:
+        throughput: 5
+        max_pending: 40
+        max_wallets: 8
+        invalid_ratio: 0.2
+        payload_seed: "0x6088"

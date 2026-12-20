@@ -4,28 +4,31 @@
 //!
 //! The XDC system-contract readers (0x88, 0x89, 0x90) are in [`system_contracts`].
 //!
-//! Everything here is memory only. The MDBX binding implements [`flat::FlatWrite`] later.
+//! The MDBX binding of [`flat::FlatWrite`] (`DiskFlat`) is in xone-sync.
 #![forbid(unsafe_code)]
 
 pub mod account;
+pub mod bintrie;
 pub mod changeset;
 pub mod flat;
 pub mod mpt;
 pub mod pathpack;
-pub mod propose;
 pub mod provider;
 pub mod root_task;
 pub mod rowbuild;
 pub mod rowproof;
 pub mod system_contracts;
+/// The shared in-memory [`StateRead`] of the tests of every crate (feature `testkit`).
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 pub mod trie;
 
 pub use account::{Account, SlimError};
 pub use changeset::{ChangeSet, HashedDiff, KeyHashes, StateDiff};
-pub use flat::{FlatRead, FlatWrite, MemFlat};
-pub use mpt::{Flush, NodeRows, StateTrie, Trie};
-pub use propose::{propose, Proposal};
+pub use flat::{CowFlat, FlatRead, FlatWrite, MemFlat};
+pub use mpt::{set_multilane_keccak, Flush, NodeRows, StateTrie, Trie, TrieCacheStats};
 pub use provider::{
-    CommitError, Missing, OverlayRead, SideRoots, StateProvider, StateRead, StateView,
+    ChangeSetSource, CommitError, Missing, OverlayRead, OwnedView, SideRoots, StateProvider,
+    StateRead, StateRow, StateView, HOT_BLOCKS,
 };
 pub use root_task::RootTask;

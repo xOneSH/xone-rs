@@ -8,23 +8,22 @@
 //! A flood of 100,000 transactions against the pool bounds, with the memory it takes.
 //!
 //! The mix: regular executable and nonce-gapped transactions from thousands of senders, some of them close to
-//! the 128 KiB limit, and sign transactions of candidates (which skip the fill checks). Every batch passes the
-//! ADR-007 intake first (Q5 per peer, Q6 global). After every batch the executable count is at most
+//! the 128 KiB limit, and sign transactions of candidates (which skip the fill checks). After every batch the executable count is at most
 //! `global_slots`, the queue at most `global_queue` and no account queues more than `account_queue`.
 //! The resident set is read from `/proc/self/status` (Linux), so this file holds one test and runs in its own process.
 
 mod common;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
-use common::{account, MapState};
+use common::account;
 use std::{sync::Arc, time::Instant};
 use xone_builder::txpool::{
-    propagate::Intake,
     special::{Authority, SIGN_SELECTOR},
     Config, Pool, PoolTx, TX_MAX_SIZE, TX_SLOT_SIZE,
 };
 use xone_chainspec::Network;
 use xone_executor::tx::Tx;
+use xone_state::testkit::MemState;
 
 const HEAD: u64 = 85_000_000;
 const TIER: u128 = 625_000_000_000;
@@ -80,8 +79,10 @@ fn mk(id: u64, from: Address, nonce: u64, price: u128, to: Address, data: Vec<u8
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         },
+        pq: None,
     })
 }
 
@@ -89,13 +90,13 @@ fn mk(id: u64, from: Address, nonce: u64, price: u128, to: Address, data: Vec<u8
 fn flood_of_100k_transactions_keeps_every_bound_and_bounded_memory() {
     let cfg = Config::default();
     let signers: Vec<Address> = (0..SIGNERS).map(|i| sender(1_000_000 + i)).collect();
-    let mut st = MapState::default();
+    let mut st = MemState::default();
     let rich = U256::from(10u64).pow(U256::from(24));
     for i in 0..SENDERS {
-        st.0.insert(sender(i), account(0, rich, &[]));
+        st.accounts.insert(sender(i), account(0, rich, &[]));
     }
     for a in &signers {
-        st.0.insert(*a, account(0, U256::from(1u64), &[]));
+        st.accounts.insert(*a, account(0, U256::from(1u64), &[]));
     }
     let mut pool = Pool::new(
         Network::Apothem.spec(),
@@ -107,21 +108,19 @@ fn flood_of_100k_transactions_keeps_every_bound_and_bounded_memory() {
     .unwrap();
     let base = rss_kb("VmRSS:");
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let mut intake = Intake::default();
     let mut next_nonce = vec![0u64; usize::try_from(SENDERS).unwrap()];
     let mut next_sign = vec![0u64; usize::try_from(SIGNERS).unwrap()];
-    let (mut offered, mut shed, mut ok, mut refused) = (0usize, 0usize, 0usize, 0usize);
+    let (mut offered, mut ok, mut refused) = (0usize, 0usize, 0usize);
     let mut peak_held = 0u64;
     let t0 = Instant::now();
     let mut id = 0u64;
     let (mut t_add, mut t_chk) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
     while offered < TOTAL {
-        let mut batch: Vec<(u64, Arc<PoolTx>)> = Vec::new();
+        let mut txs: Vec<Arc<PoolTx>> = Vec::new();
         for _ in 0..400 {
             id += 1;
             offered += 1;
             let kind = rng.below(100);
-            let peer = rng.below(64);
             let t = if kind < 5 {
                 // a sign transaction of a candidate, at its pending nonce
                 let k = usize::try_from(rng.below(SIGNERS)).unwrap();
@@ -156,13 +155,8 @@ fn flood_of_100k_transactions_keeps_every_bound_and_bounded_memory() {
                     vec![0u8; len],
                 )
             };
-            if intake.admit(peer, t.size) {
-                batch.push((peer, t));
-            } else {
-                shed += 1;
-            }
+            txs.push(t);
         }
-        let txs: Vec<Arc<PoolTx>> = batch.iter().map(|(_, t)| t.clone()).collect();
         let ta = Instant::now();
         let results = pool.add_batch(&st, 1_700_000_000, &txs);
         t_add += ta.elapsed();
@@ -172,9 +166,6 @@ fn flood_of_100k_transactions_keeps_every_bound_and_bounded_memory() {
             } else {
                 refused += 1;
             }
-        }
-        for (peer, t) in &batch {
-            intake.done(*peer, t.size);
         }
         // The bounds, after every batch.
         let tc = Instant::now();
@@ -207,7 +198,7 @@ fn flood_of_100k_transactions_keeps_every_bound_and_bounded_memory() {
     let (mut worst_held, mut big) = (0u64, 0usize);
     for i in 0..3000u64 {
         let from = sender(SENDERS + 10 + i);
-        st.0.insert(from, account(0, rich, &[]));
+        st.accounts.insert(from, account(0, rich, &[]));
         let len = usize::try_from(TX_MAX_SIZE).unwrap() - 160;
         id += 1;
         let t = mk(
@@ -244,7 +235,7 @@ fn flood_of_100k_transactions_keeps_every_bound_and_bounded_memory() {
         hwm2 - base
     );
     eprintln!(
-        "flood: {offered} offered, {shed} shed by intake (Q5/Q6), {ok} accepted, {refused} refused; pool holds {count} txs in {slots} slots, peak {} MiB of tx bytes; \
+        "flood: {offered} offered, {ok} accepted, {refused} refused; pool holds {count} txs in {slots} slots, peak {} MiB of tx bytes; \
          {:.1}s (add_batch {:.1}s, bound checks {:.1}s); RSS before {} MiB, peak {} MiB (+{} MiB), after {} MiB",
         peak_held / (1024 * 1024),
         t0.elapsed().as_secs_f64(),

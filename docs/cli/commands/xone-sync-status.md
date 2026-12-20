@@ -9,6 +9,8 @@ Usage: xone sync-status [OPTIONS]
 
 Options:
       --rpc <url>
+          The node RPC: http:// or https:// (the certificate is checked against the built-in web roots; a self-signed certificate is not accepted)
+
           [default: http://127.0.0.1:8545]
 
       --interval <secs>

@@ -62,6 +62,8 @@ fn replay(spec: &ChainSpec, gap_offset: u64, to: u64) -> Report {
         progress: 0,
         gap_offset,
         dump_state: None,
+        exec_diff: false,
+        exec_trace: false,
     };
     run_from(spec, start, &blocks, &opts).unwrap()
 }

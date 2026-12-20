@@ -23,7 +23,7 @@ Options:
       --network <name>
           XDC network of the peer (default mainnet)
 
-          [possible values: mainnet, apothem, devnet, devnet551, net2040]
+          [possible values: mainnet, apothem, devnet, devnet551, net2040, qnet]
 
       --timeout <secs>
           deadline of each step

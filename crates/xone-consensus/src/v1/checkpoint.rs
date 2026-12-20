@@ -50,8 +50,11 @@ pub fn is_ignore_signer_check_block(chain_id: u64, number: u64) -> bool {
 /// trailing partial address is dropped, as `contracts.ExtractAddressFromBytes` does.
 pub fn addresses(bytes: &[u8]) -> Vec<Address> {
     bytes
-        .chunks_exact(Address::len_bytes())
-        .map(Address::from_slice)
+        .as_chunks::<20>()
+        .0
+        .iter()
+        .copied()
+        .map(Address::from)
         .collect()
 }
 

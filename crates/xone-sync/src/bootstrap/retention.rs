@@ -387,6 +387,15 @@ pub fn parse_retain_logs(s: &str) -> Result<Vec<(Address, Window)>, String> {
         };
         out.push((addr, w));
     }
+    // the stored ReceiptKeep counts addresses and windows in a u16: more would be dropped silently
+    let distinct: BTreeSet<_> = out.iter().map(|(a, _)| a).collect();
+    if distinct.len() > usize::from(u16::MAX) {
+        return Err(format!(
+            "at most {} distinct addresses are allowed, got {}",
+            u16::MAX,
+            distinct.len()
+        ));
+    }
     Ok(out)
 }
 
@@ -502,6 +511,22 @@ mod receipt_keep_tests {
             k.allow_logs(10, 50, &[addr(1)], 0),
             Err(Missing::IncompleteReceipts { block: 10, .. })
         ));
+    }
+
+    #[test]
+    fn parse_retain_logs_refuses_more_than_u16_max_addresses() {
+        let list = |n: u32| {
+            (0..n)
+                .map(|i| format!("0x{:040x}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert_eq!(
+            parse_retain_logs(&list(u32::from(u16::MAX))).unwrap().len(),
+            usize::from(u16::MAX)
+        );
+        let e = parse_retain_logs(&list(u32::from(u16::MAX) + 1)).unwrap_err();
+        assert!(e.contains("65535"), "{e}");
     }
 
     #[test]

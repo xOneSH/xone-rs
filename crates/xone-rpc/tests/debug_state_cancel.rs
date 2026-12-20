@@ -2,39 +2,28 @@
 //! `debug_accountRange`, `debug_dumpBlock` and `debug_storageRangeAt` hand the request's cancel
 //! flag to the backend, so a cancelled request stops the page walk.
 
-use alloy_primitives::{Address, Bytes, B256, U256};
+mod common;
+use common::{header, Cons, Net, Pool, St};
+
+use alloy_primitives::{Address, Bytes, B256};
 use serde_json::json;
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
 };
 use xone_chainspec::ChainSpec;
-use xone_consensus::v1::snapshot::Snapshot;
 use xone_primitives::Header;
 use xone_rpc::{
-    api::{
-        AccountPage, Backend, BlockView, CallOutput, CallRequest, ChainApi, ConsensusApi,
-        EpochInfo, MissedRounds, NetApi, NodeInfo, PoolApi, StateApi, StoragePage, TraceOut,
-        Tracer,
-    },
+    api::{AccountPage, Backend, BlockView, ChainApi, StoragePage},
     server::{Limits, Rpc},
     types::RpcError,
 };
-use xone_state::{Account, StateRead};
 use xone_sync::bootstrap::retention::{Class, Missing};
 
 struct Chain {
     spec: ChainSpec,
-}
-
-fn header(n: u64) -> Header {
-    Header {
-        number: n,
-        ..Header::default()
-    }
+    /// The row cap of the last page the backend was asked for.
+    asked: AtomicUsize,
 }
 
 impl ChainApi for Chain {
@@ -84,12 +73,13 @@ impl ChainApi for Chain {
         &self,
         _block: B256,
         _start: B256,
-        _max: usize,
+        max: usize,
         _no_code: bool,
         _no_storage: bool,
         _incompletes: bool,
         cancel: &AtomicBool,
     ) -> Result<AccountPage, RpcError> {
+        self.asked.store(max, Ordering::Relaxed);
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
@@ -99,15 +89,29 @@ impl ChainApi for Chain {
             next: None,
         })
     }
+    fn state_size(
+        &self,
+        _block: B256,
+        cancel: &AtomicBool,
+    ) -> Result<xone_sync::store::StateSize, RpcError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RpcError::server("request cancelled"));
+        }
+        Ok(xone_sync::store::StateSize {
+            accounts: 3,
+            ..Default::default()
+        })
+    }
     fn storage_page(
         &self,
         _block: B256,
         _tx_index: u64,
         _address: Address,
         _start: B256,
-        _max: usize,
+        max: usize,
         cancel: &AtomicBool,
     ) -> Result<StoragePage, RpcError> {
+        self.asked.store(max, Ordering::Relaxed);
         if cancel.load(Ordering::Relaxed) {
             return Err(RpcError::server("request cancelled"));
         }
@@ -118,152 +122,26 @@ impl ChainApi for Chain {
     }
 }
 
-struct EmptyState;
-
-impl StateRead for EmptyState {
-    fn account(&self, _: Address) -> Option<Account> {
-        None
-    }
-    fn storage(&self, _: Address, _: B256) -> U256 {
-        U256::ZERO
-    }
-}
-
-struct St;
-
-impl StateApi for St {
-    fn state(&self, _: B256, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing> {
-        f(&EmptyState);
-        Ok(())
-    }
-    fn code(&self, _: B256) -> Option<Bytes> {
-        None
-    }
-    fn call(&self, _: B256, _: &CallRequest, _: &AtomicBool) -> Result<CallOutput, RpcError> {
-        Ok(CallOutput {
-            output: Bytes::new(),
-            gas_used: 0,
-            error: None,
-        })
-    }
-    fn estimate_gas(&self, _: B256, _: &CallRequest, _: &AtomicBool) -> Result<u64, RpcError> {
-        Ok(21_000)
-    }
-    fn trace(
-        &self,
-        _: B256,
-        _: Option<usize>,
-        _: &Tracer,
-        _: &AtomicBool,
-    ) -> Result<Vec<TraceOut>, RpcError> {
-        Ok(Vec::new())
-    }
-}
-
-struct Pool;
-
-impl PoolApi for Pool {
-    fn status(&self) -> (usize, usize) {
-        (0, 0)
-    }
-    fn content(&self) -> (BTreeMap<Address, Vec<Bytes>>, BTreeMap<Address, Vec<Bytes>>) {
-        Default::default()
-    }
-    fn add_raw(&self, _: &[u8]) -> Result<B256, String> {
-        Err("nonce too low".into())
-    }
-    fn pending_nonce(&self, _: Address) -> Option<u64> {
-        None
-    }
-    fn gas_price(&self) -> U256 {
-        U256::from(1u64)
-    }
-}
-
-struct Net;
-
-impl NetApi for Net {
-    fn client_version(&self) -> String {
-        "xone/test".into()
-    }
-    fn network_id(&self) -> u64 {
-        51
-    }
-    fn peer_count(&self) -> usize {
-        0
-    }
-    fn listening(&self) -> bool {
-        false
-    }
-    fn node_info(&self) -> NodeInfo {
-        NodeInfo {
-            id: String::new(),
-            name: String::new(),
-            enode: String::new(),
-            enr: String::new(),
-            ip: String::new(),
-            listen_addr: String::new(),
-            network: 51,
-            genesis: B256::ZERO,
-            head: header(100).hash(),
-            listener_port: 0,
-            discovery_port: 0,
-            eth_version: 0,
-        }
-    }
-    fn peers(&self) -> Vec<xone_rpc::api::PeerInfo> {
-        Vec::new()
-    }
-    fn add_peer(&self, _: &str, _: bool) -> Result<bool, RpcError> {
-        Ok(false)
-    }
-    fn remove_peer(&self, _: &str, _: bool) -> Result<bool, RpcError> {
-        Ok(false)
-    }
-}
-
-struct Cons;
-
-impl ConsensusApi for Cons {
-    fn snapshot(&self, hash: B256) -> Result<Snapshot, RpcError> {
-        Ok(Snapshot::new(1, hash, []))
-    }
-    fn masternodes(&self, _: B256) -> Result<Vec<Address>, RpcError> {
-        Ok(Vec::new())
-    }
-    fn round(&self, _: B256) -> Result<u64, RpcError> {
-        Ok(0)
-    }
-    fn penalties(&self, _: B256) -> Result<Vec<Address>, RpcError> {
-        Ok(Vec::new())
-    }
-    fn standbynodes(&self, _: B256) -> Result<Vec<Address>, RpcError> {
-        Ok(Vec::new())
-    }
-    fn epoch_info(&self, _: u64) -> Result<EpochInfo, RpcError> {
-        Err(RpcError::server("no epoch"))
-    }
-    fn epoch_switches_between(&self, _: B256, _: B256) -> Result<Vec<u64>, RpcError> {
-        Ok(Vec::new())
-    }
-    fn missed_rounds(&self, _: B256) -> Result<MissedRounds, RpcError> {
-        Ok(MissedRounds::default())
-    }
-}
-
 fn rpc_with(limits: Limits) -> Arc<Rpc> {
-    Rpc::new(
+    rpc_asked(limits).0
+}
+
+fn rpc_asked(limits: Limits) -> (Arc<Rpc>, Arc<Chain>) {
+    let chain = Arc::new(Chain {
+        spec: xone_chainspec::apothem(),
+        asked: AtomicUsize::new(0),
+    });
+    let rpc = Rpc::new(
         Backend {
-            chain: Arc::new(Chain {
-                spec: xone_chainspec::apothem(),
-            }),
+            chain: chain.clone(),
             state: Arc::new(St),
             pool: Arc::new(Pool),
             net: Arc::new(Net),
             consensus: Arc::new(Cons),
         },
         limits,
-    )
+    );
+    (rpc, chain)
 }
 
 /// A live request is answered; a cancelled one stops in the backend with the cancel error.
@@ -274,6 +152,7 @@ fn debug_state_pages_pass_the_cancel_flag_to_the_backend() {
     let cases = [
         ("debug_accountRange", json!(["0x5", "0x", 16])),
         ("debug_dumpBlock", json!(["0x5"])),
+        ("debug_stateSize", json!(["0x5"])),
         (
             "debug_storageRangeAt",
             json!([format!("{:#x}", header(5).hash()), 0, addr, "0x", 16]),
@@ -291,4 +170,101 @@ fn debug_state_pages_pass_the_cancel_flag_to_the_backend() {
             e.message
         );
     }
+}
+
+/// P8: whatever page size a request names (absent, zero, huge, hex, wrong type), the
+/// backend is asked for between 1 and 256 rows, so one request reads at most one page of rows.
+#[test]
+fn debug_state_page_row_cap_holds_for_any_page_size() {
+    use proptest::prelude::*;
+    let (r, chain) = rpc_asked(Limits::default());
+    let addr = format!("{:#x}", Address::repeat_byte(0x11));
+    let block = format!("{:#x}", header(5).hash());
+    let size = prop_oneof![
+        Just(None),
+        Just(Some(json!(0))),
+        Just(Some(json!("0x0"))),
+        any::<u64>().prop_map(|n| Some(json!(n))),
+        (0u64..1000).prop_map(|n| Some(json!(n))),
+        any::<u64>().prop_map(|n| Some(json!(format!("{n:#x}")))),
+        Just(Some(json!("0xffffffffffffffffffffffff"))),
+    ];
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(512));
+    runner
+        .run(&(size, 0usize..3), |(size, which)| {
+            let live = AtomicBool::new(false);
+            let (method, mut params) = match which {
+                0 => ("debug_accountRange", vec![json!("0x5"), json!("0x")]),
+                1 => (
+                    "debug_storageRangeAt",
+                    vec![json!(block), json!(0), json!(addr), json!("0x")],
+                ),
+                _ => ("debug_dumpBlock", vec![json!("0x5")]),
+            };
+            if which < 2 {
+                // storageRangeAt takes the size as a required argument
+                prop_assume!(which == 0 || size.is_some());
+                params.extend(size);
+            }
+            chain.asked.store(usize::MAX, Ordering::Relaxed);
+            let out = r.call(method, Some(&json!(params)), &live);
+            let asked = chain.asked.load(Ordering::Relaxed);
+            if out.is_err() {
+                // a size that is not a u64 is refused before the backend reads a row
+                prop_assert_eq!(asked, usize::MAX, "{} read rows for a refused size", method);
+            } else {
+                prop_assert!(
+                    (1..=256).contains(&asked),
+                    "{method} asked for {asked} rows"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// For any state-page method, page size and cancel state, a cancelled request
+/// ends with the cancel error and a live one is answered.
+#[test]
+fn debug_state_pages_end_exactly_when_cancelled() {
+    use proptest::prelude::*;
+    let r = rpc_with(Limits::default());
+    let addr = format!("{:#x}", Address::repeat_byte(0x11));
+    let block = format!("{:#x}", header(5).hash());
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(256));
+    runner
+        .run(
+            &(0usize..3, 1u64..300, any::<bool>()),
+            |(which, size, cancelled)| {
+                let (method, params) = match which {
+                    0 => ("debug_accountRange", json!(["0x5", "0x", size])),
+                    1 => ("debug_storageRangeAt", json!([block, 0, addr, "0x", size])),
+                    _ => ("debug_dumpBlock", json!(["0x5"])),
+                };
+                let out = r.call(method, Some(&params), &AtomicBool::new(cancelled));
+                match (cancelled, out) {
+                    (true, Err(e)) => {
+                        prop_assert!(e.message.contains("cancelled"), "{}", e.message)
+                    }
+                    (false, Ok(_)) => {}
+                    (c, o) => prop_assert!(false, "{method} cancelled={c}: {o:?}"),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn debug_state_size_reports_the_counts() {
+    let r = rpc_with(Limits::default());
+    let v = r
+        .call(
+            "debug_stateSize",
+            Some(&json!(["0x5"])),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(v["accounts"], "0x3");
+    assert_eq!(v["codes"], "0x0");
 }

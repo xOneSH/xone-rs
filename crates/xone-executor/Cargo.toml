@@ -6,33 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lints.rust]
-# restore analysed bytecode via revm's unsafe `new_analyzed`. Not
-# `[lints] workspace = true`: Cargo forbids lint overrides when that is set,
-# and the workspace forbids unsafe. Clippy rules stay the workspace set.
-unsafe_code = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(xone_no_xdcx_privacy)"] }
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
-unwrap_or_default = "deny"
-unused_result_ok = "deny"
-as_conversions = "deny"
-disallowed_methods = "deny"
-disallowed_types = "deny"
+[lints]
+workspace = true
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-trie.workspace = true
-revm = { version = "=43.0.3", default-features = false, features = [
-    "std",
-    # eth_call and eth_estimateGas (geth `SkipTransactionChecks`, the caller's gas pool)
-    "optional_eip3607",
-    "optional_block_gas_limit",
-] }
 sha2.workspace = true
 thiserror.workspace = true
 xone-chainspec.workspace = true
@@ -40,7 +22,31 @@ xone-consensus.workspace = true
 xone-evm.workspace = true
 xone-primitives.workspace = true
 xone-state.workspace = true
+# Heap samples for `xone evm blocktest` on a `dhat-heap` build. Off by default.
+dhat = { version = "0.3.3", optional = true }
+
+[features]
+# `--exec.backend evm2`: the block executor runs each plain EVM transaction on evm2 1.0.0
+# (engine2.rs). Off by default; revm stays the default engine.
+evm2-backend = ["xone-evm/evm2-backend"]
+# Devnet slice: decode and execute type 0x50 (modes 0 and 1) and refuse types 0x00-0x04 from
+# hybrid accounts, only when the rules flag `pq_tx` is set (by a devnet `pqTxBlock` row only). PQ verify is
+# xone-evm's devnet code. Off by default; bin/xone does not enable it (labs/pq/tests/no_ship.rs).
+pq-devnet = ["xone-evm/pq-devnet", "xone-consensus/pq-devnet"]
+# Per-block and per-transaction allocation samples. The `xone` binary also turns
+# this on and installs the dhat global allocator. Not a default feature.
+dhat-heap = ["dep:dhat"]
+# The shared in-memory `Env` of the tests (test_env::MemEnv). Not for a release artifact.
+testkit = []
 
 [dev-dependencies]
+# the shared test fake testkit::MemState
+xone-state = { workspace = true, features = ["testkit"] }
 proptest.workspace = true
 k256.workspace = true
+# tests/pq_tx_exec.rs signs the ML-DSA-65 and ML-DSA-87 parts of type 0x50 transactions; dev-only, the pin xone-evm's tests use.
+fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
+# The same file signs SLH-DSA transactions with the second implementation and builds a Falcon-1024 key for the SHAKE256
+# hash-to-point of a transaction; dev-only, the pins xone-evm uses.
+slh-dsa = "=0.2.0"
+sha3 = { version = "=0.10.9", default-features = false }

@@ -1,11 +1,11 @@
 //! Keystore-directory management for `xone account` (geth `accountcmd.go`): the CLI's way to
 //! `xone_signer::keystore_dir`, which ADR-010 section 10 lets only `xone-consensus` and `xone-node`
 //! depend on. Paths and addresses go in and out; passwords are read here from their files and
-//! never leave this module; nothing signs.
+//! never leave this module; only `sign_message` signs (EIP-191 text).
 
 use std::path::{Path, PathBuf};
 
-use alloy_primitives::Address;
+use alloy_primitives::{keccak256, Address, B256};
 use xone_signer::{
     keystore_dir::{self, Kdf},
     local_keystore::read_password_file,
@@ -54,7 +54,7 @@ impl PasswordSource {
 
 fn password(src: &PasswordSource) -> Result<Password, String> {
     match src {
-        PasswordSource::File(f) => read_password_file(f, None).map_err(|e| e.to_string()),
+        PasswordSource::File(f) => read_password_file(f).map_err(|e| e.to_string()),
         PasswordSource::Terminal { confirm } => {
             let p = tty::read("Password: ")?;
             if *confirm {
@@ -174,7 +174,7 @@ pub fn import(
     password_file: &PasswordSource,
     light: bool,
 ) -> Result<Account, String> {
-    keystore_dir::import(dir, keyfile, &password(password_file)?, kdf(light), None)
+    keystore_dir::import(dir, keyfile, &password(password_file)?, kdf(light))
         .map(Account::from)
         .map_err(|e| e.to_string())
 }
@@ -216,6 +216,212 @@ pub fn verify_backup(
 ) -> Result<Address, String> {
     let json = read_keystore(file)?;
     verify_bytes(file, &json, password_file, expect)
+}
+
+/// EIP-191 `personal_sign` digest (geth `accounts.TextHash`).
+fn text_hash(msg: &[u8]) -> B256 {
+    let mut b = format!("\x19Ethereum Signed Message:\n{}", msg.len()).into_bytes();
+    b.extend_from_slice(msg);
+    keccak256(b)
+}
+
+/// `account sign-message`: unlocks `file` in memory and signs `msg` as EIP-191 text. Returns the
+/// signer address and the 65-byte `r || s || v` signature with `v` 27 or 28 (low S). Nothing is written.
+pub fn sign_message(
+    file: &Path,
+    password_file: &PasswordSource,
+    msg: &[u8],
+) -> Result<(Address, [u8; 65]), String> {
+    use xone_primitives::Signer as _;
+    let json = read_keystore(file)?;
+    let signer = xone_signer::local_keystore::decrypt(&json, &password(password_file)?)
+        .map_err(|e| format!("{}: cannot unlock: {e}", file.display()))?;
+    let sig = signer
+        .sign(xone_primitives::Domain::PersonalMessage, &text_hash(msg))
+        .map_err(|e| e.to_string())?;
+    let mut out = [0u8; 65];
+    out.copy_from_slice(&sig.bytes);
+    out[64] += 27;
+    Ok((signer.address(), out))
+}
+
+/// The keystore account as a signer, for CLI commands that sign transactions. The password is read
+/// from its file here and does not leave this module.
+pub fn local_signer(
+    keystore: &Path,
+    password_file: &Path,
+) -> Result<(Address, impl xone_primitives::Signer), String> {
+    let signer = xone_signer::local_keystore::load(keystore, password_file)
+        .map_err(|e| format!("--keystore {}: {e}", keystore.display()))?;
+    Ok((signer.address(), signer))
+}
+
+/// `xone pq convert`: the `xone-pq-1` key file `in_path` rewritten as `xone-pq-2` under the same
+/// password (light or standard scrypt), after the MAC and the ML-DSA-65 pair check. The password
+/// file is read first; an error names the flag it belongs to (`--password` or `--in`).
+#[cfg(feature = "pq-devnet")]
+pub fn pq_convert_key_file(
+    in_path: &Path,
+    password_file: &Path,
+    light: bool,
+) -> Result<String, String> {
+    let pw = read_password_file(password_file).map_err(|e| format!("--password: {e}"))?;
+    let inp = in_path.display();
+    let json = std::fs::read(in_path).map_err(|e| format!("--in {inp}: {e}"))?;
+    xone_consensus::v2::hybrid::convert_key_file(&json, &pw, kdf(light))
+        .map_err(|e| format!("--in {inp}: {e}"))
+}
+
+/// `xone pq register`: the seal, vote and timeout key files `<prefix>-seal.json`,
+/// `<prefix>-vote.json` and `<prefix>-timeout.json`, opened under one password, each with its
+/// role, in that order.
+#[cfg(feature = "pq-devnet")]
+pub fn pq_open_role_keys(
+    password_file: &Path,
+    prefix: &str,
+) -> Result<
+    Vec<(
+        xone_primitives::pq_registry::Role,
+        xone_consensus::v2::hybrid::PqKey,
+    )>,
+    String,
+> {
+    use xone_primitives::pq_registry::Role;
+    let pw = read_password_file(password_file).map_err(|e| format!("--password: {e}"))?;
+    [
+        (Role::Seal, "seal"),
+        (Role::Vote, "vote"),
+        (Role::Timeout, "timeout"),
+    ]
+    .into_iter()
+    .map(|(role, name)| {
+        let path = PathBuf::from(format!("{prefix}-{name}.json"));
+        Ok((role, xone_consensus::v2::hybrid::PqKey::open(&path, &pw)?))
+    })
+    .collect()
+}
+
+/// The role file names of `xone pq keygen` and `xone pq register`, in registry role order.
+#[cfg(feature = "pq-devnet")]
+pub const PQ_ROLE_NAMES: [&str; 3] = ["seal", "vote", "timeout"];
+
+/// `xone pq keygen`: three new ML-DSA-65 keys, one per role, each from its own seed of the
+/// operating-system random source, written as `<prefix>-seal.json`, `<prefix>-vote.json` and
+/// `<prefix>-timeout.json` (`xone-pq-2`, mode 0600) under the password of `password_file`.
+/// No file is written when any of the three is already there, and a failed write removes the files
+/// this call made ([`write_new_files`]). Returns each path and the keccak256 of its public key; no
+/// seed and no password leave this function.
+#[cfg(feature = "pq-devnet")]
+pub fn pq_keygen_role_files(
+    password_file: &Path,
+    prefix: &str,
+    light: bool,
+) -> Result<Vec<(PathBuf, B256)>, String> {
+    pq_keygen_role_files_for(
+        xone_consensus::v2::hybrid::ML_DSA_65,
+        password_file,
+        prefix,
+        light,
+    )
+}
+
+/// [`pq_keygen_role_files`] for the hybrid consensus scheme `id`: ML-DSA-65 (`0x0002`) or ML-DSA-87
+/// (`0x0003`, the `ecdsa+mldsa87` pair). Any other id is refused before a file is written.
+#[cfg(feature = "pq-devnet")]
+pub fn pq_keygen_role_files_for(
+    id: u16,
+    password_file: &Path,
+    prefix: &str,
+    light: bool,
+) -> Result<Vec<(PathBuf, B256)>, String> {
+    if xone_consensus::v2::hybrid::PqKey::from_seed_for(id, &[0; 32]).is_none() {
+        return Err(format!(
+            "PQ id {id:#06x} is not a hybrid consensus scheme (ML-DSA-65 or ML-DSA-87)"
+        ));
+    }
+    let pw = read_password_file(password_file).map_err(|e| format!("--password: {e}"))?;
+    let paths: Vec<PathBuf> = PQ_ROLE_NAMES
+        .iter()
+        .map(|name| PathBuf::from(format!("{prefix}-{name}.json")))
+        .collect();
+    if let Some(p) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
+        return Err(format!("--out {}: the file is already there", p.display()));
+    }
+    let mut files = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut_slice()).map_err(|e| format!("no system randomness: {e}"))?;
+        let (json, public_key) =
+            xone_consensus::v2::hybrid::new_key_file_for(id, &seed, &pw, kdf(light))?;
+        files.push((path, json, keccak256(&public_key)));
+    }
+    let bodies: Vec<(PathBuf, String)> = files
+        .iter()
+        .map(|(path, json, _)| ((*path).clone(), json.clone()))
+        .collect();
+    write_new_files(&bodies)?;
+    Ok(files
+        .into_iter()
+        .map(|(path, _, hash)| (path.clone(), hash))
+        .collect())
+}
+
+/// Writes each body as a new file at mode 0600, in order, then syncs the directory. A file that is
+/// already there (a symlink included) is an error, never replaced. When any step fails, the files
+/// this call made are removed again, so a failed run leaves nothing that blocks the next one and
+/// no key whose hash was never shown.
+#[cfg(feature = "pq-devnet")]
+pub fn write_new_files(files: &[(PathBuf, String)]) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut made: Vec<&Path> = Vec::with_capacity(files.len());
+    let written = (|| -> Result<(), String> {
+        for (path, body) in files {
+            let shown = path.display();
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("--out {shown}: {e}"))?;
+            made.push(path);
+            f.write_all(body.as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| format!("--out {shown}: {e}"))?;
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        for path in made {
+            let _ = std::fs::remove_file(path);
+        }
+        return written;
+    }
+    // the directory entries too: after a crash a synced file can still be missing from its directory
+    let dir = files
+        .first()
+        .and_then(|(p, _)| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// `account verify-message`: whether `sig` (65 bytes, `v` 27 or 28, low S) over EIP-191 text `msg`
+/// recovers `address`.
+pub fn verify_message(address: Address, sig: &[u8], msg: &[u8]) -> Result<bool, String> {
+    if sig.len() != 65 || !matches!(sig[64], 27 | 28) {
+        return Err("signature must be 65 bytes with v 27 or 28".into());
+    }
+    if alloy_primitives::U256::from_be_slice(&sig[32..64]) > xone_primitives::SECP256K1_HALF_N {
+        return Err("signature has a high S".into());
+    }
+    let mut s = sig.to_vec();
+    s[64] -= 27;
+    let got = xone_primitives::ecrecover(&text_hash(msg), &s).map_err(|e| e.to_string())?;
+    Ok(got == address)
 }
 
 /// A keystore file read once through one handle: a regular file of at most 64 KiB.
@@ -289,14 +495,13 @@ fn verify_bytes(
 /// byte for byte, after checking that it unlocks with the password of `password_file` and that
 /// its address field matches the key (no raw key is ever written or needed). Refuses an address
 /// `dir` already holds. The copy is written as a hidden temporary file with mode 0600, synced,
-/// and renamed to the geth file name, so a failure leaves `dir` unchanged.
+/// and renamed to the geth file name, then `dir` is synced, so a failure leaves `dir` unchanged
+/// and a power cut cannot lose the file (`keystore_dir::install`).
 pub fn import_keystore(
     dir: &Path,
     file: &Path,
     password_file: &PasswordSource,
 ) -> Result<Account, String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     // one read; the bytes checked are the bytes installed
     let raw = read_keystore(file)?;
     let address = verify_bytes(file, &raw, password_file, None)?;
@@ -307,36 +512,12 @@ pub fn import_keystore(
             dir.display()
         ));
     }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let path = dir.join(keystore_dir::file_name(
+    let a =
+        keystore_dir::install(dir, &raw, address).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(Account {
         address,
-        now.as_secs(),
-        now.subsec_nanos(),
-    ));
-    let tmp = dir.join(format!(".import-{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let res = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&raw)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path)
-    })();
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: {e}", path.display()));
-    }
-    Ok(Account { address, path })
+        path: a.path,
+    })
 }
 
 /// An unsigned transaction as `eth_signTransaction` takes it.

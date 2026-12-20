@@ -96,6 +96,7 @@ impl<E: std::fmt::Display> From<(u8, E)> for Fail {
     }
 }
 
+mod apitest;
 mod blocktest;
 mod exceptions;
 mod opcode_perf;
@@ -140,6 +141,22 @@ fn arg<'a>(m: &'a ArgMatches, k: &str, d: &'a str) -> &'a str {
     m.get_one::<String>(k).map_or(d, String::as_str)
 }
 
+/// The chain spec of `--state.fork`: a ladder fork, or Bogota, a time fork over Amsterdam (EIP-8141
+/// frames) that the fork ladder has no row for. Only the exact name `Bogota` takes the second path.
+fn t8n_spec(fork: &str, chain_id: u64, eth: bool) -> Result<xone_chainspec::ChainSpec, Fail> {
+    if fork != "Bogota" {
+        return spec(fork, chain_id, eth);
+    }
+    network_spec(fork, None, chain_id, eth)?
+        .map(|(cs, _)| cs)
+        .ok_or_else(|| {
+            Fail(
+                ERR_CONFIG,
+                format!("--state.fork {fork}: not runnable in this build"),
+            )
+        })
+}
+
 fn t8n(m: &ArgMatches) -> Result<(), Fail> {
     let read = |p: &str| std::fs::read_to_string(p).map_err(|e| Fail(ERR_IO, format!("{p}: {e}")));
     let json = |p: &str| -> Result<Value, Fail> {
@@ -147,7 +164,7 @@ fn t8n(m: &ArgMatches) -> Result<(), Fail> {
     };
     let chain_id: u64 = num(&Value::String(arg(m, "state.chainid", "1").into()))
         .ok_or_else(|| Fail(ERR_CONFIG, "--state.chainid: not a number".into()))?;
-    let spec = spec(
+    let spec = t8n_spec(
         arg(m, "state.fork", "GrayGlacier"),
         chain_id,
         m.get_flag("state.eth"),
@@ -273,9 +290,14 @@ fn network_base(name: &str) -> Option<(&'static str, Vec<String>)> {
             .contains(&k)
             .then(|| ("Osaka", (1..=k).map(|i| format!("bpo{i}")).collect()));
     }
-    // Bogota is Amsterdam plus the `bogota` time fork.
+    // Bogota is Amsterdam plus the `bogota` time fork, with EIP-8141 as `hegota-devnet-0` defines it
     if name == "Bogota" {
         return Some(("Amsterdam", vec!["bogota".into()]));
+    }
+    // `BogotaBPOIncrease`: Bogota plus one blob-parameter-only fork.
+    if let Some(rest) = name.strip_prefix("Bogota") {
+        return (rest.starts_with("BPO") && rest.len() > 3)
+            .then(|| ("Amsterdam", vec!["bogota".into(), name.to_lowercase()]));
     }
     let rest = name.strip_prefix("Amsterdam")?;
     (rest.starts_with("BPO") && rest.len() > 3).then(|| ("Amsterdam", vec![name.to_lowercase()]))
@@ -321,8 +343,10 @@ fn network_spec(
                 .is_some_and(|d| d.parse::<u8>().is_ok());
         let later = if ladder_or_bpo {
             b.to_lowercase()
+        } else if base == "Amsterdam" && b == "Bogota" && first == "Amsterdam" {
+            "bogota".into()
         } else if base == "Amsterdam" && b.starts_with("BPO") {
-            format!("amsterdam{}", b.to_lowercase())
+            format!("{}{}", first.to_lowercase(), b.to_lowercase())
         } else {
             return Ok(None);
         };
@@ -348,7 +372,6 @@ fn network_spec(
         })
         .unwrap_or_default();
     cs.eip7910 = Some(xone_chainspec::Eip7910 {
-        fork_checksums: vec![],
         time_forks,
         blob_schedule,
         deposit_contract: None,
@@ -383,7 +406,6 @@ fn block_transition(
         };
         let mut cs = spec(a, chain_id, eth)?;
         cs.eip7910 = Some(xone_chainspec::Eip7910 {
-            fork_checksums: vec![],
             time_forks: vec![],
             blob_schedule: BTreeMap::new(),
             deposit_contract: None,
@@ -881,12 +903,24 @@ fn apply_with_withdrawals(
         ..Header::default()
     };
     {
+        #[cfg(feature = "dhat-heap")]
+        let ntx = txs.len();
         let body = Body {
             transactions: txs,
             uncles,
             withdrawals,
         };
-        match execute_unsealed(spec, &pre, &header, env.coinbase, &body, &parent, &pre) {
+        let executed = {
+            // The guard ends before the post-state map below is built.
+            #[cfg(feature = "dhat-heap")]
+            let alloc_block = xone_executor::alloc_profile::BlockGuard::new(header.number, ntx);
+            let executed =
+                execute_unsealed(spec, &pre, &header, env.coinbase, &body, &parent, &pre);
+            #[cfg(feature = "dhat-heap")]
+            alloc_block.finish();
+            executed
+        };
+        match executed {
             Ok(o) => {
                 let mut post: BTreeMap<Address, PreAccount> = alloc.clone();
                 // a destroyed then recreated account starts with no storage, as the
@@ -923,6 +957,7 @@ fn apply_with_withdrawals(
                         }
                     }
                 }
+                let bal_json = o.bal_json();
                 Ok(Applied {
                     state_root: o.state_root,
                     tx_root: o.tx_root,
@@ -932,7 +967,7 @@ fn apply_with_withdrawals(
                     post,
                     requests: o.requests,
                     bal_hash: o.bal_hash,
-                    bal_json: o.bal_json,
+                    bal_json,
                 })
             }
             Err(e) => Err(Fail(ERR_EVM, e.to_string())),
@@ -995,6 +1030,7 @@ fn trace_3155(
         disable_stack: false,
         disable_storage: true,
         enable_return_data: false,
+        xdc_fault_marking: false,
     });
     let traces = match xone_executor::trace_unsealed(
         spec,
@@ -1089,8 +1125,11 @@ fn run(
     let mut all_logs = vec![];
     let mut log_index = 0u64;
     for (i, (raw, r)) in txs.iter().zip(&outcome.receipts).enumerate() {
-        let tx = xone_executor::tx::decode(raw, spec.chain_id).map_err(|e| (ERR_EVM, e))?;
-        let hash = keccak256(raw);
+        // read under the profile the payload's shape names (a frame transaction's hash is its
+        // identifying hash on the proof profiles)
+        let tx =
+            xone_executor::tx::decode_stored(raw, spec.chain_id, None).map_err(|e| (ERR_EVM, e))?;
+        let hash = xone_executor::tx::tx_hash(raw);
         let logs = r
             .logs
             .iter()
@@ -1354,15 +1393,49 @@ mod tests {
     /// `stateRoot`: an account the block never reads is left out of the witness and its root.
     #[test]
     fn witness_replay_prints_the_touched_state_root() {
+        let out = replay_with_untouched(&[("0x00000000000000000000000000000000000000ee", 1)]);
+        assert!(out.starts_with("touchedStateRoot 0x"), "{out}");
+        assert!(!out.lines().any(|l| l.starts_with("stateRoot")), "{out}");
+    }
+
+    /// Any number of accounts the block never reads, at any address and balance: the replay output
+    /// is labelled `touchedStateRoot` (never `stateRoot`), and that root does not change with them,
+    /// since the witness holds only what the block read.
+    #[test]
+    fn witness_replay_root_ignores_every_untouched_account() {
+        let base = replay_with_untouched(&[]);
+        let root = |o: &str| o.lines().next().unwrap().to_owned();
+        assert!(base.starts_with("touchedStateRoot 0x"), "{base}");
+        for n in 1..=4u64 {
+            let extra: Vec<(String, u64)> = (0..n)
+                .map(|i| (format!("0x{:040x}", 0xe000 + n * 16 + i), n * 1000 + i + 1))
+                .collect();
+            let extra: Vec<(&str, u64)> = extra.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+            let out = replay_with_untouched(&extra);
+            assert!(!out.lines().any(|l| l.starts_with("stateRoot")), "{out}");
+            assert_eq!(root(&out), root(&base), "{n} untouched accounts: {out}");
+        }
+    }
+
+    /// Exports a witness of the `transfer` vector with `extra` accounts added to the prestate
+    /// and returns what `witness replay` prints.
+    fn replay_with_untouched(extra: &[(&str, u64)]) -> String {
         let v = vectors_dir().join("transfer");
-        let dir = std::env::temp_dir().join(format!("xone-witness-{}", std::process::id()));
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "xone-witness-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let mut alloc: Value =
             serde_json::from_str(&std::fs::read_to_string(v.join("alloc.json")).unwrap()).unwrap();
-        alloc.as_object_mut().unwrap().insert(
-            "0x00000000000000000000000000000000000000ee".into(),
-            serde_json::json!({"balance": "0x1"}),
-        );
+        for (a, bal) in extra {
+            alloc.as_object_mut().unwrap().insert(
+                (*a).into(),
+                serde_json::json!({"balance": format!("{bal:#x}")}),
+            );
+        }
         let alloc_path = dir.join("alloc.json");
         std::fs::write(&alloc_path, alloc.to_string()).unwrap();
         let wit = dir.join("witness.json");
@@ -1403,8 +1476,7 @@ mod tests {
         replay.extend(["--input".into(), p(&wit)]);
         let out = witness_replay(&cmd(replay)).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(out.starts_with("touchedStateRoot 0x"), "{out}");
-        assert!(!out.lines().any(|l| l.starts_with("stateRoot")), "{out}");
+        out
     }
 
     /// Every recorded vector: `result.json` and the post `alloc.json` byte-equal to geth's.
@@ -1423,6 +1495,16 @@ mod tests {
         let (b, t) = names("AmsterdamToBPOIncreaseAtTime15k");
         assert_eq!(b, "Amsterdam");
         assert_eq!(t.last(), Some(&(15_000, "amsterdambpoincrease".into())));
+        let (b, t) = names("AmsterdamToBogotaAtTime15k");
+        assert_eq!(b, "Amsterdam");
+        assert_eq!(t.last(), Some(&(15_000, "bogota".into())));
+        let (_, t) = names("BogotaBPODecrease");
+        assert_eq!(
+            t[t.len() - 2..],
+            [(0, "bogota".into()), (0, "bogotabpodecrease".into())]
+        );
+        let (_, t) = names("BogotaToBPOIncreaseAtTime15k");
+        assert_eq!(t.last(), Some(&(15_000, "bogotabpoincrease".into())));
         let (b, t) = names("ParisToShanghaiAtTime15k");
         assert_eq!(b, "Paris");
         assert_eq!(t, vec![(15_000, "shanghai".into())]);
@@ -1589,24 +1671,6 @@ mod tests {
         assert!(!cs.is_bogota_at(0, u64::MAX));
     }
 
-    /// `statetest` runs a network built on a ladder fork, as `blocktest` does. The
-    /// vector is `tests-bogota-devnet@v2.0.0` `state_tests/for_bogota/bogota/eip8141_frame_transactions/
-    /// target_resolution/verify_frame_target_inside_the_precompile_gap.json` (a type 0x06 frame
-    /// transaction); it was skipped as `unsupported fork Bogota`.
-    #[test]
-    fn statetest_runs_the_bogota_network() {
-        let p = vectors_dir().join("../statetest/bogota-frame-target.json");
-        let doc: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
-        let mut skips = BTreeMap::new();
-        let (rows, ok) =
-            statetest::check_eth(&doc, 1, &mut skips).unwrap_or_else(|f| panic!("{}", f.1));
-        assert!(skips.is_empty(), "{skips:?}");
-        assert!(
-            ok && rows.len() == 1 && rows[0].contains("\"fork\":\"Bogota\""),
-            "{rows:?}"
-        );
-    }
-
     #[test]
     fn eth_rules_forks_start_at_istanbul() {
         assert!(!eth_rules_fork("Frontier"));
@@ -1623,6 +1687,362 @@ mod tests {
         for f in ["EIP150", "TangerineWhistle", "EIP158", "SpuriousDragon"] {
             assert!(spec(f, 1, false).is_ok(), "{f}");
         }
+    }
+
+    /// The delay-and-guardian account lab (`docs/pq/proposals/delay-guardian-account.md`): 19 Bogota
+    /// cases under the Hegotá frame payload made by `labs/pq/delay_guardian/gen.py` (queue, execute before
+    /// and after the delay, the alert feed, cancel by owner and guardian, the small-payment cap, a VERIFY
+    /// frame that refuses a direct transfer, and a valid and a wrong key for each signature path). The
+    /// roots are this build's; the generator checked each case's outcome and post state with `xone evm t8n`.
+    #[test]
+    fn statetest_runs_the_delay_guardian_account() {
+        assert_eq!(statetest_dir("bogota-delay-guardian"), 19);
+    }
+
+    /// A nested CALL, CREATE or SSTORE that needs state gas inside a frame whose state gas limit is 0
+    /// halts that call and not the frame (no spill into the transaction's state gas): three Bogota cases
+    /// under the Hegotá payload made by `conformance/vectors/statetest/bogota-frames/gen.py`.
+    #[test]
+    fn statetest_runs_the_state_gas_spill_cases() {
+        assert_eq!(statetest_dir("bogota-frames"), 3);
+    }
+
+    /// Runs every `.json` state test in `conformance/vectors/statetest/<dir>` under Ethereum rules; each
+    /// has one case and passes with no skip. Returns the number of files.
+    fn statetest_dir(dir: &str) -> usize {
+        let dir = vectors_dir().join("../statetest").join(dir);
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        files.sort();
+        for p in &files {
+            let doc: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            let mut skips = BTreeMap::new();
+            let (rows, ok) =
+                statetest::check_eth(&doc, 1, &mut skips).unwrap_or_else(|f| panic!("{}", f.1));
+            assert!(skips.is_empty(), "{}: {skips:?}", p.display());
+            assert!(ok && rows.len() == 1, "{}: {rows:?}", p.display());
+        }
+        files.len()
+    }
+
+    /// The leanSPHINCS account fixtures (`labs/pq/testdata/frame-account`, written by the pq-lab test
+    /// `frame_account`): EIP-8141 frame transactions under the Hegotá payload whose proof frame carries a
+    /// leanSPHINCS signature for `0x81a3` and whose account tests the claim with `HASCLAIM`, on the Bogota
+    /// network. Each file passes `statetest` (state root, logs, rejection); a rejected case fails with the
+    /// error text and EEST exception name its `_pq` block gives; the valid cases use the gas recorded; the
+    /// probe case stores the gas of a warm call of the EVM verifier, which equals its `_pq` `probeGas`.
+    #[test]
+    fn pq_frame_account_fixtures() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../labs/pq/testdata/frame-account"
+        ));
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 11);
+        let mut rejected_by_name = 0;
+        for p in files {
+            let doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            let (_, t) = doc.as_object().unwrap().iter().next().unwrap();
+            let entry = &t["post"]["Bogota"][0];
+            let (spec, _) = network_spec("Bogota", t.get("config"), 1, true)
+                .unwrap()
+                .unwrap();
+            let alloc: BTreeMap<Address, PreAccount> =
+                serde_json::from_value(t["pre"].clone()).unwrap();
+            let mut env: StEnv = serde_json::from_value(t["env"].clone()).unwrap();
+            // the BLOCKHASH answers of a state test (statetest.rs `vm_test_hashes`)
+            env.block_hashes = (env.number.saturating_sub(256)..env.number)
+                .map(|n| (n, keccak256(n.to_string().as_bytes())))
+                .collect();
+            let raw = Bytes::from(
+                alloy_primitives::hex::decode(entry["txbytes"].as_str().unwrap()).unwrap(),
+            );
+            assert_eq!(raw.first(), Some(&6u8));
+            let out = run(&spec, &alloc, &env, vec![raw])
+                .unwrap_or_else(|f| panic!("{}: {}", p.display(), f.1));
+            let res: Value = serde_json::from_str(&out.result).unwrap();
+            assert_eq!(res["logsHash"], entry["logs"], "{}", p.display());
+            assert_eq!(res["stateRoot"], entry["hash"], "{}", p.display());
+            let pq = &t["_pq"];
+            let mut skips = BTreeMap::new();
+            let (rows, ok) = statetest::check_eth(&doc, 1, &mut skips)
+                .unwrap_or_else(|f| panic!("{}: {}", p.display(), f.1));
+            assert!(
+                skips.is_empty() && ok && rows.len() == 1,
+                "{}: {rows:?} {skips:?}",
+                p.display()
+            );
+
+            match pq["expectError"].as_str() {
+                Some(text) => {
+                    let err = res["rejected"][0]["error"].as_str().unwrap_or_default();
+                    assert!(err.contains(text), "{}: {err}", p.display());
+                    assert!(res["receipts"].as_array().unwrap().is_empty());
+                    let name = pq["expectException"].as_str().unwrap();
+                    assert_eq!(entry["expectException"], name);
+                    // the executor's text maps to the EEST name where the mapper has one
+                    if name.contains("TYPE_6") {
+                        assert!(exceptions::matches(err, name), "{}: {err}", p.display());
+                        rejected_by_name += 1;
+                    }
+                }
+                None => {
+                    assert!(res["rejected"].is_null(), "{}: {}", p.display(), out.result);
+                    let used = res["receipts"][0]["gasUsed"].as_str().unwrap();
+                    eprintln!(
+                        "{}: gasUsed {used}",
+                        p.file_name().unwrap().to_string_lossy()
+                    );
+                    if let Some(want) = pq["expectGasUsed"].as_str() {
+                        assert_eq!(used, want, "{}", p.display());
+                    }
+                    if let Some(slot) = pq["probeSlot"].as_str() {
+                        let post: Value = serde_json::from_str(&out.alloc).unwrap();
+                        let probe = pq["probeAddress"].as_str().unwrap();
+                        let key = format!(
+                            "{:#x}",
+                            B256::from(num::<U256>(&Value::String(slot.into())).unwrap())
+                        );
+                        let g = post[probe]["storage"][key.as_str()]
+                            .as_str()
+                            .unwrap_or_else(|| panic!("{}", out.alloc));
+                        let g = u64::from_str_radix(g.trim_start_matches("0x"), 16).unwrap();
+                        // the plain probe's figure on the same input (pq-lab `in_frame_gas_gap_is_the_input_not_the_frame`)
+                        eprintln!("probe: verifier call gas {g}");
+                        assert_eq!(Some(g), pq["probeGas"].as_u64(), "frame probe gas");
+                    }
+                }
+            }
+            // the post state a Safe case claims: balances and storage words, as `xone evm statetest` leaves them
+            if let Some(want) = pq["expectPost"].as_object() {
+                let post: Value = serde_json::from_str(&out.alloc).unwrap();
+                for (addr, w) in want {
+                    if let Some(b) = w["balance"].as_str() {
+                        assert_eq!(post[addr]["balance"], b, "{}: {addr}", p.display());
+                    }
+                    for (k, v) in w["storage"].as_object().into_iter().flatten() {
+                        let key = format!(
+                            "{:#x}",
+                            B256::from(num::<U256>(&Value::String(k.clone())).unwrap())
+                        );
+                        let got = post[addr]["storage"][key.as_str()].as_str();
+                        let got = got.map(|g| {
+                            format!("{:#x}", num::<U256>(&Value::String(g.into())).unwrap())
+                        });
+                        let want = format!("{:#x}", num::<U256>(v).unwrap());
+                        assert_eq!(
+                            got.as_deref(),
+                            Some(want.as_str()),
+                            "{}: {addr} {k}",
+                            p.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(rejected_by_name, 5);
+    }
+
+    /// The leanSPHINCS proof-path cases: 30 single-case `state_test` files taken from the
+    /// fixture release `tests-hegota-devnet@v0.1.0` (Bogota) with their test objects unchanged, in
+    /// `conformance/vectors/statetest/hegota-leansphincs` (stable IDs and provenance in its README).
+    /// Each passes `statetest` (post root, logs and expected exception, no skip). Each PROOF frame for
+    /// `0x81a3` has the data length and gas limit the table gives; a key of `keccak256(pk)` over the
+    /// 36-byte key is checked where the case keeps it. An accepted case has the fixture's receipt gas
+    /// and post storage; a refused case fails with the named error and no receipt. The same bytes of
+    /// P-05 under Amsterdam (the fork before Bogota) are refused as an unsupported type.
+    #[test]
+    fn hegota_leansphincs_proof_cases() {
+        const OK: &str = "";
+        const CLAIM: &str = "invalid frame execution: proof frame claim does not hold";
+        const VERIFY: &str = "invalid frame execution: VERIFY frame failed";
+        // id, refusal text (empty: accepted), 0x81a3 frame data length, key = keccak256(pk), 0x81a3 frame gas limits
+        let cases: [(&str, &str, usize, bool, &[u64]); 30] = [
+            ("P-01", OK, 5746, true, &[21_300]),
+            ("P-02", OK, 5746, true, &[21_300]),
+            ("P-03", OK, 5746, true, &[21_300]),
+            ("P-04", OK, 5746, true, &[21_300]),
+            ("P-05", OK, 5746, true, &[21_300]),
+            ("P-06", OK, 5746, true, &[31_300]),
+            ("P-07", OK, 5746, true, &[21_300]),
+            ("P-08", OK, 5746, true, &[21_300]),
+            ("P-09", OK, 5746, true, &[21_300]),
+            ("P-10", OK, 5746, true, &[21_300]),
+            ("N1-01", CLAIM, 5746, true, &[21_300]),
+            ("N1-02", CLAIM, 5746, true, &[21_300]),
+            ("N1-03", CLAIM, 5746, true, &[21_300]),
+            ("N1-04", CLAIM, 5746, true, &[21_300]),
+            ("N1-05", CLAIM, 5746, true, &[21_300]),
+            ("N2-01", CLAIM, 5745, true, &[21_300]),
+            ("N2-02", CLAIM, 5747, true, &[21_300]),
+            ("N2-03", CLAIM, 5710, false, &[21_300]),
+            ("N3-01", CLAIM, 5746, true, &[21_300]),
+            ("N3-02", CLAIM, 5746, false, &[21_300]),
+            ("N3-03", CLAIM, 5746, true, &[21_300]),
+            ("N4-01", OK, 5746, true, &[21_300]),
+            ("N4-02", OK, 5746, true, &[21_300]),
+            ("N4-03", OK, 5746, true, &[21_300]),
+            ("N4-04", OK, 5746, true, &[21_300]),
+            ("N4-05", VERIFY, 5746, true, &[21_300]),
+            ("N4-06", CLAIM, 5746, true, &[21_300]),
+            ("N5-01", CLAIM, 5746, true, &[21_299]),
+            ("N5-02", CLAIM, 5746, true, &[0]),
+            ("N5-03", CLAIM, 5746, true, &[21_300, 21_299]),
+        ];
+        let dir = vectors_dir().join("../statetest/hegota-leansphincs");
+        let files = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "json")
+            })
+            .count();
+        assert_eq!(files, cases.len());
+        let hex = |v: &Value| alloy_primitives::hex::decode(v.as_str().unwrap()).unwrap();
+        let word = |v: &str| format!("{:#x}", num::<U256>(&Value::String(v.into())).unwrap());
+        let (mut accepted, mut refused) = (0, 0);
+        for (id, refusal, data_len, keyed, gas) in cases {
+            let p = dir.join(format!("{id}.json"));
+            let doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            let mut skips = BTreeMap::new();
+            let (rows, ok) = statetest::check_eth(&doc, 1, &mut skips)
+                .unwrap_or_else(|f| panic!("{id}: {}", f.1));
+            assert!(
+                skips.is_empty() && ok && rows.len() == 1,
+                "{id}: {rows:?} {skips:?}"
+            );
+
+            let (_, t) = doc.as_object().unwrap().iter().next().unwrap();
+            let entry = &t["post"]["Bogota"][0];
+            let proofs: Vec<&Value> = t["transaction"]["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| {
+                    f["mode"] == "0x03"
+                        && f["target"].as_str().is_some_and(|a| {
+                            a.ends_with("00000000000000000000000000000000000081a3")
+                        })
+                })
+                .collect();
+            let limits: Vec<u64> = proofs
+                .iter()
+                .map(|f| num::<U256>(&f["gasLimit"]).unwrap().to::<u64>())
+                .collect();
+            assert_eq!(limits, gas, "{id}");
+            for f in &proofs {
+                let d = hex(&f["data"]);
+                assert_eq!(d.len(), data_len, "{id}");
+                assert_eq!(keccak256(&d[64..100]).as_slice() == &d[..32], keyed, "{id}");
+            }
+
+            let (spec, _) = network_spec("Bogota", t.get("config"), 1, true)
+                .unwrap()
+                .unwrap();
+            let alloc: BTreeMap<Address, PreAccount> =
+                serde_json::from_value(t["pre"].clone()).unwrap();
+            let mut env: StEnv = serde_json::from_value(t["env"].clone()).unwrap();
+            env.block_hashes = (env.number.saturating_sub(256)..env.number)
+                .map(|n| (n, keccak256(n.to_string().as_bytes())))
+                .collect();
+            let raw = Bytes::from(hex(&entry["txbytes"]));
+            assert_eq!(raw.first(), Some(&6u8), "{id}");
+            let out = run(&spec, &alloc, &env, vec![raw.clone()])
+                .unwrap_or_else(|f| panic!("{id}: {}", f.1));
+            let res: Value = serde_json::from_str(&out.result).unwrap();
+            assert_eq!(res["stateRoot"], entry["hash"], "{id}");
+            if refusal.is_empty() {
+                assert!(res["rejected"].is_null(), "{id}: {}", out.result);
+                assert_eq!(res["receipts"][0]["status"], "0x1", "{id}");
+                let want = word(entry["receipt"]["cumulativeGasUsed"].as_str().unwrap());
+                assert_eq!(res["receipts"][0]["gasUsed"], want.as_str(), "{id}");
+                let post: Value = serde_json::from_str(&out.alloc).unwrap();
+                for (addr, a) in entry["state"].as_object().unwrap() {
+                    for (k, v) in a["storage"].as_object().into_iter().flatten() {
+                        let key = format!(
+                            "{:#x}",
+                            B256::from(num::<U256>(&Value::String(k.clone())).unwrap())
+                        );
+                        let got = post[addr]["storage"][key.as_str()].as_str().map(word);
+                        assert_eq!(got, Some(word(v.as_str().unwrap())), "{id}: {addr} {k}");
+                    }
+                }
+                accepted += 1;
+            } else {
+                let err = res["rejected"][0]["error"].as_str().unwrap_or_default();
+                assert!(err.ends_with(refusal), "{id}: {err}");
+                assert!(res["receipts"].as_array().unwrap().is_empty(), "{id}");
+                assert_eq!(
+                    entry["expectException"], "TransactionException.TYPE_6_INVALID_FRAME_EXECUTION",
+                    "{id}"
+                );
+                assert!(
+                    exceptions::matches(err, entry["expectException"].as_str().unwrap()),
+                    "{id}: {err}"
+                );
+                refused += 1;
+            }
+
+            if id == "P-05" {
+                // the fork-boundary control: the same signed bytes, pre-state and block under Amsterdam
+                let before = t8n_spec("Amsterdam", 1, true).unwrap_or_else(|f| panic!("{}", f.1));
+                let out =
+                    run(&before, &alloc, &env, vec![raw]).unwrap_or_else(|f| panic!("{}", f.1));
+                let res: Value = serde_json::from_str(&out.result).unwrap();
+                let err = res["rejected"][0]["error"].as_str().unwrap_or_default();
+                assert!(
+                    res["receipts"].as_array().unwrap().is_empty(),
+                    "{}",
+                    out.result
+                );
+                assert!(
+                    err.ends_with("transaction type 0x6 is not supported"),
+                    "{err}"
+                );
+            }
+        }
+        assert_eq!((accepted, refused), (14, 16));
+    }
+
+    /// `t8n --state.fork Bogota --state.eth` runs a committed frame-transaction vector: the receipt is
+    /// a success and the state root is the one the vector holds. A fork name the table does not know
+    /// (`bogota`, any other case) is still a config error, and a ladder fork still takes the ladder.
+    #[test]
+    fn t8n_runs_the_bogota_fork_and_still_refuses_unknown_names() {
+        let p = vectors_dir()
+            .join("../statetest/bogota-frames/crafted_sstore_cannot_spill_frame_state_gas.json");
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let t = &doc["crafted_sstore_cannot_spill_frame_state_gas"];
+        let entry = &t["post"]["Bogota"][0];
+        let spec = t8n_spec("Bogota", 1, true).unwrap_or_else(|f| panic!("{}", f.1));
+        let alloc: BTreeMap<Address, PreAccount> =
+            serde_json::from_value(t["pre"].clone()).unwrap();
+        let env: StEnv = serde_json::from_value(t["env"].clone()).unwrap();
+        let raw =
+            Bytes::from(alloy_primitives::hex::decode(entry["txbytes"].as_str().unwrap()).unwrap());
+        let out = run(&spec, &alloc, &env, vec![raw]).unwrap_or_else(|f| panic!("{}", f.1));
+        let res: Value = serde_json::from_str(&out.result).unwrap();
+        assert!(res["rejected"].is_null(), "{}", out.result);
+        assert_eq!(res["receipts"][0]["status"], "0x1");
+        assert_eq!(res["stateRoot"], entry["hash"]);
+
+        for name in ["bogota", "BOGOTA", "Bogota2", ""] {
+            let f = t8n_spec(name, 1, true).unwrap_err();
+            assert_eq!(f.0, ERR_CONFIG, "{name}");
+            assert!(f.1.contains("unknown fork name"), "{name}: {}", f.1);
+        }
+        assert!(t8n_spec("Amsterdam", 1, true).is_ok());
     }
 
     /// A state-test fixture made from the `transfer` t8n vector (chain 51, signed with the public test

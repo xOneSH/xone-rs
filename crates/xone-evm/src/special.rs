@@ -148,6 +148,17 @@ pub enum SpecialError {
     /// `TIPXDCX` come after Byzantium on every network, so xone does not build that receipt.
     #[error("receipt of a special transaction before Byzantium needs an intermediate root")]
     PreByzantium,
+    /// EIP-7851 on the routes that skip the EVM, from the XDC devnet row
+    /// [`crate::spec::XdcRules::set_self_delegate`]: the sender holds `0xef0101 || delegate`
+    /// ([`holds_retired_key`]), as EIP-3607 refuses it in the EVM.
+    #[error("sender key retired: {0} holds an 0xef0101 delegation")]
+    SenderKeyRetired(Address),
+}
+
+/// EIP-7851: an account holding `code` has retired its ECDSA key when `code` is the indicator
+/// `0xef0101 || delegate`.
+pub fn holds_retired_key(code: &[u8]) -> bool {
+    crate::self_delegate::retired_delegate(code).is_some()
 }
 
 /// A log with only an address: no topics, no data (geth builds `types.Log{Address, BlockNumber}`).

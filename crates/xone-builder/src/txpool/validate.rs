@@ -4,7 +4,7 @@
 //! The checks run in geth's order, so a transaction that breaks two rules is refused for the same one.
 
 use super::{tier_price, Error, Pool, PoolTx, TX_MAX_SIZE};
-use alloy_primitives::{keccak256, Address, KECCAK256_EMPTY, U256};
+use alloy_primitives::{Address, KECCAK256_EMPTY, U256};
 use xone_state::StateRead;
 
 /// `params.MaxInitCodeSize`, `params/protocol_params.go:178`.
@@ -85,22 +85,29 @@ pub fn basics(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
             }
         }
     }
-    // Types 3 and 4 are Ethereum-rules only, from Cancun / Prague. XDC does not
-    // admit blob or set-code transactions into the pool.
+    // Type 3 is Ethereum-rules only, from Cancun: XDC does not admit blob transactions into the
+    // pool. Type 4 is from Prague, on Ethereum rules or on an XDC devnet in Bogota (the
+    // EIP-7702 same-address migration; no built-in XDC network sets `bogotaTime`).
     if t.ty == 3 && (!spec.ethereum_rules || !spec.is_cancun_at(head.number, head.time)) {
         return Err(Error::TypeNotSupported(
             "type 3 rejected, pool not yet in Cancun".into(),
         ));
     }
-    if t.ty == 4 && (!spec.ethereum_rules || !spec.is_prague_at(head.number, head.time)) {
+    if t.ty == 4 && !admits_set_code(spec, head.number, head.time) {
         return Err(Error::TypeNotSupported(
             "type 4 rejected, pool not yet in Prague".into(),
         ));
     }
-    // EIP-8141 frame transactions (shape checked at decode): Ethereum rules from Bogota.
-    if t.ty == 6 && (!spec.ethereum_rules || !spec.is_bogota_at(head.number, head.time)) {
+    // EIP-8141 frame transactions (shape checked at decode): from Bogota, on Ethereum rules or on
+    // an XDC devnet whose genesis sets `bogotaTime` (no built-in XDC network does).
+    if t.ty == 6 && !spec.is_bogota_at(head.number, head.time) {
         return Err(Error::TypeNotSupported(
             "type 6 rejected, pool not yet in Bogota".into(),
+        ));
+    }
+    if t.ty == 6 && !spec.ethereum_rules && !t.blob_hashes.is_empty() {
+        return Err(Error::TypeNotSupported(
+            "type 6 rejected, XDC frame transactions cannot name blob hashes".into(),
         ));
     }
     // EIP-7702 (geth `ValidateTransaction`): a set-code tx names a target and authorizes someone.
@@ -134,9 +141,7 @@ pub fn basics(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
     if tx.tx.tip_above_fee_cap() {
         return Err(Error::TipAboveFeeCap);
     }
-    // EIP-8250: a keyed frame transaction may use the maximum sequence when every key is unused.
-    let keyed = t.frame.as_deref().is_some_and(|f| !f.nonce_keys.is_empty());
-    if t.nonce == u64::MAX && !keyed {
+    if t.nonce == u64::MAX {
         return Err(Error::NonceMax);
     }
     // The sender was recovered when the transaction was decoded.
@@ -145,18 +150,16 @@ pub fn basics(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
     }
     // A frame transaction's intrinsic cost is outside its frame budgets; decode checked it.
     if t.ty == 6 {
+        operator_caps(pool, tx)?;
         return min_tip(pool, tx);
     }
-    let create = t.to.is_none();
-    let (accounts, keys) = access_list_counts(tx);
-    let (intr, floor) = head.gas.of_auth(
-        &t.data,
-        create,
-        accounts,
-        keys,
-        u64::try_from(t.authorizations.len()).unwrap_or(u64::MAX),
-        xone_evm::gas::eip2780(&head.rules, t.value, t.to == Some(t.from)),
-    );
+    // The fork gate and the route of a type 0x50, and its `pq_gas` with no registry words
+    #[cfg(feature = "pq-devnet")]
+    let pq = super::pq::basics_gas(pool, tx)?;
+    #[cfg(not(feature = "pq-devnet"))]
+    let pq = 0;
+    let (intr, floor) = intrinsic(pool, tx);
+    let (intr, floor) = (intr.saturating_add(pq), floor.saturating_add(pq));
     if t.gas < intr {
         return Err(Error::IntrinsicGas {
             gas: t.gas,
@@ -169,18 +172,58 @@ pub fn basics(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
             need: floor,
         });
     }
+    operator_caps(pool, tx)?;
     min_tip(pool, tx)
+}
+
+/// Operator caps: local policy, checked after every protocol rule so a protocol-invalid
+/// transaction keeps its own (possibly permanent) error. Never for the validators' sign transactions.
+fn operator_caps(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
+    if tx.is_special() {
+        return Ok(());
+    }
+    if tx.size > pool.cfg.max_tx_size {
+        return Err(Error::OperatorSizeCap {
+            size: tx.size,
+            limit: pool.cfg.max_tx_size,
+        });
+    }
+    if pool.cfg.max_tx_gas != 0 && tx.tx.gas > pool.cfg.max_tx_gas {
+        return Err(Error::OperatorGasCap {
+            cap: pool.cfg.max_tx_gas,
+            gas: tx.tx.gas,
+        });
+    }
+    Ok(())
 }
 
 fn min_tip(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
     // A special transaction is zero-priced by design (`validation.go:198-213`).
-    if !tx.is_unpriced() && tx.tip_cap() < pool.min_tip && !pool.is_local(&tx.from()) {
+    let tip = tx.min_tip_value(pool.pending_base_fee(pool.head.number));
+    if !tx.is_unpriced() && tip < pool.min_tip && !pool.is_local(&tx.from()) {
         return Err(Error::GasPriceTooLow {
-            tip: tx.tip_cap(),
+            tip,
             min: pool.min_tip,
         });
     }
     Ok(())
+}
+
+/// The intrinsic gas and the EIP-7623 floor of `tx` at the pool head (a `0x50` as type 2, without
+/// its `pq_gas`).
+pub(crate) fn intrinsic(pool: &Pool, tx: &PoolTx) -> (u64, u64) {
+    let t = &tx.tx;
+    let head = &pool.head;
+    let (accounts, keys) = access_list_counts(tx);
+    head.gas.of_auth(
+        &t.data,
+        t.to.is_none(),
+        accounts,
+        keys,
+        u64::try_from(t.authorizations.len()).unwrap_or(u64::MAX),
+        u64::try_from(t.blob_hashes.len()).unwrap_or(u64::MAX),
+        xone_evm::gas::eip2780(&head.rules, t.value, t.to == Some(t.from)),
+    )
 }
 
 fn access_list_counts(tx: &PoolTx) -> (u64, u64) {
@@ -223,14 +266,15 @@ pub fn denylist(spec: &xone_chainspec::ChainSpec, head: u64, tx: &PoolTx) -> Res
 pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Result<(), Error> {
     denylist(&pool.spec, pool.head.number, tx)?;
     let from = tx.from();
+    if refused_as_hybrid(pool, state, tx) {
+        return Err(Error::HybridSender(from));
+    }
+    if refused_as_retired(pool, state, tx) {
+        return Err(Error::RetiredKeySender(from));
+    }
     let acct = state.account(from);
     let next = acct.as_ref().map_or(0, |a| a.nonce);
-    let keyed = tx
-        .tx
-        .frame
-        .as_deref()
-        .is_some_and(|f| !f.nonce_keys.is_empty());
-    if !keyed && next > tx.tx.nonce {
+    if next > tx.tx.nonce {
         return Err(Error::NonceTooLow {
             next,
             tx: tx.tx.nonce,
@@ -238,7 +282,7 @@ pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Resu
     }
     // XDC `ValidateTransactionWithState`: at most 10 above the pending nonce. Not an Ethereum
     // rule, so Ethereum-rules (Hive) chains keep geth's unbounded queue.
-    if !keyed && !pool.spec.ethereum_rules {
+    if !pool.spec.ethereum_rules {
         let pending = pool.nonces.get(state, from);
         if pending.saturating_add(LIMIT_THRESHOLD_NONCE_IN_QUEUE) < tx.tx.nonce {
             return Err(Error::NonceTooHigh {
@@ -256,6 +300,9 @@ pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Resu
             .as_deref()
             .map(|run| super::frame::Sim { run, head });
         let payer = super::frame::check_state(state, pool.head.time, f, sim)?;
+        if !super::frame::pays_base_fee(pool, tx) {
+            return super::frame::refuse_fee_floor();
+        }
         return super::frame::check_limits(pool, state, tx, payer);
     }
     let mut balance = acct
@@ -307,20 +354,26 @@ pub fn with_state<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Resu
     // `validateTx`: an apply-token call returns the probes' verdict, before `validateAuth`
     if let Some(prober) = pool.apply_prober.as_deref() {
         if xone_executor::apply_token::is_apply_tx(&pool.spec, &tx.tx) {
-            return prober.probe(state, &tx.tx).map_err(Error::ApplyToken);
+            prober.probe(state, &tx.tx).map_err(Error::ApplyToken)?;
+            return pq_last(pool, state, tx);
         }
     }
     check_delegation_limit(pool, state, acct.as_ref().map(|a| a.code_hash), from, tx)?;
-    check_authorities(pool, tx)
+    check_authorities(pool, state, tx)?;
+    pq_last(pool, state, tx)
 }
 
-/// secp256k1 `n / 2`: EIP-2 low-s bound for authorization signatures.
-const SECP256K1N_HALF: U256 = U256::from_limbs([
-    0xdfe9_2f46_681b_20a0,
-    0x5d57_6e73_57a4_501d,
-    0xffff_ffff_ffff_ffff,
-    0x7fff_ffff_ffff_ffff,
-]);
+/// F13: the registry checks and the PQ verify of a type `0x50`, after every other rule.
+#[cfg(feature = "pq-devnet")]
+fn pq_last<S: StateRead>(pool: &mut Pool, state: &S, tx: &PoolTx) -> Result<(), Error> {
+    super::pq::with_state(pool, state, tx)
+}
+
+/// Without `pq-devnet` the pool decodes no type `0x50`.
+#[cfg(not(feature = "pq-devnet"))]
+fn pq_last<S: StateRead>(_: &mut Pool, _: &S, _: &PoolTx) -> Result<(), Error> {
+    Ok(())
+}
 
 /// every address a transaction names: the sender, the recipient, each EIP-7702 delegate
 /// and recovered authority, and each access-list entry (Tempo `address_filter.rs` behaviour).
@@ -338,35 +391,28 @@ pub fn named_addresses(tx: &xone_executor::tx::Tx) -> Vec<Address> {
 /// The signer of one EIP-7702 authorization: `ecrecover(keccak(0x05 || rlp([chain_id, address,
 /// nonce])), y, r, s)` with `y` in {0, 1} and a low `s`; `None` when it does not recover.
 pub(crate) fn authority(a: &xone_executor::tx::Auth) -> Option<Address> {
-    use alloy_rlp::Encodable;
-    if a.y > 1 || a.s > SECP256K1N_HALF || a.r.is_zero() || a.s.is_zero() {
-        return None;
-    }
-    let mut payload = Vec::new();
-    a.chain_id.encode(&mut payload);
-    a.address.encode(&mut payload);
-    a.nonce.encode(&mut payload);
-    let mut msg = vec![0x05];
-    alloy_rlp::Header {
-        list: true,
-        payload_length: payload.len(),
-    }
-    .encode(&mut msg);
-    msg.extend_from_slice(&payload);
-    let mut sig = [0u8; 65];
-    sig[..32].copy_from_slice(&a.r.to_be_bytes::<32>());
-    sig[32..64].copy_from_slice(&a.s.to_be_bytes::<32>());
-    sig[64] = a.y;
-    xone_primitives::ecrecover(&keccak256(&msg), &sig).ok()
+    xone_executor::tx::recover_authority(a)
 }
 
 /// geth `validateAuth` (EIP-7702 authority reservation): an authority of a set-code tx may have
 /// at most one transaction in the pool, so a delegation cannot strand a queue of its txs.
-fn check_authorities(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
+fn check_authorities<S: StateRead>(pool: &Pool, state: &S, tx: &PoolTx) -> Result<(), Error> {
     if tx.tx.ty != 4 {
         return Ok(());
     }
     for auth in tx.authorities() {
+        // Devnet decision 2a: the block skips an authorization whose authority is a registered
+        // (hybrid) account, so it delegates nothing and reserves nothing.
+        #[cfg(feature = "pq-devnet")]
+        if xone_executor::pq_devnet::refuses_secp256k1_authorization(
+            &pool.head.next_rules,
+            auth,
+            |slot| state.storage(xone_primitives::pq_tx::PQ_REGISTRY_ADDRESS, slot),
+        ) {
+            continue;
+        }
+        #[cfg(not(feature = "pq-devnet"))]
+        let _ = state;
         let count = pool.pending.get(&auth).map_or(0, super::list::List::len)
             + pool.queue.get(&auth).map_or(0, super::list::List::len);
         if count > 1 {
@@ -374,6 +420,12 @@ fn check_authorities(pool: &Pool, tx: &PoolTx) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// A pool whose head is at `number` and `time` admits a set-code transaction (type 4): from Prague,
+/// on Ethereum rules or on an XDC devnet in Bogota.
+fn admits_set_code(spec: &xone_chainspec::ChainSpec, number: u64, time: u64) -> bool {
+    spec.is_prague_at(number, time) && (spec.ethereum_rules || spec.is_bogota_at(number, time))
 }
 
 /// geth `pool.all.hasAuth`: some set-code tx in the pool names `a` as an authority.
@@ -394,9 +446,11 @@ fn check_delegation_limit<S: StateRead>(
     tx: &PoolTx,
 ) -> Result<(), Error> {
     // No state object, or the empty code hash, and no pending authorization: nothing to limit.
-    // An account a pending set-code tx delegates counts as delegated (geth `hasAuth`).
+    // An account a pending set-code tx delegates counts as delegated (`hasAuth`), on every
+    // pool that admits set-code txs: Ethereum rules, or an XDC devnet in Bogota.
     if code_hash.is_none_or(|h| h == KECCAK256_EMPTY || h.is_zero())
-        && !(pool.spec.ethereum_rules && has_pending_authorization(pool, from))
+        && !(admits_set_code(&pool.spec, pool.head.number, pool.head.time)
+            && has_pending_authorization(pool, from))
     {
         return Ok(());
     }
@@ -410,4 +464,39 @@ fn check_delegation_limit<S: StateRead>(
         Some(p) if p.contains(tx.tx.nonce) => Ok(()),
         Some(_) => Err(Error::InflightTxLimitReached),
     }
+}
+
+/// EIP-7851 (the XDC devnet row `setSelfDelegateBlock`): the next block refuses this
+/// transaction because its sender holds `0xef0101 || delegate` in `state` (EIP-3607 on the EVM
+/// route, `SpecialError::SenderKeyRetired` on the 0x89 and XDCx routes). An EIP-8141 frame
+/// transaction is left to its own validation. Off before the row and without a
+/// [`super::CodeReader`].
+pub fn refused_as_retired<S: StateRead>(pool: &Pool, state: &S, tx: &PoolTx) -> bool {
+    let next = pool.head.number.saturating_add(1);
+    if pool.spec.ethereum_rules || !pool.retired_key_rule_on(next) || tx.tx.frame.is_some() {
+        return false;
+    }
+    let Some(reader) = pool.code_reader.as_deref() else {
+        return false;
+    };
+    state
+        .account(tx.from())
+        .map(|a| a.code_hash)
+        .filter(|h| *h != KECCAK256_EMPTY && !h.is_zero())
+        .and_then(|h| reader.code(h))
+        .is_some_and(|c| xone_evm::special::holds_retired_key(&c))
+}
+
+/// PQ transaction type (`pq-tx-type.md` section 3 step 3): the next block refuses this classical transaction
+/// because its sender has a PQ registry entry in `state` ([`xone_executor::hybrid`]). Off
+/// unless the next block is at or past `pqTxBlock`.
+pub fn refused_as_hybrid<S: StateRead>(pool: &Pool, state: &S, tx: &PoolTx) -> bool {
+    let next = pool.head.number.saturating_add(1);
+    xone_executor::hybrid::refuses_classical(
+        xone_evm::spec::pq_tx_at(&pool.spec, next),
+        xone_evm::route::route(&pool.head.rules, tx.tx.to) == xone_evm::route::Route::SignTx,
+        tx.tx.ty,
+        tx.from(),
+        state,
+    )
 }

@@ -2,7 +2,7 @@
 //! `Banned Opcodes`): an inspector that watches the prefix frames run ([`crate::frame_exec::run_prefix`])
 //! and records the first rule they break. It never changes the execution.
 
-use crate::frame::EXPIRY_VERIFIER;
+use crate::frame::{Mode, EXPIRY_VERIFIER};
 use crate::handler::XdcCtx;
 use crate::journal::StorageProbe;
 use alloy_primitives::{Address, B256, U256};
@@ -21,8 +21,6 @@ use std::collections::HashSet;
 
 /// `SETDELEGATE` (EIP-7819).
 const SETDELEGATE: u8 = 0xf6;
-/// EIP-7702 delegation indicator prefix.
-const DELEGATION: [u8; 3] = [0xef, 0x01, 0x00];
 
 /// The trace rules of one validation prefix.
 #[derive(Debug, Default)]
@@ -40,6 +38,8 @@ pub struct PrefixRules {
     /// The frame running, and whether it is the deploy frame or the expiry verifier.
     in_deploy: bool,
     in_expiry: bool,
+    /// The frame running is a `proof` frame, where `GAS` depends only on the transaction.
+    in_proof: bool,
     /// The previous opcode was `GAS`.
     after_gas: bool,
 }
@@ -112,7 +112,8 @@ fn target_of<DB: Database + StorageProbe>(c: &mut XdcCtx<DB>, a: Address) -> Tar
             .map(|x| x.original_bytes()),
     };
     match code {
-        Some(b) if b.starts_with(&DELEGATION) => Target::Delegated,
+        // an EIP-7702 `0xef0100` or an EIP-7851 `0xef0101` indicator
+        Some(b) if crate::self_delegate::delegate_of(&b).is_some() => Target::Delegated,
         Some(b) if b.is_empty() => Target::Empty,
         _ => Target::Contract,
     }
@@ -141,7 +142,7 @@ impl<DB: Database + StorageProbe> Inspector<XdcCtx<DB>, EthInterpreter> for Pref
     fn step(&mut self, interp: &mut Interpreter<EthInterpreter>, c: &mut XdcCtx<DB>) {
         let op = interp.bytecode.opcode();
         // GAS only to pass gas to the call that follows
-        if self.after_gas && !is_call(op) {
+        if self.after_gas && !is_call(op) && !self.in_proof {
             self.fail("GAS not followed by a call");
         }
         self.after_gas = op == opcode::GAS;
@@ -191,10 +192,11 @@ impl<DB: Database + StorageProbe> Inspector<XdcCtx<DB>, EthInterpreter> for Pref
         if self.depth == 0 {
             let cur = c.journaled_state.frame.as_ref().map(|f| {
                 let fr = f.frame();
-                (f.current, f.tx.target(fr))
+                (f.current, f.tx.target(fr), fr.mode)
             });
-            self.in_deploy = cur.is_some_and(|(n, _)| Some(n) == self.deploy);
-            self.in_expiry = cur.is_some_and(|(_, t)| t == EXPIRY_VERIFIER);
+            self.in_deploy = cur.is_some_and(|(n, _, _)| Some(n) == self.deploy);
+            self.in_expiry = cur.is_some_and(|(_, t, _)| t == EXPIRY_VERIFIER);
+            self.in_proof = cur.is_some_and(|(_, _, m)| m == Mode::Proof);
             self.after_gas = false;
             if i.transfers_value() {
                 self.fail("a prefix frame carries value");

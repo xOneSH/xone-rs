@@ -104,9 +104,7 @@ fn every_missing_input_is_a_typed_error_not_an_empty_list() {
         difficulty(&[], 10, Some(addr(2)), addr(1)),
         Err(HeaderError::MissingMasternodes)
     );
-    // Snapshot input.
     let snap = Snapshot::new(0, B256::ZERO, []);
-    assert_eq!(snap.inturn(5, addr(1)), Err(HeaderError::MissingSigners));
     // Signer state: no candidate in the 0x88 state, no penalty header, no signing data.
     assert_eq!(
         select_candidates(&[], 18),

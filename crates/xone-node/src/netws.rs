@@ -459,13 +459,15 @@ mod tests {
     use crate::netgen::{init, Plan};
 
     fn tmp() -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "xone-netws-{}-{}",
+            "xone-netws-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
@@ -481,6 +483,15 @@ mod tests {
                 period: 2,
                 chain_id: 1337,
                 base_port: 40303,
+                switch_block: None,
+                upgrades: crate::dev::Upgrades::Devnet,
+                pq: false,
+                pq_mldsa87: false,
+                keys: None,
+                faucet: None,
+                supply: crate::dev::Supply::treasury(alloy_primitives::Address::repeat_byte(0x7e)),
+                pq_backup: None,
+                pq_v05: false,
             },
         )
         .unwrap();

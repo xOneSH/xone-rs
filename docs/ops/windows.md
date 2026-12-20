@@ -1,16 +1,18 @@
 # Native Windows node and IPC
 
-`ci/release-windows.sh` builds `x86_64-pc-windows-msvc` when run on a Windows host with the pinned 1.94.0 toolchain. This change does not add a GitHub Actions workflow.
+`ci/release-windows.sh` builds `x86_64-pc-windows-msvc` when run on a Windows host with the pinned 1.100.1 toolchain. This change does not add a GitHub Actions workflow.
 
 On Linux this script only documents the target and exits 1: it must not emit a pretended Windows artifact.
 
 ## Checklist (operator)
 
-1. On Windows (MSVC), with rust-toolchain 1.94.0:
+1. On Windows (MSVC), with rust-toolchain 1.100.1:
 
    ```
    ci/release-windows.sh
    ```
+
+   The script sets `AWS_LC_SYS_PREBUILT_NASM=1`, so NASM is not needed (`aws-lc-sys` uses its prebuilt objects). If you build by hand, set the same variable or install NASM.
 
    This writes `dist/xone-<version>-windows-x64.zip` and a SHA256 file.
 

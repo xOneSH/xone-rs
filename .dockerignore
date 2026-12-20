@@ -1,0 +1,6 @@
+# The image is built from a dist/ directory, never from the checkout (see Dockerfile):
+#   docker build -f Dockerfile dist      make docker | make image | make arm64-image
+# This file only matters when the context is the checkout (`docker build .`): send the daemon
+# nothing, so the checkout, its history and target/ never leave the machine by accident.
+# (A dist/ context has its own root; this file is not read there.)
+*

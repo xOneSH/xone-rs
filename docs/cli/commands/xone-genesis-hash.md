@@ -9,7 +9,7 @@ Usage: xone genesis-hash --network <network>
 
 Options:
       --network <network>
-          [possible values: mainnet, apothem, devnet, devnet551, net2040]
+          [possible values: mainnet, apothem, devnet, devnet551, net2040, qnet]
 
   -h, --help
           Print help

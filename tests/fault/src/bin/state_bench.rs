@@ -57,6 +57,7 @@ fn run() -> Result<(), String> {
             group_commit: Some(std::time::Duration::from_secs(3600)),
             disk_state: disk,
             cache_mb: 4096,
+            trie_cache_mb: 0,
             geometry: Default::default(),
         },
     )

@@ -12,7 +12,7 @@ mod support;
 use support::{crash::*, *};
 use xone_db::{
     fault::{Errno, MemDir, Pick},
-    segments::{chunk_path, freeze::v2_path, freeze::v2_tmp_path, Probe},
+    segments::{chunk_path, freeze::v2_path, freeze::v2_tmp_path, seg_dir, Probe, SegDir, SegFile},
     Cause, Durability, Segment,
 };
 use xone_fault::Scratch;
@@ -74,6 +74,56 @@ fn a_crash_at_every_freeze_point_leaves_one_authoritative_file_after_restart() {
             store.freeze_below(4).unwrap();
             for n in 1..=5 {
                 assert!(store.canonical_block(n).unwrap().is_some(), "{point}: #{n}");
+            }
+        }
+    }
+}
+
+/// A build off the store lock that created its tmp file after a prune removed the chunk leaves a tmp
+/// file with no v1 or v2 beside it (the crash comes before the refused publish discards it): the
+/// restart removes it, whatever the crash point of the freeze before.
+#[test]
+fn a_lone_tmp_file_is_removed_after_a_restart() {
+    let p = parts();
+    for point in [
+        None,
+        Some("K-freeze-1"),
+        Some("K-freeze-2"),
+        Some("K-freeze-4"),
+    ] {
+        for pick in [Pick::Everything, Pick::Nothing] {
+            let sc = Scratch::new("freeze-lone-tmp");
+            let dir = MemDir::new();
+            let mut store = start(&p, &sc, dir.clone());
+            if let Some(point) = point {
+                dir.arm(point, Probe::Crash, 0);
+                assert!(store.freeze_below(4).is_err(), "{point}: no crash");
+            }
+            let lone = v2_tmp_path(Segment::Bodies, 8);
+            let mut f = dir.create(&lone).unwrap();
+            f.write_at(0, b"XSEG").unwrap();
+            f.sync_all().unwrap();
+            dir.sync(seg_dir(Segment::Bodies)).unwrap();
+            let dead = take_any(store);
+            let (isc, img) = dead.image(pick);
+            assert!(
+                img.exists(&lone),
+                "{point:?} {pick:?}: the image lost the tmp file"
+            );
+            let (_, res) = restart(&p, &isc, img.clone());
+            let (chain, _) = res.unwrap_or_else(|e| panic!("{point:?} {pick:?}: restart: {e}"));
+            let mut store = chain.into_store();
+            assert!(!img.exists(&lone), "{point:?} {pick:?}: a lone tmp file");
+            for [v1, v2, tmp] in names() {
+                assert!(!img.exists(&tmp), "{point:?} {pick:?}: orphan {tmp}");
+                assert_ne!(img.exists(&v1), img.exists(&v2), "{point:?} {pick:?}: {v1}");
+            }
+            store.freeze_below(4).unwrap();
+            for n in 1..=5 {
+                assert!(
+                    store.canonical_block(n).unwrap().is_some(),
+                    "{point:?}: #{n}"
+                );
             }
         }
     }

@@ -1,10 +1,10 @@
 """The R2 step of .github/workflows/docker.yml hands ci/publish.sh the full signed release: every file
-SHA256SUMS lists plus SHA256SUMS.minisig, downloaded unchanged into its own directory. The step's
+SHA256SUMS lists plus the release signatures, downloaded unchanged into its own directory. The step's
 `run:` script is taken from the workflow text and run locally with a stub `gh` (it copies release
 assets from a temp directory) and a ci/publish.sh wrapper that adds --dry-run, so nothing touches
 the network. No key is made: the pass path uses a stub `minisign`, the bad-signature path uses
 minisign's published signature of another file (ci/fixtures/minisign)."""
-import hashlib, os, shutil, subprocess, tempfile, textwrap, unittest
+import hashlib, json, os, shutil, subprocess, tempfile, textwrap, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +20,7 @@ FILES = [
     "xone-rs-v0.2.11-linux-arm64",
     "xone_0.2.11_amd64.deb",
     "xone-0.2.11.cdx.json",
+    "xone-0.2.11.cbom.json",
     "xone-0.2.11.provenance.json",
 ]
 
@@ -69,11 +70,17 @@ class DockerR2Step(unittest.TestCase):
         self.assets.mkdir()
         for f in FILES:
             (self.assets / f).write_bytes(b"fake " + f.encode() + b"\n")
+        (self.assets / "xone-0.2.11.provenance.json").write_text(json.dumps({
+            "predicate": {"buildDefinition": {"resolvedDependencies": [
+                {"uri": "git+https://github.com/xOneSH/xone-rs@v0.2.11", "digest": {"gitCommit": "ab" * 20}}]}},
+            "xone:commit": "ab" * 20, "xone:tag": "v0.2.11"}))
         # a release asset that SHA256SUMS does not list is not fetched
         (self.assets / "notes.txt").write_text("not in SHA256SUMS\n")
         sums = subprocess.check_output(["sha256sum", *FILES], cwd=self.assets, text=True)
         (self.assets / "SHA256SUMS").write_text(sums)
-        shutil.copy(VECTOR_SIG, self.assets / "SHA256SUMS.minisig")
+        sig = VECTOR_SIG.read_text().splitlines()
+        (self.assets / "SHA256SUMS.minisig").write_text("\n".join(
+            [sig[0], sig[1], "trusted comment: xone v0.2.11 commit " + "ab" * 20 + " file:SHA256SUMS", sig[3]]) + "\n")
         b = self.dir / "bin"
         b.mkdir()
         (b / "gh").write_text(GH_STUB)
@@ -81,9 +88,21 @@ class DockerR2Step(unittest.TestCase):
         # the step runs `ci/publish.sh` from its working directory: point that at the real script, dry run
         work = self.dir / "work"
         (work / "ci").mkdir(parents=True)
+        # publish.sh pins keys/xone-release-2026-v1.minisign.pub relative to itself: run a copy in a
+        # throwaway repo whose pinned key file holds the vector key.
+        repo = self.dir / "repo"
+        (repo / "ci").mkdir(parents=True)
+        shutil.copy(PUBLISH, repo / "ci/publish.sh")
+        shutil.copy(ROOT / "ci/key-id.py", repo / "ci/key-id.py")
+        (repo / "keys").mkdir()
+        self.pinned = repo / "keys/xone-release-2026-v1.minisign.pub"
+        self.pinned.write_text(f"untrusted comment: test vector\n{VECTOR_PUB}\n")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "t"], cwd=repo, check=True)
         (work / "ci/publish.sh").write_text(
             f'#!/bin/sh\nprintf "%s\\n" "$@" > "{self.dir}/publish.args"\n'
-            f'echo "XONE_DIST=$XONE_DIST" >> "{self.dir}/publish.args"\nexec bash "{PUBLISH}" "$@" --dry-run\n')
+            f'echo "XONE_DIST=$XONE_DIST" >> "{self.dir}/publish.args"\ncd "{repo}" && exec bash ci/publish.sh "$@" --dry-run\n')
         (work / "ci/publish.sh").chmod(0o755)
         self.work = work
         self.runner_temp = self.dir / "runner-temp"
@@ -98,14 +117,15 @@ class DockerR2Step(unittest.TestCase):
             "RUNNER_TEMP": str(self.runner_temp),
             "R2_SECRET_ACCESS_KEY": "placeholder-not-a-credential",
             "XONE_MINISIGN_PUBKEY": VECTOR_PUB,
+            "XONE_PUBLISH_KEY_ID": "E7620F1842B4E81F",   # the vector key stands in for the pinned release key
         })
 
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def stub_minisign(self):
+    def stub_minisign(self, body="exit 0\n"):
         s = self.dir / "bin/minisign"
-        s.write_text("#!/bin/sh\nexit 0\n")
+        s.write_text("#!/bin/sh\n" + body)
         s.chmod(0o755)
 
     def run_step(self):
@@ -121,7 +141,7 @@ class DockerR2Step(unittest.TestCase):
         self.assertEqual(tree(r2dist), expect, "fetched set differs from SHA256SUMS + signature")
         args = (self.dir / "publish.args").read_text().splitlines()
         self.assertEqual(args, ["v0.2.11", "--skip-docker", f"XONE_DIST={r2dist}"])
-        self.assertIn(f"SHA256SUMS and SHA256SUMS.minisig verify ({len(FILES)} files)", r.stdout)
+        self.assertIn(f"SHA256SUMS and SHA256SUMS.minisig verify with key E7620F1842B4E81F ({len(FILES)} files)", r.stdout)
         for f in [*FILES, "SHA256SUMS", "SHA256SUMS.minisig", "latest.json"]:
             self.assertIn(f"xone/v0.2.11/{f}\n", r.stdout)
 
@@ -161,18 +181,26 @@ class DockerR2Step(unittest.TestCase):
         self.assertIn("not a plain file name", r.stderr)
         self.assertEqual(len((self.dir / "bin/gh.log").read_text().splitlines()), 1)
 
+    def test_a_different_env_key_refused(self):
+        self.stub_minisign()
+        self.env["XONE_MINISIGN_PUBKEY"] = "RWSxX5McpjbosBVDqOjM9zU7uC1KVLs0K0QAZVGYrysa+EcgGOkVrg70"
+        r = self.run_step()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("differs from the pinned", r.stderr)
+
     def test_no_pinned_key_refused(self):
         self.stub_minisign()
+        self.pinned.unlink()
         self.env["XONE_MINISIGN_PUBKEY"] = ""
         r = self.run_step()
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("no pinned primary public key", r.stderr)
+        self.assertIn("no pinned release key under keys/", r.stderr)
 
     @unittest.skipUnless(shutil.which("minisign"), "minisign is not installed")
     def test_bad_signature_refused(self):
         r = self.run_step()
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("does not verify with the pinned primary public key", r.stderr)
+        self.assertIn("does not verify with the pinned release key", r.stderr)
 
     def test_tampered_file_refused(self):
         self.stub_minisign()

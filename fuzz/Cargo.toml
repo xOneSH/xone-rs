@@ -3,18 +3,25 @@ name = "xone-net-fuzz"
 version = "0.0.0"
 edition = "2021"
 publish = false
+license.workspace = true
 
 # cargo-fuzz targets for the xone-net decoders, the keystore-v3 unlock boundary,
-# and persisted MDBX / segment codecs. Own workspace: not part of `cargo test`. Nightly run: `ci/fuzz-nightly.sh`.
+# and persisted MDBX / segment codecs. A workspace member left out of default-members, so the root Cargo.lock pins its dependencies. Nightly run: `ci/fuzz-nightly.sh`.
 # Run: cargo +nightly fuzz run mdbx_codec -- -max_total_time=300   (from this directory)
 [package.metadata]
 cargo-fuzz = true
 
-[workspace]
+[features]
+pq-profiles-lab = ["dep:xone-pq-profile", "dep:k256"]
+
+[package.metadata.cargo-machete]
+ignored = ["sha3"]
+
 
 [dependencies]
 libfuzzer-sys = "0.4"
-xone-net = { path = "../crates/xone-net" }
+# rlpx-pq: net_rlpx_v5 fuzzes the vendored ECIES body decoders. Only this package enables it; fuzz is not a default member.
+xone-net = { path = "../crates/xone-net", features = ["rlpx-pq"] }
 xone-signer = { path = "../crates/xone-signer" }
 xone-snap = { path = "../crates/xone-snap" }
 xone-primitives = { path = "../crates/xone-primitives" }
@@ -22,7 +29,8 @@ xone-sync = { path = "../crates/xone-sync" }
 xone-db = { path = "../crates/xone-db" }
 xone-rpc = { path = "../crates/xone-rpc" }
 xone-chainspec = { path = "../crates/xone-chainspec" }
-xone-consensus = { path = "../crates/xone-consensus" }
+# pq-devnet: pq_qc_decode fuzzes the devnet hybrid QC/TC. Only this package enables it; fuzz is not a default member.
+xone-consensus = { path = "../crates/xone-consensus", features = ["pq-devnet"] }
 xone-builder = { path = "../crates/xone-builder" }
 xone-evm = { path = "../crates/xone-evm" }
 xone-executor = { path = "../crates/xone-executor" }
@@ -30,7 +38,37 @@ xone-state = { path = "../crates/xone-state" }
 serde_json = "1"
 alloy-primitives = "1.7"
 alloy-rlp = "0.3"
-secp256k1 = { version = "0.30", default-features = false, features = ["global-context", "recovery", "std"] }
+# Lab-only PQ verifiers, same pins as labs/pq (pq_mldsa_diff).
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
+fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
+# SLH-DSA second implementation (RustCrypto), lab-only, for pq_slhdsa_diff.
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-shake-128s", "slh-dsa-sha2-128s"] } # sha2-128s: BEP-736 row in labs/pq/src/precompile.rs
+slh-dsa = "=0.2.0"
+# The profile differential fuzz target (G1, lab): the node's ML-DSA-65 verify path and k256, the second ECDSA recovery.
+# Optional behind pq-profiles-lab, like every edge to the profile crate (labs/pq/tests/no_ship.rs);
+# ci/fuzz-nightly.sh turns it on.
+xone-pq-profile = { path = "../crates/xone-pq-profile", optional = true }
+k256 = { workspace = true, optional = true }
+# Used by labs/pq/src/precompile.rs, which pq_precompile_verify and pq_falcon_precompile include
+# with #[path]. cargo-machete does not follow #[path], so it is told to skip this crate.
+sha3 = { version = "=0.10.9", default-features = false }
+secp256k1 = { version = "0.33", default-features = false, features = ["global-context", "recovery", "std"] }
+
+# labs/pq/src/precompile.rs, included with #[path], has a #[cfg(test)] module that hashes with sha2;
+# `cargo clippy --workspace --all-targets` compiles the fuzz binaries in test mode.
+[dev-dependencies]
+sha2 = "0.10"
+
+# Not a rule crate: it keeps the default rustc and clippy lints rather than the workspace set
+# (see the `[workspace.lints]` comment in the root Cargo.toml). Silences cargo's reminder.
+[lints.cargo]
+missing_lints_inheritance = "allow"
+
+[[bin]]
+name = "net_rlpx_v5"
+path = "fuzz_targets/net_rlpx_v5.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "net_status"
@@ -161,5 +199,59 @@ doc = false
 [[bin]]
 name = "asmap_decode"
 path = "fuzz_targets/asmap_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pq_mldsa_diff"
+path = "fuzz_targets/pq_mldsa_diff.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pq_hybrid_decode"
+path = "fuzz_targets/pq_hybrid_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pq_tx_decode"
+path = "fuzz_targets/pq_tx_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pq_keystore_file"
+path = "fuzz_targets/pq_keystore_file.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pq_qc_decode"
+path = "fuzz_targets/pq_qc_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pq_precompile_verify"
+path = "fuzz_targets/pq_precompile_verify.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pq_falcon_precompile"
+path = "fuzz_targets/pq_falcon_precompile.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pq_slhdsa_diff"
+path = "fuzz_targets/pq_slhdsa_diff.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pq_bep736_verify"
+path = "fuzz_targets/pq_bep736_verify.rs"
 test = false
 doc = false

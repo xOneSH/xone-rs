@@ -5,10 +5,9 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
-# Each ignore names the advisory, the path and the reason; review it at the next dependency bump.
+# Review dates for these ignores are in ci/advisory-review-dates.toml.
 ignore = [
-    { id = "RUSTSEC-2026-0387", reason = "Timing variability in crypto-bigint 0.5.5 (patched in 0.7.6), pulled in via k256/elliptic-curve 0.13. revm-precompile 43.0.3 (latest) depends on k256 ^0.13.4 unconditionally, and alloy-primitives 1.7 / alloy-eip7702 0.6 pin ^0.13, so 0.5.5 cannot leave Cargo.lock yet. No first-party secret-key operation uses it: LocalSigner signs with libsecp256k1 (crates/xone-signer/src/local_keystore.rs), recover/ecrecover use libsecp256k1; the k256 0.13 code left in the node (XDCx ring verify, the QC low-S check, P256VERIFY and the revm/alloy internals) runs on public inputs only. Drop this ignore when revm-precompile and alloy move to k256 0.14; revisit by 2027-01-31." },
-    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is unmaintained and has no fixed version; it is in Cargo.lock through serde_with's optional chrono feature but is not compiled for any target (cargo tree -i chrono --target all is empty). Re-check at the next serde_with bump." },
+    { id = "RUSTSEC-2026-0387", reason = "Timing variability in crypto-bigint 0.5.5 (patched in 0.7.6), pulled in via k256/elliptic-curve 0.13. revm-precompile 43.0.3 (latest) depends on k256 ^0.13.4 unconditionally, and alloy-primitives 1.7 / alloy-eip7702 0.6 pin ^0.13, so 0.5.5 cannot leave Cargo.lock yet. No first-party secret-key operation uses it: LocalSigner signs with libsecp256k1 (crates/xone-signer/src/local_keystore.rs), recover/ecrecover use libsecp256k1; the k256 0.13 code left in the node (XDCx ring verify, the QC low-S check, P256VERIFY and the revm/alloy internals) runs on public inputs only. Drop this ignore when revm-precompile and alloy move to k256 0.14." },
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is an unmaintained proc-macro pulled in by alloy-primitives; build-time only, no runtime code. Re-check at the next alloy bump." },
 ]
 
@@ -38,6 +37,28 @@ confidence-threshold = 0.9
 # XDPoSChain. Nothing else may be LGPL.
 exceptions = [
     { allow = ["LGPL-3.0-or-later"], crate = "xone-xdcx-precompiles" },
+    # (MIT OR Apache-2.0) AND NCSA: the libFuzzer runtime bundled in the fuzz harness, which is not shipped. NCSA is permissive, so it is allowed for this crate only.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
+
+# The two leanVM crates of the optional lab crate `xone-pq-profile` (git pin c61a17c4). Their own
+# manifests carry no `license` field; the leanVM repository is dual licensed, with the two texts at
+# its root. Each entry names one crate and pins both files by hash, so a changed text fails the
+# check. Remove them when upstream adds the field.
+[[licenses.clarify]]
+crate = "lean_xmss"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../../LICENSE-MIT", hash = 0xcdd17e32 },
+    { path = "../../LICENSE-APACHE", hash = 0xde1187fd },
+]
+
+[[licenses.clarify]]
+crate = "keccak256"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../../LICENSE-MIT", hash = 0xcdd17e32 },
+    { path = "../../LICENSE-APACHE", hash = 0xde1187fd },
 ]
 
 [bans]
@@ -51,17 +72,30 @@ deny = [
     { crate = "reth-provider", reason = "ADR-002: storage is xone-db" },
     { crate = "reth-evm", reason = "ADR-002: the EVM adapter is xone-evm on revm" },
     { crate = "reth-chainspec", reason = "ADR-002: chain rules are xone-chainspec" },
-    { crate = "evm2", reason = "ADR-002: unpublished; revm =43.0.3 is the EVM" },
+    # evm2 is allowed (ADR-002 amendment 2026-12-05) as an optional backend; revm stays the default.
+    # Its native-library features stay out: see [[bans.features]] below and these crates.
+    { crate = "gmp-mpfr-sys", reason = "ADR-002 amendment 2026-12-05: LGPL GMP; evm2 feature gmp stays off" },
+    { crate = "mcl_rust", reason = "ADR-002 amendment 2026-12-05: C++ mcl; evm2 feature bn254-mcl stays off" },
+    { crate = "evm2", deny-multiple-versions = true, reason = "ADR-002 amendment 2026-12-05: one evm2 only" },
     # one revm only: two majors in the tree is a different EVM in one binary
     { crate = "revm", deny-multiple-versions = true, reason = "ADR-002: two revm versions fail the check" },
 ]
 wildcards = "deny"
+# evm2 with default-features = false only: the native-library features stay off (ADR-002 amendment 2026-12-05).
+# aws-lc-rs is already in the tree through rustls, so it is refused here by the evm2 feature, not by crate name.
+features = [
+    { crate = "evm2", deny = ["default", "gmp", "bn254-mcl", "p256-aws-lc-rs"] },
+]
 allow-wildcard-paths = true # path dependencies inside the workspace
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# reth is taken by revision (tag v2.3.0) for reth-ecies and reth-network-peers only: crates/xone-net,
-# conformance/snap and spikes/net use it. The deny list above refuses every other reth crate.
-allow-git = ["https://github.com/paradigmxyz/reth"]
+# reth is taken by revision (tag v2.11.0) for reth-ecies and reth-network-peers only: crates/xone-net and
+# conformance/snap use it. The deny list above refuses every other reth crate.
+# leanVM is taken by revision (release tag bindings-v0.23.0-beta.3) for crates/xone-pq-profile only: an optional,
+# non-default workspace member that no shipping crate reaches without the default-off `pq-profiles-lab` feature.
+# The 160-bit lab pin lean_xmss_160 is leanEthereum/leanVM#1182 (merged upstream as f8e8dad1) plus the parallel key build, on the
+# fork AnilChinchawaleXDC/leanVM (crates/xone-pq-profile/Cargo.toml) until the build change merges upstream.
+allow-git = ["https://github.com/paradigmxyz/reth", "https://github.com/leanEthereum/leanVM", "https://github.com/AnilChinchawaleXDC/leanVM"]

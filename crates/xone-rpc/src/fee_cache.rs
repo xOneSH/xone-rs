@@ -24,18 +24,11 @@ pub struct FeeCache {
     map: HashMap<B256, Rows>,
     order: VecDeque<B256>,
     rows: usize,
-    hits: u64,
-    misses: u64,
 }
 
 impl FeeCache {
-    pub fn get(&mut self, hash: &B256) -> Option<Rows> {
-        let r = self.map.get(hash).cloned();
-        match r {
-            Some(_) => self.hits += 1,
-            None => self.misses += 1,
-        }
-        r
+    pub fn get(&self, hash: &B256) -> Option<Rows> {
+        self.map.get(hash).cloned()
     }
 
     pub fn put(&mut self, hash: B256, rows: Rows) {
@@ -57,11 +50,6 @@ impl FeeCache {
             }
         }
     }
-
-    /// `(blocks, rows, hits, misses)`.
-    pub fn stats(&self) -> (usize, usize, u64, u64) {
-        (self.map.len(), self.rows, self.hits, self.misses)
-    }
 }
 
 #[cfg(test)]
@@ -69,7 +57,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounded_by_rows_and_counted() {
+    fn bounded_by_rows() {
         let mut c = FeeCache::default();
         let h = |i: u64| B256::from(U256::from(i));
         let big = Arc::new(vec![(U256::ZERO, 1u64); FEE_ROWS / 2]);
@@ -79,7 +67,7 @@ mod tests {
         c.put(h(3), Arc::new(vec![(U256::ZERO, 1)]));
         assert!(c.get(&h(1)).is_none(), "the oldest block left");
         assert!(c.get(&h(3)).is_some());
-        assert_eq!(c.stats(), (2, FEE_ROWS / 2 + 1, 2, 1));
+        assert_eq!((c.map.len(), c.rows), (2, FEE_ROWS / 2 + 1));
         c.put(h(4), Arc::new(vec![(U256::ZERO, 1); FEE_ROWS + 1]));
         assert!(
             c.get(&h(4)).is_none(),

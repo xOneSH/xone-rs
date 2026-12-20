@@ -12,8 +12,9 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
     Some(match method {
         "admin_listValidatorKeys" => (0, 0),
         "admin_importValidatorKey" | "admin_rotateValidatorKey" => (2, 2),
-        "admin_disableValidatorKey" | "admin_enableValidatorKey" => (1, 1),
-        "XDPoS_getDuties" | "xdc_getValidatorDuties" => (0, 2),
+        "admin_disableValidatorKey" => (1, 1),
+        "admin_enableValidatorKey" => (1, 2),
+        "XDPoS_getDuties" => (0, 2),
         "XDPoS_getLiveness" => (0, 1),
         "XDPoS_getEvidence" => (0, 1),
         "web3_clientVersion"
@@ -62,16 +63,20 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         | "admin_isBlockProcessingPaused"
         | "admin_prune"
         | "xone_restartWindow"
+        | "xdc_pqPolicy"
         | "xone_clearSigner" => (0, 0),
         "xone_setSigner" => (1, 3),
         "perm_addNodesToAllowlist" | "perm_removeNodesFromAllowlist" => (1, 1),
         "admin_removePendingTransaction" => (1, 1),
         "admin_setGasFloor" => (1, 1),
+        "admin_quit" => (0, 1),
         "admin_setGasCeil" => (1, 1),
         "admin_setMinTip" => (1, 2),
         "web3_sha3" => (1, 1),
         "txpool_getLifecycle" | "txpool_diagnose" => (1, 1),
-        "eth_getBalance" | "eth_getCode" | "eth_getTransactionCount" => (1, 2),
+        "eth_getBalance" | "eth_getCode" | "eth_getTransactionCount" | "xone_pqAccountStatus" => {
+            (1, 2)
+        }
         "eth_getStorageAt" => (2, 3),
         "eth_getProof" => (2, 3),
         "eth_getAccountWithProof" | "xdc_getAccountWithProof" => (2, 4),
@@ -108,12 +113,11 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
             (2, 2)
         }
         "eth_call" | "eth_estimateGas" => (1, 4),
-        "eth_simulateV1" | "eth_callMany" => (1, 2),
-        "eth_callBundle" => (1, 1),
-        "mev_simBundle" | "debug_getConfigValue" => (1, 2),
+        "eth_simulateV1" => (1, 2),
+        "debug_getConfigValue" => (1, 2),
         "eth_sendRawTransactionSync" => (1, 2),
         "eth_getCheckpointFromEpoch" => (1, 1),
-        "debug_traceCall" => (2, 3),
+        "debug_traceCall" => (1, 3),
         "debug_traceSequence" | "debug_traceCallMany" => (1, 3),
         "debug_traceBlock"
         | "debug_traceBadBlock"
@@ -129,7 +133,7 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         "debug_accountRange" => (2, 6),
         "debug_storageRangeAt" => (5, 5),
         "debug_accountAt" => (3, 3),
-        "debug_dumpBlock" => (1, 1),
+        "debug_dumpBlock" | "debug_stateSize" => (1, 1),
         "debug_printBlock" => (1, 1),
         "debug_getAccessibleState" => (2, 2),
         "debug_dbGet" => (1, 1),
@@ -154,10 +158,7 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         | "ots_getTransactionError"
         | "ots_traceTransaction"
         | "ots_getContractCreator" => (1, 1),
-        "erigon_getHeaderByNumber"
-        | "erigon_getHeaderByHash"
-        | "erigon_getLogsByHash"
-        | "reth_getBalanceChangesInBlock" => (1, 1),
+        "erigon_getHeaderByNumber" | "erigon_getHeaderByHash" | "erigon_getLogsByHash" => (1, 1),
         "erigon_forks" | "erigon_blockNumber" => (0, 1),
         "ots_getTransactionBySenderAndNonce" => (2, 2),
         "overlay_callConstructor" => (2, 2),
@@ -190,7 +191,7 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         | "XDPoS_getSigningTxCountByEpoch"
         | "eth_getTokenStats"
         | "debug_getBlockRlp" => (1, 1),
-        "eth_getOwnerByCoinbase" | "XDPoS_propose" | "eth_sendRawTransactionConditional" => (2, 2),
+        "eth_getOwnerByCoinbase" | "XDPoS_propose" => (2, 2),
         "XDPoS_getV2BlockByHeader" => (1, 2),
         "XDPoS_discard" => (1, 1),
         "XDPoS_proposals" | "XDPoS_getConfig" => (0, 0),
@@ -215,10 +216,6 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         "txpool_besuPendingTransactions" => (0, 2),
         "admin_changeLogLevel" => (1, 2),
         "admin_verifyTrie" => (0, 1),
-        "debug_config" | "eth_snapshot" => (0, 0),
-        "debug_getChainLevel" => (1, 1),
-        "debug_getFromDb" => (2, 2),
-        "debug_deleteChainSlice" => (1, 2),
         "admin_exportHistory" => (1, 3),
         "admin_importHistory" => (1, 4),
         "admin_exportEraHistory" => (1, 3),
@@ -238,10 +235,7 @@ pub fn arity(method: &str) -> Option<(usize, usize)> {
         | "erigon_getLogs"
         | "erigon_getBalanceChangesInBlock" => (1, 1),
         "erigon_getBlockByTimestamp" | "erigon_getLatestLogs" => (1, 2),
-        "erigon_nodeInfo" | "parity_enode" | "parity_netPeers" => (0, 0),
-        "parity_getBlockReceipts" => (1, 1),
-        "parity_pendingTransactions" => (0, 1),
-        "parity_listStorageKeys" => (2, 4),
+        "erigon_nodeInfo" => (0, 0),
         "debug_accountInfoAt" => (3, 3),
         "debug_getSyncStage" | "debug_stopCPUProfile" | "debug_stopGoTrace" => (0, 0),
         "debug_cpuProfile" | "debug_blockProfile" | "debug_mutexProfile" | "debug_goTrace" => {

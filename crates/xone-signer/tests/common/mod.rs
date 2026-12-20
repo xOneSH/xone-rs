@@ -46,3 +46,39 @@ pub fn write_file(path: &Path, content: &[u8], mode: u32) {
     std::fs::write(path, content).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
+
+/// Test double: wraps any local `Signer` and enforces the fence like a real remote would.
+#[derive(Debug)]
+pub struct InProcessSigner<S> {
+    inner: S,
+    highest: std::sync::atomic::AtomicU64,
+}
+
+impl<S: xone_primitives::Signer> InProcessSigner<S> {
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            highest: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl<S: xone_primitives::Signer> xone_signer::remote::RemoteSigner for InProcessSigner<S> {
+    fn sign(
+        &self,
+        req: &xone_signer::remote::SignRequest,
+    ) -> Result<xone_primitives::Signature, xone_signer::remote::Refusal> {
+        use xone_signer::remote::{FencingToken, Refusal};
+        // A newer token fences out every older holder before it signs.
+        let seen = self
+            .highest
+            .fetch_max(req.fence.0, std::sync::atomic::Ordering::SeqCst);
+        if req.fence.0 < seen {
+            return Err(Refusal::StaleFence {
+                presented: req.fence,
+                current: FencingToken(seen),
+            });
+        }
+        Ok(self.inner.sign(req.domain, &req.digest)?)
+    }
+}

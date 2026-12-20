@@ -66,7 +66,25 @@ pub(crate) fn trienode(rd: &Rd<'_>, key: &[u8]) -> Option<Vec<u8>> {
         .ok()?
 }
 
+/// [`trienode`] with the row lent to `f` from its page, not copied: answers whether a row was found.
+pub(crate) fn trienode_with(rd: &Rd<'_>, key: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
+    if let Ok(Some(())) = rd.get_with(T::TrieNodes, key, &mut *f) {
+        return true;
+    }
+    let Some((prefix, nibs)) = pathpack::unpack_packed(key) else {
+        return false;
+    };
+    matches!(
+        rd.get_with(T::TrieNodes, &pathpack::legacy_key(&prefix, &nibs), &mut *f),
+        Ok(Some(()))
+    )
+}
+
 impl NodeRows for MdbxRows {
+    fn node_with(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
+        self.0.read().is_ok_and(|rd| trienode_with(&rd, key, f))
+    }
+
     fn node(&self, key: &[u8]) -> Option<Vec<u8>> {
         trienode(&self.0.read().ok()?, key)
     }
@@ -980,6 +998,25 @@ mod batch_tests {
         assert_eq!(one[1], None);
         assert_eq!(one[0], Some(vec![3; 40]));
         assert!(rows.nodes(&[]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_with_lends_the_same_bytes_as_node_and_reports_a_missing_row() {
+        let dir = std::env::temp_dir().join(format!("xone-trierows-with-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        let env = Arc::new(Env::open_unique_trie_nodes(&dir, &names).unwrap());
+        let tx = env.write().unwrap();
+        tx.put(T::TrieNodes, &[0, 7], &[7; 40]).unwrap();
+        tx.commit().unwrap();
+        let rows = MdbxRows(env);
+        let mut seen = Vec::new();
+        assert!(rows.node_with(&[0, 7], &mut |b| seen = b.to_vec()));
+        assert_eq!(Some(seen), rows.node(&[0, 7]));
+        let mut called = false;
+        assert!(!rows.node_with(&[9, 9], &mut |_| called = true));
+        assert!(!called);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -19,12 +19,15 @@ const DEFAULT_REQUIRED: &str =
 
 /// `http://user:pass@host:1/x` to (`http://host:1/x`, `http://***@host:1/x`): the URL to use and the URL to show.
 pub(super) fn strip_credentials(u: &str) -> (String, String) {
-    if let Some(rest) = u.strip_prefix("http://") {
+    for scheme in ["http", "https"] {
+        let Some(rest) = u.strip_prefix(&format!("{scheme}://")) else {
+            continue;
+        };
         let auth_end = rest.find('/').unwrap_or(rest.len());
         if let Some(at) = rest[..auth_end].rfind('@') {
             return (
-                format!("http://{}", &rest[at + 1..]),
-                format!("http://***@{}", &rest[at + 1..]),
+                format!("{scheme}://{}", &rest[at + 1..]),
+                format!("{scheme}://***@{}", &rest[at + 1..]),
             );
         }
     }
@@ -203,7 +206,7 @@ mod tests {
     fn a_wrong_chain_is_reported_before_methods_are_probed() {
         let a = node("0x32", &["eth_call"]);
         let r = check(
-            &(a, "/".into()),
+            &(format!("http://{a}"), "/".into()),
             Some(51),
             &req(&["eth_call"]),
             Duration::from_secs(2),
@@ -220,7 +223,7 @@ mod tests {
     fn a_missing_required_method_prevents_a_ready_report() {
         let a = node("0x33", &["eth_call"]);
         let r = check(
-            &(a, "/".into()),
+            &(format!("http://{a}"), "/".into()),
             Some(51),
             &req(&["eth_call", "eth_getLogs"]),
             Duration::from_secs(2),
@@ -240,7 +243,7 @@ mod tests {
     fn all_required_methods_present_is_ready() {
         let a = node("0x33", &["eth_call", "eth_getLogs"]);
         let r = check(
-            &(a, "/".into()),
+            &(format!("http://{a}"), "/".into()),
             Some(51),
             &req(&["eth_call", "eth_getLogs"]),
             Duration::from_secs(2),

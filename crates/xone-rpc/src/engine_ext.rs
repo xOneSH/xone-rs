@@ -147,7 +147,8 @@ fn execute_stateless(c: &Ctx, p: &Params, version: u8) -> R {
     if let Some(want) = &payload.versioned_hashes {
         let mut got = Vec::new();
         for raw in &payload.transactions {
-            if let Ok(tx) = xone_executor::tx::decode(raw, spec.chain_id) {
+            let profile = xone_evm::spec::frame_profile(spec, h.number, h.timestamp);
+            if let Ok(tx) = xone_executor::tx::decode_in(raw, spec.chain_id, None, true, profile) {
                 got.extend(tx.blob_hashes);
             }
         }
@@ -213,7 +214,7 @@ fn exchange_transition_configuration(c: &Ctx, p: &Params) -> R {
     let ttd = o
         .get("terminalTotalDifficulty")
         .and_then(Value::as_str)
-        .and_then(|s| U256::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .and_then(crate::types::parse_u256_hex)
         .ok_or_else(|| RpcError::server("invalid terminal total difficulty"))?;
     let ours =
         c.be.chain

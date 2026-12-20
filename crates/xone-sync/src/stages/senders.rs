@@ -49,8 +49,9 @@ pub fn run<S: Store, E: BlockExecutor, H: HeaderCheck>(
                 .chunks(per)
                 .map(|c| {
                     s.spawn(move || {
-                        c.iter()
-                            .find_map(|(k, i, t)| tx::decode(t, id).err().map(|e| (*k, *i, e)))
+                        c.iter().find_map(|(k, i, t)| {
+                            tx::decode_stored(t, id, None).err().map(|e| (*k, *i, e))
+                        })
                     })
                 })
                 .collect();

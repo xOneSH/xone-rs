@@ -7,7 +7,7 @@ use crate::graphql::OrDefault;
 use crate::{
     outbox::{Inbox, Outbox, Overflow, MAX_QUEUE_BYTES},
     server::{Conn, Rpc},
-    subscriptions::{parse_kind, syncing_status, SubRefused},
+    subscriptions::{syncing_status, SubRefused},
     types::RpcError,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -526,12 +526,14 @@ async fn graphql_dispatch(
         Ok(Err(_)) => crate::server::Reply {
             body: Some(br#"{"errors":[{"message":"internal error"}]}"#.to_vec()),
             retry_after: None,
+            after: Default::default(),
         },
         Err(_) => {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::server::Reply {
                 body: Some(br#"{"errors":[{"message":"request timed out"}]}"#.to_vec()),
                 retry_after: None,
+                after: Default::default(),
             }
         }
     };
@@ -736,8 +738,24 @@ async fn http_dispatch(
     } else {
         StatusCode::OK
     };
-    let (body, zipped) = encode(reply.body.unwrap_or_else(Vec::new), gz).await;
-    let mut r = http_reply(status, body, reply.retry_after);
+    let crate::server::Reply {
+        body,
+        retry_after,
+        after,
+    } = reply;
+    let close = !after.is_empty();
+    // after-reply actions (`admin_quit`) wait for this connection to end: the response says
+    // `Connection: close`, so hyper writes and flushes it, shuts the socket down, and the
+    // connection's `Conn` drops with them
+    conn.after_written(u64::MAX, after);
+    let (body, zipped) = encode(body.unwrap_or_else(Vec::new), gz).await;
+    let mut r = http_reply(status, body, retry_after);
+    if close {
+        r.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
     // the representation depends on Accept-Encoding: caches must key on it
     r.headers_mut().insert(
         "vary",
@@ -885,10 +903,7 @@ pub async fn serve_http_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<Tl
             let run = async {
                 if let Some(acc) = tls {
                     // the handshake shares the request-head deadline
-                    let stream = tokio::time::timeout(header_timeout, acc.accept(stream))
-                        .await
-                        .ok()?
-                        .ok()?;
+                    let stream = crate::tls::accept(&acc, stream, header_timeout).await?;
                     let io = TokioIo::new(WriteDeadline::new(stream, write_timeout));
                     let _ = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
@@ -1066,7 +1081,7 @@ impl Session {
                 }
                 _ => params,
             };
-            match parse_kind(params) {
+            match crate::subscriptions::parse_kind_with(params, self.rpc.limits.log_query_limit) {
                 Ok(crate::subscriptions::Kind::Receipts { hashes, .. }) => {
                     crate::subscriptions::Kind::Receipts {
                         hashes,
@@ -1275,9 +1290,11 @@ impl Session {
                         tasks: JoinSet::new(),
                     };
                     self.tasks.spawn(async move {
+                        let mut after = crate::server::AfterReply::default();
                         if !rest.is_empty() {
                             let body = Value::Array(rest).to_string().into_bytes();
                             let r = s.rpc.serve(&s.conn, body).await;
+                            after = r.after;
                             match r
                                 .body
                                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -1287,8 +1304,20 @@ impl Session {
                                 None => {}
                             }
                         }
-                        let reply = (!replies.is_empty()).then_some(Value::Array(replies));
-                        s.answer(reply, act.clone()).await;
+                        // the reply waits for room like a plain one (it may be large and the
+                        // queue busy); events raised meanwhile are buffered by the hub and follow
+                        // it. A closed connection drops its new subscriptions
+                        if !replies.is_empty() {
+                            let r = Value::Array(replies).to_string();
+                            let Ok(seq) = s.out.send_seq(r).await else {
+                                for id in &act {
+                                    s.rpc.hub.unsubscribe(s.conn.id, id);
+                                }
+                                return;
+                            };
+                            s.conn.after_written(seq, after);
+                        }
+                        s.answer(None, act.clone()).await;
                         drop(permit);
                         s.trace_feeds(&act);
                         s.syncing_feeds(act);
@@ -1308,7 +1337,10 @@ impl Session {
         self.tasks.spawn(async move {
             let r = rpc.serve(&conn, text.into_bytes()).await;
             if let Some(b) = r.body {
-                let _ = out.send(String::from_utf8_lossy(&b).into_owned()).await;
+                // after-reply actions run once the writer has written this message
+                if let Ok(seq) = out.send_seq(String::from_utf8_lossy(&b).into_owned()).await {
+                    conn.after_written(seq, r.after);
+                }
             }
             // the permit is held until the answer is queued, so a slow writer stops the
             // reader after `in_flight` answers instead of letting finished tasks pile up behind
@@ -1373,9 +1405,9 @@ pub async fn serve_ws_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<TlsA
             // TLS first, then the WebSocket upgrade, so a failed handshake never reaches tungstenite.
             let stream = match tls {
                 // the handshake and the upgrade each get the request-head deadline
-                Some(acc) => match tokio::time::timeout(handshake, acc.accept(stream)).await {
-                    Ok(Ok(s)) => WsIo::Tls(Box::new(s)),
-                    _ => return,
+                Some(acc) => match crate::tls::accept(&acc, stream, handshake).await {
+                    Some(s) => WsIo::Tls(Box::new(s)),
+                    None => return,
                 },
                 None => WsIo::Plain(stream),
             };
@@ -1435,6 +1467,9 @@ pub async fn serve_ws_tls(rpc: Arc<Rpc>, listener: TcpListener, tls: Option<TlsA
             let cfg = WebSocketConfig::default()
                 .max_message_size(Some(rpc.limits.body_bytes))
                 .max_frame_size(Some(rpc.limits.body_bytes));
+            // as on the other WebSocket paths: a write without progress for the write timeout
+            // fails and ends the session
+            let stream = WriteDeadline::new(stream, rpc.limits.http_write_timeout);
             let Ok(Ok(ws)) = tokio::time::timeout(
                 handshake,
                 tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(cfg)),
@@ -1477,6 +1512,7 @@ async fn drive_ws<S>(
 {
     let (mut sink, mut stream) = ws.split();
     let (mut s, rx) = Session::new(&rpc, rpc.limits.ws_in_flight, who, peer);
+    let wconn = s.conn.clone();
     // an oversized message is answered with close code 1009 by the writer, the one
     // owner of the sink
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<CloseFrame>();
@@ -1508,9 +1544,11 @@ async fn drive_ws<S>(
                 }
                 m = rx.recv() => match m {
                     Some(m) => {
+                        // `send` flushes the frame
                         if sink.send(Message::text(m)).await.is_err() {
                             break;
                         }
+                        wconn.wrote(1);
                     }
                     None => break,
                 },
@@ -1732,12 +1770,8 @@ pub async fn serve_http_and_ws_tls(
             });
             let run = async {
                 let stream = if let Some(acc) = tls {
-                    WsIo::Tls(Box::new(
-                        tokio::time::timeout(header_timeout, acc.accept(stream))
-                            .await
-                            .ok()?
-                            .ok()?,
-                    ))
+                    let s = crate::tls::accept(&acc, stream, header_timeout).await?;
+                    WsIo::Tls(Box::new(s))
                 } else {
                     WsIo::Plain(stream)
                 };
@@ -2048,6 +2082,7 @@ async fn drive_ws_deflate<S>(
     let mut reader = DeflateReader::new(rd, rpc.limits.body_bytes);
     let mut writer = DeflateWriter::new(wr);
     let (mut s, rx) = Session::new(&rpc, rpc.limits.ws_in_flight, who, peer);
+    let wconn = s.conn.clone();
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<CloseFrame>();
     let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
     let pongs = Arc::new(AtomicU64::new(0));
@@ -2082,6 +2117,8 @@ async fn drive_ws_deflate<S>(
                         if writer.send_text(m).await.is_err() {
                             break;
                         }
+                        // `send_text` flushes the frame
+                        wconn.wrote(1);
                     }
                     None => break,
                 },
@@ -2269,8 +2306,14 @@ pub async fn serve_ipc_on(rpc: Arc<Rpc>, listener: UnixListener) -> std::io::Res
         };
         let rpc = rpc.clone();
         tokio::spawn(async move {
-            let (mut rd, mut wr) = stream.into_split();
+            let (mut rd, wr) = stream.into_split();
+            // a client that stays connected and stops reading must not hold a reply (and the
+            // after-reply actions waiting for it, `admin_quit`) for ever: a write that makes no
+            // progress for the write timeout fails, which ends the session, and dropping the
+            // session runs those actions
+            let mut wr = WriteDeadline::new(wr, rpc.limits.http_write_timeout);
             let (mut s, rx) = Session::new(&rpc, rpc.limits.ipc_in_flight, None, None);
+            let wconn = s.conn.clone();
             let mut writer = tokio::spawn(async move {
                 let mut line = Vec::new();
                 while let Some(m) = rx.recv().await {
@@ -2278,9 +2321,10 @@ pub async fn serve_ipc_on(rpc: Arc<Rpc>, listener: UnixListener) -> std::io::Res
                     line.reserve(m.len() + 1);
                     line.extend_from_slice(m.as_bytes());
                     line.push(b'\n');
-                    if wr.write_all(&line).await.is_err() {
+                    if wr.write_all(&line).await.is_err() || wr.flush().await.is_err() {
                         break;
                     }
+                    wconn.wrote(1);
                 }
             });
             let mut framer = Framer::default();

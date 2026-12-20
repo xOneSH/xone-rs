@@ -269,6 +269,35 @@ fn a_record_of_another_key_is_not_adopted() {
     ));
 }
 
+proptest::proptest! {
+    /// Row 11: a record of any address but the key's own is refused (also one that differs in a
+    /// single byte), and the key's own opens.
+    #[test]
+    fn a_record_of_any_other_key_is_not_adopted(
+        raw in proptest::array::uniform20(0u8..),
+        at in 0usize..20,
+        flip in 0u8..,
+        near in proptest::bool::ANY,
+    ) {
+        let log: Log = Rc::default();
+        let mine = key(&log).address();
+        let mut other = Address::from(raw);
+        if near {
+            other = mine;
+            other.0[at] ^= flip;
+        }
+        let mut store = Shared(Rc::default(), log.clone());
+        SafetyUnit::<Shared, Key>::init(&mut store, other).unwrap();
+        let opened = SafetyUnit::open(store, key(&log), 0);
+        if other == mine {
+            proptest::prop_assert!(opened.is_ok());
+        } else {
+            let hit = matches!(opened, Err(UnitError::Identity { have, want }) if have == other && want == mine);
+            proptest::prop_assert!(hit);
+        }
+    }
+}
+
 #[test]
 fn an_uninitialised_store_is_refused() {
     let log: Log = Rc::default();

@@ -129,7 +129,7 @@ is the workspace default; a crate that instead denies it is listed with its coun
 | icu_collections | 2.4.0 | 15 | no | via xone > xone-node > xone-net > reth-network-peers > url > idna > idna_adapter > icu_normalizer > icu_collections | pending |
 | crypto-bigint | 0.7.11 | 14 | no | via xone > xone-node > enr > k256 > elliptic-curve > crypto-bigint | pending |
 | rand | 0.8.8 | 14 | yes | via xone > secp256k1 > rand | pending |
-| serde_json | 1.0.154 | 13 | no | direct dependency of xone | pending |
+| serde_json | 1.0.157 | 13 | no | direct dependency of xone | pending |
 | arrayref | 0.3.9 | 12 | no | via xone > xone-evm > revm > revm-precompile > arrayref | pending |
 | errno | 0.3.14 | 12 | yes | via xone > xone-node > rustix > errno | pending |
 | indexmap | 2.14.2 | 12 | no | via xone > alloy-primitives > indexmap | pending |
@@ -205,8 +205,8 @@ is the workspace default; a crate that instead denies it is listed with its coun
 | lazy_static | 1.5.1 | 2 | no | via xone > xone-node > discv5 > lazy_static | pending |
 | num-complex | 0.4.6 | 2 | no | via xone > xone-evm > revm > revm-precompile > aurora-engine-modexp > num > num-complex | pending |
 | rand_core | 0.6.4 | 2 | no | via xone > secp256k1 > rand > rand_core | pending |
-| serde | 1.0.229 | 2 | no | direct dependency of xone | pending |
-| serde_core | 1.0.229 | 2 | no | via xone > serde > serde_core | pending |
+| serde | 1.0.230 | 2 | no | direct dependency of xone | pending |
+| serde_core | 1.0.230 | 2 | no | via xone > serde > serde_core | pending |
 | sha3-asm | 0.1.9 | 2 | yes | via xone > alloy-primitives > keccak-asm > sha3-asm | pending |
 | subtle | 2.6.1 | 2 | no | via xone > sha2 > digest > subtle | pending |
 | unicode-ident | 1.0.27 | 2 | no | via xone > alloy-rlp > alloy-rlp-derive > proc-macro2 > unicode-ident | pending |
@@ -280,7 +280,7 @@ is the workspace default; a crate that instead denies it is listed with its coun
 | discv5 | 0.12.0 | 0 | no | via xone > xone-node > discv5 | pending |
 | displaydoc | 0.2.7 | 0 | no | via xone > xone-node > xone-net > reth-network-peers > url > idna > idna_adapter > icu_properties > displaydoc | pending |
 | ecdsa | 0.16.9 | 0 | no | via xone > alloy-primitives > k256 > ecdsa | pending |
-| ecdsa | 0.17.0 | 0 | no | via xone > xone-node > enr > k256 > ecdsa | pending |
+| ecdsa | 0.17.1 | 0 | no | via xone > xone-node > enr > k256 > ecdsa | pending |
 | ed25519 | 3.0.0 | 0 | no | via xone > xone-node > enr > ed25519-dalek > ed25519 | pending |
 | ed25519-dalek | 3.0.0 | 0 | no | via xone > xone-node > enr > ed25519-dalek | pending |
 | elliptic-curve | 0.13.8 | 0 | no | via xone > alloy-primitives > k256 > elliptic-curve | pending |
@@ -355,7 +355,7 @@ is the workspace default; a crate that instead denies it is listed with its coun
 | sealed | 0.6.0 | 0 | no | via xone > xone-db > libmdbx > sealed | pending |
 | sec1 | 0.7.3 | 0 | no | via xone > alloy-primitives > k256 > elliptic-curve > sec1 | pending |
 | sec1 | 0.8.1 | 0 | no | via xone > xone-node > enr > k256 > elliptic-curve > sec1 | pending |
-| serde_derive | 1.0.229 | 0 | no | via xone > serde > serde_derive | pending |
+| serde_derive | 1.0.230 | 0 | no | via xone > serde > serde_derive | pending |
 | serde_derive_internals | 0.30.0 | 0 | no | via xone > xone-node > schemars > schemars_derive > serde_derive_internals | pending |
 | serde_spanned | 1.1.3 | 0 | no | via xone > toml > serde_spanned | pending |
 | serde_with_macros | 3.24.0 | 0 | no | via xone > xone-node > xone-net > reth-network-peers > serde_with > serde_with_macros | pending |

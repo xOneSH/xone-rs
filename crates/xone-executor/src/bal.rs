@@ -68,6 +68,16 @@ pub fn record_bal(raw: &[u8]) {
 /// EIP-7928 `ITEM_COST`: gas-limit divisor of the list size cap.
 pub(crate) const ITEM_COST: u64 = 2000;
 
+/// EIP-7928 block validity: `bal_items <= gas_limit // ITEM_COST`. `Err((items, limit))` when over.
+pub(crate) fn within_cap(items: u64, gas_limit: u64) -> Result<(), (u64, u64)> {
+    let limit = gas_limit / ITEM_COST;
+    if items > limit {
+        Err((items, limit))
+    } else {
+        Ok(())
+    }
+}
+
 /// EIP-4788 / EIP-2935 / EIP-7002 / EIP-7251 system caller.
 pub(crate) const SYSTEM_ADDRESS: Address = address!("fffffffffffffffffffffffffffffffffffffffe");
 
@@ -78,9 +88,6 @@ pub(crate) struct Access {
     pub(crate) balance: BTreeMap<u32, U256>,
     pub(crate) nonce: BTreeMap<u32, u64>,
     pub(crate) code: BTreeMap<u32, Bytes>,
-    /// EIP-8298 `AdoptedCodeChange`s (Bogota): the code hash an account adopted through
-    /// `SETCODEFROM`, listed instead of the bytecode. An index is in `code` or here, never both.
-    pub(crate) adopted: BTreeMap<u32, B256>,
 }
 
 #[derive(Default)]
@@ -114,7 +121,6 @@ impl Bal {
             acc.balance.extend(x.balance);
             acc.nonce.extend(x.nonce);
             acc.code.extend(x.code);
-            acc.adopted.extend(x.adopted);
         }
     }
 
@@ -128,8 +134,7 @@ impl Bal {
                 .flat_map(|w| w.keys())
                 .chain(x.balance.keys())
                 .chain(x.nonce.keys())
-                .chain(x.code.keys())
-                .chain(x.adopted.keys());
+                .chain(x.code.keys());
             for i in idx {
                 *n.entry(*i).or_insert(0) += 1;
             }
@@ -162,8 +167,7 @@ impl Bal {
             if !(slots
                 && same(&x.balance, y.map(|y| &y.balance), index, &mut n)
                 && same(&x.nonce, y.map(|y| &y.nonce), index, &mut n)
-                && same(&x.code, y.map(|y| &y.code), index, &mut n)
-                && same(&x.adopted, y.map(|y| &y.adopted), index, &mut n))
+                && same(&x.code, y.map(|y| &y.code), index, &mut n))
             {
                 return false;
             }
@@ -224,10 +228,7 @@ impl Bal {
             }
             for c in a["codeChanges"].as_array()? {
                 let i = idx(at(c, "index", "blockAccessIndex"))?;
-                match at(c, "codeHash", "newCodeHash") {
-                    Value::Null => b.code(i, addr, num(at(c, "code", "newCode"))?),
-                    h => b.adopted_code(i, addr, num(h)?),
-                }
+                b.code(i, addr, num(at(c, "code", "newCode"))?);
             }
         }
         Some(b)
@@ -244,13 +245,11 @@ struct IndexedNonce {
     index: u32,
     nonce: u64,
 }
-/// `CodeChange` `[index, code]`, or the Bogota `AdoptedCodeChange` `[index, "", code hash]`.
+/// `CodeChange` `[index, code]`.
 #[derive(RlpEncodable, RlpDecodable)]
-#[rlp(trailing)]
 struct IndexedCode {
     index: u32,
     code: Bytes,
-    hash: Option<B256>,
 }
 #[derive(RlpEncodable, RlpDecodable)]
 struct SlotChanges {
@@ -311,15 +310,7 @@ impl Bal {
     /// `CodeChange`: the code after the transaction.
     pub fn code(&mut self, index: u32, a: Address, code: Bytes) {
         let acc = self.accounts.entry(a).or_default();
-        acc.adopted.remove(&index);
         acc.code.insert(index, code);
-    }
-
-    /// EIP-8298 `AdoptedCodeChange`: the code hash adopted in the transaction.
-    pub fn adopted_code(&mut self, index: u32, a: Address, hash: B256) {
-        let acc = self.accounts.entry(a).or_default();
-        acc.code.remove(&index);
-        acc.adopted.insert(index, hash);
     }
 
     fn account_list(&self) -> Vec<AccountAccess> {
@@ -358,24 +349,14 @@ impl Bal {
                         nonce: *n,
                     })
                     .collect(),
-                code_changes: {
-                    let mut c: Vec<IndexedCode> = x
-                        .code
-                        .iter()
-                        .map(|(i, c)| IndexedCode {
-                            index: *i,
-                            code: c.clone(),
-                            hash: None,
-                        })
-                        .chain(x.adopted.iter().map(|(i, h)| IndexedCode {
-                            index: *i,
-                            code: Bytes::new(),
-                            hash: Some(*h),
-                        }))
-                        .collect();
-                    c.sort_by_key(|c| c.index);
-                    c
-                },
+                code_changes: x
+                    .code
+                    .iter()
+                    .map(|(i, c)| IndexedCode {
+                        index: *i,
+                        code: c.clone(),
+                    })
+                    .collect(),
             })
             .collect()
     }
@@ -405,15 +386,7 @@ impl Bal {
                 acc.nonce.insert(c.index, c.nonce);
             }
             for c in a.code_changes {
-                match c.hash {
-                    Some(h) if c.code.is_empty() => {
-                        acc.adopted.insert(c.index, h);
-                    }
-                    Some(_) => return Err(alloy_rlp::Error::Custom("adopted code with bytecode")),
-                    None => {
-                        acc.code.insert(c.index, c.code);
-                    }
-                }
+                acc.code.insert(c.index, c.code);
             }
             accounts.insert(a.address, acc);
         }
@@ -455,16 +428,10 @@ impl Bal {
                             "index": format!("{:#x}", c.index),
                             "nonce": format!("{:#x}", c.nonce),
                         })).collect::<Vec<_>>(),
-                        "codeChanges": a.code_changes.iter().map(|c| match c.hash {
-                            None => json!({
-                                "index": format!("{:#x}", c.index),
-                                "code": format!("{:#x}", c.code),
-                            }),
-                            Some(h) => json!({
-                                "index": format!("{:#x}", c.index),
-                                "codeHash": format!("{h:#x}"),
-                            }),
-                        }).collect::<Vec<_>>(),
+                        "codeChanges": a.code_changes.iter().map(|c| json!({
+                            "index": format!("{:#x}", c.index),
+                            "code": format!("{:#x}", c.code),
+                        })).collect::<Vec<_>>(),
                     })
                 })
                 .collect(),
@@ -507,7 +474,6 @@ impl Bal {
                 || !x.balance.is_empty()
                 || !x.nonce.is_empty()
                 || !x.code.is_empty()
-                || !x.adopted.is_empty()
             {
                 h.accounts.push(a);
             }
@@ -581,6 +547,100 @@ pub(crate) fn take_hint(hash: B256) -> Option<(Hint, Bal)> {
     q.remove(i).map(|(_, h, b)| (h, b))
 }
 
+/// The record width a registration runtime names (`PUSH1 width; MUL; PUSH0; RETURN`), when every
+/// such sequence names the same width. `None` when the sequence is absent or names two widths.
+/// The devnet-0 runtimes (sys-asm `fa4dbd67`) name 140 and 104. The devnet-1 runtimes
+/// (sys-asm#62 `bc5fa024`) name 150 and 108. Import uses this so a devnet-1 block is not counted
+/// with the devnet-0 widths.
+pub fn registration_record_width(code: &[u8]) -> Option<u16> {
+    let mut found = None;
+    let mut pc = 0;
+    while pc < code.len() {
+        let op = code[pc];
+        if (0x60..=0x7f).contains(&op) {
+            let n = usize::from(op - 0x5f);
+            if pc.saturating_add(1).saturating_add(n) > code.len() {
+                break;
+            }
+            let after = pc + 1 + n;
+            if n == 1
+                && code.get(after) == Some(&0x02)
+                && code.get(after + 1..after + 3) == Some(&[0x5f, 0xf3])
+            {
+                let w = u16::from(code[pc + 1]);
+                if found.is_some_and(|have| have != w) {
+                    return None;
+                }
+                found = Some(w);
+            }
+            pc += 1 + n;
+            continue;
+        }
+        pc += 1;
+    }
+    found
+}
+
+/// What the devnet-1 registration runtime encodes: the queue stride (`PUSH1 n; MUL; PUSH1 4; ADD`,
+/// 4 is the queue offset), the record width ([`registration_record_width`]), whether slot 0 is an
+/// immediate `SLOAD`/`SSTORE` target, and whether slot 1 is.
+#[cfg(test)]
+struct Devnet1Code {
+    slots: u16,
+    record: u16,
+    slot0: bool,
+    slot1: bool,
+}
+
+#[cfg(test)]
+fn scan_devnet1(hex_text: &[u8]) -> Devnet1Code {
+    let text = std::str::from_utf8(hex_text).unwrap().trim();
+    let code = alloy_primitives::hex::decode(text).unwrap();
+    let mut slots = None;
+    let mut record = None;
+    let mut slot0 = false;
+    let mut slot1 = false;
+    let mut pc = 0;
+    while pc < code.len() {
+        let op = code[pc];
+        if op == 0x5f {
+            if matches!(code.get(pc + 1), Some(0x54 | 0x55)) {
+                slot0 = true;
+            }
+            pc += 1;
+            continue;
+        }
+        if (0x60..=0x7f).contains(&op) {
+            let n = usize::from(op - 0x5f);
+            let imm = code.get(pc + 1).copied().unwrap_or(0);
+            let next = code.get(pc + 1 + n).copied();
+            if n == 1 && next == Some(0x02) {
+                let after = pc + 2 + n;
+                if code.get(after..after + 3) == Some(&[0x60, 0x04, 0x01]) {
+                    let s = u16::from(imm);
+                    assert_eq!(slots.unwrap_or(s), s);
+                    slots = Some(s);
+                }
+                if code.get(after..after + 2) == Some(&[0x5f, 0xf3]) {
+                    record = Some(u16::from(imm));
+                }
+            }
+            if n == 1 && imm == 1 && matches!(next, Some(0x54 | 0x55)) {
+                slot1 = true;
+            }
+            pc += 1 + n;
+            continue;
+        }
+        pc += 1;
+    }
+    Devnet1Code {
+        slots: slots.expect("stride"),
+        record: record.expect("record width"),
+        slot0,
+        slot1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,27 +667,40 @@ mod tests {
         // the JSON form reads back to the same list
         let back = Bal::from_json(&b.json()).expect("the JSON form");
         assert_eq!(back.encode(), b.encode());
+        // the lazy form (decode the kept bytes, then JSON) equals the eager one
+        assert_eq!(Bal::decode(&b.encode()).expect("decodes").json(), b.json());
     }
 
-    /// Block 21,600 of the net2040 archive: no transactions, so the list holds the EIP-2935 write of
-    /// the parent hash at index 0 and nothing else; its header carries this hash.
+    /// A code change is `[index, code]` and nothing else: the retired `AdoptedCodeChange`
+    /// `[index, "", code hash]` is a decode error.
     #[test]
-    fn adopted_code_change_is_index_empty_code_and_hash() {
+    fn a_code_change_with_a_third_item_does_not_decode() {
+        fn list(body: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            alloy_rlp::Header {
+                list: true,
+                payload_length: body.len(),
+            }
+            .encode(&mut v);
+            v.extend_from_slice(body);
+            v
+        }
         let a = Address::repeat_byte(5);
-        let h = B256::repeat_byte(7);
         let mut b = Bal::default();
         b.code(1, a, Bytes::from_static(&[0x60, 0x00]));
-        b.adopted_code(2, a, h);
         let raw = b.encode();
-        let back = Bal::decode(&raw).expect("decodes");
-        assert_eq!(back.encode(), raw);
-        let x = back.get(a).expect("listed");
-        assert_eq!(x.adopted.get(&2), Some(&h));
-        assert_eq!(x.code.len(), 1);
-        // [2, "", hash]
-        let tail = [&[0xe3, 0x02, 0x80, 0xa0][..], h.as_slice()].concat();
-        assert!(raw.windows(tail.len()).any(|w| w == tail));
-        assert_eq!(Bal::from_json(&back.json()).expect("json").encode(), raw);
+        assert_eq!(Bal::decode(&raw).expect("decodes").encode(), raw);
+        // one account: no slots, reads or balance and nonce changes, one adopted code change
+        let adopted = list(&[&[0x01, 0x80, 0xa0][..], &[7u8; 32]].concat());
+        let account = list(
+            &[
+                alloy_rlp::encode(a),
+                vec![0xc0, 0xc0, 0xc0, 0xc0],
+                list(&adopted),
+            ]
+            .concat(),
+        );
+        assert!(Bal::decode(&list(&account)).is_err());
     }
 
     #[test]
@@ -677,5 +750,118 @@ mod tests {
         b.storage_write(2, Address::repeat_byte(2), k(1), k(8));
         b.storage_read(Address::repeat_byte(2), k(2));
         assert_eq!(b.items(), 2 + 2);
+    }
+
+    /// A list that drains a full EIP-8483 backlog: 5,125 items for validators (one address and
+    /// 4 + 5 x 1,024 keys) and 4,101 for builders (one address and 4 + 4 x 1,024 keys).
+    fn full_dequeue() -> Bal {
+        let k = |n: u64| B256::from(U256::from(n).to_be_bytes::<32>());
+        let mut b = Bal::default();
+        for n in 0..(4 + 5 * 1024) {
+            b.storage_read(Address::repeat_byte(0x10), k(n));
+        }
+        for n in 0..(4 + 4 * 1024) {
+            b.storage_read(Address::repeat_byte(0x11), k(n));
+        }
+        b
+    }
+
+    /// H0-8483-BAL-01: 9,226 items pass at gas limit 18,452,000 and are refused one gas below it.
+    /// At 60,000,000 (the gas limit of the EVM test blocks) the cap is 30,000 and the block passes.
+    #[test]
+    fn h0_8483_bal_01_full_dequeue_against_the_item_cap() {
+        let items = full_dequeue().items();
+        assert_eq!(items, 5_125 + 4_101);
+        assert_eq!(within_cap(items, 18_452_000), Ok(()));
+        assert_eq!(within_cap(items, 18_451_999), Err((9_226, 9_225)));
+        assert_eq!(within_cap(items, 60_000_000), Ok(()));
+    }
+
+    /// EIP-8483 devnet-1 (sys-asm#62 `bc5fa024`, not on devnet-0). The stride, the record size and
+    /// which of slots 0 and 1 the runtime touches are read from that bytecode. A full drain touches
+    /// the inhibitor (slot 0), the queue head (2) and the tail (3), and not slot 1: three fixed keys,
+    /// then 5 x 1,024 validator slots and 4 x 1,024 builder slots. One address per contract.
+    /// 5,124 + 4,100 = 9,224 items, so the block needs a gas limit of 18,448,000.
+    #[test]
+    fn eip8483_devnet1_full_dequeue_item_count_comes_from_the_bytecode() {
+        let v = scan_devnet1(include_bytes!("../tests/data/eip8483/validator.hex"));
+        let b = scan_devnet1(include_bytes!("../tests/data/eip8483/builder.hex"));
+        assert_eq!((v.slots, v.record, v.slot0, v.slot1), (5, 150, true, false));
+        assert_eq!((b.slots, b.record, b.slot0, b.slot1), (4, 108, true, false));
+        let v_code = alloy_primitives::hex::decode(
+            std::str::from_utf8(include_bytes!("../tests/data/eip8483/validator.hex"))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        let b_code = alloy_primitives::hex::decode(
+            std::str::from_utf8(include_bytes!("../tests/data/eip8483/builder.hex"))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(registration_record_width(&v_code), Some(150));
+        assert_eq!(registration_record_width(&b_code), Some(108));
+        // the devnet-0 sequence (sys-asm fa4dbd67): PUSH1 140 or 104, MUL, PUSH0, RETURN
+        assert_eq!(
+            registration_record_width(&[0x60, 0x8c, 0x02, 0x5f, 0xf3]),
+            Some(140)
+        );
+        assert_eq!(
+            registration_record_width(&[0x60, 0x68, 0x02, 0x5f, 0xf3]),
+            Some(104)
+        );
+        assert_eq!(registration_record_width(&[0x00]), None);
+        // width 0 is a real name: the counter must not divide by it
+        assert_eq!(
+            registration_record_width(&[0x60, 0x00, 0x02, 0x5f, 0xf3]),
+            Some(0)
+        );
+        let v0 = alloy_primitives::hex::decode(
+            std::str::from_utf8(include_bytes!(
+                "../tests/data/eip8483/validator-devnet0.hex"
+            ))
+            .unwrap()
+            .trim(),
+        )
+        .unwrap();
+        let b0 = alloy_primitives::hex::decode(
+            std::str::from_utf8(include_bytes!("../tests/data/eip8483/builder-devnet0.hex"))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(v0.len(), 1_297);
+        assert_eq!(b0.len(), 1_275);
+        assert_eq!(registration_record_width(&v0), Some(140));
+        assert_eq!(registration_record_width(&b0), Some(104));
+        // two widths, or the PUSH1 bytes sitting inside a wider immediate, name nothing
+        assert_eq!(
+            registration_record_width(&[
+                0x60, 0x8c, 0x02, 0x5f, 0xf3, 0x60, 0x96, 0x02, 0x5f, 0xf3
+            ]),
+            None
+        );
+        assert_eq!(registration_record_width(&[0x61, 0x60, 0x8c, 0x00]), None);
+        const FIXED: u64 = 3;
+        let v_items = 1 + FIXED + u64::from(v.slots) * 1024;
+        let b_items = 1 + FIXED + u64::from(b.slots) * 1024;
+        assert_eq!((v_items, b_items), (5_124, 4_100));
+        let items = v_items + b_items;
+        assert_eq!(within_cap(items, 18_448_000), Ok(()));
+        assert_eq!(within_cap(items, 18_447_999), Err((9_224, 9_223)));
+        // the devnet-0 cap (9,226 items at 18,452,000) still holds this smaller list
+        assert_eq!(within_cap(items, 18_452_000), Ok(()));
+    }
+
+    /// H0-8483-BAL-02 (rule half): a list at the cap passes and one more item is refused. The
+    /// builder half is in `xone-node` (`h0_8483_bal_02_builder_leaves_room_for_the_dequeue`).
+    #[test]
+    fn h0_8483_bal_02_cap_boundary() {
+        for gas_limit in [2_000u64, 18_452_000, 60_000_000] {
+            let cap = gas_limit / ITEM_COST;
+            assert_eq!(within_cap(cap, gas_limit), Ok(()));
+            assert_eq!(within_cap(cap + 1, gas_limit), Err((cap + 1, cap)));
+        }
     }
 }

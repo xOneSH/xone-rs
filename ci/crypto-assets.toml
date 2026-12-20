@@ -1,0 +1,746 @@
+# Committed expectations for the cryptographic bill of materials (CBOM) of bin/xone.
+# Written by hand. ci/gen-cbom.py reads it; ci/check-cbom.sh fails when the lockfile or the
+# TLS group lists no longer match it. Edit this file in the same change that moves a version.
+#
+# Scope: cargo tree --locked -p xone -e normal --target <scope.target>. A crate with status
+# "lab" is outside that closure; its version is checked against Cargo.lock instead.
+# Status is per use, not per algorithm: ML-KEM-768 is active inside the TLS group
+# X25519MLKEM768 and reserved (refused) as xOne algorithm id 5.
+# Keep one key per line and arrays on one line: labs/pq/tests/tls_groups.rs reads this file
+# without a TOML library.
+
+[scope]
+target = "x86_64-unknown-linux-musl"
+
+# ---- TLS policies (xone_tls::Policy). tls_versions and groups are checked by labs/pq/tests/tls_groups.rs.
+
+[[policy]]
+id = "tls-policy-compatible"
+name = "Compatible"
+tls_versions = ["TLSv1_3", "TLSv1_2"]
+groups = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
+row = "P15"
+
+[[policy]]
+id = "tls-policy-tls13"
+name = "Tls13"
+tls_versions = ["TLSv1_3"]
+groups = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
+row = "P15"
+
+[[policy]]
+id = "tls-policy-pqonly"
+name = "PqOnly"
+tls_versions = ["TLSv1_3"]
+groups = ["X25519MLKEM768"]
+row = "P15"
+
+[[policy]]
+id = "tls-policy-mlkem1024"
+name = "Mlkem1024"
+tls_versions = ["TLSv1_3"]
+groups = ["MLKEM1024"]
+row = "P15"
+
+# ---- Algorithm uses. Crates with a locked version.
+
+[[asset]]
+id = "ecdsa-secp256k1-k256-0.13"
+primitive = "signature"
+algorithm = "ECDSA"
+parameter_set = "secp256k1"
+crate = "k256"
+version = "0.13.4"
+protocol = "XDPoS seals, transactions, votes"
+status = "active"
+row = "P01"
+use = "the k256 that xone-primitives and xone-consensus call for signer recovery"
+
+[[asset]]
+id = "ecdsa-secp256k1-k256-0.14"
+primitive = "signature"
+algorithm = "ECDSA"
+parameter_set = "secp256k1"
+crate = "k256"
+version = "0.14.0"
+protocol = "EVM and node records"
+status = "active"
+row = "P01"
+use = "second locked k256, a dependency of evm2 and enr"
+
+[[asset]]
+id = "keccak256-alloy-primitives"
+primitive = "hash"
+algorithm = "Keccak-256"
+parameter_set = "256"
+crate = "alloy-primitives"
+version = "1.7.3"
+protocol = "headers, addresses, seals"
+status = "active"
+row = "P13"
+use = "keccak256 in header, seal and genesis code"
+
+[[asset]]
+id = "keccak256-alloy-trie"
+primitive = "hash"
+algorithm = "Keccak-256"
+parameter_set = "256"
+crate = "alloy-trie"
+version = "0.9.9"
+protocol = "Merkle Patricia trie roots"
+status = "active"
+row = "P13"
+use = "trie roots in xone-chainspec genesis"
+
+[[asset]]
+id = "kdf-scrypt"
+primitive = "kdf"
+algorithm = "scrypt"
+parameter_set = "keystore v3"
+crate = "scrypt"
+version = "0.11.0"
+protocol = "keystore v3"
+status = "active"
+row = "P06"
+use = "keystore v3 password derivation"
+
+[[asset]]
+id = "kdf-pbkdf2"
+primitive = "kdf"
+algorithm = "PBKDF2-HMAC-SHA256"
+parameter_set = "keystore v3"
+crate = "pbkdf2"
+version = "0.12.2"
+protocol = "keystore v3"
+status = "active"
+row = "P06"
+use = "keystore v3 password derivation"
+
+[[asset]]
+id = "cipher-aes-128"
+primitive = "block-cipher"
+algorithm = "AES"
+parameter_set = "128"
+crate = "aes"
+version = "0.8.4"
+protocol = "keystore v3, RLPx"
+status = "active"
+row = "P06"
+use = "AES-128 under CTR in the keystore; RLPx via reth-ecies"
+
+[[asset]]
+id = "mode-ctr"
+primitive = "block-cipher"
+algorithm = "AES-CTR"
+parameter_set = "128"
+crate = "ctr"
+version = "0.9.2"
+protocol = "keystore v3, RLPx"
+status = "active"
+row = "P06"
+use = "CTR mode for the AES-128 uses"
+
+[[asset]]
+id = "hash-sha256"
+primitive = "hash"
+algorithm = "SHA-256"
+parameter_set = "256"
+crate = "sha2"
+version = "0.10.9"
+protocol = "PBKDF2, scrypt, keystore"
+status = "active"
+row = "P06"
+use = "hash inside the keystore KDFs"
+
+[[asset]]
+id = "kem-mlkem768-tls"
+primitive = "kem"
+algorithm = "ML-KEM"
+parameter_set = "ML-KEM-768"
+crate = "aws-lc-rs"
+version = "1.19.0"
+protocol = "TLS group X25519MLKEM768"
+status = "active"
+row = "P15"
+use = "hybrid key exchange of the rustls aws-lc-rs provider, first group of Compatible, Tls13 and PqOnly"
+
+[[asset]]
+id = "kem-mlkem1024-tls"
+primitive = "kem"
+algorithm = "ML-KEM"
+parameter_set = "ML-KEM-1024"
+crate = "aws-lc-rs"
+version = "1.19.0"
+protocol = "TLS group MLKEM1024"
+status = "active"
+row = "P15"
+use = "stand-alone group of the opt-in Mlkem1024 policy"
+
+[[asset]]
+id = "tls-rustls"
+primitive = "other"
+algorithm = "TLS"
+parameter_set = "1.3 and 1.2"
+crate = "rustls"
+version = "0.23.46"
+protocol = "TLS client and server endpoints"
+status = "active"
+row = "P15"
+use = "the TLS stack behind xone-tls"
+
+[[asset]]
+id = "ecdsa-secp256k1-secp256k1-0.33"
+primitive = "signature"
+algorithm = "ECDSA"
+parameter_set = "secp256k1"
+crate = "secp256k1"
+version = "0.33.1"
+protocol = "local keystore signing, node key, ENR"
+status = "active"
+row = "P01"
+use = "the secp256k1 that xone-signer local_keystore.rs signs with and xone-node uses for the node key"
+
+[[asset]]
+id = "ecdsa-secp256k1-secp256k1-0.31"
+primitive = "signature"
+algorithm = "ECDSA"
+parameter_set = "secp256k1"
+crate = "secp256k1"
+version = "0.31.1"
+protocol = "EVM ecrecover precompile"
+status = "active"
+row = "P03"
+use = "a dependency of revm-precompile: ecrecover"
+
+[[asset]]
+id = "ecdsa-p256-p256-0.13"
+primitive = "signature"
+algorithm = "ECDSA"
+parameter_set = "P-256"
+crate = "p256"
+version = "0.13.2"
+protocol = "EIP-8141 frame signatures, P256VERIFY"
+status = "active"
+row = "P17"
+use = "revm-precompile secp256r1 verify_impl, called by xone-evm frame.rs Scheme::P256 and by the revm P256VERIFY precompile"
+
+[[asset]]
+id = "ecdsa-p256-p256-0.14"
+primitive = "signature"
+algorithm = "ECDSA"
+parameter_set = "P-256"
+crate = "p256"
+version = "0.14.0"
+protocol = "evm2 P256VERIFY"
+status = "active"
+row = "P03"
+use = "a dependency of evm2, which runs P256VERIFY when the default feature evm2-backend is on"
+
+[[asset]]
+id = "bls-blst"
+primitive = "signature"
+algorithm = "BLS"
+parameter_set = "BLS12-381"
+crate = "blst"
+version = "0.3.17"
+protocol = "beacon light client, EIP-2537 and EIP-4844 precompiles"
+status = "active"
+row = "P18"
+use = "fast_aggregate_verify of sync-committee signatures in xone-sync beacon_light.rs; also the 0x0a and 0x0b-0x11 precompiles"
+
+[[asset]]
+id = "kzg-c-kzg"
+primitive = "other"
+algorithm = "KZG"
+parameter_set = "BLS12-381"
+crate = "c-kzg"
+version = "2.1.8"
+protocol = "blob proofs and cell proofs"
+status = "active"
+row = "P03"
+use = "verify_blobs and verify_cells in xone-evm kzg.rs"
+
+[[asset]]
+id = "eddsa-ed25519-dalek"
+primitive = "signature"
+algorithm = "EdDSA"
+parameter_set = "Ed25519"
+crate = "ed25519-dalek"
+version = "3.0.0"
+protocol = "ENR identity scheme of the enr crate"
+status = "active"
+row = "P07"
+use = "a dependency of enr: a capability of the dependency; the node signs its own ENR with secp256k1"
+
+[[asset]]
+id = "bn254-ark-bn254"
+primitive = "other"
+algorithm = "alt_bn128"
+parameter_set = "BN254"
+crate = "ark-bn254"
+version = "0.6.0"
+protocol = "precompiles 0x06 to 0x08"
+status = "active"
+row = "P03"
+use = "arkworks BN254 add, scalar multiply and pairing, a direct dependency of xone-evm"
+
+[[asset]]
+id = "hash-blake3"
+primitive = "hash"
+algorithm = "BLAKE3"
+parameter_set = "256"
+crate = "blake3"
+version = "1.8.2"
+protocol = "binary trie node hash"
+status = "active"
+row = "P13"
+use = "bintrie.rs in xone-state"
+
+[[asset]]
+id = "mac-hmac-0.12"
+primitive = "mac"
+algorithm = "HMAC"
+parameter_set = "SHA-512, SHA-256"
+crate = "hmac"
+version = "0.12.1"
+protocol = "dev wallet derivation, snapshot serve tokens"
+status = "active"
+row = "P10"
+use = "HMAC in xone-node dev.rs and snapshot_serve.rs"
+
+[[asset]]
+id = "tls-aws-lc-sys"
+primitive = "other"
+algorithm = "aws-lc"
+parameter_set = "AWS-LC C library"
+crate = "aws-lc-sys"
+version = "0.47.0"
+protocol = "native code under the aws-lc-rs provider of rustls"
+status = "active"
+row = "P15"
+use = "the AWS-LC build behind aws-lc-rs: ML-KEM, X25519, P-256, P-384 and the TLS ciphers"
+
+# ---- In the -pq release binary only (--features pq-devnet,rlpx-pq; XDC QNet). The scope tree of
+# ci/release.sh and ci/check-cbom.sh is the default tree plus the tree with those features.
+
+[[asset]]
+id = "mldsa65-ml-dsa-hybrid-qc"
+primitive = "signature"
+algorithm = "ML-DSA"
+parameter_set = "ML-DSA-65"
+crate = "ml-dsa"
+version = "0.1.2"
+protocol = "hybrid XDPoS V2 votes, timeouts and seals from pqConsensusBlock; verify precompile 0x0113 from pqBlock (-pq binary only)"
+status = "active"
+row = "P04"
+use = "the ML-DSA-65 part of hybrid certificates that xone-consensus verifies and signs, and the 0x0113 precompile"
+
+[[asset]]
+id = "slhdsa-fips205-precompile"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHA2-128s"
+crate = "fips205"
+version = "0.5.0"
+protocol = "verify precompile 0x0115 from pqBlock (-pq binary only)"
+status = "active"
+row = "P03"
+use = "SLH-DSA verification behind the 0x0115 precompile in xone-evm"
+
+[[asset]]
+id = "mldsa-44-87-pq-registry"
+primitive = "signature"
+algorithm = "ML-DSA"
+parameter_set = "ML-DSA-44, ML-DSA-87"
+crate = "ml-dsa"
+version = "0.1.2"
+protocol = "the devnet PQ scheme registry of xone-evm: type 0x50 transaction authority and the aggregate verify (-pq binary only)"
+status = "active"
+row = "P04"
+use = "ML-DSA-44 (id 8) and ML-DSA-87 (id 3) verification in xone-evm pq_devnet::SCHEMES"
+
+[[asset]]
+id = "falcon512-pq-registry"
+primitive = "signature"
+algorithm = "Falcon"
+parameter_set = "Falcon-512"
+crate = "sha3"
+version = "0.10.9"
+protocol = "the devnet PQ scheme registry of xone-evm: type 0x50 transaction authority and the aggregate verify (-pq binary only)"
+status = "active"
+row = "P04"
+use = "Falcon-512 (id 9) verification in xone-evm (pq_falcon.rs): SHAKE256 hash-to-point from sha3, the rest in-tree"
+
+[[asset]]
+id = "falcon1024-pq-registry"
+primitive = "signature"
+algorithm = "Falcon"
+parameter_set = "Falcon-1024"
+crate = "sha3"
+version = "0.10.9"
+protocol = "the devnet PQ scheme registry of xone-evm: type 0x50 transaction authority and the aggregate verify (-pq binary only)"
+status = "active"
+row = "P04"
+use = "Falcon-1024 (id 10) verification in xone-evm (pq_falcon.rs): the same code as Falcon-512 with the round 3 parameters of N = 1,024; SHAKE256 hash-to-point from sha3, the rest in-tree"
+
+[[asset]]
+id = "slhdsa-fips205-pq-registry"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHA2-128f, -192s, -192f, -256s, -256f and SLH-DSA-SHAKE-128s, -128f, -192s, -192f, -256s, -256f"
+crate = "fips205"
+version = "0.5.0"
+protocol = "the devnet PQ scheme registry of xone-evm: type 0x50 transaction authority and the aggregate verify, ids 11 to 21 (-pq binary only)"
+status = "active"
+row = "P03"
+use = "the eleven FIPS 205 sets that have no precompile, verified by one generic function over the fips205 per-set features"
+
+# ---- Lab-only crates (outside the bin/xone closure; checked against Cargo.lock).
+
+[[asset]]
+id = "lab-mldsa-ml-dsa"
+primitive = "signature"
+algorithm = "ML-DSA"
+parameter_set = "ML-DSA-65"
+crate = "ml-dsa"
+version = "0.1.2"
+protocol = "lab benchmark"
+status = "lab"
+row = "P14"
+use = "lab benchmark and cross test"
+
+[[asset]]
+id = "lab-mldsa-fips204"
+primitive = "signature"
+algorithm = "ML-DSA"
+parameter_set = "ML-DSA-44, ML-DSA-65, ML-DSA-87"
+crate = "fips204"
+version = "0.5.0"
+protocol = "xone-pq-2 keystore tool"
+status = "lab"
+row = "P16"
+use = "pqkey signing, hedged"
+
+[[asset]]
+id = "lab-mlkem-fips203"
+primitive = "kem"
+algorithm = "ML-KEM"
+parameter_set = "ML-KEM-768"
+crate = "fips203"
+version = "0.5.0"
+protocol = "lab benchmark"
+status = "lab"
+row = "P14"
+use = "lab benchmark"
+
+[[asset]]
+id = "lab-slhdsa-fips205"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHA2-128s, -128f, -192s, -192f, -256s, -256f and SLH-DSA-SHAKE-128s, -128f, -192s, -192f, -256s, -256f"
+crate = "fips205"
+version = "0.5.0"
+protocol = "xone-pq-2 keystore tool"
+status = "lab"
+row = "P16"
+use = "pqkey signing, hedged"
+
+# ---- xOne algorithm ids 2-6 and 8-21: reserved, refused by AlgorithmId::from_id in every build.
+
+[[asset]]
+id = "xone-id-2"
+primitive = "signature"
+algorithm = "ML-DSA"
+parameter_set = "ML-DSA-65"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 2
+
+[[asset]]
+id = "xone-id-3"
+primitive = "signature"
+algorithm = "ML-DSA"
+parameter_set = "ML-DSA-87"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 3
+
+[[asset]]
+id = "xone-id-4"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHA2-128s"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 4
+
+[[asset]]
+id = "xone-id-5"
+primitive = "kem"
+algorithm = "ML-KEM"
+parameter_set = "ML-KEM-768"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 5
+
+[[asset]]
+id = "xone-id-6"
+primitive = "signature"
+algorithm = "leanXMSS-Keccak256-2L16"
+parameter_set = "2L16"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 6
+
+[[asset]]
+id = "xone-id-8"
+primitive = "signature"
+algorithm = "ML-DSA"
+parameter_set = "ML-DSA-44"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 8
+
+[[asset]]
+id = "xone-id-9"
+primitive = "signature"
+algorithm = "Falcon"
+parameter_set = "Falcon-512"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 9
+
+[[asset]]
+id = "xone-id-10"
+primitive = "signature"
+algorithm = "Falcon"
+parameter_set = "Falcon-1024"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 10
+
+[[asset]]
+id = "xone-id-11"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHA2-128f"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 11
+
+[[asset]]
+id = "xone-id-12"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHA2-192s"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 12
+
+[[asset]]
+id = "xone-id-13"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHA2-192f"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 13
+
+[[asset]]
+id = "xone-id-14"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHA2-256s"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 14
+
+[[asset]]
+id = "xone-id-15"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHA2-256f"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 15
+
+[[asset]]
+id = "xone-id-16"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHAKE-128s"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 16
+
+[[asset]]
+id = "xone-id-17"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHAKE-128f"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 17
+
+[[asset]]
+id = "xone-id-18"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHAKE-192s"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 18
+
+[[asset]]
+id = "xone-id-19"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHAKE-192f"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 19
+
+[[asset]]
+id = "xone-id-20"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHAKE-256s"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 20
+
+[[asset]]
+id = "xone-id-21"
+primitive = "signature"
+algorithm = "SLH-DSA"
+parameter_set = "SLH-DSA-SHAKE-256f"
+protocol = "none"
+status = "reserved"
+row = "P14"
+xone_id = 21
+
+# ---- Crypto crate versions of the tree with no use of their own. Each pair needs a reason.
+# ci/gen-cbom.py complete() fails on a tree pair of a listed crypto crate name with neither a row nor an entry here.
+
+[[exempt]]
+crate = "keccak"
+version = "0.1.6"
+reason = "a dependency of sha3 0.10.9 under fips205 (-pq binary only)"
+
+[[exempt]]
+crate = "aes-gcm"
+version = "0.11.1"
+reason = "discv5 session cipher, a dependency of discv5"
+
+[[exempt]]
+crate = "aes"
+version = "0.9.4"
+reason = "a dependency of aes-gcm under discv5"
+
+[[exempt]]
+crate = "ctr"
+version = "0.10.1"
+reason = "a dependency of aes-gcm under discv5"
+
+[[exempt]]
+crate = "sha2"
+version = "0.11.1"
+reason = "a dependency of enr and ed25519-dalek"
+
+[[exempt]]
+crate = "ark-bls12-381"
+version = "0.6.0"
+reason = "BLS12-381 curve crate used inside evm2 for the EIP-2537 precompiles; row P03 covers the precompiles"
+
+[[exempt]]
+crate = "chacha20"
+version = "0.10.2"
+reason = "random number generator core of rand and discv5, no xone call"
+
+[[exempt]]
+crate = "curve25519-dalek"
+version = "5.1.0"
+reason = "a dependency of ed25519-dalek, see its row"
+
+[[exempt]]
+crate = "ecdsa"
+version = "0.16.9"
+reason = "generic ECDSA code under k256 0.13 and p256 0.13, see their rows"
+
+[[exempt]]
+crate = "ecdsa"
+version = "0.17.1"
+reason = "generic ECDSA code under k256 0.14 and p256 0.14, see their rows"
+
+[[exempt]]
+crate = "ed25519"
+version = "3.0.0"
+reason = "signature trait crate of ed25519-dalek, see its row"
+
+[[exempt]]
+crate = "hmac"
+version = "0.13.0"
+reason = "a dependency of hkdf under discv5"
+
+[[exempt]]
+crate = "keccak"
+version = "0.2.2"
+reason = "Keccak permutation under sha3, no xone call"
+
+[[exempt]]
+crate = "keccak-asm"
+version = "0.1.9"
+reason = "assembly Keccak under alloy-primitives, see the Keccak-256 rows"
+
+[[exempt]]
+crate = "ripemd"
+version = "0.2.0"
+reason = "RIPEMD-160 of the 0x03 precompile inside evm2, no xone call; row P03"
+
+[[exempt]]
+crate = "secp256k1-sys"
+version = "0.11.0"
+reason = "C bindings under secp256k1 0.31.1, see its row"
+
+[[exempt]]
+crate = "secp256k1-sys"
+version = "0.14.1"
+reason = "C bindings under secp256k1 0.33.1, see its row"
+
+[[exempt]]
+crate = "sha1"
+version = "0.11.0"
+reason = "WebSocket handshake of tungstenite, not a protocol key use"
+
+[[exempt]]
+crate = "sha3"
+version = "0.11.0"
+reason = "SHA-3 under alloy-primitives, see the Keccak-256 rows"
+
+[[exempt]]
+crate = "sha3"
+version = "0.12.0"
+reason = "SHA-3 of the enr crate, a dependency"
+
+[[exempt]]
+crate = "sha3-asm"
+version = "0.1.9"
+reason = "assembly SHA-3 under sha3, no xone call"

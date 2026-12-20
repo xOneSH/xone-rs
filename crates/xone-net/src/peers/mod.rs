@@ -12,7 +12,6 @@
 //! session of a trusted peer as it ends any other.
 
 pub mod dropper;
-pub mod manual_ban;
 pub mod meter;
 pub mod score;
 mod stale;
@@ -20,7 +19,7 @@ pub mod trusted;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -30,7 +29,7 @@ use futures::future::join_all;
 use secp256k1::SecretKey;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout, Instant};
 use xone_primitives::limits::{BoundedQueue, Offence, Overflow, Push};
@@ -47,6 +46,12 @@ pub use trusted::MAX_INBOUND_PER_PREFIX;
 use trusted::{admit, max_inbound, outbound_group_full, prefix_full, Admission, Connected, Trust};
 
 pub use xone_primitives::limits::PeerLimits;
+
+/// Default inbound handshakes in progress at once (`--maxpendpeers 0`).
+pub const MAX_HANDSHAKES: usize = 64;
+
+/// Our own dials in handshake at once. Fixed: `--maxpendpeers` sizes only the inbound pool.
+pub const DIAL_HANDSHAKES: usize = 64;
 
 /// Timeouts and limits. Every value is a bound: there is no "wait forever" setting.
 #[derive(Debug, Clone)]
@@ -92,14 +97,20 @@ pub struct Config {
     pub pong_timeout: Duration,
     /// Time [`Peers::shutdown`] waits for sessions before aborting them.
     pub shutdown_grace: Duration,
-    /// Handshakes in progress at once, inbound and our own dials each; more are refused
-    /// (unauthenticated sockets are cheap). Two pools, as geth `MaxPendingPeers` and
-    /// `maxActiveDials`: silent inbound sockets cannot block our dials to static peers.
+    /// `--maxpendpeers`: inbound handshakes in progress at once (geth `MaxPendingPeers`); a
+    /// further inbound socket is refused busy before any crypto. Our own dials have their own
+    /// pool of [`DIAL_HANDSHAKES`] (geth `maxActiveDials`), so silent inbound sockets cannot
+    /// block our dials to static peers. 0 is [`MAX_HANDSHAKES`].
     pub max_handshakes: usize,
     /// Messages queued for one peer to send.
     pub outbound_queue: usize,
     /// ADR-007 Q2: events waiting for the application.
     pub event_queue: usize,
+    /// Message body bytes held at once on the way to the application; [`EVENT_BYTES`]. Each
+    /// [`Peers::subscribe`] watcher has a budget of its own with the same max, so one watcher
+    /// holds at most this many message body bytes; a message that does not fit is skipped for
+    /// that watcher.
+    pub event_bytes: usize,
     /// `--eth.requiredblocks`: a peer that serves another hash at one of these heights is dropped
     /// (geth `eth/handler.go`). A peer that does not have the height yet is kept.
     pub required_blocks: Vec<(u64, B256)>,
@@ -126,12 +137,13 @@ pub struct Config {
     /// Time a peer must trail our head by more than 128 blocks before a full node evicts it for a
     /// new peer (Ethereum rules only).
     pub stale_after: Duration,
-    /// Answer discv4 pings with a standard type-1 PING when bonding (Hive discv4).
-    /// Default false: XDC nodes send type 5 (`UseXDCPing`).
-    pub standard_ping: bool,
     /// Also advertise snap/2 (EIP-8189) for public Ethereum testers. Off by
     /// default so two xOne nodes keep snap/1 and GetTrieNodes healing.
     pub offer_snap2: bool,
+    /// `ChainSpec::pq_profile_tag`: advertised as the version of the `xprof` capability, and a
+    /// peer whose tag differs (or that has none while we do, or the reverse) is refused at Hello.
+    /// `None` on every chain without a profile row: nothing is advertised or checked.
+    pub profile_tag: Option<u32>,
 }
 
 impl Config {
@@ -156,9 +168,10 @@ impl Config {
             ping_interval: Duration::from_secs(15),
             pong_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(2),
-            max_handshakes: 64,
+            max_handshakes: MAX_HANDSHAKES,
             outbound_queue: 64,
             event_queue: 4096,
+            event_bytes: EVENT_BYTES,
             required_blocks: Vec::new(),
             required_timeout: Duration::from_secs(15),
             limits: PeerLimits::default(),
@@ -171,8 +184,76 @@ impl Config {
             ethereum_rules: false,
             subnet: false,
             stale_after: stale::AFTER,
-            standard_ping: false,
             offer_snap2: false,
+            profile_tag: None,
+        }
+    }
+}
+
+/// Default [`Config::event_bytes`]: the message bodies held at once in `events` and in the
+/// node's own queue after it (`xone-node` `chain.rs` `fwd`). Counts alone let those 5120 slots
+/// hold 10 MiB each, 50 GiB, while the follower imports a block. Our clients keep one request in
+/// flight per peer and ask for about 2 MiB (`xone-snap` `client.rs` `request_bytes`, `chain.rs`
+/// `SOFT_LIMIT`), so 50 peers (`max_peers`) answer about 100 MiB; 256 MiB holds that twice, with
+/// 56 MiB left for full-size blocks. Past it a session leaves messages in its own queues, whose
+/// policies then apply.
+pub const EVENT_BYTES: usize = 256 << 20;
+
+/// The shared byte budget of [`Config::event_bytes`].
+#[derive(Debug)]
+struct Budget {
+    held: AtomicUsize,
+    max: usize,
+    freed: Notify,
+}
+
+impl Budget {
+    /// `n` more bytes fit, or nothing is held: a message larger than the budget passes alone.
+    fn fits(&self, held: usize, n: usize) -> bool {
+        held == 0 || held.saturating_add(n) <= self.max
+    }
+
+    fn charge(self: &Arc<Self>, n: usize) -> Option<Held> {
+        self.charge_if(n, |h| self.fits(h, n))
+    }
+
+    /// [`Self::charge`] without the lone-message pass: the bytes held never exceed `max`.
+    fn charge_strict(self: &Arc<Self>, n: usize) -> Option<Held> {
+        self.charge_if(n, |h| h.checked_add(n).is_some_and(|t| t <= self.max))
+    }
+
+    fn charge_if(self: &Arc<Self>, n: usize, ok: impl Fn(usize) -> bool) -> Option<Held> {
+        if n == 0 {
+            return Some(Held::default());
+        }
+        self.held
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |h| {
+                ok(h).then_some(h + n)
+            })
+            .ok()?;
+        Some(Held(Some((self.clone(), n))))
+    }
+}
+
+/// One [`Peers::subscribe`] stream and its own byte budget.
+type Watcher = (mpsc::Sender<Event>, Arc<Budget>);
+
+/// The bytes one [`Event::Message`] holds of [`Config::event_bytes`], given back when it is
+/// dropped. A clone holds none.
+#[derive(Debug, Default)]
+pub struct Held(Option<(Arc<Budget>, usize)>);
+
+impl Clone for Held {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some((b, n)) = self.0.take() {
+            b.held.fetch_sub(n, Ordering::AcqRel);
+            b.freed.notify_waiters();
         }
     }
 }
@@ -196,6 +277,8 @@ pub enum Event {
     Message {
         peer: PeerId,
         msg: Message,
+        /// This message's share of [`Config::event_bytes`].
+        held: Held,
     },
     Disconnected {
         peer: PeerId,
@@ -235,6 +318,8 @@ struct Entry {
     /// When the session started, and its inclusion score ([`dropper`]).
     started: Instant,
     inclusion: f64,
+    /// The session runs on the BEP-708 v5 (hybrid) key schedule ([`Conn::pq`]).
+    pq: bool,
     tx: mpsc::Sender<Cmd>,
     /// Our own BFT messages: the session drains this before `tx`, so queued relays and
     /// transactions cannot make it drop our own vote, timeout or sync info.
@@ -262,7 +347,13 @@ pub struct PeerSnapshot {
     pub r#static: bool,
     /// the ASN of the remote address, when `--p2p.asmap` covers it.
     pub asn: Option<u32>,
+    /// The name and version of the EIP-7636 `client` entry of this peer's node record, when
+    /// discovery has seen one. Self-declared: it is never used for a decision.
+    pub client: Option<crate::enr_client::ClientEntry>,
 }
+
+/// The most node ids whose client entry is kept.
+pub const MAX_ENR_CLIENTS: usize = 4096;
 
 struct State {
     closed: bool,
@@ -285,8 +376,13 @@ struct State {
     /// their address or a static or trusted mark. Kept apart from the automatic score, which a ban
     /// or an unban does not touch. In memory: a restart starts with none. At most [`MAX_BANS`].
     banned: std::collections::BTreeSet<PeerId>,
+    /// Operator bans by geth's 32-byte `enode.ID` (keccak of the node key), as `--peers-denylist`
+    /// takes them. Same effect as `banned`; the two share [`MAX_BANS`].
+    banned_hashes: std::collections::BTreeSet<B256>,
     /// When true, only static and trusted peers may start or keep a session.
     deny_unreserved: bool,
+    /// Client entries of the node records discovery has seen, by node id (bounded).
+    enr_clients: BTreeMap<PeerId, crate::enr_client::ClientEntry>,
 }
 
 /// The most node ids an operator can ban at once.
@@ -300,11 +396,15 @@ pub struct Peers {
     hello: Arc<LocalHello>,
     state: Arc<Mutex<State>>,
     events: mpsc::Sender<Event>,
-    /// Extra listeners (history backfill). `try_send` only, so a slow
-    /// watcher cannot stall the live follower.
-    watchers: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+    budget: Arc<Budget>,
+    /// Extra listeners (history backfill), each with its own byte budget of
+    /// [`Config::event_bytes`]. `try_send` only, so a slow watcher cannot stall the live
+    /// follower.
+    watchers: Arc<Mutex<Vec<Watcher>>>,
     handshakes: Arc<Semaphore>,
     dial_handshakes: Arc<Semaphore>,
+    /// The live peer cap: starts at [`Config::max_peers`], `admin_setMaxPeers` changes it.
+    max_peers: Arc<AtomicUsize>,
     start: Instant,
     /// Peers dropped by the required-block check; `xone_peers_required_block_refused_total`.
     refused: Arc<AtomicU64>,
@@ -320,6 +420,15 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
 
 /// Blocks the head moves between two `BlockRangeUpdate` messages.
 const RANGE_STEP: u64 = 32;
+
+/// The inbound handshake pool size for `--maxpendpeers n`: 0 is [`MAX_HANDSHAKES`], and a
+/// value above what a semaphore holds is cut to that.
+pub fn inbound_handshakes(n: usize) -> usize {
+    match n {
+        0 => MAX_HANDSHAKES,
+        n => n.min(Semaphore::MAX_PERMITS),
+    }
+}
 
 fn framing(version: u64) -> Framing {
     eth::framing(version)
@@ -351,11 +460,13 @@ impl Peers {
             trust: Trust::default(),
             allow: None,
             banned: std::collections::BTreeSet::new(),
+            banned_hashes: std::collections::BTreeSet::new(),
             deny_unreserved: false,
+            enr_clients: BTreeMap::new(),
         };
         let hello = LocalHello {
             name: cfg.name.clone(),
-            // 101, 100, then public 72–66, then snap/1, xpre/2 and xpre/1
+            // 101, 100, then public 72–66, then snap/1 and xpre/1
             caps: cfg
                 .versions
                 .iter()
@@ -367,13 +478,21 @@ impl Peers {
                         s.offer()
                     }
                 }))
+                .chain(cfg.profile_tag.map(crate::rlpx::profile_cap))
                 .collect(),
         };
+        let inbound = inbound_handshakes(cfg.max_handshakes);
         let peers = Self {
             key,
             id: peer_id(&key),
-            handshakes: Arc::new(Semaphore::new(cfg.max_handshakes.max(1))),
-            dial_handshakes: Arc::new(Semaphore::new(cfg.max_handshakes.max(1))),
+            handshakes: Arc::new(Semaphore::new(inbound)),
+            dial_handshakes: Arc::new(Semaphore::new(DIAL_HANDSHAKES)),
+            max_peers: Arc::new(AtomicUsize::new(cfg.max_peers)),
+            budget: Arc::new(Budget {
+                held: AtomicUsize::new(0),
+                max: cfg.event_bytes,
+                freed: Notify::new(),
+            }),
             cfg: Arc::new(cfg),
             hello: Arc::new(hello),
             state: Arc::new(Mutex::new(state)),
@@ -381,7 +500,7 @@ impl Peers {
             watchers: Arc::new(Mutex::new(Vec::new())),
             start: Instant::now(),
             refused: Arc::new(AtomicU64::new(0)),
-            meter: Arc::new(meter::Meter::default()),
+            meter: Arc::new(meter::Meter::new(inbound)),
             disc: Arc::default(),
         };
         (peers, rx)
@@ -395,6 +514,11 @@ impl Peers {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// Message body bytes held now of [`Config::event_bytes`].
+    pub fn event_bytes(&self) -> usize {
+        self.budget.held.load(Ordering::Acquire)
+    }
+
     /// Peers dropped for a wrong hash at, or no answer about, a required block.
     pub fn required_refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
@@ -402,7 +526,16 @@ impl Peers {
 
     /// Peer traffic and connection lifecycle counters.
     pub fn meter(&self) -> meter::MeterSnapshot {
-        self.meter.snapshot()
+        let mut m = self.meter.snapshot();
+        m.pending_handshakes = u64::try_from(self.pending_handshakes()).unwrap_or(u64::MAX);
+        m
+    }
+
+    /// Inbound handshakes in progress now: the taken slots of the `--maxpendpeers` pool.
+    /// Established peers and our own dials are not counted.
+    pub fn pending_handshakes(&self) -> usize {
+        inbound_handshakes(self.cfg.max_handshakes)
+            .saturating_sub(self.handshakes.available_permits())
     }
 
     /// Discovery packet and table-operation counters (shared with discv4 and discv5).
@@ -432,6 +565,21 @@ impl Peers {
             .unwrap_or(0)
     }
 
+    /// Connected peers by negotiated RLPx transport, `(pq, legacy)`: pq is a BEP-708 v5 (hybrid)
+    /// session, legacy a v4 one. Every session is legacy in a build without `rlpx-pq`.
+    pub fn transport_counts(&self) -> (u64, u64) {
+        let st = lock(&self.state);
+        st.peers.values().fold(
+            (0, 0),
+            |(p, l), e| if e.pq { (p + 1, l) } else { (p, l + 1) },
+        )
+    }
+
+    /// The eth version negotiated with `id`, while it is connected.
+    pub fn eth_version(&self, id: &PeerId) -> Option<u64> {
+        lock(&self.state).peers.get(id).map(|e| e.eth_version)
+    }
+
     /// The connected peers with their Hello name and capabilities, direction, address and trust.
     pub fn snapshot(&self) -> Vec<PeerSnapshot> {
         let st = lock(&self.state);
@@ -453,8 +601,49 @@ impl Peers {
                     .as_deref()
                     .zip(e.addr)
                     .and_then(|(m, a)| m.asn(a.ip())),
+                client: st.enr_clients.get(id).cloned(),
             })
             .collect()
+    }
+
+    /// Records the client entry of the node record seen for `id`, or forgets it when the record has
+    /// none (`None`). Returns the [`crate::enr_client::LABELS`] index when `id` had no entry before. At
+    /// [`MAX_ENR_CLIENTS`] ids, those that are not connected are dropped first; if it is still full a new
+    /// id is not kept.
+    pub fn note_enr_client(
+        &self,
+        id: PeerId,
+        entry: Option<crate::enr_client::ClientEntry>,
+    ) -> Option<usize> {
+        let mut st = lock(&self.state);
+        let st = &mut *st;
+        let Some(entry) = entry else {
+            st.enr_clients.remove(&id);
+            return None;
+        };
+        if !st.enr_clients.contains_key(&id) && st.enr_clients.len() >= MAX_ENR_CLIENTS {
+            let connected = &st.peers;
+            st.enr_clients.retain(|k, _| connected.contains_key(k));
+            if st.enr_clients.len() >= MAX_ENR_CLIENTS {
+                return None;
+            }
+        }
+        let label = crate::enr_client::label(&entry.name);
+        st.enr_clients.insert(id, entry).is_none().then_some(label)
+    }
+
+    /// The client entry last read from the node record of `id`.
+    pub fn enr_client(&self, id: &PeerId) -> Option<crate::enr_client::ClientEntry> {
+        lock(&self.state).enr_clients.get(id).cloned()
+    }
+
+    /// The remote IP address of the connected peer `id`, when the connection has one.
+    pub fn remote_ip(&self, id: &PeerId) -> Option<std::net::IpAddr> {
+        lock(&self.state)
+            .peers
+            .get(id)
+            .and_then(|e| e.addr)
+            .map(|a| a.ip())
     }
 
     /// whether a dial of `id` at `ip` would exceed `--p2p.outbound-per-group`, so the
@@ -529,7 +718,9 @@ impl Peers {
     /// Whether node `id` may connect: not banned, and on the allowlist when one is set.
     pub fn is_allowed(&self, id: &PeerId) -> bool {
         let st = lock(&self.state);
-        !st.banned.contains(id) && st.allow.as_ref().is_none_or(|a| a.contains(id))
+        !st.banned.contains(id)
+            && (st.banned_hashes.is_empty() || !st.banned_hashes.contains(&keccak256(id)))
+            && st.allow.as_ref().is_none_or(|a| a.contains(id))
     }
 
     /// Bans node `id` and closes its session. `Ok(false)` when it was banned already; an
@@ -539,16 +730,40 @@ impl Peers {
         if st.banned.contains(&id) {
             return Ok(false);
         }
-        if st.banned.len() >= MAX_BANS {
+        Self::ban_room(&st)?;
+        st.banned.insert(id);
+        Self::close_banned(&mut st, id);
+        Ok(true)
+    }
+
+    /// Bans the node whose geth `enode.ID` (keccak of its key) is `h` and closes its session, as
+    /// [`Self::ban`] does.
+    pub fn ban_hash(&self, h: B256) -> Result<bool, String> {
+        let mut st = lock(&self.state);
+        if st.banned_hashes.contains(&h) {
+            return Ok(false);
+        }
+        Self::ban_room(&st)?;
+        st.banned_hashes.insert(h);
+        if let Some(id) = st.peers.keys().find(|id| keccak256(id) == h).copied() {
+            Self::close_banned(&mut st, id);
+        }
+        Ok(true)
+    }
+
+    fn ban_room(st: &State) -> Result<(), String> {
+        if st.banned.len() + st.banned_hashes.len() >= MAX_BANS {
             return Err(format!("at most {MAX_BANS} banned nodes; unban one first"));
         }
-        st.banned.insert(id);
+        Ok(())
+    }
+
+    fn close_banned(st: &mut State, id: PeerId) {
         if let Some(e) = st.peers.remove(&id) {
             // a full queue drops `tx` right after, which ends the session too
             let _ = e.tx.try_send(Cmd::Close(DisconnectReason::UselessPeer));
         }
         st.gossip.remove_peer(&id);
-        Ok(true)
     }
 
     /// Lifts the ban of `id`; true when it was banned. Its score and marks are as they were.
@@ -559,6 +774,16 @@ impl Peers {
     /// The banned node ids, sorted.
     pub fn banned(&self) -> Vec<PeerId> {
         lock(&self.state).banned.iter().copied().collect()
+    }
+
+    /// Lifts the ban made by [`Self::ban_hash`]; true when `h` was banned.
+    pub fn unban_hash(&self, h: &B256) -> bool {
+        lock(&self.state).banned_hashes.remove(h)
+    }
+
+    /// The banned `enode.ID` hashes, sorted.
+    pub fn banned_hashes(&self) -> Vec<B256> {
+        lock(&self.state).banned_hashes.iter().copied().collect()
     }
 
     /// Drops the trusted mark of `id` (geth `RemoveTrustedPeer`); a connected peer stays.
@@ -578,6 +803,36 @@ impl Peers {
         let _ = e.tx.try_send(Cmd::Close(DisconnectReason::Requested));
         st.gossip.remove_peer(id);
         true
+    }
+
+    /// The peer cap now in force.
+    pub fn max_peers(&self) -> usize {
+        self.max_peers.load(Ordering::Relaxed)
+    }
+
+    /// Sets the peer cap (not persisted). When it is below the connected count, the
+    /// lowest-scored peers that are neither static nor trusted are closed with `TooManyPeers`
+    /// until the count fits or only reserved peers are left. Returns how many were closed.
+    pub fn set_max_peers(&self, n: usize) -> usize {
+        self.max_peers.store(n, Ordering::Relaxed);
+        let mut st = lock(&self.state);
+        let mut cands: Vec<(f64, PeerId)> = st
+            .peers
+            .iter()
+            .filter(|(id, _)| !Self::reserved(&st, id))
+            .map(|(id, e)| (e.inclusion, *id))
+            .collect();
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let excess = st.peers.len().saturating_sub(n);
+        let mut closed = 0;
+        for (_, id) in cands.into_iter().take(excess) {
+            if let Some(e) = st.peers.remove(&id) {
+                let _ = e.tx.try_send(Cmd::Close(DisconnectReason::TooManyPeers));
+                st.gossip.remove_peer(&id);
+                closed += 1;
+            }
+        }
+        closed
     }
 
     fn reserved(st: &State, id: &PeerId) -> bool {
@@ -673,11 +928,7 @@ impl Peers {
             let st = lock(&self.state);
             (st.head_number, st.head_time)
         };
-        let f = self.cfg.fork_schedule.id(self.cfg.genesis, n, t);
-        Some(eth::StatusForkId {
-            hash: f.hash,
-            next: f.next,
-        })
+        Some(self.cfg.fork_schedule.id(self.cfg.genesis, n, t))
     }
 
     /// Whether a discovered node with this ENR `eth` entry may be dialed: with the Ethereum rules
@@ -692,15 +943,7 @@ impl Peers {
         };
         self.cfg
             .fork_schedule
-            .validate(
-                self.cfg.genesis,
-                n,
-                time,
-                xone_chainspec::ForkId {
-                    hash: t.hash,
-                    next: t.next,
-                },
-            )
+            .validate(self.cfg.genesis, n, time, t)
             .is_ok()
     }
 
@@ -738,8 +981,8 @@ impl Peers {
                 })
                 .collect()
         };
-        let max_in = max_inbound(self.cfg.max_peers, self.cfg.dial_ratio);
-        let id = dropper::pick(&cands, Instant::now(), self.cfg.max_peers, max_in, r)?;
+        let max_in = max_inbound(self.max_peers(), self.cfg.dial_ratio);
+        let id = dropper::pick(&cands, Instant::now(), self.max_peers(), max_in, r)?;
         let inbound = cands.iter().any(|c| c.id == id && c.inbound);
         self.disconnect(&id, DisconnectReason::TooManyPeers)
             .then_some((id, inbound))
@@ -889,12 +1132,12 @@ impl Peers {
                         addr,
                     })
                     .collect();
-                let max_in = max_inbound(self.cfg.max_peers, self.cfg.dial_ratio);
+                let max_in = max_inbound(self.max_peers(), self.cfg.dial_ratio);
                 let mut adm = admit(
                     &st.trust,
                     banned,
                     &connected,
-                    self.cfg.max_peers,
+                    self.max_peers(),
                     max_in,
                     &id,
                     inbound,
@@ -903,7 +1146,7 @@ impl Peers {
                 // inbound candidate takes only an inbound slot, so the dial share stays.
                 if adm == Admission::Reject(DisconnectReason::TooManyPeers)
                     && self.cfg.ethereum_rules
-                    && connected.len() >= self.cfg.max_peers
+                    && connected.len() >= self.max_peers()
                 {
                     let now = Instant::now();
                     let stale = stale::pick(
@@ -961,6 +1204,7 @@ impl Peers {
                         // Spawned and registered under one lock: the session's first lock waits
                         // for this entry to exist.
                         if let Some(conn) = conn.take() {
+                            let pq = conn.pq;
                             let task = tokio::spawn(session(
                                 conn,
                                 self.clone(),
@@ -995,6 +1239,7 @@ impl Peers {
                                     useful: 0,
                                     started: Instant::now(),
                                     inclusion: 0.0,
+                                    pq,
                                     tx,
                                     own,
                                     task,
@@ -1054,26 +1299,13 @@ impl Peers {
         let filter = |id: eth::StatusForkId| {
             self.cfg
                 .fork_schedule
-                .validate(
-                    self.cfg.genesis,
-                    head_number,
-                    head_time,
-                    xone_chainspec::ForkId {
-                        hash: id.hash,
-                        next: id.next,
-                    },
-                )
+                .validate(self.cfg.genesis, head_number, head_time, id)
                 .map_err(StatusError::from)
         };
         let ours_fork = || {
-            let f = self
-                .cfg
+            self.cfg
                 .fork_schedule
-                .id(self.cfg.genesis, head_number, head_time);
-            eth::StatusForkId {
-                hash: f.hash,
-                next: f.next,
-            }
+                .id(self.cfg.genesis, head_number, head_time)
         };
         if eth::uses_status69(conn.eth_version) {
             let ours = eth::Status69 {
@@ -1174,21 +1406,51 @@ impl Peers {
     /// Queue `msg` for one peer. Never waits: a full queue is [`NetError::Busy`].
     /// A second event stream. Messages are `try_send`'d so a slow
     /// listener cannot stall the live follower's event queue.
+    ///
+    /// The stream holds at most [`Config::event_queue`] events and at most
+    /// [`Config::event_bytes`] message body bytes ([`EVENT_BYTES`] by default), counted apart from
+    /// the main event path. A message that would pass the byte bound is skipped for this stream
+    /// only, and the stream stays open; a full event queue closes the stream. As on the main path,
+    /// BFT messages (size-capped by the BFT gossip) and `Connected` / `Disconnected` count 0 bytes.
     pub fn subscribe(&self) -> mpsc::Receiver<Event> {
         let cap = self.cfg.event_queue.max(1);
         let (tx, rx) = mpsc::channel(cap);
+        let budget = Arc::new(Budget {
+            held: AtomicUsize::new(0),
+            max: self.cfg.event_bytes,
+            freed: Notify::new(),
+        });
         self.watchers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(tx);
+            .push((tx, budget));
         rx
     }
 
-    fn fanout(&self, ev: &Event) {
+    /// Copy `ev` to every watcher; `bytes` is its message body size (0 for other events). Never
+    /// waits.
+    fn fanout(&self, ev: &Event, bytes: usize) {
         self.watchers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|tx| tx.try_send(ev.clone()).is_ok());
+            .retain(|(tx, budget)| {
+                if tx.is_closed() {
+                    return false;
+                }
+                let ev = match ev {
+                    Event::Message { peer, msg, .. } => match budget.charge_strict(bytes) {
+                        Some(held) => Event::Message {
+                            peer: *peer,
+                            msg: msg.clone(),
+                            held,
+                        },
+                        // past this watcher's byte budget: skipped, the watcher stays
+                        None => return true,
+                    },
+                    ev => ev.clone(),
+                };
+                tx.try_send(ev).is_ok()
+            });
     }
 
     pub fn send(&self, to: &PeerId, msg: Message) -> Result<(), NetError> {
@@ -1253,12 +1515,28 @@ impl Peers {
         self.send_bft(&mut st, &to, &hash, msg, true)
     }
 
+    /// Send our own BFT message again to every peer, also those that have it: the retry of a round that did not
+    /// advance (ADR-010 section 16). Returns the peers reached.
+    pub fn resend_bft(&self, msg: &BftMessage) -> usize {
+        let mut st = lock(&self.state);
+        let (hash, to) = st.gossip.resend(msg);
+        self.send_bft(&mut st, &to, &hash, msg, true)
+    }
+
     /// After verifying a BFT message received from `from`: send it to the others, once each.
     pub fn relay_bft(&self, msg: &BftMessage, from: &PeerId) -> usize {
         let mut st = lock(&self.state);
         let hash = keccak256(msg.encode_body());
         let to = st.gossip.targets(&hash, Some(from));
         self.send_bft(&mut st, &to, &hash, msg, false)
+    }
+
+    /// A BFT message the application could not judge yet (no masternode set for its epoch, consensus not
+    /// seeded): it is neither relayed nor kept as seen, so a later copy is delivered again, at most
+    /// `MAX_FORGETS` times per message (`Gossip::forget`).
+    pub fn forget_bft(&self, msg: &BftMessage) {
+        let hash = keccak256(msg.encode_body());
+        lock(&self.state).gossip.forget(&hash);
     }
 
     /// Count one offence the application found in a message of `id` that the wire layer could not judge (a
@@ -1282,52 +1560,27 @@ impl Peers {
     /// Close every session and return within about `shutdown_grace`. Sessions get a Disconnect
     /// (reason Quitting); those that do not end in time are aborted. New connections are refused.
     pub async fn shutdown(&self) -> ShutdownReport {
+        self.close_all(true).await
+    }
+
+    /// Close every live session with `Quitting`, without marking the pool permanently shut down.
+    /// Used by `admin_stopNetwork` so a later start can accept and dial again.
+    pub async fn disconnect_all(&self) -> ShutdownReport {
+        self.close_all(false).await
+    }
+
+    async fn close_all(&self, mark_closed: bool) -> ShutdownReport {
         let entries = {
             let mut st = lock(&self.state);
-            st.closed = true;
+            if mark_closed {
+                st.closed = true;
+            }
             std::mem::take(&mut st.peers)
         };
         let mut aborts = Vec::new();
         let mut tasks = Vec::new();
         for e in entries.into_values() {
             // A full queue is dropped with the entry: the session sees its channel closed.
-            let _ = e.tx.try_send(Cmd::Close(DisconnectReason::Quitting));
-            aborts.push(e.task.abort_handle());
-            tasks.push(e.task);
-        }
-        let total = aborts.len();
-        if timeout(self.cfg.shutdown_grace, join_all(tasks))
-            .await
-            .is_ok()
-        {
-            return ShutdownReport {
-                closed: total,
-                aborted: 0,
-            };
-        }
-        let mut aborted = 0;
-        for a in aborts {
-            if !a.is_finished() {
-                a.abort();
-                aborted += 1;
-            }
-        }
-        ShutdownReport {
-            closed: total - aborted,
-            aborted,
-        }
-    }
-
-    /// Close every live session with `Quitting`, without marking the pool permanently shut down.
-    /// Used by `admin_stopNetwork` so a later start can accept and dial again.
-    pub async fn disconnect_all(&self) -> ShutdownReport {
-        let entries = {
-            let mut st = lock(&self.state);
-            std::mem::take(&mut st.peers)
-        };
-        let mut aborts = Vec::new();
-        let mut tasks = Vec::new();
-        for e in entries.into_values() {
             let _ = e.tx.try_send(Cmd::Close(DisconnectReason::Quitting));
             aborts.push(e.task.abort_handle());
             tasks.push(e.task);
@@ -1385,41 +1638,115 @@ enum Class {
     Block,
     /// Q7: 8 requests we must serve, disconnect.
     Request,
-    /// No row in the ADR; 64 unsolicited-or-pending responses, reject and score. ponytail:
-    /// request tracking makes a response without a request an offence.
+    /// No row in the ADR; 64 pending responses, reject and score. A snap/xpre answer that matches
+    /// no request we sent ([`Asked`]) is dropped.
     Response,
     /// Q5: 128, reject, no score.
     Tx,
 }
 
+/// Byte budgets of one peer's queues: count caps alone let 64 responses of `MAX_MESSAGE`
+/// pin 640 MiB. Each class has its own, so load in one never refuses another; past it a message
+/// is refused as by a full queue of its class. BFT messages are a few KiB and stay count-bound.
+/// Responses: our snap client asks 2 MiB with one request in flight (`xone-snap` `client.rs`
+/// `request_bytes`), eth answers stop near 2 MiB (`xone-node` `chain.rs` `SOFT_LIMIT`).
+const RESPONSE_BYTES: usize = 32 << 20;
+/// Requests are hash or path lists: at most 1024 bodies or receipts served (`chain.rs`
+/// `MAX_SERVE`), 4096 snap items (`xone-snap` `MAX_REQUEST_ITEMS`), about 135 KiB, eight queued.
+const REQUEST_BYTES: usize = 2 << 20;
+/// A full-size `NewBlock` and room for another.
+const BLOCK_BYTES: usize = 2 * codes::MAX_MESSAGE;
+/// Broadcasts fill about 100 KiB (`xone-builder` `MAX_TX_PACKET_SIZE`), pooled answers 2 MiB
+/// (`SOFT_LIMIT`): the 128 slots of broadcasts, or several answers.
+const TX_BYTES: usize = 16 << 20;
+
+/// A count-bound queue that also holds at most `max` body bytes.
+struct ByteQueue {
+    q: BoundedQueue<(usize, Message)>,
+    held: usize,
+    max: usize,
+    policy: Overflow,
+}
+
+impl ByteQueue {
+    fn new(cap: usize, policy: Overflow, max: usize) -> Self {
+        Self {
+            q: BoundedQueue::new(cap, policy),
+            held: 0,
+            max,
+            policy,
+        }
+    }
+
+    fn push(&mut self, m: Message, size: usize) -> Push<Message> {
+        // one message larger than the whole budget is dropped, never a disconnect
+        if size > self.max {
+            return Push::Rejected(m);
+        }
+        if self.held.saturating_add(size) > self.max {
+            return match self.policy {
+                Overflow::DisconnectPeer => Push::Disconnect(m),
+                _ => Push::Rejected(m),
+            };
+        }
+        match self.q.push((size, m)) {
+            Push::Accepted => {
+                self.held += size;
+                Push::Accepted
+            }
+            Push::Evicted((n, old)) => {
+                self.held = self.held + size - n;
+                Push::Evicted(old)
+            }
+            Push::Rejected((_, m)) => Push::Rejected(m),
+            Push::Disconnect((_, m)) => Push::Disconnect(m),
+            Push::Full((_, m)) => Push::Full(m),
+        }
+    }
+
+    fn pop(&mut self) -> Option<Message> {
+        let (n, m) = self.q.pop()?;
+        self.held -= n;
+        Some(m)
+    }
+
+    fn front_size(&self) -> Option<usize> {
+        self.q.front().map(|(n, _)| *n)
+    }
+}
+
 struct Queues {
     bft: BoundedQueue<Message>,
-    block: BoundedQueue<Message>,
-    request: BoundedQueue<Message>,
-    response: BoundedQueue<Message>,
-    tx: BoundedQueue<Message>,
+    block: ByteQueue,
+    request: ByteQueue,
+    response: ByteQueue,
+    tx: ByteQueue,
+    /// The snap/xpre requests whose answers `response` takes.
+    asked: Asked,
 }
 
 impl Queues {
     fn new() -> Self {
         Self {
             bft: BoundedQueue::new(256, Overflow::DropOldest),
-            block: BoundedQueue::new(16, Overflow::Reject),
-            request: BoundedQueue::new(8, Overflow::DisconnectPeer),
-            response: BoundedQueue::new(64, Overflow::Reject),
-            tx: BoundedQueue::new(128, Overflow::Reject),
+            block: ByteQueue::new(16, Overflow::Reject, BLOCK_BYTES),
+            request: ByteQueue::new(8, Overflow::DisconnectPeer, REQUEST_BYTES),
+            response: ByteQueue::new(64, Overflow::Reject, RESPONSE_BYTES),
+            tx: ByteQueue::new(128, Overflow::Reject, TX_BYTES),
+            asked: Asked::default(),
         }
     }
 
-    fn push(&mut self, c: Class, m: Message) -> Push<Message> {
+    /// Queue `m`, whose wire body is `size` bytes.
+    fn push(&mut self, c: Class, m: Message, size: usize) -> Push<Message> {
         match c {
-            Class::Bft => &mut self.bft,
+            Class::Bft => return self.bft.push(m),
             Class::Block => &mut self.block,
             Class::Request => &mut self.request,
             Class::Response => &mut self.response,
             Class::Tx => &mut self.tx,
         }
-        .push(m)
+        .push(m, size)
     }
 
     /// Consensus first, then blocks, requests, responses, transactions (ADR-007 section 3).
@@ -1432,12 +1759,21 @@ impl Queues {
             .or_else(|| self.tx.pop())
     }
 
+    /// The body size of the message [`Self::pop`] returns; BFT messages count none.
+    fn next_size(&self) -> Option<usize> {
+        if !self.bft.is_empty() {
+            return Some(0);
+        }
+        self.block
+            .front_size()
+            .or_else(|| self.request.front_size())
+            .or_else(|| self.response.front_size())
+            .or_else(|| self.tx.front_size())
+    }
+
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.bft.is_empty()
-            && self.block.is_empty()
-            && self.request.is_empty()
-            && self.response.is_empty()
-            && self.tx.is_empty()
+        self.next_size().is_none()
     }
 }
 
@@ -1450,12 +1786,14 @@ fn class(m: &Message) -> Option<Class> {
         | Message::GetReceipts { .. }
         | Message::GetPooledTransactions { .. }
         | Message::GetBlockAccessLists { .. }
-        | Message::GetCells { .. } => Class::Request,
+        | Message::GetCells { .. }
+        | Message::GetCellsIndexed { .. } => Class::Request,
         Message::BlockHeaders { .. }
         | Message::BlockBodies { .. }
         | Message::Receipts { .. }
         | Message::BlockAccessLists { .. }
-        | Message::Cells { .. } => Class::Response,
+        | Message::Cells { .. }
+        | Message::CellsIndexed { .. } => Class::Response,
         // pooled-tx answers are shed with tx gossip when the app is slow; as responses
         // they filled the queue during an app stall and dropped every peer that answered us
         Message::Transactions(_)
@@ -1474,6 +1812,48 @@ fn class(m: &Message) -> Option<Class> {
         // Status after the handshake is a violation, handled by the caller; 0x08 (legacy OrderTx) is drained.
         Message::Status(_) | Message::Drained { .. } => return None,
     })
+}
+
+/// How long a snap/xpre request we sent may take: the longest wait of our clients, `xone-node`
+/// `snapsync.rs` `SNAP_TIMEOUT` (the `xone-snap` scheduler gives up at `rate.rs` `MAX_TIMEOUT`).
+const ASKED_TIMEOUT: Duration = Duration::from_secs(120);
+/// Requests remembered per session; past it the oldest is forgotten. Our clients keep one in
+/// flight per peer.
+const ASKED_MAX: usize = 64;
+
+/// The snap/xpre requests this node sent on one session: capability, answer code, request id
+/// and deadline.
+#[derive(Default)]
+struct Asked(std::collections::VecDeque<(Sub, u64, u64, Instant)>);
+
+impl Asked {
+    /// Request `code` is answered by `code + 1` in snap/1, snap/2 and xpre/1 (`xone-snap`
+    /// `codec.rs` and `preimage.rs` code tables).
+    fn sent(&mut self, sub: Sub, code: u64, id: u64, now: Instant) {
+        if self.0.len() == ASKED_MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back((sub, code + 1, id, now + ASKED_TIMEOUT));
+    }
+
+    /// Takes the request answered by `code` with `id`; true if it was in time.
+    fn answer(&mut self, sub: Sub, code: u64, id: u64, now: Instant) -> bool {
+        let Some(i) = self
+            .0
+            .iter()
+            .position(|a| (a.0, a.1, a.2) == (sub, code, id))
+        else {
+            return false;
+        };
+        self.0.remove(i).is_some_and(|a| now <= a.3)
+    }
+}
+
+/// The request id of a snap/xpre message: the first item of its list.
+fn sub_id(body: &[u8]) -> Option<u64> {
+    let mut b = body;
+    alloy_rlp::Header::decode(&mut b).ok().filter(|h| h.list)?;
+    u64::decode(&mut b).ok()
 }
 
 /// Request id of the required-block challenge under eth/101. The application counts up from 1.
@@ -1539,15 +1919,22 @@ impl Peers {
         Ok(())
     }
 
-    fn enqueue(&self, id: &PeerId, q: &mut Queues, msg: Message) -> Result<(), DisconnectReason> {
+    /// Queue `msg`, decoded from a wire body of `size` bytes.
+    fn enqueue(
+        &self,
+        id: &PeerId,
+        q: &mut Queues,
+        msg: Message,
+        size: usize,
+    ) -> Result<(), DisconnectReason> {
         let Some(c) = class(&msg) else { return Ok(()) };
-        match q.push(c, msg) {
+        match q.push(c, msg, size) {
             Push::Accepted => Ok(()),
             Push::Evicted(_) | Push::Full(_) => {
                 self.meter.in_full();
                 Ok(())
             }
-            Push::Rejected(m) if matches!(c, Class::Block | Class::Response) => {
+            Push::Rejected(m) if c == Class::Response => {
                 let r = self.offend(id, Offence::RateExceeded);
                 if r.is_err() {
                     tracing::debug!(target: "xone_net::peer", "peer {}: {c:?} queue full, code {} rejected, rate score past threshold", short(id), m.code());
@@ -1581,19 +1968,31 @@ impl Peers {
             .iter()
             .find(|(sub, base)| code >= *base && code < base + sub.codes())
         {
+            if !sub.is_request(code - base) {
+                let Some(id) = sub_id(body) else {
+                    return self.offend(&s.id, Offence::Malformed);
+                };
+                // unmatched or late: not scored, a forgotten request looks the same (geth logs it)
+                if !q.asked.answer(*sub, code - base, id, Instant::now()) {
+                    tracing::debug!(target: "xone_net::peer", "peer {}: {sub:?} answer {} id {id} is not for an open request", short(&s.id), code - base);
+                    return Ok(());
+                }
+            }
             let msg = Message::Sub {
                 sub: *sub,
                 code: code - base,
                 body: body.to_vec().into(),
             };
-            return self.enqueue(&s.id, q, msg);
+            return self.enqueue(&s.id, q, msg, body.len());
         }
         if codes::is_bft(code) {
             // Strict decode, size cap and dedup: malformed and oversized BFT messages are scored
             // and dropped (geth drops them silently), the session goes on until the threshold.
             let r = lock(&self.state).gossip.receive(&s.id, code, body);
             return match r {
-                Receive::Accepted { msg, .. } => self.enqueue(&s.id, q, Message::Bft(msg)),
+                Receive::Accepted { msg, .. } | Receive::Repeat { msg, .. } => {
+                    self.enqueue(&s.id, q, Message::Bft(msg), body.len())
+                }
                 Receive::Reject(off) => self.offend(&s.id, off),
                 Receive::Duplicate | Receive::UnknownPeer => Ok(()),
             };
@@ -1628,7 +2027,7 @@ impl Peers {
                         }
                     }
                 }
-                self.enqueue(&s.id, q, msg)
+                self.enqueue(&s.id, q, msg, body.len())
             }
             Err(e) => {
                 // Like geth, an undecodable data-plane message ends the session, trusted or not.
@@ -1686,7 +2085,7 @@ async fn session<Io>(
         inbound: s.inbound,
         subs: subs.iter().map(|(x, _)| *x).collect(),
     };
-    p.fanout(&ev);
+    p.fanout(&ev, 0);
     let _ = p.events.send(ev).await;
     let mut q = Queues::new();
     // A Ping goes out every `ping_interval` whatever other traffic flows, as in geth: only a
@@ -1705,6 +2104,9 @@ async fn session<Io>(
             ping = None;
         }
         let ping_wake = ping.map_or(next_ping, |(_, deadline)| deadline);
+        let freed = p.budget.freed.notified();
+        let next = q.next_size();
+        let fits = next.is_some_and(|n| p.budget.fits(p.event_bytes(), n));
         tokio::select! {
             biased;
             cmd = next_cmd(&mut own_rx, &mut rx) => match cmd {
@@ -1721,6 +2123,9 @@ async fn session<Io>(
                         match timeout(p.cfg.write_timeout, conn.send(base + code, &body)).await {
                             Ok(Ok(())) => wire.sent(base + code),
                             _ => break (DisconnectReason::NetworkError, true),
+                        }
+                        if let Some(id) = sub_id(&body).filter(|_| sub.is_request(code)) {
+                            q.asked.sent(sub, code, id, Instant::now());
                         }
                     }
                 }
@@ -1751,16 +2156,19 @@ async fn session<Io>(
                 Some(Cmd::Close(r)) => break (r, false),
                 None => break (DisconnectReason::Quitting, false),
             },
-            permit = p.events.reserve(), if !q.is_empty() => match permit {
+            permit = p.events.reserve(), if fits => match permit {
                 Ok(permit) => {
-                    if let Some(msg) = q.pop() {
-                        let ev = Event::Message { peer: s.id, msg };
-                        p.fanout(&ev);
-                        permit.send(ev);
+                    if let Some((n, held)) = next.and_then(|n| Some((n, p.budget.charge(n)?))) {
+                        if let Some(msg) = q.pop() {
+                            let ev = Event::Message { peer: s.id, msg, held };
+                            p.fanout(&ev, n);
+                            permit.send(ev);
+                        }
                     }
                 }
                 Err(_) => break (DisconnectReason::Quitting, false),
             },
+            _ = freed, if next.is_some() && !fits => {}
             _ = sleep_until(challenge.as_ref().map_or(last_rx, |c| c.deadline)), if challenge.as_ref().is_some_and(|c| !c.unsent) => {
                 p.refused.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!("peer refused  id={}  reason=required-block  no answer in {:?}", short(&s.id), p.cfg.required_timeout);
@@ -1927,7 +2335,7 @@ async fn session_end<Io>(
     }
     // best effort: the application may have stopped listening
     let sent = timeout(p.cfg.disconnect_timeout, {
-        p.fanout(&Event::Disconnected { peer: s.id });
+        p.fanout(&Event::Disconnected { peer: s.id }, 0);
         p.events.send(Event::Disconnected { peer: s.id })
     })
     .await;
@@ -1945,7 +2353,7 @@ mod unreserved_tests {
     use secp256k1::SecretKey;
 
     fn peers() -> Peers {
-        let k = SecretKey::from_slice(&[7u8; 32]).expect("key");
+        let k = SecretKey::from_secret_bytes([7u8; 32]).expect("key");
         Peers::new(Config::new("xone/test", 551, B256::ZERO), k).0
     }
 
@@ -1966,6 +2374,220 @@ mod unreserved_tests {
         p.accept_non_reserved();
         assert!(!p.unreserved_denied());
         assert_eq!(p.banned(), vec![ordinary]);
+    }
+
+    fn session(id: PeerId) -> Session {
+        Session {
+            id,
+            seq: 0,
+            version: 100,
+            nested_cells: false,
+            inbound: true,
+            rank: 0,
+            head: B256::ZERO,
+        }
+    }
+
+    /// A snap answer `[id, bytes]` of about `len` bytes.
+    fn answer(id: u64, len: usize) -> Vec<u8> {
+        use alloy_rlp::Encodable;
+        let pad = vec![0u8; len];
+        let mut b = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: id.length() + pad.as_slice().length(),
+        }
+        .encode(&mut b);
+        id.encode(&mut b);
+        pad.as_slice().encode(&mut b);
+        b
+    }
+
+    /// Snap answers are held by bytes, not only by count. 64 bodies of 1 MiB fit the
+    /// 64-slot response queue; at most 32 MiB of them may stay queued, popping frees it, and a
+    /// full response budget does not refuse the peer's requests.
+    #[test]
+    fn inbound_queues_hold_bytes_not_only_messages() {
+        const BUDGET: usize = 32 << 20;
+        let p = peers();
+        let s = session(pid(3));
+        let subs = [(Sub::Snap, 0x20)];
+        let body = answer(7, 1 << 20);
+        let mut q = Queues::new();
+        let drain = |q: &mut Queues| {
+            let mut held = 0;
+            while let Some(m) = q.pop() {
+                if let Message::Sub { code: 1, body, .. } = m {
+                    held += body.len();
+                }
+            }
+            held
+        };
+        for _ in 0..64 {
+            q.asked.sent(Sub::Snap, 0, 7, Instant::now());
+            // AccountRange (snap code 1); past the score threshold Err is fine
+            let _ = p.on_message(&s, &subs, 0x21, &body, &mut q, &mut None);
+        }
+        // GetAccountRange (snap code 0), small: its own queue still takes it
+        let r = p.on_message(&s, &subs, 0x20, &[0u8; 64], &mut q, &mut None);
+        assert!(r.is_ok(), "full responses refuse a small request: {r:?}");
+        let held = drain(&mut q);
+        assert!(
+            held <= BUDGET,
+            "one peer's response queue holds {} MiB",
+            held >> 20
+        );
+        assert!(
+            held >= BUDGET - body.len(),
+            "the budget admits up to {BUDGET} bytes, got {held}"
+        );
+        q.asked.sent(Sub::Snap, 0, 7, Instant::now());
+        let _ = p.on_message(&s, &subs, 0x21, &body, &mut q, &mut None);
+        assert_eq!(drain(&mut q), body.len(), "popping frees the budget");
+        // an idle peer's single request larger than the request budget is dropped, not a disconnect
+        let (s, mut q) = (session(pid(4)), Queues::new());
+        let r = p.on_message(&s, &subs, 0x20, &vec![0u8; 3 << 20], &mut q, &mut None);
+        assert!(
+            r.is_ok(),
+            "one oversized request ends an idle session: {r:?}"
+        );
+        assert!(q.is_empty(), "an oversized request is not queued");
+    }
+
+    /// A snap answer we never asked for is dropped before it is queued and is not scored:
+    /// past eviction from `Asked` a late answer looks the same.
+    #[test]
+    fn unsolicited_snap_answer_is_dropped_without_offence() {
+        let p = peers();
+        let s = session(pid(5));
+        let subs = [(Sub::Snap, 0x20), (Sub::Xpre, 0x28)];
+        let mut q = Queues::new();
+        // asked on snap, answered on xpre: still not ours
+        q.asked.sent(Sub::Snap, 0, 1, Instant::now());
+        let r = p.on_message(&s, &subs, 0x29, &answer(1, 64), &mut q, &mut None);
+        assert!(r.is_ok(), "{r:?}");
+        for id in 2..10 {
+            let r = p.on_message(&s, &subs, 0x21, &answer(id, 64), &mut q, &mut None);
+            assert!(r.is_ok(), "an unsolicited answer is an offence: {r:?}");
+        }
+        assert!(q.is_empty(), "an unsolicited AccountRange is queued");
+        // 75 points of our own stay below the threshold only if the answers added none
+        for _ in 0..3 {
+            assert!(
+                p.offend(&s.id, Offence::Invalid).is_ok(),
+                "the peer was scored"
+            );
+        }
+    }
+
+    /// An answer with the id of a request but another code is dropped and leaves the
+    /// request open for its own answer.
+    #[test]
+    fn wrong_code_answer_leaves_the_request_open() {
+        let p = peers();
+        let s = session(pid(7));
+        let subs = [(Sub::Snap, 0x20)];
+        let mut q = Queues::new();
+        q.asked.sent(Sub::Snap, 0, 4, Instant::now());
+        // StorageRanges (code 3) for a GetAccountRange
+        let r = p.on_message(&s, &subs, 0x23, &answer(4, 64), &mut q, &mut None);
+        assert!(r.is_ok(), "{r:?}");
+        assert!(q.is_empty(), "a StorageRanges answers a GetAccountRange");
+        let r = p.on_message(&s, &subs, 0x21, &answer(4, 64), &mut q, &mut None);
+        assert!(r.is_ok(), "{r:?}");
+        assert!(matches!(
+            q.pop(),
+            Some(Message::Sub {
+                sub: Sub::Snap,
+                code: 1,
+                ..
+            })
+        ));
+    }
+
+    /// The answer to a request we sent reaches the application once; a second copy is
+    /// dropped.
+    #[test]
+    fn solicited_snap_and_xpre_answers_are_delivered() {
+        let p = peers();
+        let s = session(pid(6));
+        let subs = [(Sub::Snap, 0x20), (Sub::Xpre, 0x28)];
+        let mut q = Queues::new();
+        q.asked.sent(Sub::Snap, 0, 9, Instant::now());
+        q.asked.sent(Sub::Xpre, 0, 9, Instant::now());
+        for code in [0x21, 0x29] {
+            let r = p.on_message(&s, &subs, code, &answer(9, 64), &mut q, &mut None);
+            assert!(r.is_ok(), "{r:?}");
+        }
+        assert!(matches!(
+            q.pop(),
+            Some(Message::Sub {
+                sub: Sub::Snap,
+                code: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            q.pop(),
+            Some(Message::Sub {
+                sub: Sub::Xpre,
+                code: 1,
+                ..
+            })
+        ));
+        let _ = p.on_message(&s, &subs, 0x21, &answer(9, 64), &mut q, &mut None);
+        assert!(q.is_empty(), "a repeated answer is queued");
+    }
+
+    /// An answer after `ASKED_TIMEOUT` is dropped and does not score the peer.
+    #[tokio::test(start_paused = true)]
+    async fn late_snap_answer_is_dropped_without_offence() {
+        let p = peers();
+        let s = session(pid(8));
+        let subs = [(Sub::Snap, 0x20)];
+        let mut q = Queues::new();
+        for id in 0..8 {
+            q.asked.sent(Sub::Snap, 0, id, Instant::now());
+        }
+        tokio::time::advance(ASKED_TIMEOUT + Duration::from_secs(1)).await;
+        for id in 0..8 {
+            let r = p.on_message(&s, &subs, 0x21, &answer(id, 64), &mut q, &mut None);
+            assert!(r.is_ok(), "a late answer is an offence: {r:?}");
+        }
+        assert!(q.is_empty(), "a late answer is queued");
+        assert!(
+            q.asked.0.is_empty(),
+            "a late answer leaves its request open"
+        );
+    }
+
+    /// A dropped event gives its bytes back and wakes the waiting sessions; a clone holds
+    /// none; one message larger than the budget passes when nothing else is held.
+    #[tokio::test]
+    async fn event_budget_returns_bytes_on_drop() {
+        let b = Arc::new(Budget {
+            held: AtomicUsize::new(0),
+            max: 10,
+            freed: Notify::new(),
+        });
+        let held = |b: &Budget| b.held.load(Ordering::Acquire);
+        let big = b.charge(25).expect("a large message alone is refused");
+        assert!(b.charge(1).is_none(), "charged past the budget");
+        drop(big.clone());
+        assert_eq!(held(&b), 25, "a clone gave bytes back");
+        let freed = b.freed.notified();
+        drop(big);
+        timeout(Duration::from_secs(1), freed)
+            .await
+            .expect("a release wakes no waiter");
+        let (x, y) = (
+            b.charge(6).expect("6 of 10"),
+            b.charge(4).expect("10 of 10"),
+        );
+        assert!(b.charge(1).is_none(), "charged past the budget");
+        assert!(b.charge(0).is_some(), "a BFT message waits on the budget");
+        drop((x, y));
+        assert_eq!(held(&b), 0, "bytes leaked");
     }
 }
 

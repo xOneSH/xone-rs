@@ -16,9 +16,6 @@ mod bulletproof;
 mod curve;
 mod ring;
 
-use alloy_primitives::Bytes;
-use revm::precompile::{PrecompileHalt, PrecompileOutput, PrecompileResult};
-
 /// `RequiredGas` of both verifiers.
 pub const PRIVACY_GAS: u64 = 100_000;
 
@@ -32,39 +29,41 @@ pub fn verify_bulletproof(input: &[u8]) -> Result<(), &'static str> {
     bulletproof::run(input)
 }
 
+/// Why a 0x1e or 0x28 call did not succeed. Both burn all gas the call was given. Plain types, so
+/// the EVM crate maps them onto its engine without this crate naming one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Halt {
+    /// The call was given less than [`PRIVACY_GAS`].
+    OutOfGas,
+    /// The verifier rejected the input (XDPoSChain returns this error).
+    Failed(&'static str),
+}
+
 /// 0x1e and 0x28 (XDPoSChain `core/vm/contracts.go:785-829`): fixed 100000 gas, empty output on
-/// success; a failed verification is an error, which burns all gas.
+/// success; a failed verification is an error, which burns all gas. `Ok` is the gas used.
 fn call(
     input: &[u8],
     gas_limit: u64,
-    reservoir: u64,
     verify: fn(&[u8]) -> Result<(), &'static str>,
-) -> PrecompileResult {
+) -> Result<u64, Halt> {
     if gas_limit < PRIVACY_GAS {
-        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
+        return Err(Halt::OutOfGas);
     }
-    match verify(input) {
-        Ok(()) => Ok(PrecompileOutput::new(PRIVACY_GAS, Bytes::new(), reservoir)),
-        Err(e) => Ok(PrecompileOutput::halt(
-            PrecompileHalt::Other(e.into()),
-            reservoir,
-        )),
-    }
+    verify(input).map(|()| PRIVACY_GAS).map_err(Halt::Failed)
 }
 
-/// The 0x1e precompile.
-pub fn ring_signature(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
-    call(input, gas_limit, reservoir, verify_ring_signature)
+/// The 0x1e precompile: gas used (output is always empty) or why it halted.
+pub fn ring_signature(input: &[u8], gas_limit: u64) -> Result<u64, Halt> {
+    call(input, gas_limit, verify_ring_signature)
 }
 
-/// The 0x28 precompile.
-pub fn bulletproof(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
-    call(input, gas_limit, reservoir, verify_bulletproof)
+/// The 0x28 precompile: gas used (output is always empty) or why it halted.
+pub fn bulletproof(input: &[u8], gas_limit: u64) -> Result<u64, Halt> {
+    call(input, gas_limit, verify_bulletproof)
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[derive(serde::Deserialize)]
@@ -103,6 +102,24 @@ mod tests {
         assert!(seen_ok.0 >= 5 && seen_ok.1 >= 4, "{seen_ok:?}");
     }
 
+    /// A valid ring signature passes; one flipped byte in the message fails with the
+    /// deserialize error (the single verify lives in `deserialize`).
+    #[test]
+    fn ring_flipped_byte_fails() {
+        let vs: Vec<Vector> = serde_json::from_str(include_str!("testdata/vectors.json")).unwrap();
+        let v = vs
+            .iter()
+            .find(|v| v.kind == "ring" && v.ok && !v.panic)
+            .unwrap();
+        let mut input = alloy_primitives::hex::decode(&v.input).unwrap();
+        assert_eq!(verify_ring_signature(&input), Ok(()));
+        input[16] ^= 1; // message byte (after numRing and size)
+        assert_eq!(
+            verify_ring_signature(&input),
+            Err("fail to deserialize proof")
+        );
+    }
+
     #[derive(serde::Deserialize)]
     struct Golden {
         name: String,
@@ -133,23 +150,18 @@ mod tests {
             };
             let input = alloy_primitives::hex::decode(&v.input).unwrap();
             assert_eq!(v.required_gas, PRIVACY_GAS, "{}", v.name);
-            let out = run(&input, 200_000, 0).expect("not fatal");
+            let out = run(&input, 200_000);
             match v.error {
                 None => {
-                    assert!(out.is_success(), "{}: {:?}", v.name, out.halt_reason());
-                    assert_eq!(out.gas_used, v.required_gas, "{}", v.name);
-                    assert_eq!(
-                        alloy_primitives::hex::encode(&out.bytes),
-                        v.output,
-                        "{}",
-                        v.name
-                    );
+                    assert_eq!(out, Ok(v.required_gas), "{}", v.name);
+                    // The wrapper always returns empty output.
+                    assert!(v.output.is_empty(), "{}", v.name);
                 }
-                Some(e) => assert!(out.halt_reason().is_some(), "{}: want {e}", v.name),
+                Some(e) => assert!(matches!(out, Err(Halt::Failed(_))), "{}: want {e}", v.name),
             }
-            let oog = run(&input, v.required_gas - 1, 0).expect("not fatal");
-            assert!(
-                matches!(oog.halt_reason(), Some(PrecompileHalt::OutOfGas)),
+            assert_eq!(
+                run(&input, v.required_gas - 1),
+                Err(Halt::OutOfGas),
                 "{}",
                 v.name
             );

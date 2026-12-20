@@ -27,7 +27,7 @@ fuzz_target!(|data: &[u8]| {
             );
         }
         match s {
-            "latest" | "pending" | "safe" | "finalized" => {
+            "latest" | "pending" | "safe" | "finalized" | "committed" => {
                 assert_eq!(parse_tag(s, 100).ok(), Some(100))
             }
             "earliest" => assert_eq!(parse_tag(s, 100).ok(), Some(0)),

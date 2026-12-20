@@ -21,10 +21,8 @@ use std::{
 use tracing::{field::Visit, Event, Level, Metadata, Subscriber};
 use tracing_subscriber::{layer::Context, prelude::*, registry::Registry, Layer};
 
-use crate::{
-    lifecycle::{Service, ServiceError},
-    TokenBucket,
-};
+use crate::lifecycle::{Service, ServiceError};
+use xone_primitives::limits::TokenBucket;
 
 /// ADR-007 Q17.
 pub const QUEUE_LINES: usize = 8192;
@@ -482,11 +480,6 @@ impl LogLayer {
 
 static INSTALLED: OnceLock<LogLayer> = OnceLock::new();
 static INSTALLED_STDOUT: OnceLock<LogLayer> = OnceLock::new();
-
-/// The stdout sink's layer when it runs beside `--log.file`, for its runtime levels.
-pub fn installed_stdout() -> Option<LogLayer> {
-    INSTALLED_STDOUT.get().cloned()
-}
 
 /// The layer of the installed subscriber, `None` before `Logs::start` (runtime level changes).
 pub fn installed() -> Option<LogLayer> {
@@ -1471,13 +1464,15 @@ mod file_sink_tests {
     }
 
     fn tempfile_dir() -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "xone-log-{}-{}",
+            "xone-log-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(&p).unwrap();
         p

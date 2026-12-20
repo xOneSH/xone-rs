@@ -11,7 +11,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -28,6 +28,7 @@ use xone_snap::rpcproof::{verify_account, verify_slot};
 use xone_state::{Account, Missing, StateDiff, StateRead};
 
 use crate::observe::wire;
+use crate::services::gaprpc::{http_json, read_answer, ANSWER_DEADLINE};
 
 /// Methods a fork source may be asked. Anything else, including `eth_send*`, is refused.
 const READ_METHODS: &[&str] = &[
@@ -893,13 +894,10 @@ pub(crate) fn replay_prefix<V: StateRead, E: xone_executor::Env>(
                 return Err(differ("status", r.success.to_string(), ok.to_string()));
             }
         }
+        let cumulative = json_cumulative(spec, header.timestamp, &out.receipts, i);
         for (what, ours, field) in [
             ("gasUsed", r.gas_used, "gasUsed"),
-            (
-                "cumulativeGasUsed",
-                r.cumulative_gas_used,
-                "cumulativeGasUsed",
-            ),
+            ("cumulativeGasUsed", cumulative, "cumulativeGasUsed"),
         ] {
             let theirs = quantity(&want[field])?.saturating_to::<u64>();
             if theirs != ours {
@@ -934,10 +932,36 @@ pub(crate) fn replay_prefix<V: StateRead, E: xone_executor::Env>(
     }
     Ok(Replayed {
         txs: out.receipts.len(),
-        gas_used: out.receipts.last().map_or(0, |r| r.cumulative_gas_used),
+        gas_used: json_cumulative(
+            spec,
+            header.timestamp,
+            &out.receipts,
+            out.receipts.len().saturating_sub(1),
+        ),
         diff: out.diff,
         codes: out.codes,
     })
+}
+
+/// The source's `cumulativeGasUsed` for receipt `i`. Under EIP-8116 each stored field is that
+/// transaction's gas, so the JSON value is the sum through `i`. Otherwise the stored field is
+/// already the running sum.
+fn json_cumulative(
+    spec: &xone_chainspec::ChainSpec,
+    time: u64,
+    receipts: &[xone_evm::special::Receipt],
+    i: usize,
+) -> u64 {
+    let Some(r) = receipts.get(i) else {
+        return 0;
+    };
+    if spec.is_eip8116_at(time) {
+        receipts[..=i]
+            .iter()
+            .fold(0, |sum, r| sum.saturating_add(r.cumulative_gas_used))
+    } else {
+        r.cumulative_gas_used
+    }
 }
 
 /// The pinned state with no replay overlay: what the replay starts from.
@@ -1039,15 +1063,9 @@ impl Rpc {
             body.len()
         );
         s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        let mut raw = Vec::new();
-        // bounded: a source that keeps sending cannot grow the buffer without end
-        let r = (&mut s).take(MAX_ANSWER + 1).read_to_end(&mut raw);
-        if raw.len() as u64 > MAX_ANSWER {
-            return Err(format!("fork source answer above {MAX_ANSWER} bytes"));
-        }
-        if raw.is_empty() {
-            return Err(r.err().map_or("empty answer".into(), |e| e.to_string()));
-        }
+        // bounded in size and in time: a source that keeps sending, or drips, cannot hold the call
+        let raw = read_answer(&mut s, MAX_ANSWER, ANSWER_DEADLINE)
+            .map_err(|e| format!("fork source: {e}"))?;
         let v = http_json(&raw)?;
         if let Some(e) = v.get("error") {
             let msg = e
@@ -1059,47 +1077,6 @@ impl Rpc {
         }
         v.get("result").cloned().ok_or_else(|| "no result".into())
     }
-}
-
-/// The JSON body of an HTTP/1.x 200 answer (plain or chunked).
-pub(crate) fn http_json(raw: &[u8]) -> Result<Value, String> {
-    let at = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("no end of headers")?;
-    let head = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
-    if !head.starts_with("http/1.1 200") && !head.starts_with("http/1.0 200") {
-        return Err(format!("http {}", head.lines().next().unwrap_or("")));
-    }
-    let mut body = &raw[at + 4..];
-    let owned;
-    if head.contains("transfer-encoding: chunked") {
-        let mut out = Vec::new();
-        loop {
-            let nl = body
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .ok_or("bad chunk")?;
-            let n = usize::from_str_radix(
-                String::from_utf8_lossy(&body[..nl])
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim(),
-                16,
-            )
-            .map_err(|_| "bad chunk size")?;
-            body = &body[nl + 2..];
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(body.get(..n).ok_or("short chunk")?);
-            body = body.get(n + 2..).ok_or("short chunk")?;
-        }
-        owned = out;
-        body = &owned;
-    }
-    serde_json::from_slice(body).map_err(|e| e.to_string())
 }
 
 fn quantity(v: &Value) -> Result<U256, String> {
@@ -1162,18 +1139,21 @@ impl<K: Clone + Eq + std::hash::Hash, V> Lru<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
     fn tmp() -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "xone-fork-{}-{}",
+            "xone-fork-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -1216,7 +1196,7 @@ mod tests {
         });
         let mut rpc = Rpc::new(&format!("http://{addr}/")).unwrap();
         let e = rpc.call("eth_chainId", json!([])).unwrap_err();
-        assert!(e.contains("answer above"), "{e}");
+        assert!(e.contains("answer larger than"), "{e}");
         let req = seen.lock().unwrap().clone();
         assert!(req.contains(&format!("Host: {addr}\r\n")), "{req}");
     }
@@ -1398,49 +1378,6 @@ mod tests {
         assert_eq!(cache_dir(Some("/x")), Some(PathBuf::from("/x")));
         let _ = std::fs::remove_dir_all(dir);
     }
-    /// Fork-at-transaction test state: accounts only, BLOCKHASH none, no code.
-    struct Mem(BTreeMapState);
-    type BTreeMapState = std::collections::BTreeMap<Address, Account>;
-    impl StateRead for Mem {
-        fn account(&self, a: Address) -> Option<Account> {
-            self.0.get(&a).cloned()
-        }
-        fn storage(&self, _: Address, _: B256) -> U256 {
-            U256::ZERO
-        }
-        fn root_with(&self, _: &StateDiff) -> Result<B256, Missing> {
-            Ok(B256::ZERO)
-        }
-    }
-    impl xone_consensus::chain::BlockReader for Mem {
-        fn header(&self, _: B256, _: u64) -> Option<xone_consensus::chain::HeaderView> {
-            None
-        }
-        fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<xone_consensus::chain::SignTx>> {
-            None
-        }
-    }
-    impl xone_executor::Env for Mem {
-        fn hash_of(&self, _: u64) -> Option<B256> {
-            None
-        }
-        fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
-            vec![]
-        }
-        fn code(&self, _: B256) -> Option<Bytes> {
-            None
-        }
-        fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn burn(&self, _: u64) -> Option<U256> {
-            None
-        }
-    }
-
     /// An EIP-155 transfer of `value` wei to 0x..01 at 2 gwei, signed by `k`.
     fn transfer(k: &secp256k1::SecretKey, chain: u64, nonce: u64, value: u64) -> Bytes {
         use alloy_rlp::Encodable;
@@ -1465,10 +1402,12 @@ mod tests {
             out
         };
         let digest = keccak256(fields(chain, U256::ZERO, U256::ZERO));
-        let sig = secp256k1::SECP256K1
-            .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(digest.0), k);
+        let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+            secp256k1::Message::from_digest(digest.0),
+            k,
+        );
         let (id, rs) = sig.serialize_compact();
-        let id = u64::try_from(i32::from(id)).unwrap();
+        let id = u64::from(u8::from(id));
         Bytes::from(fields(
             35 + 2 * chain + id,
             U256::from_be_slice(&rs[..32]),
@@ -1481,18 +1420,17 @@ mod tests {
     #[test]
     fn replay_runs_the_prefix_and_stops_on_a_receipt_difference() {
         let spec = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
-        let k = secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
-        let pk = k.public_key(secp256k1::SECP256K1).serialize_uncompressed();
+        let k = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
+        let pk = k.public_key().serialize_uncompressed();
         let from = Address::from_slice(&keccak256(&pk[1..])[12..]);
-        let mut st = BTreeMapState::new();
-        st.insert(
+        let mut state = xone_executor::test_env::MemEnv::default();
+        state.accounts.insert(
             from,
             Account {
                 balance: WideBalance::from(U256::from(10u64).pow(U256::from(18u64))),
                 ..Account::default()
             },
         );
-        let state = Mem(st);
         // Before Hoodi amsterdamTime (1_797_361_944): a post-Amsterdam header needs a
         // block access list, and a plain 21_000 transfer then fails.
         let parent = xone_primitives::Header {
@@ -1500,7 +1438,7 @@ mod tests {
             timestamp: 1_797_361_931,
             gas_limit: 30_000_000,
             base_fee: Some(U256::from(1_000_000_000u64)),
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             excess_blob_gas: Some(0),
             blob_gas_used: Some(0),
             ..Default::default()
@@ -1558,6 +1496,68 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("gasUsed") && e.contains("transaction 0"), "{e}");
+    }
+
+    /// With EIP-8116 the stored receipt field is the transaction's own gas. The source still
+    /// reports a running `cumulativeGasUsed`, and the replay's block gas is that sum.
+    #[test]
+    fn replay_sums_eip8116_per_tx_gas_against_the_source_cumulative() {
+        let mut spec = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
+        let k = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
+        let pk = k.public_key().serialize_uncompressed();
+        let from = Address::from_slice(&keccak256(&pk[1..])[12..]);
+        let mut state = xone_executor::test_env::MemEnv::default();
+        state.accounts.insert(
+            from,
+            Account {
+                balance: WideBalance::from(U256::from(10u64).pow(U256::from(18u64))),
+                ..Account::default()
+            },
+        );
+        let parent = xone_primitives::Header {
+            number: 9,
+            timestamp: 1_797_361_931,
+            gas_limit: 30_000_000,
+            base_fee: Some(U256::from(1_000_000_000u64)),
+            layout: xone_primitives::HeaderLayout::Ethereum,
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(0),
+            ..Default::default()
+        };
+        let header = xone_primitives::Header {
+            number: 10,
+            timestamp: 1_797_361_943,
+            parent_hash: parent.hash(),
+            coinbase: Address::repeat_byte(0xfe),
+            parent_beacon_root: Some(B256::ZERO),
+            ..parent.clone()
+        };
+        spec.eip8116_time = Some(header.timestamp);
+        assert!(spec.is_eip8116_at(header.timestamp));
+        let body = xone_consensus::verify::Body {
+            transactions: vec![
+                transfer(&k, spec.chain_id, 0, 5),
+                transfer(&k, spec.chain_id, 1, 7),
+            ],
+            uncles: vec![],
+            withdrawals: Some(vec![]),
+        };
+        let one = json!({"status": "0x1", "gasUsed": "0x5208", "cumulativeGasUsed": "0x5208", "logs": []});
+        let two = json!({"status": "0x1", "gasUsed": "0x5208", "cumulativeGasUsed": "0xa410", "logs": []});
+        let r = replay_prefix(
+            &spec,
+            &state,
+            &header,
+            &body,
+            2,
+            &parent,
+            &state,
+            &[],
+            &[one, two],
+        )
+        .unwrap();
+        assert_eq!(r.txs, 2);
+        assert_eq!(r.gas_used, 42_000);
     }
 
     /// `--dev.fork-tx` pins the parent of the transaction's block and stores the

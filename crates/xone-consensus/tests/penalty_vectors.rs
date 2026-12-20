@@ -17,8 +17,9 @@ use std::collections::BTreeMap;
 use alloy_primitives::{keccak256, Address, B256};
 use serde::Deserialize;
 use xone_chainspec::{apothem, load_named, ChainSpec};
-use xone_consensus::chain::{BlockReader, Error, HeaderView, PenaltyHistory, SignTx};
+use xone_consensus::chain::{Error, HeaderView, SignTx};
 use xone_consensus::penalty::{same_set, v2};
+use xone_consensus::testkit::MemChain as Chain;
 
 #[derive(Deserialize)]
 struct Vector {
@@ -35,27 +36,6 @@ struct Vector {
     hash15: BTreeMap<String, B256>,
     signs: Vec<(u64, usize, u64)>,
     header_penalties: Vec<usize>,
-}
-
-struct Chain {
-    headers: BTreeMap<B256, HeaderView>,
-    bodies: BTreeMap<B256, Vec<SignTx>>,
-    history: Vec<Vec<Address>>,
-}
-
-impl BlockReader for Chain {
-    fn header(&self, h: B256, _: u64) -> Option<HeaderView> {
-        self.headers.get(&h).copied()
-    }
-    fn sign_txs(&self, h: B256, _: u64) -> Option<Vec<SignTx>> {
-        self.bodies.get(&h).cloned()
-    }
-}
-
-impl PenaltyHistory for Chain {
-    fn penalties(&self, _: B256, back: usize) -> Option<Vec<Address>> {
-        self.history.get(back).cloned()
-    }
 }
 
 fn spec_of(network: &str) -> ChainSpec {
@@ -87,6 +67,7 @@ fn chain(v: &Vector, with_signs: bool) -> (Chain, B256) {
     let mut c = Chain {
         headers: BTreeMap::new(),
         bodies: BTreeMap::new(),
+        numbered_bodies: BTreeMap::new(),
         history: v.history.iter().map(|l| pick(v, l)).collect(),
     };
     for n in v.prev..v.number {
@@ -257,6 +238,7 @@ fn v1_derive(v: &V1Vector) -> Result<(Vec<Address>, Vec<Address>), Error> {
     let mut c = Chain {
         headers: BTreeMap::new(),
         bodies: BTreeMap::new(),
+        numbered_bodies: BTreeMap::new(),
         history: vec![],
     };
     for k in n - 900..n {

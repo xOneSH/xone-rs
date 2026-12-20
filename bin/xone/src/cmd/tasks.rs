@@ -59,7 +59,7 @@ pub const TOPICS: &[Topic] = &[
         title: "Generate a private XDPoS network",
         status: "Private networks: working for follow, sync and archive.",
         examples: &[(
-            "xone network init --out ./net --masternodes 4 --chain-id 1337",
+            "xone network init --out ./net --masternodes 4 --treasury 0x<your-address>",
             "genesis, configs, keys",
         )],
         guides: &["docs/ops/first-follow.md"],

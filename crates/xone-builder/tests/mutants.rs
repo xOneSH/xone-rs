@@ -16,7 +16,7 @@ use std::{fs, path::PathBuf, process::Command};
 const MUTANTS: &[(&str, &str, &str, &str, &str)] = &[
     ("non-candidate sign tx admitted", "validate.rs", "if tx.is_special() && !pool.authority.is_signer(&t.from) {", "if false {", "rules"),
     ("tier floor applied to a special tx", "validate.rs", "if !tx.is_unpriced()\n        && !pool.spec.ethereum_rules\n        && tx.fee_cap() < min_gas_price(&pool.spec, pool.head.number)\n    {", "if tx.fee_cap() < min_gas_price(&pool.spec, pool.head.number) {", "rules"),
-    ("pool minimum tip applied to a special tx", "validate.rs", "if !tx.is_unpriced() && tx.tip_cap() < pool.min_tip && !pool.is_local(&tx.from()) {", "if tx.tip_cap() < pool.min_tip && !pool.is_local(&tx.from()) {", "rules"),
+    ("pool minimum tip applied to a special tx", "validate.rs", "if !tx.is_unpriced() && tip < pool.min_tip && !pool.is_local(&tx.from()) {", "if tip < pool.min_tip && !pool.is_local(&tx.from()) {", "rules"),
     ("tier floor off by one", "validate.rs", "tx.fee_cap() < min_gas_price(&pool.spec, pool.head.number)\n    {\n        return Err(Error::UnderMinGasPrice);", "tx.fee_cap() <= min_gas_price(&pool.spec, pool.head.number)\n    {\n        return Err(Error::UnderMinGasPrice);", "rules"),
     ("balance read as its low 256 bits", "validate.rs", ".map_or(U256::ZERO, |a| a.balance.to_u256().unwrap_or(U256::MAX));", ".map_or(U256::ZERO, |a| a.balance.low());", "rules"),
     ("price bump off", "list.rs", "let pct = U256::from(100u64.saturating_add(bump));", "let pct = U256::from(100u64);", "rules"),

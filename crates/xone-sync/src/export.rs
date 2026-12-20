@@ -116,7 +116,7 @@ mod tests {
     /// empty `extra_data`, so decode would pick the Ethereum layout.
     fn xdc_header() -> Header {
         Header {
-            ethereum_layout: false,
+            layout: xone_primitives::HeaderLayout::Xdc,
             extra_data: Bytes::from(vec![0u8; 32 + 65]),
             ..Header::default()
         }
@@ -134,7 +134,7 @@ mod tests {
         };
         let raw = encode_block(&header, &body);
         let (back_h, back_b) = decode_block(&raw).expect("decode");
-        assert!(!back_h.ethereum_layout);
+        assert!(!back_h.is_ethereum_layout());
         assert_eq!(back_h.number, 55);
         assert_eq!(back_h.withdrawals_hash, header.withdrawals_hash);
         assert_eq!(back_b.withdrawals, Some(vec![]));
@@ -161,7 +161,7 @@ mod tests {
             withdrawals: Some(vec![item.clone()]),
         };
         let (back_h, back_b) = decode_block(&encode_block(&header, &body)).expect("decode");
-        assert!(!back_h.ethereum_layout);
+        assert!(!back_h.is_ethereum_layout());
         assert_eq!(back_b.withdrawals, Some(vec![item]));
     }
 }

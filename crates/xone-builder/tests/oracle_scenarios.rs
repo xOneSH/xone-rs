@@ -12,11 +12,12 @@
 mod common;
 
 use alloy_primitives::{Address, U256};
-use common::{account, vectors, MapState};
+use common::{account, vectors};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use xone_builder::txpool::{special::Authority, Config, Pool, PoolTx};
 use xone_chainspec::Network;
+use xone_state::testkit::MemState;
 
 #[derive(Deserialize)]
 struct Acct {
@@ -100,15 +101,15 @@ fn addr(s: &str) -> Address {
     s.parse().unwrap()
 }
 
-fn state(accts: &BTreeMap<String, Acct>) -> MapState {
-    let mut m = MapState::default();
+fn state(accts: &BTreeMap<String, Acct>) -> MemState {
+    let mut m = MemState::default();
     for (a, v) in accts {
         let code = if v.code.is_empty() {
             Vec::new()
         } else {
             hex(&v.code)
         };
-        m.0.insert(
+        m.accounts.insert(
             addr(a),
             account(
                 v.nonce,
@@ -157,7 +158,7 @@ fn load() -> File {
 
 /// Replay one scenario; with `compare`, check every step against geth's answer. Returns the pool, its
 /// state and the number of steps.
-fn replay(sc: &Scenario, compare: bool) -> (Pool, MapState, usize) {
+fn replay(sc: &Scenario, compare: bool) -> (Pool, MemState, usize) {
     let cfg = Config {
         price_limit: sc.min_tip,
         price_bump: sc.config.price_bump,
@@ -166,6 +167,7 @@ fn replay(sc: &Scenario, compare: bool) -> (Pool, MapState, usize) {
         account_queue: sc.config.account_queue,
         global_queue: sc.config.global_queue,
         lifetime_secs: sc.config.lifetime_secs,
+        ..Config::default()
     };
     // geth's IsSigner is unset when a scenario names no signers and is not syncing; the pool has no unset
     // mode, so such a scenario must not carry a special transaction.
@@ -215,7 +217,7 @@ fn replay(sc: &Scenario, compare: bool) -> (Pool, MapState, usize) {
             "evict" => {
                 pool.evict_expired(&st, NOW);
             }
-            "set_gas_tip" => pool.set_gas_tip(&st, u128::from(step.tip)),
+            "set_gas_tip" => pool.set_min_tip(&st, u128::from(step.tip), true),
             "signers" => pool.set_authority(authority(&step.addrs, step.syncing)),
             other => panic!("op {other}"),
         }

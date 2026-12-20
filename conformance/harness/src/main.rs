@@ -149,6 +149,15 @@ enum Cmd {
         /// Print a progress line every this many blocks.
         #[arg(long, default_value_t = 0)]
         progress: u64,
+        /// Also run every transaction on revm and on evm2 (`xone_evm::api::run_tx`, the state before
+        /// it as the block executor holds it) and report every one whose results differ; exit 1
+        /// on any. The blocks are still verified on the executor. Needs `--features evm2-backend`.
+        #[arg(long = "exec.diff")]
+        exec_diff: bool,
+        /// With --exec.diff, also trace every transaction with the executor's callTracer (withLog;
+        /// 4byteTracer reads the same tree) on both engines; a tree that differs is a divergence.
+        #[arg(long = "exec.trace", requires = "exec_diff")]
+        exec_trace: bool,
     },
     /// DIAGNOSTIC: replay on own state, then compare headers and `eth_getBalance`
     /// with a public JSON-RPC endpoint. This cannot mark the sequential-replay
@@ -274,6 +283,8 @@ fn real(cli: Cli) -> Result<ExitCode, String> {
             ledger,
             diagnose: diag,
             progress,
+            exec_diff,
+            exec_trace,
         } => {
             let net: Network = network.parse().map_err(|e| format!("{e}"))?;
             if from != 0 {
@@ -302,9 +313,15 @@ fn real(cli: Cli) -> Result<ExitCode, String> {
                 progress,
                 gap_offset: 0,
                 dump_state: None,
+                exec_diff,
+                exec_trace,
             };
             let r = run(net, &spec, &blocks, &opts)?;
-            finish(
+            let diverged = !r.shadow.divergences.is_empty();
+            if exec_diff {
+                eprintln!("{}", r.shadow.summary());
+            }
+            let code = finish(
                 &network,
                 "",
                 0,
@@ -315,7 +332,8 @@ fn real(cli: Cli) -> Result<ExitCode, String> {
                 &divergences,
                 Kind::Gate,
                 ledger.as_deref(),
-            )
+            )?;
+            Ok(if diverged { ExitCode::FAILURE } else { code })
         }
         Cmd::Pivot {
             network,
@@ -423,6 +441,8 @@ fn real(cli: Cli) -> Result<ExitCode, String> {
                 progress,
                 gap_offset,
                 dump_state: dump_state.zip(dump_block).map(|(p, b)| (b, p)),
+                exec_diff: false,
+                exec_trace: false,
             };
             let t_run = Instant::now();
             let r = run_from(&spec, start, &blocks[..blocks.len() - 1], &opts)?;

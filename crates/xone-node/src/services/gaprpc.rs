@@ -8,7 +8,9 @@
 //! verified: the account against the state root of the header of `G`, which the node holds and has
 //! linked, each slot against the storage root of that account (`xone_snap::rpcproof`). A forged field
 //! or node fails; a source that withholds fails the sync with a typed error, never an empty pool.
-//! At most 4 requests a second; the requests of one round go in one JSON-RPC batch.
+//! At most 4 requests a second; the requests of one round go in one JSON-RPC batch. A busy source
+//! (HTTP 429 or 5xx, or a dropped connection) is asked again with backoff; several sources
+//! can be given (`--snap.gap-rpc a,b`), each tried in turn.
 
 use std::{
     cell::RefCell,
@@ -31,10 +33,27 @@ const BATCH: usize = 64;
 /// the largest JSON-RPC answer read from the gap-fill endpoint. The largest answers are blocks with
 /// their transactions and receipts; 256 MiB is far above any of them.
 const MAX_ANSWER: u64 = 256 << 20;
+/// The whole-call limit of one answer read.
+pub(crate) const ANSWER_DEADLINE: Duration = Duration::from_secs(300);
 /// A request every 250 ms at most.
 const GAP: Duration = Duration::from_millis(250);
 /// Rounds of "read, ask for what was missing": length, entries, caps, and slack.
 const ROUNDS: usize = 16;
+/// Retries of one request that met HTTP 429, a 5xx or a broken connection (a local xOne RPC
+/// answered 429 to the first batch of a snap sync and the sync stopped).
+const RETRIES: u32 = 6;
+/// First backoff of a retry, doubled each time up to [`RETRY_CAP`].
+const RETRY_BASE: Duration = Duration::from_millis(500);
+/// Longest wait between two tries, a `Retry-After` header included.
+const RETRY_CAP: Duration = Duration::from_secs(30);
+
+/// The URLs of a `--snap.gap-rpc` value: one, or several separated by commas, tried in order.
+pub fn urls(v: &str) -> Vec<&str> {
+    v.split(',')
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .collect()
+}
 
 /// One `eth_getProof` answer, in request order.
 pub struct Reply {
@@ -125,10 +144,25 @@ pub fn pool(f: &mut impl ProofFetch, root: B256, g: u64) -> Result<Vec<Address>,
 /// not this: those still fail the sync.
 pub fn state_unavailable(err: &str) -> bool {
     err.contains("rpc error:")
+        && !no_such_method(err)
         && (err.contains("is not available")
             || err.contains("missing trie node")
             // an xOne node past its state window
-            || err.contains("no state for block"))
+            || err.contains("no state for block")
+            || err.contains("outside the retained state window")
+            || err.contains("too far below the head to prove")
+            // an older xOne node named a block below its window a damaged datadir
+            || err.contains("undone does not give the state root"))
+}
+
+/// The source answered that it has no such JSON-RPC method (public gateways answer `the method
+/// eth_getProof does not exist/is not available`, which is not a pruned state).
+pub fn no_such_method(err: &str) -> bool {
+    err.contains("rpc error:")
+        && (err.contains("-32601")
+            || err.contains("does not exist/is not available")
+            || err.contains("Method not found")
+            || err.contains("method not found"))
 }
 
 /// The host part of a `--snap.gap-rpc` URL for a log line or an error, without path, query or
@@ -144,6 +178,8 @@ pub fn host_of(url: &str) -> String {
 pub enum Probe {
     /// The node answered that it has no state at `number` (its head `head`).
     Pruned { head: u64, number: u64, why: String },
+    /// The node has no `eth_getProof`: it cannot serve a gap block at any depth.
+    NoProof(String),
     /// Not reachable, or an answer that is not about state.
     Other(String),
 }
@@ -179,6 +215,7 @@ fn probe_with(
     ]);
     match call("eth_getProof", params) {
         Ok(_) => Ok(Some((head, number))),
+        Err(e) if no_such_method(&e) => Err(Probe::NoProof(e)),
         Err(e) if state_unavailable(&e) => Err(Probe::Pruned {
             head,
             number,
@@ -194,6 +231,17 @@ pub struct Rpc {
     number: u64,
     last: Option<Instant>,
     pub requests: u64,
+    /// Requests asked again after a 429, a 5xx or a broken connection.
+    pub retries: u64,
+    /// How a retry waits (a test does not sleep).
+    pause: fn(Duration),
+}
+
+/// Why one try of a request failed.
+enum Try {
+    /// Busy or broken in transit: asked again, after `wait` when the source named one.
+    Again(String, Option<Duration>),
+    Fail(String),
 }
 
 impl Rpc {
@@ -205,6 +253,8 @@ impl Rpc {
             number,
             last: None,
             requests: 0,
+            retries: 0,
+            pause: std::thread::sleep,
         })
     }
 
@@ -276,6 +326,37 @@ impl Rpc {
     }
 
     fn post(&mut self, body: &Value) -> Result<Value, String> {
+        let body = body.to_string();
+        let mut wait = RETRY_BASE;
+        let mut tries = 0u32;
+        loop {
+            match self.post_once(&body) {
+                Ok(v) => return Ok(v),
+                Err(Try::Fail(e)) => return Err(e),
+                Err(Try::Again(e, _)) if tries >= RETRIES => {
+                    return Err(format!("{e} (after {RETRIES} retries)"))
+                }
+                Err(Try::Again(e, after)) => {
+                    tries += 1;
+                    self.retries += 1;
+                    let w = after.unwrap_or(wait).min(RETRY_CAP);
+                    // one line for the first retry of a source, then one per 20
+                    if self.retries == 1 || self.retries.is_multiple_of(20) {
+                        eprintln!(
+                            "snap: --snap.gap-rpc {}: {e}; retry {tries} of {RETRIES} in {} ms ({} retries so far)",
+                            self.target.host,
+                            w.as_millis(),
+                            self.retries
+                        );
+                    }
+                    (self.pause)(w);
+                    wait = (wait * 2).min(RETRY_CAP);
+                }
+            }
+        }
+    }
+
+    fn post_once(&mut self, body: &str) -> Result<Value, Try> {
         if let Some(t) = self.last {
             if let Some(w) = GAP.checked_sub(t.elapsed()) {
                 std::thread::sleep(w);
@@ -283,20 +364,44 @@ impl Rpc {
         }
         self.last = Some(Instant::now());
         self.requests += 1;
-        let body = body.to_string();
         let t = &self.target;
+        let again = |e: String| Try::Again(e, None);
         let (mut s, _) =
-            wire::connect(t, true, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+            wire::connect(t, true, Duration::from_secs(10)).map_err(|e| again(e.to_string()))?;
         let req = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             t.path,
             t.host,
             body.len()
         );
-        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        let raw = read_answer(&mut s, MAX_ANSWER)?;
-        http_json(&raw)
+        s.write_all(req.as_bytes())
+            .map_err(|e| again(e.to_string()))?;
+        let raw = read_answer(&mut s, MAX_ANSWER, ANSWER_DEADLINE).map_err(again)?;
+        if let Some((code, after)) = busy(&raw) {
+            return Err(Try::Again(format!("http {code}"), after));
+        }
+        http_json(&raw).map_err(Try::Fail)
     }
+}
+
+/// The status of an answer that asks to come back later: 429 or a 5xx, with its `Retry-After`
+/// in seconds when given. `None` for any other status.
+fn busy(raw: &[u8]) -> Option<(u16, Option<Duration>)> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+    let mut lines = head.lines();
+    let code: u16 = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+    if code != 429 && !(500..600).contains(&code) {
+        return None;
+    }
+    let after = lines
+        .filter_map(|l| l.strip_prefix("retry-after:"))
+        .find_map(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+    Some((code, after))
 }
 
 /// The finalized execution block (number, hash) of the operator's beacon node (`--snap.beacon`):
@@ -359,6 +464,81 @@ pub fn beacon_finalized_exec(url: &str) -> Result<Finalized, String> {
         .and_then(|v| bid_parent(&v))
         .map(Finalized::Hash)
         .map_err(|bid| format!("{full} (envelope: {env}; bid: {bid}) (blinded block: {blinded})"))
+}
+
+/// Pause before the first re-ask of a finalized-block read that failed in transit, doubled up to
+/// [`BEACON_RETRY_CAP`].
+#[cfg(not(test))]
+const BEACON_RETRY_BASE: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const BEACON_RETRY_BASE: Duration = Duration::ZERO;
+/// Longest pause between two re-asks of the beacon node.
+const BEACON_RETRY_CAP: Duration = Duration::from_secs(60);
+/// Most re-asks of one finalized-block read: about nine minutes of waiting in all.
+const BEACON_RETRIES: u32 = 12;
+
+/// Whether a failed finalized-block read ([`beacon_finalized_exec`]) is a matter of timing: a read
+/// that timed out (EAGAIN is how a socket read timeout shows), a dropped or refused connection, an
+/// empty or unfinished answer, HTTP 429 or a 5xx, or a 404 (the finalized block or its envelope is not
+/// there yet). Anything else (a malformed URL, TLS, a refusal such as 401 or 403, a body that is not
+/// the expected JSON) is the operator's to fix and is not asked again.
+pub(crate) fn beacon_error_is_transient(e: &str) -> bool {
+    let e = e.to_ascii_lowercase();
+    const IO: [&str; 11] = [
+        "os error 11)",
+        "resource temporarily unavailable",
+        "timed out",
+        "would block",
+        "answer not complete",
+        "empty answer",
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "broken pipe",
+        "unexpected eof",
+    ];
+    if IO.iter().any(|m| e.contains(m)) {
+        return true;
+    }
+    e.match_indices("http http/1.1 ").any(|(i, m)| {
+        e[i + m.len()..]
+            .split_whitespace()
+            .next()
+            .and_then(|c| c.parse::<u16>().ok())
+            .is_some_and(|c| c == 404 || c == 429 || (500..600).contains(&c))
+    })
+}
+
+/// [`beacon_finalized_exec`], asked again with backoff while it fails in transit
+/// ([`beacon_error_is_transient`]), up to [`BEACON_RETRIES`] times. `pause` waits and returns false
+/// when the caller must stop; `say` gets one line per re-ask. A failure that is not transient is
+/// returned at once, and so is the last one when the tries are used up.
+pub fn beacon_finalized_retrying(
+    url: &str,
+    pause: &mut dyn FnMut(Duration) -> bool,
+    say: &mut dyn FnMut(&str),
+) -> Result<Finalized, String> {
+    let mut wait = BEACON_RETRY_BASE;
+    let mut tries = 0u32;
+    loop {
+        let e = match beacon_finalized_exec(url) {
+            Ok(f) => return Ok(f),
+            Err(e) => e,
+        };
+        if !beacon_error_is_transient(&e) || tries >= BEACON_RETRIES {
+            return Err(e);
+        }
+        tries += 1;
+        say(&format!(
+            "--snap.beacon did not answer in time ({}); asking again in {} s (retry {tries} of {BEACON_RETRIES})",
+            e.chars().take(160).collect::<String>(),
+            wait.as_secs()
+        ));
+        if !pause(wait) {
+            return Err(e);
+        }
+        wait = (wait * 2).min(BEACON_RETRY_CAP);
+    }
 }
 
 /// `data.message.body.signed_execution_payload_bid.message.parent_block_hash` of a Gloas block: the
@@ -472,19 +652,38 @@ pub(crate) fn beacon_get_with(url: &str, path: &str, headers: &[String]) -> Resu
         t.authority()
     );
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    http_json(&read_answer(&mut s, MAX_ANSWER)?)
+    http_json(&read_answer(&mut s, MAX_ANSWER, ANSWER_DEADLINE)?)
 }
 
-/// An HTTP answer read up to `max` bytes (the beacon read had no cap). A TLS peer that closes without
-/// close_notify ends the read with an error after the body, so an error with bytes read is not a failure.
-pub(crate) fn read_answer(r: &mut impl Read, max: u64) -> Result<Vec<u8>, String> {
+/// An HTTP answer read up to `max` bytes (the beacon read had no cap) and within `total` for the
+/// whole call: a peer that sends one byte per read timeout cannot hold the caller for ever. The
+/// deadline is checked between reads, so a call may overrun it by one socket read timeout.
+/// A TLS peer that closes without close_notify ends the read with an error after the body, so an
+/// error with bytes read is not a failure.
+pub(crate) fn read_answer(r: &mut impl Read, max: u64, total: Duration) -> Result<Vec<u8>, String> {
+    let end = Instant::now() + total;
     let mut raw = Vec::new();
-    let res = r.take(max.saturating_add(1)).read_to_end(&mut raw);
+    let mut chunk = [0u8; 16 * 1024];
+    let mut res = Ok(());
+    loop {
+        if Instant::now() >= end {
+            return Err(format!("answer not complete within {}s", total.as_secs()));
+        }
+        match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        }
+        if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max {
+            return Err(format!("answer larger than {max} bytes"));
+        }
+    }
     if raw.is_empty() {
         return Err(res.err().map_or("empty answer".into(), |e| e.to_string()));
-    }
-    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max {
-        return Err(format!("answer larger than {max} bytes"));
     }
     Ok(raw)
 }
@@ -492,6 +691,19 @@ pub(crate) fn read_answer(r: &mut impl Read, max: u64) -> Result<Vec<u8>, String
 fn finalized_of(v: &Value, field: &str) -> Result<(u64, B256), String> {
     let p = descend(v, &["data", "message", "body", field])?;
     payload_numbers(p, &format!("data.message.body.{field}"))
+}
+
+/// Whether a header block has `Transfer-Encoding` with `chunked` as the last coding (RFC 9112
+/// 6.1): the name in any case, any spacing, a list such as `gzip, chunked`.
+fn is_chunked(head: &str) -> bool {
+    head.lines().skip(1).any(|l| {
+        l.split_once(':').is_some_and(|(n, v)| {
+            n.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.rsplit(',')
+                    .next()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
 }
 
 /// The JSON body of an HTTP/1.1 response (status 200, identity or chunked).
@@ -506,7 +718,7 @@ pub(crate) fn http_json(raw: &[u8]) -> Result<Value, String> {
     }
     let mut body = &raw[at + 4..];
     let owned;
-    if head.contains("transfer-encoding: chunked") {
+    if is_chunked(&head) {
         let mut out = Vec::new();
         loop {
             let nl = body
@@ -619,6 +831,226 @@ fn reply_of(r: &Value) -> Result<Reply, String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_block_outside_the_window_of_an_xone_node_is_state_unavailable() {
+        for m in [
+            "state of block 110075850 is outside the retained state window (oldest 110075900)",
+            "more than 1000000 state changes between block 7 and the head 9: too far below the head to prove",
+            // the message of an older xOne node
+            "damaged datadir: the head state with blocks 110075851..=110078991 undone does not give the state root of block 110075850",
+        ] {
+            let e = format!(r#"rpc error: {{"code":-32000,"message":"{m}"}}"#);
+            assert!(super::state_unavailable(&e), "{m}");
+        }
+        assert!(!super::state_unavailable(
+            r#"rpc error: {"code":-32000,"message":"damaged datadir: changeset of block 9"}"#
+        ));
+    }
+
+    #[test]
+    fn gap_rpc_urls_are_split_on_commas() {
+        assert_eq!(super::urls("http://a:1"), ["http://a:1"]);
+        assert_eq!(
+            super::urls(" http://a:1 , https://b/x,,"),
+            ["http://a:1", "https://b/x"]
+        );
+        assert!(super::urls("").is_empty());
+    }
+
+    #[test]
+    fn busy_answers_are_429_and_5xx_with_retry_after() {
+        let a = |s: &str| super::busy(s.as_bytes());
+        assert_eq!(
+            a("HTTP/1.1 429 Too Many Requests\r\n\r\n"),
+            Some((429, None))
+        );
+        assert_eq!(
+            a("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3\r\n\r\n"),
+            Some((503, Some(std::time::Duration::from_secs(3))))
+        );
+        assert_eq!(a("HTTP/1.1 200 OK\r\n\r\n{}"), None);
+        assert_eq!(a("HTTP/1.1 404 Not Found\r\n\r\n"), None);
+    }
+
+    /// A local HTTP server that answers each connection with the next of `answers`.
+    fn serve(answers: Vec<&'static str>) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for a in answers {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let _ = std::io::Write::write_all(&mut s, a.as_bytes());
+            }
+        });
+        url
+    }
+
+    /// A local beacon node that answers each connection with the next of `answers`.
+    fn serve_owned(answers: Vec<String>) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for a in answers {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let _ = std::io::Write::write_all(&mut s, a.as_bytes());
+            }
+        });
+        url
+    }
+
+    fn finalized_block() -> String {
+        let body = format!(
+            r#"{{"data":{{"message":{{"body":{{"execution_payload_header":{{"block_number":"4196000","block_hash":"0x{}"}}}}}}}}}}"#,
+            "ab".repeat(32)
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A read that fails in transit is asked again; the node answers at the second round.
+    #[test]
+    fn a_beacon_node_that_does_not_answer_the_first_read_is_asked_again() {
+        // round one: the three endpoints each close the connection with no answer, as a node that
+        // cannot answer in time does for a client whose read timed out; round two answers
+        let mut answers = vec![String::new(), String::new(), String::new()];
+        answers.push(finalized_block());
+        let url = serve_owned(answers);
+        let mut said = Vec::new();
+        let got = super::beacon_finalized_retrying(&url, &mut |_| true, &mut |l| {
+            said.push(l.to_string())
+        })
+        .unwrap();
+        assert!(matches!(got, super::Finalized::At(4_196_000, _)), "{got:?}");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("retry 1 of"), "{said:?}");
+    }
+
+    /// A node that never answers is asked a bounded number of times, then its error is returned.
+    #[test]
+    fn a_beacon_node_that_never_answers_is_asked_a_bounded_number_of_times() {
+        let url = serve_owned(vec![
+            String::new();
+            3 * (super::BEACON_RETRIES as usize + 1)
+        ]);
+        let mut pauses = 0u32;
+        let e = super::beacon_finalized_retrying(
+            &url,
+            &mut |_| {
+                pauses += 1;
+                true
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(pauses, super::BEACON_RETRIES);
+        assert!(super::beacon_error_is_transient(&e), "{e}");
+    }
+
+    /// A stop asked for while waiting ends the retries at once.
+    #[test]
+    fn a_stop_while_waiting_for_the_beacon_node_ends_the_retries() {
+        let url = serve_owned(vec![String::new(); 3]);
+        let mut pauses = 0u32;
+        let r = super::beacon_finalized_retrying(
+            &url,
+            &mut |_| {
+                pauses += 1;
+                false
+            },
+            &mut |_| {},
+        );
+        assert!(r.is_err());
+        assert_eq!(pauses, 1);
+    }
+
+    /// An answer that is not what was asked for is the operator's to fix: no second ask.
+    #[test]
+    fn a_beacon_answer_that_is_not_the_expected_json_is_not_asked_again() {
+        let bad = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();
+        let url = serve_owned(vec![bad.clone(), bad.clone(), bad]);
+        let mut pauses = 0u32;
+        let e = super::beacon_finalized_retrying(
+            &url,
+            &mut |_| {
+                pauses += 1;
+                true
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(pauses, 0, "{e}");
+    }
+
+    #[test]
+    fn beacon_errors_that_are_timing_are_told_from_the_rest() {
+        for e in [
+            "Resource temporarily unavailable (os error 11)",
+            "x (envelope: http http/1.1 404 not found; bid: Resource temporarily unavailable (os error 11))",
+            "answer not complete within 300s",
+            "empty answer",
+            "http http/1.1 404 not found",
+            "Connection refused (os error 111)",
+            "http http/1.1 503 service unavailable",
+            "http http/1.1 429 too many requests",
+        ] {
+            assert!(super::beacon_error_is_transient(e), "{e}");
+        }
+        for e in [
+            "http http/1.1 401 unauthorized",
+            "http http/1.1 403 forbidden",
+            "no data.message.body.execution_payload.block_hash",
+            "a --beacon.api.header is not `Name: value`",
+            "bad URL host",
+            "no end of headers",
+        ] {
+            assert!(!super::beacon_error_is_transient(e), "{e}");
+        }
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x9\"}";
+
+    #[test]
+    fn a_busy_gap_rpc_is_asked_again_with_backoff() {
+        let url = serve(vec![
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            OK,
+        ]);
+        let mut r = super::Rpc::new(&url, 1).unwrap();
+        r.pause = |_| {};
+        let v = r.call("eth_blockNumber", serde_json::json!([])).unwrap();
+        assert_eq!(v, "0x9");
+        assert_eq!((r.requests, r.retries), (3, 2));
+    }
+
+    #[test]
+    fn a_gap_rpc_that_stays_busy_fails_after_the_retries() {
+        let busy = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+        let url = serve(vec![busy; super::RETRIES as usize + 1]);
+        let mut r = super::Rpc::new(&url, 1).unwrap();
+        r.pause = |_| {};
+        let e = r
+            .call("eth_blockNumber", serde_json::json!([]))
+            .unwrap_err();
+        assert!(e.contains("http 429") && e.contains("retries"), "{e}");
+        assert_eq!(r.retries, u64::from(super::RETRIES));
+    }
+
+    #[test]
+    fn a_client_error_is_not_retried() {
+        let url = serve(vec!["HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"]);
+        let mut r = super::Rpc::new(&url, 1).unwrap();
+        r.pause = |_| {};
+        assert!(r.call("eth_blockNumber", serde_json::json!([])).is_err());
+        assert_eq!(r.retries, 0);
+    }
+
+    #[test]
     fn an_xone_node_past_its_state_window_is_state_unavailable() {
         assert!(super::state_unavailable(
             r#"rpc error: {"code":-32000,"message":"no state for block hash 0x04649a"}"#
@@ -668,7 +1100,7 @@ mod tests {
             );
             order.push((a, cap));
         }
-        order.sort_by(|a, b| b.1.cmp(&a.1));
+        order.sort_by_key(|a| std::cmp::Reverse(a.1));
         want.extend(order.into_iter().map(|(a, _)| a));
         let leaves = slots
             .iter()
@@ -761,6 +1193,26 @@ mod tests {
         }
     }
 
+    /// the public gateways answer "the method eth_getProof does not exist/is not available": that is
+    /// no proof method, not a pruned state.
+    #[test]
+    fn a_gap_rpc_without_eth_getproof_is_not_called_pruned() {
+        let e = r#"rpc error: {"code":-32601,"message":"the method eth_getProof does not exist/is not available"}"#;
+        assert!(no_such_method(e));
+        assert!(!state_unavailable(e));
+        let mut call = |m: &str, _: Value| -> Result<Value, String> {
+            if m == "eth_blockNumber" {
+                Ok(json!("0x3e8"))
+            } else {
+                Err(e.into())
+            }
+        };
+        assert!(matches!(
+            probe_with(&mut call, 500, |_| true),
+            Err(Probe::NoProof(_))
+        ));
+    }
+
     #[test]
     fn an_archive_gap_rpc_passes_and_other_errors_do_not_stop_the_sync() {
         let mut ok = |m: &str, _: Value| -> Result<Value, String> {
@@ -815,17 +1267,38 @@ mod tests {
     #[test]
     fn audit_an_answer_is_read_up_to_its_cap_for_the_beacon_and_the_gap_endpoint() {
         let mut ok = std::io::Cursor::new(vec![7u8; 16]);
-        assert_eq!(read_answer(&mut ok, 16).unwrap().len(), 16);
+        assert_eq!(read_answer(&mut ok, 16, ANSWER_DEADLINE).unwrap().len(), 16);
         let mut big = std::io::Cursor::new(vec![7u8; 17]);
         assert_eq!(
-            read_answer(&mut big, 16).unwrap_err(),
+            read_answer(&mut big, 16, ANSWER_DEADLINE).unwrap_err(),
             "answer larger than 16 bytes"
         );
         // an endless peer is cut at the cap, not read to the end
         let mut endless = std::io::repeat(1u8);
-        assert!(read_answer(&mut endless, 1024).is_err());
+        assert!(read_answer(&mut endless, 1024, ANSWER_DEADLINE).is_err());
         let mut none = std::io::Cursor::new(Vec::new());
-        assert_eq!(read_answer(&mut none, 16).unwrap_err(), "empty answer");
+        assert_eq!(
+            read_answer(&mut none, 16, ANSWER_DEADLINE).unwrap_err(),
+            "empty answer"
+        );
+    }
+
+    /// One byte per 20 ms, as a peer that drips: each read is fast, the call never ends.
+    struct Drip;
+    impl Read for Drip {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(20));
+            b[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_dripping_peer_is_cut_at_the_whole_call_deadline() {
+        let t = Instant::now();
+        let e = read_answer(&mut Drip, u64::MAX, Duration::from_millis(200)).unwrap_err();
+        assert!(e.contains("not complete within"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -961,5 +1434,12 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"resu\r\na\r\nlt\":\"0x1\"}\r\n0\r\n\r\n";
         assert_eq!(http_json(chunked).unwrap()["result"], "0x1");
         assert!(http_json(b"HTTP/1.1 429 Too Many\r\n\r\n").is_err());
+        for h in [
+            "Transfer-Encoding:chunked",
+            "transfer-encoding: gzip, Chunked",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{h}\r\n\r\n7\r\n{{\"a\":1}}\r\n0\r\n\r\n");
+            assert_eq!(http_json(raw.as_bytes()).unwrap()["a"], 1, "{h}");
+        }
     }
 }

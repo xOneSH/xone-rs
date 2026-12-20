@@ -63,7 +63,7 @@ const fn crc_table() -> [u32; 256] {
 }
 static CRC: [u32; 256] = crc_table();
 
-/// CRC-32C (Castagnoli), the checksum of frames, file headers and the journal (ADR-005 section 6.2).
+/// CRC-32C (Castagnoli), the checksum of frames, file headers (ADR-005 section 6.2).
 pub fn crc32c(data: &[u8]) -> u32 {
     !crc32c_update(!0u32, data)
 }
@@ -84,6 +84,8 @@ pub enum Probe {
     Io,
     /// The MDBX commit is applied, then the call reports an error (outcome unknown).
     IoCommitted,
+    /// The MDBX transaction in flight finds the map full: the recoverable `NoSpace` of a write.
+    Full,
 }
 
 pub trait SegFile {
@@ -186,6 +188,9 @@ pub enum SegError {
     /// An XSEG header version this binary does not read.
     #[error("unsupported XSEG version {0}")]
     Format(u16),
+    /// A payload above `MAX_PAYLOAD`: every reader would refuse its frame as damage. Nothing is written.
+    #[error("payload of block {block} is {len} bytes, above the {MAX_PAYLOAD} byte frame limit")]
+    TooLarge { block: u64, len: usize },
 }
 
 impl SegError {
@@ -214,7 +219,7 @@ pub fn chunk_path(s: Segment, chunk_first: u64) -> String {
     format!("{}/{chunk_first:010}.seg", seg_dir(s))
 }
 
-/// Side file of a chunk rewrite ([`Segs::stage_rewrite`]).
+/// Side file of a chunk rewrite ([`Segs::stage_prepend`]).
 fn rewrite_path(s: Segment, chunk_first: u64) -> String {
     format!("{}.rw", chunk_path(s, chunk_first))
 }
@@ -518,6 +523,8 @@ pub const DEFAULT_READERS: usize = 16;
 
 pub struct Segs<D: SegDir> {
     pub dir: D,
+    /// Tells the `Segs` of one store open from another: a [`freeze::FreezeJob`] names the one it came from.
+    id: u64,
     per_file: u64,
     /// Byte ceiling for a chunk file; 0 means the block grid only.
     max_bytes: u64,
@@ -543,8 +550,10 @@ impl<D: SegDir> Segs<D> {
     /// [`Self::new`] with an explicit byte ceiling (`0` = no ceiling).
     pub fn new_with(dir: D, per_file: u64, max_bytes: u64) -> Self {
         let cuts = load_cuts(&dir).unwrap_or_else(|| [Vec::new(), Vec::new(), Vec::new()]);
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
             dir,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             per_file,
             max_bytes,
             cuts,
@@ -670,6 +679,20 @@ impl<D: SegDir> Segs<D> {
         Ok(f)
     }
 
+    /// Re-reads the byte-ceiling cuts from `static/chunk-index.v1`. A reader [`Segs`] loads them
+    /// once: a cut its store adds later (a chunk that reached the byte ceiling) moves the blocks
+    /// from the cut onward to a new file, which the reader would not look in.
+    /// Returns whether the cuts changed.
+    pub fn reload_cuts(&mut self) -> bool {
+        match load_cuts(&self.dir) {
+            Some(c) if c != self.cuts => {
+                self.cuts = c;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn per_file(&self) -> u64 {
         self.per_file
     }
@@ -688,6 +711,12 @@ impl<D: SegDir> Segs<D> {
 
     /// Appends the frame of `block`. Creates the chunk file, with its header, when `block` opens a chunk.
     pub fn stage(&mut self, s: Segment, block: u64, payload: &[u8]) -> Result<Staged, SegError> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(SegError::TooLarge {
+                block,
+                len: payload.len(),
+            });
+        }
         let i = idx(s);
         let mut chunk = self.chunk(s, block);
         let mut key = (i, chunk);
@@ -762,19 +791,10 @@ impl<D: SegDir> Segs<D> {
         Ok(())
     }
 
-    /// Writes the new content of a chunk that holds committed bytes to its side file and syncs it.
-    /// The live chunk is not touched: [`Self::finish_rewrite`] puts the side file in its place once
-    /// a manifest that describes the new layout is committed.
-    pub fn stage_rewrite(&mut self, s: Segment, chunk: u64, frames: &[u8]) -> Result<(), SegError> {
-        let mut f = self.dir.create(&rewrite_path(s, chunk))?;
-        f.write_at(0, &header_bytes(s, chunk))?;
-        f.write_at(HEADER_LEN, frames)?;
-        f.sync_all()?;
-        Ok(())
-    }
-
-    /// [`Self::stage_rewrite`] of `frames` followed by the frames of the live chunk, up to `end` (the
-    /// committed length of a head chunk) or the file end. The live frames are copied in pieces, so
+    /// Writes `frames` followed by the frames of the live chunk, up to `end` (the committed length of a
+    /// head chunk) or the file end, to a side file and syncs it. The live chunk is not touched:
+    /// [`Self::finish_rewrite`] puts the side file in its place once a manifest that describes the
+    /// new layout is committed. The live frames are copied in pieces, so
     /// memory stays at one piece whatever the chunk size.
     pub fn stage_prepend(
         &mut self,
@@ -805,7 +825,7 @@ impl<D: SegDir> Segs<D> {
         Ok(())
     }
 
-    /// Renames the side file of [`Self::stage_rewrite`] over the chunk. The directory sync is the caller's.
+    /// Renames the side file of [`Self::stage_prepend`] over the chunk. The directory sync is the caller's.
     pub fn finish_rewrite(&mut self, s: Segment, chunk: u64) -> Result<(), SegError> {
         self.writers.remove(&(idx(s), chunk));
         self.drop_readers(s, chunk);
@@ -1182,43 +1202,10 @@ pub fn entry(m: &Manifest, s: Segment) -> &SegmentEntry {
     &m.entries[idx(s)]
 }
 
-// ---- journal (ADR-005 section 6.4)
+// ---- legacy journal (ADR-005 section 6.4): never written now; start-up deletes a leftover from an old datadir
 
 pub const JOURNAL: &str = "journal/intent";
 pub const JOURNAL_TMP: &str = "journal/intent.tmp";
-pub const JOURNAL_COMMIT: u8 = 1;
-pub const JOURNAL_UNWIND: u8 = 2;
-
-pub fn journal_bytes(
-    kind: u8,
-    generation: u64,
-    number: u64,
-    hash: B256,
-    payload: &[u8],
-) -> Vec<u8> {
-    let mut v = b"XJN1".to_vec();
-    v.push(kind);
-    v.extend_from_slice(&generation.to_le_bytes());
-    v.extend_from_slice(&number.to_le_bytes());
-    v.extend_from_slice(hash.as_slice());
-    v.extend_from_slice(
-        &u32::try_from(payload.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    v.extend_from_slice(payload);
-    v.extend_from_slice(&crc32c(&v).to_le_bytes());
-    v
-}
-
-/// (kind, generation, block number) of a valid journal.
-pub fn journal_parse(b: &[u8]) -> Option<(u8, u64, u64)> {
-    let n = b.len();
-    (n >= 4 + 1 + 8 + 8 + 32 + 4 + 4
-        && &b[..4] == b"XJN1"
-        && le_u32(&b[n - 4..]) == crc32c(&b[..n - 4]))
-    .then(|| (b[4], le_u64(&b[5..13]), le_u64(&b[13..21])))
-}
 
 // ---- the file system
 
@@ -1587,7 +1574,8 @@ mod read_bounds_tests {
             entries: [entry(first_block); 3],
         };
         // killed before the commit: the old manifest (first block 5) drops the side file
-        sg.stage_rewrite(Segment::Headers, 0, &new).unwrap();
+        sg.stage_prepend(Segment::Headers, 0, &new, Some(HEADER_LEN))
+            .unwrap();
         assert_eq!(
             sg.read(Segment::Headers, 5, HEADER_LEN).unwrap(),
             b"committed"
@@ -1603,7 +1591,8 @@ mod read_bounds_tests {
             b"committed"
         );
         // killed after the commit: the new manifest (first block 4) finishes it
-        sg.stage_rewrite(Segment::Headers, 0, &new).unwrap();
+        sg.stage_prepend(Segment::Headers, 0, &new, Some(HEADER_LEN))
+            .unwrap();
         sg.recover_rewrites(&manifest(4)).unwrap();
         assert!(sg
             .dir
@@ -1972,16 +1961,6 @@ mod tests {
         c[6] ^= 1;
         assert_eq!(count_frames(&c), 0);
     }
-
-    #[test]
-    fn journal_roundtrip() {
-        let j = journal_bytes(JOURNAL_UNWIND, 9, 4, B256::repeat_byte(1), b"");
-        assert_eq!(journal_parse(&j), Some((JOURNAL_UNWIND, 9, 4)));
-        let mut k = j.clone();
-        k[10] ^= 1;
-        assert_eq!(journal_parse(&k), None);
-        assert_eq!(journal_parse(&j[..j.len() - 1]), None);
-    }
 }
 
 #[cfg(test)]
@@ -2074,6 +2053,60 @@ mod chunk_bytes_tests {
         assert_eq!(sg.chunk(Segment::Headers, 0), 0);
         let got = sg.read(Segment::Headers, 0, a.start).unwrap();
         assert_eq!(got, vec![7u8; 200]);
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn a_payload_above_the_frame_limit_is_refused_at_stage() {
+        let (p, d) = tmp("limit");
+        let mut sg = Segs::new_with(d, 100, 0);
+        let err = sg
+            .stage(Segment::Headers, 0, &vec![1u8; MAX_PAYLOAD + 1])
+            .unwrap_err();
+        assert!(matches!(err, SegError::TooLarge { block: 0, .. }));
+        // nothing was written: no chunk file exists
+        assert!(!p.join(chunk_path(Segment::Headers, 0)).exists());
+        // a payload of exactly MAX_PAYLOAD is accepted and reads back
+        let a = sg
+            .stage(Segment::Headers, 0, &vec![2u8; MAX_PAYLOAD])
+            .unwrap();
+        publish_headers(&mut sg, 0, a.end, a.digest);
+        assert_eq!(
+            sg.read(Segment::Headers, 0, a.start).unwrap(),
+            vec![2u8; MAX_PAYLOAD]
+        );
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    /// A reader made before its store cut a chunk at the byte ceiling maps the blocks from
+    /// the cut to the old file and reads them as absent; `reload_cuts` finds the new file.
+    #[test]
+    fn a_reader_made_before_a_cut_finds_it_after_reload_cuts() {
+        let (p, d) = tmp("reader-cut");
+        let mut sg = Segs::new_with(d, 100, 80);
+        let a = sg.stage(Segment::Headers, 0, b"aaaa").unwrap();
+        publish_headers(&mut sg, 0, a.end, a.digest);
+        let mut reader = Segs::new_with(sg.dir.clone(), 100, 80); // as MdbxStore::reader
+        let b = sg.stage(Segment::Headers, 1, &(b"b".repeat(64))).unwrap();
+        assert_eq!(sg.chunk(Segment::Headers, 1), 1);
+        publish_headers(&mut sg, 1, b.end, b.digest);
+        assert_eq!(
+            reader.chunk(Segment::Headers, 1),
+            0,
+            "stale cuts: the old file"
+        );
+        assert_ne!(
+            reader.read(Segment::Headers, 1, b.start).ok(),
+            Some(b"b".repeat(64))
+        );
+        assert!(reader.reload_cuts());
+        assert!(!reader.reload_cuts(), "unchanged cuts report no change");
+        assert_eq!(reader.chunk(Segment::Headers, 1), 1);
+        assert_eq!(
+            reader.read(Segment::Headers, 1, b.start).unwrap(),
+            b"b".repeat(64)
+        );
+        assert_eq!(reader.read(Segment::Headers, 0, a.start).unwrap(), b"aaaa");
         let _ = fs::remove_dir_all(&p);
     }
 

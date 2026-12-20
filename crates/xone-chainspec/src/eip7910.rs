@@ -15,8 +15,6 @@ pub struct BlobSchedule {
 /// Material for `eth_config` on an Ethereum-rules chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Eip7910 {
-    /// EIP-2124 checksum updates in geth declaration order, zeros and duplicates dropped.
-    pub fork_checksums: Vec<u64>,
     /// `(activation_time, schedule_key)` in declaration order (`shanghai`, `cancun`, ...).
     pub time_forks: Vec<(u64, String)>,
     pub blob_schedule: BTreeMap<String, BlobSchedule>,
@@ -26,7 +24,7 @@ pub struct Eip7910 {
     /// `mergeNetsplitBlock`, if the genesis declares it.
     pub merge_netsplit_block: Option<u64>,
     /// `(activation_block, genesis key)` of every declared block fork in geth order, zeros kept
-    /// (`debug_config`).
+    /// (`eth_config`).
     pub block_forks: Vec<(u64, String)>,
     /// `daoForkSupport` (geth `DAOForkSupport`): the chain takes the DAO fork at `daoForkBlock`.
     pub dao_fork_support: bool,
@@ -52,7 +50,7 @@ pub(crate) const BLOCK_FORKS: &[&str] = &[
     "mergeBlock",
 ];
 
-const TIME_FORKS: &[(&str, &str)] = &[
+pub(crate) const TIME_FORKS: &[(&str, &str)] = &[
     ("shanghaiTime", "shanghai"),
     ("cancunTime", "cancun"),
     ("pragueTime", "prague"),
@@ -68,23 +66,15 @@ const TIME_FORKS: &[(&str, &str)] = &[
 
 /// Read EIP-7910 material from a genesis `config` object. `None` when nothing Ethereum-specific is present.
 pub fn from_config(config: &serde_json::Map<String, Value>) -> Option<Eip7910> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut fork_checksums = Vec::new();
     let mut block_forks = Vec::new();
     for key in BLOCK_FORKS {
         if let Some(v) = qty(config.get(*key)) {
             block_forks.push((v, (*key).to_string()));
-            if v != 0 && seen.insert(v) {
-                fork_checksums.push(v);
-            }
         }
     }
     let mut time_forks = Vec::new();
     for (key, name) in TIME_FORKS {
         if let Some(v) = qty(config.get(*key)) {
-            if v != 0 && seen.insert(v) {
-                fork_checksums.push(v);
-            }
             if v != 0 || config.contains_key(*key) {
                 time_forks.push((v, (*name).to_string()));
             }
@@ -111,7 +101,7 @@ pub fn from_config(config: &serde_json::Map<String, Value>) -> Option<Eip7910> {
         .and_then(|s| s.parse().ok());
     let terminal_total_difficulty = config.get("terminalTotalDifficulty").and_then(qty_u256);
     let merge_netsplit_block = qty(config.get("mergeNetsplitBlock"));
-    if fork_checksums.is_empty()
+    if block_forks.iter().all(|(b, _)| *b == 0)
         && time_forks.is_empty()
         && blob_schedule.is_empty()
         && deposit_contract.is_none()
@@ -120,7 +110,6 @@ pub fn from_config(config: &serde_json::Map<String, Value>) -> Option<Eip7910> {
         return None;
     }
     Some(Eip7910 {
-        fork_checksums,
         time_forks,
         blob_schedule,
         deposit_contract,
@@ -132,13 +121,6 @@ pub fn from_config(config: &serde_json::Map<String, Value>) -> Option<Eip7910> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     })
-}
-
-/// Whether the block fork `key` (`byzantiumBlock`, ...) is active at block `number`.
-pub fn block_fork_active(info: &Eip7910, key: &str, number: u64) -> bool {
-    info.block_forks
-        .iter()
-        .any(|(b, k)| k == key && *b <= number)
 }
 
 fn qty_u256(v: &Value) -> Option<U256> {
@@ -189,24 +171,6 @@ pub fn fork_hash(genesis: B256, updates: &[u64]) -> [u8; 4] {
     h.to_be_bytes()
 }
 
-/// EIP-2124 fork hash of the fork active at `timestamp`: the block checksums, and the time
-/// checksums not later than `timestamp` (the scheduled future forks are left out).
-pub fn fork_hash_at(genesis: B256, info: &Eip7910, timestamp: u64) -> [u8; 4] {
-    let future: Vec<u64> = info
-        .time_forks
-        .iter()
-        .map(|(t, _)| *t)
-        .filter(|t| *t > timestamp)
-        .collect();
-    let passed: Vec<u64> = info
-        .fork_checksums
-        .iter()
-        .copied()
-        .filter(|u| !future.contains(u))
-        .collect();
-    fork_hash(genesis, &passed)
-}
-
 /// Whether the time fork `name` is active at `timestamp`.
 pub fn time_fork_active(info: &Eip7910, name: &str, timestamp: u64) -> bool {
     info.time_forks
@@ -252,20 +216,13 @@ mod tests {
     use alloy_primitives::b256;
 
     #[test]
-    fn fork_hash_at_leaves_out_future_forks() {
+    fn future_fork_times_and_activity() {
         let mut cfg = serde_json::Map::new();
         cfg.insert("londonBlock".into(), serde_json::json!(5));
         cfg.insert("shanghaiTime".into(), serde_json::json!(0));
         cfg.insert("cancunTime".into(), serde_json::json!(100));
         cfg.insert("pragueTime".into(), serde_json::json!(200));
         let info = from_config(&cfg).unwrap();
-        let g = B256::repeat_byte(1);
-        assert_eq!(fork_hash_at(g, &info, 99), fork_hash(g, &[5]));
-        assert_eq!(fork_hash_at(g, &info, 100), fork_hash(g, &[5, 100]));
-        assert_eq!(
-            fork_hash_at(g, &info, 500),
-            fork_hash(g, &info.fork_checksums)
-        );
         assert_eq!(future_fork_times(&info, 99), Some((100, 200)));
         assert_eq!(future_fork_times(&info, 150), Some((200, 200)));
         assert_eq!(future_fork_times(&info, 200), None);

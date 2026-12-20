@@ -10,7 +10,10 @@
 //! cap, filters polled less recently than the one sent to go first, least recent first, so
 //! filters that are not polled cannot close a polled one). The next
 //! poll answers an error, never a silent gap. The pending filter reads the hub's `newPendingTransactions` events, so a transaction mined or dropped between two polls is
-//! still reported (geth keeps every `NewTxsEvent` hash until the next poll).
+//! still reported (geth keeps every `NewTxsEvent` hash until the next poll). Its queue holds
+//! [`PENDING_BUFFER`] events and drops the oldest when full instead of closing, so a busy pool
+//! between two polls does not kill the filter. Under `--rpc.pending-block empty` and `none` the
+//! node publishes no `newPendingTransactions` event, so a pending filter installs and polls `[]`.
 //!
 //! A filter not polled for [`TIMEOUT`] is removed (geth's 5-minute deadline); the table is swept
 //! on every filter call. At most [`MAX_FILTERS`] filters exist per transport. Filter ids are 16
@@ -36,6 +39,11 @@ use tokio::sync::mpsc::error::TryRecvError;
 pub const TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Events a block or log filter holds between polls (the ADR-007 Q13 queue size).
 pub const BUFFER: usize = 1024;
+/// Events a pending-transaction filter holds between polls; past it (or [`MAX_QUEUE_BYTES`])
+/// the oldest are dropped and the filter stays installed, as geth's never fails on a busy pool.
+/// In practice the byte cap binds first: each queued event is the full subscription envelope
+/// (about 170 bytes for a hash), so about 24k hashes, fewer with full transactions.
+pub const PENDING_BUFFER: usize = 64 * 1024;
 /// Filters per transport.
 pub const MAX_FILTERS: usize = 1024;
 /// The hub connection id of the filters: no client connection has it, so a closed connection
@@ -109,13 +117,13 @@ impl Filters {
         });
     }
 
-    fn install(&self, hub: &Hub, ty: Ty, feed: Feed, now: Instant) -> R {
+    fn install(&self, hub: &Hub, ty: Ty, feed: Feed, now: Instant, max: usize) -> R {
         self.sweep(hub, now);
         let mut t = self.table();
-        if t.len() >= MAX_FILTERS {
+        if t.len() >= max {
             hub.unsubscribe(FILTER_CONN, &feed.sub);
             return Err(RpcError::limit(json!(format!(
-                "too many filters (at most {MAX_FILTERS})"
+                "too many filters (at most {max})"
             ))));
         }
         let id = new_id()?;
@@ -131,10 +139,14 @@ impl Filters {
     }
 
     fn subscribe(&self, hub: &Hub, kind: Kind) -> Feed {
+        let (cap, overflow) = match &kind {
+            Kind::PendingTransactions { .. } => (PENDING_BUFFER, Overflow::DropOldest),
+            _ => (BUFFER, Overflow::DrainAndClose),
+        };
         let (tx, rx) = Outbox::channel_in(
-            BUFFER,
+            cap,
             MAX_QUEUE_BYTES,
-            Overflow::DrainAndClose,
+            overflow,
             Some(Arc::clone(&self.budget)),
         );
         let sub = hub.subscribe(FILTER_CONN, kind, tx);
@@ -171,7 +183,7 @@ impl Filters {
         if overflow {
             t.remove(id);
             return Err(RpcError::server(format!(
-                "filter buffer overflow: more than {BUFFER} events or {MAX_QUEUE_BYTES} buffered bytes between polls, or all filters over {MAX_SHARED_BYTES} bytes; install a new filter"
+                "filter buffer overflow: more than {BUFFER} events (pending filters: oldest dropped instead) or {MAX_QUEUE_BYTES} buffered bytes between polls, or all filters over {MAX_SHARED_BYTES} bytes; install a new filter"
             )));
         }
         Ok(Value::Array(
@@ -245,7 +257,7 @@ pub(crate) fn bound(o: &Map<String, Value>, k: &str) -> Result<Option<u64>, RpcE
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => match s.as_str() {
             "pending" => Err(RpcError::invalid_params("pending logs are not supported")),
-            "latest" | "earliest" | "safe" | "finalized" => Ok(None),
+            "latest" | "earliest" | "safe" | "finalized" | "committed" => Ok(None),
             s => parse_quantity(s).map(Some),
         },
         Some(_) => Err(RpcError::invalid_params("invalid block range params")),
@@ -268,7 +280,8 @@ fn new_filter(c: &Ctx, p: &Params) -> R {
             "invalid argument 0: cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other",
         ));
     }
-    let lf = LogFilter::parse(&o).map_err(|e| crate::types::arg_err(0, e))?;
+    let lf = LogFilter::parse_with(&o, c.limits.log_query_limit)
+        .map_err(|e| crate::types::arg_err(0, e))?;
     let (from, to) = (bound(&o, "fromBlock")?, bound(&o, "toBlock")?);
     if let (Some(f), Some(t)) = (from, to) {
         if f > t {
@@ -276,13 +289,24 @@ fn new_filter(c: &Ctx, p: &Params) -> R {
         }
     }
     let feed = c.filters.subscribe(c.hub, Kind::Logs(lf));
-    c.filters
-        .install(c.hub, Ty::Logs { crit: o, from, to }, feed, Instant::now())
+    c.filters.install(
+        c.hub,
+        Ty::Logs { crit: o, from, to },
+        feed,
+        Instant::now(),
+        c.limits.filters_max,
+    )
 }
 
 fn new_block_filter(c: &Ctx, _: &Params) -> R {
     let feed = c.filters.subscribe(c.hub, Kind::NewHeads);
-    c.filters.install(c.hub, Ty::Blocks, feed, Instant::now())
+    c.filters.install(
+        c.hub,
+        Ty::Blocks,
+        feed,
+        Instant::now(),
+        c.limits.filters_max,
+    )
 }
 
 fn new_pending_filter(c: &Ctx, p: &Params) -> R {
@@ -290,7 +314,13 @@ fn new_pending_filter(c: &Ctx, p: &Params) -> R {
     let feed = c
         .filters
         .subscribe(c.hub, Kind::PendingTransactions { full });
-    c.filters.install(c.hub, Ty::Pending, feed, Instant::now())
+    c.filters.install(
+        c.hub,
+        Ty::Pending,
+        feed,
+        Instant::now(),
+        c.limits.filters_max,
+    )
 }
 
 fn get_filter_logs_with_proof(c: &Ctx, p: &Params) -> R {
@@ -371,7 +401,7 @@ mod tests {
         let f = Filters::default();
         let t0 = Instant::now();
         let feed = f.subscribe(&hub, Kind::NewHeads);
-        let id = f.install(&hub, Ty::Blocks, feed, t0).ok();
+        let id = f.install(&hub, Ty::Blocks, feed, t0, MAX_FILTERS).ok();
         let id = id
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(String::new);
@@ -391,12 +421,27 @@ mod tests {
         let now = Instant::now();
         for _ in 0..MAX_FILTERS {
             let feed = f.subscribe(&hub, Kind::NewHeads);
-            assert!(f.install(&hub, Ty::Blocks, feed, now).is_ok());
+            assert!(f.install(&hub, Ty::Blocks, feed, now, MAX_FILTERS).is_ok());
         }
         let feed = f.subscribe(&hub, Kind::NewHeads);
-        let e = f.install(&hub, Ty::Blocks, feed, now);
+        let e = f.install(&hub, Ty::Blocks, feed, now, MAX_FILTERS);
         assert_eq!(e.err().map(|e| e.code), Some(-32005));
         assert_eq!((f.len(), hub.len()), (MAX_FILTERS, MAX_FILTERS));
+    }
+
+    /// `--rpc.max-filters`: N filters install, the N+1st is refused.
+    #[test]
+    fn the_filter_cap_is_the_given_one() {
+        let hub = Hub::default();
+        let f = Filters::default();
+        let now = Instant::now();
+        for _ in 0..3 {
+            let feed = f.subscribe(&hub, Kind::NewHeads);
+            assert!(f.install(&hub, Ty::Blocks, feed, now, 3).is_ok());
+        }
+        let feed = f.subscribe(&hub, Kind::NewHeads);
+        assert!(f.install(&hub, Ty::Blocks, feed, now, 3).is_err());
+        assert_eq!(f.len(), 3);
     }
 
     #[test]
@@ -407,7 +452,7 @@ mod tests {
         // 32 filters, each sent ~3.8 MiB (under its own 4 MiB cap): 120 MiB without a shared cap
         for _ in 0..32 {
             let feed = f.subscribe(&hub, Kind::NewHeads);
-            assert!(f.install(&hub, Ty::Blocks, feed, now).is_ok());
+            assert!(f.install(&hub, Ty::Blocks, feed, now, MAX_FILTERS).is_ok());
         }
         let head = json!({"extraData": "a".repeat(128 * 1024)});
         for _ in 0..30 {

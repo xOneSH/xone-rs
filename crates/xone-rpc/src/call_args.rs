@@ -4,9 +4,10 @@
 //! Every field is typed: a wrong JSON type or a malformed quantity is refused with the text
 //! `encoding/json` gives for it (`invalid argument 0: json: cannot unmarshal ... into Go struct field
 //! TransactionArgs.<field> of type <type>`), never read as "absent". The nonce, the chain id and the
-//! access list are kept for the execution backend. Blob and set-code fields are refused under XDC
-//! rules; under `ethereum_rules` they are accepted so `eth_estimateGas` / `eth_call` can price
-//! and execute type-3 and type-4 messages (Hive rpc-compat).
+//! access list are kept for the execution backend. Blob fields are refused under XDC rules; under
+//! `ethereum_rules` they are accepted so `eth_estimateGas` / `eth_call` can price and execute type-3
+//! and type-4 messages (Hive rpc-compat). Under XDC rules `eth_call`, `eth_estimateGas` and
+//! `eth_createAccessList` keep `authorizationList` where the pool takes type 4 ([`xdc_admits_set_code`]); every other method refuses it.
 
 use crate::{
     api::{AccessTuple, CallRequest},
@@ -58,6 +59,9 @@ fn number(
     if raw.len() > 1 && raw.starts_with('0') {
         return Err(e("hex number with leading zero digits"));
     }
+    if !crate::types::all_hex(raw) {
+        return Err(e("invalid hex string"));
+    }
     if raw.len() > bits / 4 {
         return Err(e(&format!("hex number > {bits} bits")));
     }
@@ -89,6 +93,9 @@ fn bytes(o: &Map<String, Value>, field: &str) -> Result<Option<Bytes>, RpcError>
         .ok_or_else(|| e("hex string without 0x prefix"))?;
     if raw.len() % 2 != 0 {
         return Err(e("hex string of odd length"));
+    }
+    if !crate::types::all_hex(raw) {
+        return Err(e("invalid hex string"));
     }
     alloy_primitives::hex::decode(raw)
         .map(|b| Some(Bytes::from(b)))
@@ -181,15 +188,30 @@ fn access_list(o: &Map<String, Value>) -> Result<Option<Vec<AccessTuple>>, RpcEr
         .map(Some)
 }
 
-/// Fields of transaction types this node does not execute (EIP-4844 blobs, EIP-7702 set-code).
-const UNSUPPORTED: [&str; 6] = [
+/// Fields that a call under XDC rules refuses: EIP-4844 blob fields, which no XDC block holds.
+const UNSUPPORTED: [&str; 5] = [
     "maxFeePerBlobGas",
     "blobVersionedHashes",
     "blobs",
     "commitments",
     "proofs",
-    "authorizationList",
 ];
+
+/// Whether an XDC chain takes EIP-7702 set-code transactions at block `number` and time `time`: Prague
+/// and Bogota, the rule by which the pool admits type 4 under XDC rules.
+pub fn xdc_admits_set_code(spec: &xone_chainspec::ChainSpec, number: u64, time: u64) -> bool {
+    spec.is_prague_at(number, time) && spec.is_bogota_at(number, time)
+}
+
+/// Whether a method runs the EIP-7702 `authorizationList` of a call under XDC rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetCode {
+    /// The method never runs it.
+    Never,
+    /// `eth_call`, `eth_estimateGas` and `eth_createAccessList`: they run it where the chain takes type 4 at
+    /// the block the call runs on.
+    AtBlock(bool),
+}
 
 /// Decode and check the call object. `cap` is `--rpc.gascap` (0: no cap), `chain_id` the node's.
 /// Under `ethereum_rules`, EIP-4844 and EIP-7702 fields are kept; otherwise they are refused.
@@ -198,6 +220,29 @@ pub fn parse(
     cap: u64,
     chain_id: u64,
     ethereum_rules: bool,
+) -> Result<CallRequest, RpcError> {
+    decode(o, cap, chain_id, ethereum_rules, SetCode::Never)
+}
+
+/// [`parse`] for `eth_call`, `eth_estimateGas` and `eth_createAccessList`: under XDC rules the `authorizationList` is kept
+/// when the chain takes type 4 at the block the call runs on, `number` at time `time` ([`xdc_admits_set_code`]).
+pub fn parse_at(
+    o: &Map<String, Value>,
+    cap: u64,
+    spec: &xone_chainspec::ChainSpec,
+    number: u64,
+    time: u64,
+) -> Result<CallRequest, RpcError> {
+    let set_code = SetCode::AtBlock(xdc_admits_set_code(spec, number, time));
+    decode(o, cap, spec.chain_id, spec.ethereum_rules, set_code)
+}
+
+fn decode(
+    o: &Map<String, Value>,
+    cap: u64,
+    chain_id: u64,
+    ethereum_rules: bool,
+    set_code: SetCode,
 ) -> Result<CallRequest, RpcError> {
     let from = address(o, "from")?;
     let to = address(o, "to")?;
@@ -211,17 +256,25 @@ pub fn parse(
     let input = bytes(o, "input")?;
     let access_list = access_list(o)?;
     let chain = big(o, "chainId")?;
+    let pq = crate::pq_json::call_fields(o)?;
+    let set = |f: &str| o.get(f).is_some_and(|v| !v.is_null());
     let (blob_fee_cap, blob_hashes, authorizations) = if ethereum_rules {
         (big(o, "maxFeePerBlobGas")?, blob_hashes(o)?, auth_list(o)?)
-    } else if let Some(f) = UNSUPPORTED
-        .iter()
-        .find(|f| o.get(**f).is_some_and(|v| !v.is_null()))
-    {
+    } else if let Some(f) = UNSUPPORTED.iter().find(|f| set(f)) {
         return Err(RpcError::invalid_params(format!(
-            "{f} is not supported: blob and set-code transactions are not executed by this node"
+            "{f} is not supported: blob transactions are not executed by this node"
         )));
     } else {
-        (None, Vec::new(), Vec::new())
+        match set_code {
+            SetCode::AtBlock(true) => (None, Vec::new(), auth_list(o)?),
+            _ if !set("authorizationList") => (None, Vec::new(), Vec::new()),
+            SetCode::AtBlock(false) => return Err(RpcError::invalid_params(
+                "authorizationList is not supported under XDC rules before Prague and Bogota: the chain does not take EIP-7702 set-code transactions at the block of the call",
+            )),
+            SetCode::Never => return Err(RpcError::invalid_params(
+                "authorizationList is not supported by this method under XDC rules: only eth_call, eth_estimateGas and eth_createAccessList run EIP-7702 authorizations",
+            )),
+        }
     };
     // `CallDefaults`, in its order
     if gas_price.is_some() && (max_fee.is_some() || max_priority_fee.is_some()) {
@@ -260,6 +313,7 @@ pub fn parse(
         blob_hashes,
         authorizations,
         overrides: Default::default(),
+        pq,
     })
 }
 
@@ -355,6 +409,23 @@ mod tests {
     }
 
     #[test]
+    fn hexutil_takes_one_prefix_and_hex_digits_only() {
+        assert_eq!(p(json!({"data": "0x12"})).unwrap().data.as_ref(), &[0x12]);
+        for d in ["0x0x12", "0x0Xab12"] {
+            assert!(p(json!({"data": d})).is_err(), "data={d}");
+        }
+        for (f, v) in [
+            ("value", "0x1_0"),
+            ("gasPrice", "0x_"),
+            ("gas", "0x_"),
+            ("nonce", "0x5_"),
+            ("chainId", "0x3_3"),
+        ] {
+            assert!(p(json!({ f: v })).is_err(), "{f}={v}");
+        }
+    }
+
+    #[test]
     fn full_envelope_is_kept() {
         let r = p(json!({
             "from": "0x0000000000000000000000000000000000000001",
@@ -443,6 +514,92 @@ mod tests {
             parse(o.as_object().unwrap(), 0, 51, false).unwrap().gas,
             Some(u64::MAX / 2)
         );
+    }
+
+    fn auth() -> Value {
+        json!([{
+            "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "chainId": "0x33", "nonce": "0x0",
+            "r": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "s": "0x2222222222222222222222222222222222222222222222222222222222222222",
+            "yParity": "0x0"
+        }])
+    }
+
+    /// The devnet spec (XDC rules) with Prague from block `prague` and `bogotaTime` `bogota`.
+    fn devnet(prague: u64, bogota: Option<u64>) -> xone_chainspec::ChainSpec {
+        let mut s = xone_chainspec::devnet();
+        s.prague = xone_chainspec::ForkBlock::At(prague);
+        if let Some(t) = bogota {
+            s.eip7910 = xone_chainspec::eip7910::from_config(&Map::from_iter([(
+                "bogotaTime".to_string(),
+                t.into(),
+            )]));
+        }
+        assert!(!s.ethereum_rules);
+        s
+    }
+
+    /// A method other than eth_call, eth_estimateGas and eth_createAccessList refuses an
+    /// `authorizationList` (empty or not) under XDC rules by name, before anything runs; a `null`
+    /// list is "not set". A blob field keeps its own message.
+    #[test]
+    fn xdc_rules_refuse_an_authorization_list_by_name() {
+        for list in [json!([]), auth()] {
+            let e = p(json!({"to": "0x0100000000000000000000000000000000000000", "authorizationList": list}))
+                .unwrap_err();
+            assert_eq!(e.code, -32602, "{}", e.message);
+            assert_eq!(
+                e.message,
+                "authorizationList is not supported by this method under XDC rules: only eth_call, eth_estimateGas and eth_createAccessList run EIP-7702 authorizations"
+            );
+        }
+        assert!(p(json!({"authorizationList": null})).is_ok());
+        assert_eq!(
+            msg(p(json!({"blobVersionedHashes": []}))),
+            "blobVersionedHashes is not supported: blob transactions are not executed by this node"
+        );
+    }
+
+    /// eth_call and eth_estimateGas under XDC rules keep the list where the pool takes type 4:
+    /// Prague and Bogota at the block of the call (block 100, time 10). Prague at the next block,
+    /// Bogota after that time, or no Bogota refuse it by name; blob fields stay refused.
+    #[test]
+    fn xdc_calls_keep_an_authorization_list_from_prague_and_bogota_at_the_call_block() {
+        let at = |spec: &xone_chainspec::ChainSpec, v: Value| {
+            parse_at(v.as_object().unwrap(), 50_000_000, spec, 100, 10)
+        };
+        let call = json!({"to": "0x0100000000000000000000000000000000000000", "authorizationList": auth()});
+        for (prague, bogota) in [(100, Some(10)), (0, Some(0))] {
+            let spec = devnet(prague, bogota);
+            let r = at(&spec, call.clone()).unwrap();
+            assert_eq!(
+                r.authorizations.len(),
+                1,
+                "prague {prague} bogota {bogota:?}"
+            );
+            assert_eq!(r.authorizations[0].address, Address::repeat_byte(0xaa));
+            assert!(at(&spec, json!({"authorizationList": []}))
+                .unwrap()
+                .authorizations
+                .is_empty());
+            assert_eq!(
+                msg(at(&spec, json!({"blobVersionedHashes": []}))),
+                "blobVersionedHashes is not supported: blob transactions are not executed by this node"
+            );
+        }
+        for (prague, bogota) in [(101, Some(0)), (0, Some(11)), (0, None)] {
+            let spec = devnet(prague, bogota);
+            for list in [json!([]), auth()] {
+                let e = at(&spec, json!({"authorizationList": list})).unwrap_err();
+                assert_eq!(e.code, -32602, "prague {prague} bogota {bogota:?}");
+                assert_eq!(
+                    e.message,
+                    "authorizationList is not supported under XDC rules before Prague and Bogota: the chain does not take EIP-7702 set-code transactions at the block of the call"
+                );
+            }
+            assert!(at(&spec, json!({"authorizationList": null})).is_ok());
+        }
     }
 
     #[test]

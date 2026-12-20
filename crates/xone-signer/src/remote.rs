@@ -11,6 +11,11 @@
 //! refused on public mainnets by the node. A request is retried only for a connect
 //! failure or HTTP 429/503; a timeout or drop after the request has been written is an
 //! ambiguous outcome and is not retried.
+//!
+//! The same envelope takes ML-DSA-65 (algorithm 2) for the hybrid V2 domains of a pq-devnet
+//! chain ([`PqSignRequest`]): it then also carries `message`, the hybrid `M'` whose keccak256 is
+//! `digest`, because ML-DSA signs `M'` itself. Both ends check that `M'` is of the request's
+//! domain ([`pq_digest`]), and the signer ratchets the same fence for both algorithms.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -22,13 +27,12 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+pub use xone_tls::Policy;
 
 use alloy_primitives::{hex, keccak256, Address, Bytes, B256};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use xone_primitives::{
-    AlgorithmId, CryptoError, Domain, Secp256k1Verifier, Signature, Signer, Verifier,
-};
+use xone_primitives::{AlgorithmId, CryptoError, Domain, Secp256k1Verifier, Signature, Verifier};
 use zeroize::Zeroizing;
 
 use crate::token::BearerToken;
@@ -39,26 +43,6 @@ pub const ENVELOPE_VERSION: u8 = 1;
 /// Default request deadline.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(2000);
 
-/// Extra attempts after the first, for transient failures only.
-pub const DEFAULT_RETRIES: u32 = 2;
-
-const DOMAINS: &[Domain] = &[
-    Domain::TxLegacy,
-    Domain::TxEip155,
-    Domain::TxTyped,
-    Domain::Eip7702Auth,
-    Domain::SealV1,
-    Domain::ValidatorV1,
-    Domain::SealV2,
-    Domain::VoteV2,
-    Domain::TimeoutV2,
-    Domain::SyncInfoV2,
-    Domain::SignTx,
-    Domain::Rlpx,
-    Domain::Discv4,
-    Domain::EnrV4,
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FencingToken(pub u64);
 
@@ -67,6 +51,53 @@ pub struct SignRequest {
     pub domain: Domain,
     pub digest: B256,
     pub fence: FencingToken,
+}
+
+/// ML-DSA-65 (FIPS 204), the PQ algorithm id an envelope may carry.
+pub const ML_DSA_65: u16 = 0x0002;
+/// Bytes of an ML-DSA-65 signature (FIPS 204 Table 2).
+pub const ML_DSA_65_SIG: usize = 3_309;
+/// Bytes of an encoded ML-DSA-65 public key (FIPS 204 Table 2).
+pub const ML_DSA_65_PK: usize = 1_952;
+/// The domains an ML-DSA-65 request may name: the hybrid vote, timeout and seal.
+pub const PQ_DOMAINS: [Domain; 3] = [Domain::VoteV2, Domain::TimeoutV2, Domain::SealV2];
+/// Largest `M'` an ML-DSA-65 request carries. A V2 vote, timeout or seal `M'` is under 300 bytes.
+pub const MAX_PQ_MESSAGE: usize = 1024;
+
+/// The ML-DSA-65 half of a hybrid V2 signature: `message` is the hybrid `M'` of `domain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqSignRequest {
+    pub domain: Domain,
+    pub message: Bytes,
+    pub fence: FencingToken,
+}
+
+/// The digest an ML-DSA-65 request carries for `message`, after the checks both ends make: the
+/// domain is one of [`PQ_DOMAINS`], `message` is at most [`MAX_PQ_MESSAGE`] bytes and is an `M'`
+/// of that domain for the pair (secp256k1, ML-DSA-65). A request of one domain can never carry
+/// the bytes of another.
+pub fn pq_digest(domain: Domain, message: &[u8]) -> Result<B256, String> {
+    if !PQ_DOMAINS.contains(&domain) {
+        return Err(format!(
+            "domain {} takes no ML-DSA-65 signature",
+            domain.tag()
+        ));
+    }
+    if message.len() > MAX_PQ_MESSAGE {
+        return Err(format!(
+            "message of {} bytes is larger than {MAX_PQ_MESSAGE}",
+            message.len()
+        ));
+    }
+    let prefix =
+        xone_primitives::hybrid_message(domain, AlgorithmId::Secp256k1Keccak.id(), ML_DSA_65, &[]);
+    if message.len() <= prefix.len() || !message.starts_with(&prefix) {
+        return Err(format!(
+            "message is not a hybrid message of {} for secp256k1 and ML-DSA-65",
+            domain.tag()
+        ));
+    }
+    Ok(keccak256(message))
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -91,7 +122,6 @@ pub enum Refusal {
 }
 
 pub trait RemoteSigner {
-    fn algorithm(&self) -> AlgorithmId;
     fn sign(&self, req: &SignRequest) -> Result<Signature, Refusal>;
     /// Reachability check that never requests a signature (Teku `/upcheck`).
     fn health(&self) -> Result<(), Refusal> {
@@ -102,6 +132,20 @@ pub trait RemoteSigner {
     fn accounts(&self) -> Result<Vec<Address>, Refusal> {
         Ok(Vec::new())
     }
+
+    /// The ML-DSA-65 half of a hybrid V2 signature over `req.message`, from the same holder and
+    /// fence as [`Self::sign`]. Default: refused (a classical-only signer).
+    fn sign_pq(&self, _req: &PqSignRequest) -> Result<Bytes, Refusal> {
+        Err(Refusal::Protocol(
+            "this remote signer has no ML-DSA-65 path".into(),
+        ))
+    }
+
+    /// The ML-DSA-65 public keys the remote signs with, one per domain of [`PQ_DOMAINS`] it
+    /// serves. Default: none.
+    fn pq_public_keys(&self) -> Result<Vec<(Domain, Bytes)>, Refusal> {
+        Ok(Vec::new())
+    }
 }
 
 /// Path of the non-signing health probe on the same host as `--signer.remote`.
@@ -109,6 +153,10 @@ pub const HEALTH_PATH: &str = "/upcheck";
 
 /// Path of the public-key discovery list on the same host as `--signer.remote`.
 pub const PUBLIC_KEYS_PATH: &str = "/v1/publicKeys";
+
+/// Path of the ML-DSA-65 role-key list on the same host as `--signer.remote`. A signer
+/// without one answers 404, which means no PQ keys.
+pub const PQ_PUBLIC_KEYS_PATH: &str = "/v1/pqPublicKeys";
 
 /// Maximum number of keys accepted from a discovery response.
 pub const MAX_PUBLIC_KEYS: usize = 256;
@@ -133,6 +181,10 @@ pub struct TlsOptions {
     /// File (mode 0600) whose first line is a bearer token sent as `Authorization: Bearer` on
     /// every request. The token is never a flag, a config value, or a log line.
     pub token_path: Option<PathBuf>,
+    /// TLS versions and key exchange groups the client offers (`--signer.tls.policy`).
+    /// The default keeps TLS 1.2 and the classical groups, so a signer without the hybrid
+    /// group still connects; `PqOnly` refuses it at the handshake.
+    pub policy: Policy,
 }
 
 impl TlsOptions {
@@ -183,7 +235,7 @@ pub(crate) fn load_key(
     password_path: Option<&Path>,
 ) -> Result<PrivateKeyDer<'static>, String> {
     const MAX_KEY_BYTES: u64 = 1 << 20;
-    let data = crate::secure_file::read_secret_file(path, None, MAX_KEY_BYTES)
+    let data = crate::secure_file::read_secret_file(path, MAX_KEY_BYTES)
         .map_err(|e| format!("cannot read TLS key file: {e}"))?;
     if data.windows(9).any(|w| w == b"ENCRYPTED") {
         return Err(
@@ -216,11 +268,9 @@ fn trust_roots(opts: &TlsOptions) -> Result<RootCertStore, String> {
 
 pub(crate) fn client_config(opts: &TlsOptions) -> Result<Arc<ClientConfig>, String> {
     let roots = trust_roots(opts)?;
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("unsupported TLS versions: {e}"))?
-            .with_root_certificates(roots);
+    let builder = xone_tls::client_builder(opts.policy)
+        .map_err(|e| format!("unsupported TLS versions: {e}"))?
+        .with_root_certificates(roots);
     let cfg = match (&opts.cert_path, &opts.key_path) {
         (None, None) => builder.with_no_client_auth(),
         (Some(cert), Some(key)) => {
@@ -233,45 +283,14 @@ pub(crate) fn client_config(opts: &TlsOptions) -> Result<Arc<ClientConfig>, Stri
         (Some(_), None) => return Err("--signer.tls-key is required with --signer.tls-cert".into()),
         (None, Some(_)) => return Err("--signer.tls-cert is required with --signer.tls-key".into()),
     };
+    // At start-up, not at the first session: a signer that never completes a handshake still warns.
+    // Once per process for this kind, however many remote-signer clients are built.
+    warn_stand_alone_once!("remote signer", opts.policy);
     Ok(Arc::new(cfg))
 }
 
-/// Test double: wraps any local [`Signer`] and enforces the fence like a real remote would.
-#[derive(Debug)]
-pub struct InProcessSigner<S> {
-    inner: S,
-    highest: AtomicU64,
-}
-
-impl<S: Signer> InProcessSigner<S> {
-    pub fn new(inner: S) -> Self {
-        Self {
-            inner,
-            highest: AtomicU64::new(0),
-        }
-    }
-}
-
-impl<S: Signer> RemoteSigner for InProcessSigner<S> {
-    fn algorithm(&self) -> AlgorithmId {
-        self.inner.algorithm()
-    }
-
-    fn sign(&self, req: &SignRequest) -> Result<Signature, Refusal> {
-        // A newer token fences out every older holder before it signs.
-        let seen = self.highest.fetch_max(req.fence.0, Ordering::SeqCst);
-        if req.fence.0 < seen {
-            return Err(Refusal::StaleFence {
-                presented: req.fence,
-                current: FencingToken(seen),
-            });
-        }
-        Ok(self.inner.sign(req.domain, &req.digest)?)
-    }
-}
-
 pub(crate) fn domain_from_tag(tag: &str) -> Result<Domain, Refusal> {
-    DOMAINS
+    Domain::ALL
         .iter()
         .copied()
         .find(|d| d.tag() == tag)
@@ -285,6 +304,9 @@ struct Envelope {
     domain: String,
     digest: B256,
     fence: u64,
+    /// ML-DSA-65 only: the hybrid `M'` whose keccak256 is `digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<Bytes>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -480,10 +502,6 @@ fn parse_port(p: &str) -> Result<u16, String> {
 }
 
 impl RemoteSigner for HttpRemoteSigner {
-    fn algorithm(&self) -> AlgorithmId {
-        self.algorithm
-    }
-
     fn sign(&self, req: &SignRequest) -> Result<Signature, Refusal> {
         let body = serde_json::to_vec(&Envelope {
             version: ENVELOPE_VERSION,
@@ -491,42 +509,43 @@ impl RemoteSigner for HttpRemoteSigner {
             domain: req.domain.tag().to_string(),
             digest: req.digest,
             fence: req.fence.0,
+            message: None,
         })
         .map_err(|e| Refusal::Protocol(e.to_string()))?;
-        let attempts = self.retries.saturating_add(1);
-        let mut last = String::new();
-        for i in 1..=attempts {
-            match http_reply(
-                &self.target,
-                "POST",
-                &body,
-                self.timeout,
-                self.tls.as_ref(),
-                self.token.as_ref(),
-            ) {
-                Ok((status, _payload, after)) if status == 429 || status == 503 => {
-                    last = format!("HTTP {status}");
-                    if i < attempts {
-                        std::thread::sleep(retry_wait_after(i, after, self.timeout));
-                        continue;
-                    }
-                }
-                Ok((status, payload, _)) => {
-                    return interpret(status, &payload, req, self.algorithm, self.expected)
-                }
-                Err(PostError::Transient(msg)) => {
-                    last = msg;
-                    if i < attempts {
-                        std::thread::sleep(retry_wait(i, self.timeout));
-                        continue;
-                    }
-                }
-                Err(PostError::Timeout) => return Err(Refusal::Timeout),
-                Err(PostError::Ambiguous(why)) => return Err(Refusal::Ambiguous(why)),
-                Err(PostError::Protocol(e)) => return Err(Refusal::Protocol(e)),
+        self.post(&body, |status, payload| {
+            interpret(status, payload, req, self.algorithm, self.expected)
+        })
+    }
+
+    fn sign_pq(&self, req: &PqSignRequest) -> Result<Bytes, Refusal> {
+        let digest = pq_digest(req.domain, &req.message).map_err(Refusal::Protocol)?;
+        let body = serde_json::to_vec(&Envelope {
+            version: ENVELOPE_VERSION,
+            algorithm: ML_DSA_65,
+            domain: req.domain.tag().to_string(),
+            digest,
+            fence: req.fence.0,
+            message: Some(req.message.clone()),
+        })
+        .map_err(|e| Refusal::Protocol(e.to_string()))?;
+        self.post(&body, |status, payload| {
+            let rsp = response(status, payload, req.fence, ML_DSA_65, req.domain, &digest)?;
+            if rsp.signature.len() != ML_DSA_65_SIG {
+                return Err(Refusal::Protocol(format!(
+                    "ML-DSA-65 signature is {} bytes, not {ML_DSA_65_SIG}",
+                    rsp.signature.len()
+                )));
             }
+            Ok(rsp.signature)
+        })
+    }
+
+    fn pq_public_keys(&self) -> Result<Vec<(Domain, Bytes)>, Refusal> {
+        match self.get(PQ_PUBLIC_KEYS_PATH) {
+            Ok(payload) => parse_pq_public_keys(&payload),
+            Err(Refusal::Http(404)) => Ok(Vec::new()),
+            Err(e) => Err(e),
         }
-        Err(Refusal::Transient { attempts, last })
     }
 
     fn health(&self) -> Result<(), Refusal> {
@@ -571,8 +590,15 @@ impl RemoteSigner for HttpRemoteSigner {
     }
 
     fn accounts(&self) -> Result<Vec<Address>, Refusal> {
+        parse_public_keys(&self.get(PUBLIC_KEYS_PATH)?)
+    }
+}
+
+impl HttpRemoteSigner {
+    /// A GET of `path` on the signer host: the 200 body, or the refusal. Retried as `/upcheck` is.
+    fn get(&self, path: &str) -> Result<Vec<u8>, Refusal> {
         let target = Target {
-            path: PUBLIC_KEYS_PATH.to_string(),
+            path: path.to_string(),
             ..self.target.clone()
         };
         let attempts = self.retries.saturating_add(1);
@@ -586,8 +612,49 @@ impl RemoteSigner for HttpRemoteSigner {
                 self.tls.as_ref(),
                 self.token.as_ref(),
             ) {
-                Ok((200, payload)) => return parse_public_keys(&payload),
+                Ok((200, payload)) => return Ok(payload),
                 Ok((status, _)) => return Err(Refusal::Http(status)),
+                Err(PostError::Transient(msg)) => {
+                    last = msg;
+                    if i < attempts {
+                        std::thread::sleep(retry_wait(i, self.timeout));
+                        continue;
+                    }
+                }
+                Err(PostError::Timeout) => return Err(Refusal::Timeout),
+                Err(PostError::Ambiguous(why)) => return Err(Refusal::Ambiguous(why)),
+                Err(PostError::Protocol(e)) => return Err(Refusal::Protocol(e)),
+            }
+        }
+        Err(Refusal::Transient { attempts, last })
+    }
+
+    /// POSTs a signing envelope; `interpret` reads a final answer. A connect failure and HTTP
+    /// 429/503 are retried, nothing after the request was written is.
+    fn post<T>(
+        &self,
+        body: &[u8],
+        interpret: impl Fn(u16, &[u8]) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let attempts = self.retries.saturating_add(1);
+        let mut last = String::new();
+        for i in 1..=attempts {
+            match http_reply(
+                &self.target,
+                "POST",
+                body,
+                self.timeout,
+                self.tls.as_ref(),
+                self.token.as_ref(),
+            ) {
+                Ok((status, _payload, after)) if status == 429 || status == 503 => {
+                    last = format!("HTTP {status}");
+                    if i < attempts {
+                        std::thread::sleep(retry_wait_after(i, after, self.timeout));
+                        continue;
+                    }
+                }
+                Ok((status, payload, _)) => return interpret(status, &payload),
                 Err(PostError::Transient(msg)) => {
                     last = msg;
                     if i < attempts {
@@ -648,6 +715,58 @@ fn parse_public_keys(payload: &[u8]) -> Result<Vec<Address>, Refusal> {
     let mut out = Vec::with_capacity(list.len());
     for item in list {
         out.push(parse_key_item(item)?);
+    }
+    Ok(out)
+}
+
+/// The `/v1/pqPublicKeys` list: at most one `{"algorithm":2,"domain":tag,"publicKey":hex}` per
+/// domain of [`PQ_DOMAINS`], each key of [`ML_DSA_65_PK`] bytes. Anything else is refused whole.
+fn parse_pq_public_keys(payload: &[u8]) -> Result<Vec<(Domain, Bytes)>, Refusal> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Item {
+        algorithm: u16,
+        domain: String,
+        public_key: Bytes,
+    }
+    let items: Vec<Item> = serde_json::from_slice(payload)
+        .map_err(|e| Refusal::Protocol(format!("PQ public key list: {e}")))?;
+    if items.len() > PQ_DOMAINS.len() {
+        return Err(Refusal::Protocol(format!(
+            "PQ public key list has {} keys, more than {}",
+            items.len(),
+            PQ_DOMAINS.len()
+        )));
+    }
+    let mut out: Vec<(Domain, Bytes)> = Vec::with_capacity(items.len());
+    for item in items {
+        if item.algorithm != ML_DSA_65 {
+            return Err(Refusal::Protocol(format!(
+                "unsupported PQ key algorithm {}",
+                item.algorithm
+            )));
+        }
+        let domain = domain_from_tag(&item.domain)?;
+        if !PQ_DOMAINS.contains(&domain) {
+            return Err(Refusal::Protocol(format!(
+                "domain {} takes no ML-DSA-65 key",
+                item.domain
+            )));
+        }
+        if item.public_key.len() != ML_DSA_65_PK {
+            return Err(Refusal::Protocol(format!(
+                "ML-DSA-65 public key of {} is {} bytes, not {ML_DSA_65_PK}",
+                item.domain,
+                item.public_key.len()
+            )));
+        }
+        if out.iter().any(|(d, _)| *d == domain) {
+            return Err(Refusal::Protocol(format!(
+                "PQ public key list names {} twice",
+                item.domain
+            )));
+        }
+        out.push((domain, item.public_key));
     }
     Ok(out)
 }
@@ -785,7 +904,7 @@ fn parse_retry_after(buf: &[u8]) -> Option<Duration> {
 
 /// Each resolved address in order until one connects, so a dead first address does not
 /// fail every attempt; all of them share the request deadline.
-fn connect_any(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream, PostError> {
+pub(crate) fn connect_any(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream, PostError> {
     let mut last = PostError::Transient("no address".into());
     for a in addrs {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -840,9 +959,9 @@ impl Timeouts for UnixStream {
 
 /// A socket whose every read and write (TLS handshake included) waits at most the time left
 /// to one request deadline, so a signer that trickles bytes cannot hold the caller past it.
-struct Bounded<S> {
-    inner: S,
-    deadline: Instant,
+pub(crate) struct Bounded<S> {
+    pub(crate) inner: S,
+    pub(crate) deadline: Instant,
 }
 
 impl<S> Bounded<S> {
@@ -873,7 +992,11 @@ impl<S: Write + Timeouts> Write for Bounded<S> {
 }
 
 /// The addresses of `host:port`, waiting at most until `deadline` for name resolution.
-fn resolve(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, PostError> {
+pub(crate) fn resolve(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, PostError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
@@ -956,6 +1079,8 @@ fn http_reply(
         while conn.is_handshaking() {
             conn.complete_io(&mut tcp).map_err(|e| tls_io(e, false))?;
         }
+        static CLASSICAL: xone_tls::WarnOnce = xone_tls::WarnOnce::new(false);
+        xone_tls::report("remote signer", &CLASSICAL, &conn);
         Stream::Tls(Box::new(StreamOwned::new(conn, tcp)))
     } else {
         Stream::Plain(tcp)
@@ -1127,13 +1252,16 @@ fn dechunk(mut b: &[u8]) -> Result<Vec<u8>, PostError> {
     }
 }
 
-fn interpret(
+/// The checks every answer to a signing request takes: the status, the envelope version, and the
+/// algorithm, domain and digest echoed back.
+fn response(
     status: u16,
     payload: &[u8],
-    req: &SignRequest,
-    algorithm: AlgorithmId,
-    expected: Option<Address>,
-) -> Result<Signature, Refusal> {
+    fence: FencingToken,
+    algorithm: u16,
+    domain: Domain,
+    digest: &B256,
+) -> Result<SignResponse, Refusal> {
     if status == 429 || status == 503 {
         return Err(Refusal::Transient {
             attempts: 1,
@@ -1144,8 +1272,8 @@ fn interpret(
         if let Ok(err) = serde_json::from_slice::<ErrorBody>(payload) {
             if err.error == "stale_fence" {
                 return Err(Refusal::StaleFence {
-                    presented: FencingToken(err.presented.unwrap_or(req.fence.0)),
-                    current: FencingToken(err.current.unwrap_or(req.fence.0)),
+                    presented: FencingToken(err.presented.unwrap_or(fence.0)),
+                    current: FencingToken(err.current.unwrap_or(fence.0)),
                 });
             }
         }
@@ -1162,26 +1290,42 @@ fn interpret(
             rsp.version
         )));
     }
-    if rsp.algorithm != algorithm.id() {
+    if rsp.algorithm != algorithm {
         return Err(Refusal::Protocol(format!(
             "algorithm {} is not {}",
-            rsp.algorithm,
-            algorithm.id()
+            rsp.algorithm, algorithm
         )));
     }
-    let domain = domain_from_tag(&rsp.domain)?;
-    if domain != req.domain {
+    if domain_from_tag(&rsp.domain)? != domain {
         return Err(Refusal::Protocol(format!(
             "response domain {} does not match the request {}",
             rsp.domain,
-            req.domain.tag()
+            domain.tag()
         )));
     }
-    if rsp.digest != req.digest {
+    if rsp.digest != *digest {
         return Err(Refusal::Protocol(
             "response digest does not match the request".into(),
         ));
     }
+    Ok(rsp)
+}
+
+fn interpret(
+    status: u16,
+    payload: &[u8],
+    req: &SignRequest,
+    algorithm: AlgorithmId,
+    expected: Option<Address>,
+) -> Result<Signature, Refusal> {
+    let rsp = response(
+        status,
+        payload,
+        req.fence,
+        algorithm.id(),
+        req.domain,
+        &req.digest,
+    )?;
     // Canonical XDPoS refuses a high-S vote, timeout or seal (`hasLowS`, engine_v2/utils.go),
     // so a reply must be the 65-byte `r || s || v` form a local signer gives: v in {0, 1}, low S.
     let low_s = rsp.signature.len() == 65
@@ -1223,6 +1367,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::thread;
     use std::time::Duration;
+    use xone_primitives::Signer;
 
     /// chunked replies decode; a cut body and an unknown coding are protocol errors.
     #[test]
@@ -1413,6 +1558,83 @@ mod tests {
             matches!(ok(&sig.bytes[..64]), Err(Refusal::Protocol(_))),
             "64 bytes"
         );
+    }
+
+    // P4: an accepted reply is exactly 65 bytes, v in {0, 1}, s <= N/2 (checked with
+    // U256, not libsecp), and comes back byte for byte; the honest reply is always accepted.
+    // The mutator makes the high-S twin, which recovers the same address.
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(10_000))]
+        #[test]
+        fn only_a_canonical_65_byte_reply_is_accepted(
+            digest in proptest::prelude::any::<[u8; 32]>(),
+            len in 63usize..=67,
+            v in proptest::option::of(proptest::prelude::any::<u8>()),
+            high_s in proptest::prelude::any::<bool>(),
+        ) {
+            use alloy_primitives::U256;
+            let local = LocalSigner::from_dev_seed("p4-remote-reply").unwrap();
+            let request = SignRequest {
+                domain: Domain::VoteV2,
+                digest: B256::from(digest),
+                fence: FencingToken(1),
+            };
+            let honest = local.sign(request.domain, &request.digest).unwrap();
+            let n = U256::from_be_bytes(secp256k1::constants::CURVE_ORDER);
+            let mut b = honest.bytes.to_vec();
+            if high_s {
+                let s = U256::from_be_slice(&b[32..64]);
+                b[32..64].copy_from_slice(&(n - s).to_be_bytes::<32>());
+                b[64] ^= 1;
+            }
+            if let Some(v) = v {
+                b[64] = v;
+            }
+            b.resize(len, 0x5a);
+            let reply = Signature { algorithm: AlgorithmId::Secp256k1Keccak, bytes: b.clone().into() };
+            let got = interpret(200, &ok_body(&request, &reply), &request, AlgorithmId::Secp256k1Keccak, Some(local.address()));
+            if let Ok(sig) = &got {
+                proptest::prop_assert_eq!(b.len(), 65);
+                proptest::prop_assert!(b[64] <= 1, "v = {}", b[64]);
+                proptest::prop_assert!(U256::from_be_slice(&b[32..64]) <= n >> 1, "high S accepted");
+                proptest::prop_assert_eq!(&sig.bytes[..], &b[..]);
+            }
+            if b == honest.bytes[..] {
+                proptest::prop_assert_eq!(got, Ok(honest));
+            }
+        }
+    }
+
+    // P4: interpret key binding: a reply bound to an address is refused when it is a
+    // valid, canonical signature of another key; the held key is always accepted. This does not
+    // cover the producer.rs load_runtime_signer rebinding; see
+    // remote_swap_tests::a_swap_without_an_address_refuses_a_reply_from_another_key.
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(10_000))]
+        #[test]
+        fn a_reply_from_another_key_is_refused(
+            digest in proptest::prelude::any::<[u8; 32]>(),
+            a in "[a-z]{1,8}",
+            b in "[a-z]{1,8}",
+        ) {
+            let (held, other) = (
+                LocalSigner::from_dev_seed(&a).unwrap(),
+                LocalSigner::from_dev_seed(&b).unwrap(),
+            );
+            let request = SignRequest {
+                domain: Domain::VoteV2,
+                digest: B256::from(digest),
+                fence: FencingToken(1),
+            };
+            let go = |who: &LocalSigner| {
+                let sig = who.sign(request.domain, &request.digest).unwrap();
+                interpret(200, &ok_body(&request, &sig), &request, AlgorithmId::Secp256k1Keccak, Some(held.address()))
+            };
+            proptest::prop_assert!(go(&held).is_ok());
+            if held.address() != other.address() {
+                proptest::prop_assert!(matches!(go(&other), Err(Refusal::Protocol(_))));
+            }
+        }
     }
 
     #[test]
@@ -2056,15 +2278,34 @@ mod tests {
         certs: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
         client_cas: Option<Vec<CertificateDer<'static>>>,
+        handle: impl FnMut(&str, &[u8]) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> (u16, thread::JoinHandle<()>) {
+        serve_tls_with(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            rustls::DEFAULT_VERSIONS,
+            n,
+            certs,
+            key,
+            client_cas,
+            handle,
+        )
+    }
+
+    /// As [`serve_tls`], with the server's own provider (its key exchange groups) and versions.
+    fn serve_tls_with(
+        provider: rustls::crypto::CryptoProvider,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        n: usize,
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        client_cas: Option<Vec<CertificateDer<'static>>>,
         mut handle: impl FnMut(&str, &[u8]) -> (u16, Vec<u8>) + Send + 'static,
     ) -> (u16, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap();
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .unwrap();
         let cfg = if let Some(cas) = client_cas {
             let mut roots = rustls::RootCertStore::empty();
             for c in cas {
@@ -2145,7 +2386,10 @@ mod tests {
             .unwrap()
             .health()
             .unwrap_err();
-        assert!(matches!(err, Refusal::Protocol(_)), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "remote signer protocol error: invalid peer certificate: UnknownIssuer"
+        );
         let _ = h.join();
 
         let (port, h) = serve_tls(
@@ -2160,8 +2404,143 @@ mod tests {
             .unwrap()
             .health()
             .unwrap_err();
-        assert!(matches!(err, Refusal::Protocol(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("invalid peer certificate: certificate expired"),
+            "{err}"
+        );
         let _ = h.join();
+    }
+
+    /// True when `r` is a refusal whose message is exactly `msg` (the TLS alert or certificate
+    /// error), not just any protocol refusal.
+    fn refused_with(r: Result<(), Refusal>, msg: &str) -> bool {
+        matches!(r, Err(Refusal::Protocol(ref m)) if m == msg)
+    }
+
+    /// A server that offers only `groups` and `versions`, like an older signer service.
+    fn health_with(
+        policy: Policy,
+        groups: &[rustls::NamedGroup],
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Result<(), Refusal> {
+        let files = mint_tls();
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider
+            .kx_groups
+            .push(rustls::crypto::aws_lc_rs::kx_group::MLKEM1024);
+        provider.kx_groups.retain(|g| groups.contains(&g.name()));
+        let (port, h) = serve_tls_with(
+            provider,
+            versions,
+            1,
+            pem_certs(&files.server),
+            pem_key(&files.server_key),
+            None,
+            |_, _| (200, b"OK".to_vec()),
+        );
+        let url = format!("https://127.0.0.1:{port}/v1/sign");
+        let r = HttpRemoteSigner::with_tls(
+            &url,
+            DEFAULT_TIMEOUT,
+            0,
+            None,
+            &TlsOptions {
+                policy,
+                ..tls_opts(&files)
+            },
+        )
+        .unwrap()
+        .health();
+        let _ = h.join();
+        r
+    }
+
+    /// `--signer.tls.policy`: the default client still reaches a
+    /// classical-only or TLS 1.2-only signer (silently, which is why the strict modes exist);
+    /// `Tls13` refuses a TLS 1.2-only one; `PqOnly` refuses one without `X25519MLKEM768` instead of
+    /// falling back to X25519, and still reaches a hybrid-capable one.
+    #[test]
+    fn the_remote_signer_client_applies_its_tls_policy() {
+        use rustls::{version::TLS12, version::TLS13, NamedGroup as G};
+        let all = [G::X25519MLKEM768, G::X25519, G::secp256r1, G::secp384r1];
+        let both: &[&rustls::SupportedProtocolVersion] = &[&TLS13, &TLS12];
+        assert!(health_with(Policy::Compatible, &all, both).is_ok());
+        assert!(health_with(Policy::Compatible, &[G::X25519], both).is_ok());
+        assert!(health_with(Policy::Compatible, &all, &[&TLS12]).is_ok());
+        assert!(health_with(Policy::Tls13, &all, both).is_ok());
+        assert!(refused_with(
+            health_with(Policy::Tls13, &all, &[&TLS12]),
+            "received fatal alert: ProtocolVersion"
+        ));
+        assert!(health_with(Policy::PqOnly, &all, both).is_ok());
+        assert!(
+            refused_with(
+                health_with(Policy::PqOnly, &[G::X25519, G::secp256r1], both),
+                "received fatal alert: HandshakeFailure"
+            ),
+            "pq-only must not fall back to a classical group"
+        );
+        assert!(refused_with(
+            health_with(Policy::PqOnly, &all, &[&TLS12]),
+            "received fatal alert: ProtocolVersion"
+        ));
+    }
+
+    /// `--signer.tls.policy mlkem1024`: the client negotiates `MLKEM1024` with a signer that offers it
+    /// and refuses one that only has the default groups, hybrid or classical.
+    #[test]
+    fn the_remote_signer_client_with_mlkem1024_refuses_a_signer_without_it() {
+        use rustls::{version::TLS13, NamedGroup as G};
+        let all = [G::X25519MLKEM768, G::X25519, G::secp256r1, G::secp384r1];
+        assert!(health_with(Policy::Mlkem1024, &[G::MLKEM1024], &[&TLS13]).is_ok());
+        for offered in [&[G::X25519MLKEM768][..], &all[..]] {
+            assert!(
+                refused_with(
+                    health_with(Policy::Mlkem1024, offered, &[&TLS13]),
+                    "received fatal alert: HandshakeFailure"
+                ),
+                "{offered:?}"
+            );
+        }
+    }
+
+    /// `--signer.tls.policy mlkem1024` warns when the client is built, so a signer that is down or has
+    /// no `MLKEM1024` (no handshake ever completes) still leaves the warn, and a second client of
+    /// the same process does not warn again; the other policies do not warn.
+    #[test]
+    fn the_remote_signer_client_with_mlkem1024_warns_once_at_start_up_without_a_handshake() {
+        let build = |policy| {
+            crate::logged_by(|| {
+                let tls = TlsOptions {
+                    policy,
+                    ..TlsOptions::default()
+                };
+                HttpRemoteSigner::with_tls(
+                    "https://127.0.0.1:1",
+                    Duration::from_millis(10),
+                    0,
+                    None,
+                    &tls,
+                )
+                .unwrap();
+            })
+        };
+        for policy in [Policy::Compatible, Policy::Tls13, Policy::PqOnly] {
+            let log = build(policy);
+            assert!(!log.contains("MLKEM1024"), "{policy:?}: {log}");
+        }
+        let first = build(Policy::Mlkem1024);
+        assert!(first.contains("WARN"), "{first}");
+        assert!(first.contains("configured with MLKEM1024 alone"), "{first}");
+        assert!(first.contains("remote signer"), "{first}");
+        let second = build(Policy::Mlkem1024);
+        let both = format!("{first}{second}");
+        assert_eq!(
+            both.matches("configured with MLKEM1024 alone").count(),
+            1,
+            "{both}"
+        );
     }
 
     /// `--signer.tls-ca` is the only trust root, so a server certificate signed
@@ -2198,7 +2577,10 @@ mod tests {
             .unwrap()
             .health()
             .unwrap_err();
-        assert!(matches!(err, Refusal::Protocol(_)), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "remote signer protocol error: invalid peer certificate: UnknownIssuer"
+        );
         let _ = h.join();
     }
 
@@ -2277,6 +2659,7 @@ mod tests {
             key_password_path: Some(files.password.clone()),
             allow_http: false,
             token_path: None,
+            policy: Policy::default(),
         };
         let err = HttpRemoteSigner::with_tls(
             "https://127.0.0.1:1/v1/sign",
@@ -2569,5 +2952,202 @@ mod tests {
             assert!(r.is_ok(), "accounts={accounts}: {r:?}");
             h.join().unwrap();
         }
+    }
+
+    fn pq_req(domain: Domain, fence: u64) -> PqSignRequest {
+        PqSignRequest {
+            domain,
+            message: xone_primitives::hybrid_message(domain, 1, ML_DSA_65, b"payload").into(),
+            fence: FencingToken(fence),
+        }
+    }
+
+    fn pq_reply(algorithm: u16, domain: Domain, digest: B256, len: usize) -> Vec<u8> {
+        serde_json::to_vec(&SignResponse {
+            version: ENVELOPE_VERSION,
+            algorithm,
+            domain: domain.tag().to_string(),
+            digest,
+            signature: vec![5; len].into(),
+        })
+        .unwrap()
+    }
+
+    /// The ML-DSA-65 envelope carries `M'` and its digest; the answer must echo algorithm 2, the
+    /// domain and the digest, and carry exactly 3,309 bytes. A stale fence is typed.
+    #[test]
+    fn an_ml_dsa_reply_is_checked_for_algorithm_domain_digest_and_length() {
+        let req = pq_req(Domain::VoteV2, 4);
+        let d = keccak256(&req.message);
+        let replies: Vec<(u16, Vec<u8>)> = vec![
+            (200, pq_reply(ML_DSA_65, Domain::VoteV2, d, ML_DSA_65_SIG)),
+            (200, pq_reply(1, Domain::VoteV2, d, ML_DSA_65_SIG)),
+            (
+                200,
+                pq_reply(ML_DSA_65, Domain::TimeoutV2, d, ML_DSA_65_SIG),
+            ),
+            (
+                200,
+                pq_reply(ML_DSA_65, Domain::VoteV2, B256::ZERO, ML_DSA_65_SIG),
+            ),
+            (
+                200,
+                pq_reply(ML_DSA_65, Domain::VoteV2, d, ML_DSA_65_SIG - 1),
+            ),
+            (200, pq_reply(ML_DSA_65, Domain::VoteV2, d, 65)),
+            (
+                409,
+                br#"{"error":"stale_fence","presented":4,"current":9}"#.to_vec(),
+            ),
+        ];
+        let n = replies.len();
+        let mut queue = replies.into_iter();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let (url, h) = serve_n(n, move |body| {
+            seen2.lock().unwrap().push(body.to_vec());
+            queue.next().unwrap()
+        });
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None).unwrap();
+        assert_eq!(client.sign_pq(&req).unwrap().len(), ML_DSA_65_SIG);
+        for why in ["algorithm", "domain", "digest", "bytes", "bytes"] {
+            let e = client.sign_pq(&req).unwrap_err();
+            assert!(
+                matches!(e, Refusal::Protocol(ref s) if s.contains(why)),
+                "{why}: {e}"
+            );
+        }
+        assert_eq!(
+            client.sign_pq(&req).unwrap_err(),
+            Refusal::StaleFence {
+                presented: FencingToken(4),
+                current: FencingToken(9)
+            }
+        );
+        h.join().unwrap();
+        let env: Envelope = serde_json::from_slice(&seen.lock().unwrap()[0]).unwrap();
+        assert_eq!((env.algorithm, env.digest, env.fence), (ML_DSA_65, d, 4));
+        assert_eq!(env.message.as_ref(), Some(&req.message));
+        assert_eq!(env.domain, Domain::VoteV2.tag());
+    }
+
+    /// A classical envelope carries no `message` field: the wire of a secp256k1 request is as before.
+    #[test]
+    fn a_classical_envelope_has_no_message_field() {
+        let local = LocalSigner::generate().unwrap();
+        let (request, sig) = req(&local, 1);
+        let body = ok_body(&request, &sig);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let (url, h) = serve_n(1, move |b| {
+            seen2.lock().unwrap().push(b.to_vec());
+            (200, body.clone())
+        });
+        HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None)
+            .unwrap()
+            .sign(&request)
+            .unwrap();
+        h.join().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&seen.lock().unwrap()[0]).unwrap();
+        assert!(v.get("message").is_none(), "{v}");
+        assert_eq!(v["algorithm"], 1);
+    }
+
+    /// A request whose `M'` is not of its domain, or that names a domain with no ML-DSA-65 role,
+    /// is refused before any connection (nothing listens at the URL).
+    #[test]
+    fn an_ml_dsa_request_for_another_domain_never_leaves_the_client() {
+        let client =
+            HttpRemoteSigner::new("http://127.0.0.1:9/v1/sign", DEFAULT_TIMEOUT, 0, None).unwrap();
+        let mut swapped = pq_req(Domain::VoteV2, 1);
+        swapped.domain = Domain::TimeoutV2;
+        let mut short = pq_req(Domain::SealV2, 1);
+        short.message = short.message.slice(..10);
+        for r in [
+            swapped,
+            pq_req(Domain::SignTx, 1),
+            pq_req(Domain::SealV1, 1),
+            short,
+        ] {
+            let e = client.sign_pq(&r).unwrap_err();
+            assert!(matches!(e, Refusal::Protocol(_)), "{e}");
+        }
+        assert!(pq_digest(Domain::VoteV2, &[0; MAX_PQ_MESSAGE + 1]).is_err());
+    }
+
+    /// A timeout after an ML-DSA-65 request was written is not retried.
+    #[test]
+    fn an_ml_dsa_timeout_is_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/v1/sign");
+        let h = thread::spawn(move || {
+            let _c = listener.accept();
+            thread::sleep(Duration::from_millis(400));
+            // a second connection would be a retry
+            listener.set_nonblocking(true).unwrap();
+            listener.accept().is_ok()
+        });
+        let client = HttpRemoteSigner::new(&url, Duration::from_millis(50), 3, None).unwrap();
+        assert_eq!(
+            client.sign_pq(&pq_req(Domain::SealV2, 1)).unwrap_err(),
+            Refusal::Timeout
+        );
+        assert!(!h.join().unwrap(), "the request was retried");
+    }
+
+    /// The role-key list takes one ML-DSA-65 key per V2 domain; a 404 is a signer without PQ keys.
+    #[test]
+    fn pq_key_lists_are_strict_and_a_404_means_none() {
+        let pk = |b: u8| format!("0x{}", hex::encode(vec![b; ML_DSA_65_PK]));
+        let item = |alg: u16, d: Domain, k: &str| {
+            format!(
+                r#"{{"algorithm":{alg},"domain":"{}","publicKey":"{k}"}}"#,
+                d.tag()
+            )
+        };
+        let ok = format!(
+            "[{},{}]",
+            item(2, Domain::VoteV2, &pk(1)),
+            item(2, Domain::SealV2, &pk(2))
+        );
+        let keys = parse_pq_public_keys(ok.as_bytes()).unwrap();
+        assert_eq!(
+            keys.iter().map(|(d, k)| (*d, k[0])).collect::<Vec<_>>(),
+            [(Domain::VoteV2, 1), (Domain::SealV2, 2)]
+        );
+        let four = format!(
+            "[{0},{1},{2},{0}]",
+            item(2, Domain::VoteV2, &pk(1)),
+            item(2, Domain::TimeoutV2, &pk(1)),
+            item(2, Domain::SealV2, &pk(1))
+        );
+        for bad in [
+            format!("[{}]", item(1, Domain::VoteV2, &pk(1))),
+            format!("[{}]", item(2, Domain::SignTx, &pk(1))),
+            format!("[{}]", item(2, Domain::VoteV2, "0x0102")),
+            format!("[{0},{0}]", item(2, Domain::VoteV2, &pk(1))),
+            four,
+            r#"[{"algorithm":2,"domain":"xone/vote-v2","publicKey":"0x01","extra":1}]"#.to_string(),
+            "{}".to_string(),
+        ] {
+            assert!(
+                matches!(
+                    parse_pq_public_keys(bad.as_bytes()),
+                    Err(Refusal::Protocol(_))
+                ),
+                "{bad}"
+            );
+        }
+        let (url, seen, h) =
+            serve_http(2, move |line, _| match line.contains(PQ_PUBLIC_KEYS_PATH) {
+                true => (404, b"{}".to_vec()),
+                false => (500, Vec::new()),
+            });
+        let client = HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None).unwrap();
+        assert_eq!(client.pq_public_keys().unwrap(), []);
+        assert!(client.accounts().is_err());
+        h.join().unwrap();
+        assert!(seen.lock().unwrap()[0].starts_with("GET /v1/pqPublicKeys "));
     }
 }

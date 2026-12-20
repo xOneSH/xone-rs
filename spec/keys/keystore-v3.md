@@ -31,7 +31,7 @@ Pin: `XDCIndia/go-ethereum` at `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Rust:
 - **Address check.** xOne compares a present `address` field with the derived address and refuses a mismatch (`Malformed`). geth ignores it. xOneGo also checks it (`pkg/node/keystore_geth.go`, end of `loadGethKeystoreKey`). An absent or empty field is accepted.
 - **KDF cost cap.** geth runs whatever `n`, `r`, `p`, `c` the file names. xOne refuses scrypt with `128*r*N` above 1 GiB, `N` not a power of two, `p > 64`, and pbkdf2 `c` above 2^24 (`Malformed`), before allocating. Geth standard needs 256 MiB.
 - **Version 1 files** (`"version":"1"`, AES-CBC, `decryptKeyV1` at `passphrase.go:295`) and presale files are not read.
-- **Permissions.** xOne refuses a key or password file with mode bits outside 0600 (`Permissions`), unless the caller passes `AllowInsecurePermissions`, which is logged at `warn`.
+- **Permissions.** xOne refuses a key or password file with mode bits outside 0600 (`Permissions`).
 - **Key name** `Crypto` (capital C, written by some other tools) is accepted as an alias, as Go's JSON matching would.
 
 ## Vectors

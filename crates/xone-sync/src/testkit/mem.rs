@@ -2,7 +2,7 @@
 //! simulated disk, and can crash or fail at every kill point. `MemStore::crash` returns the disk a
 //! restart would find; `MemStore::open` is the process start on it.
 //!
-//! What is modelled: the journal with its tmp file, rename and directory sync; three segment files
+//! What is modelled: three segment files
 //! per chunk with frames, synced length and directory entry; one atomic MDBX commit (the manifest,
 //! generation, state, canonical index, block tables and the committed block all change together or
 //! not at all). Segment payloads are the real header RLP, and sized stand-ins for body and receipts:
@@ -64,7 +64,23 @@ struct File {
     in_dir: bool,
 }
 
+/// The changeset rows of the model (the MDBX tables' stand-in): what the state provider reads for
+/// blocks older than its hot window.
+#[derive(Default)]
+struct ChangeRows(std::sync::Mutex<BTreeMap<u64, xone_state::ChangeSet>>);
+
+impl xone_state::ChangeSetSource for ChangeRows {
+    fn changeset(&self, number: u64) -> Option<xone_state::ChangeSet> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&number)
+            .cloned()
+    }
+}
+
 struct Mdbx {
+    rows: std::sync::Arc<ChangeRows>,
     generation: u64,
     manifest: Option<Vec<u8>>,
     canonical: BTreeMap<u64, B256>,
@@ -91,9 +107,6 @@ struct Mdbx {
 pub struct Disk {
     mdbx: Mdbx,
     segs: [Vec<File>; 3],
-    journal_tmp: Option<(Vec<u8>, bool)>,
-    /// Renamed journal and whether the directory entry is synced.
-    journal: Option<(Vec<u8>, bool)>,
     quarantine: Vec<u8>,
     blocks_per_file: u64,
 }
@@ -115,15 +128,6 @@ pub struct MemStore {
     forgotten: u64,
     pending_tx_state: Option<(u64, Vec<StateDiff>)>,
     tx_hist: std::collections::HashMap<u64, Vec<StateDiff>>,
-}
-
-fn journal_bytes(kind: u8, generation: u64, number: u64, hash: B256) -> Vec<u8> {
-    let mut v = b"XJN1".to_vec();
-    v.push(kind);
-    v.extend_from_slice(&generation.to_le_bytes());
-    v.extend_from_slice(&number.to_le_bytes());
-    v.extend_from_slice(hash.as_slice());
-    v
 }
 
 fn frame(block: u64, payload: &[u8]) -> Vec<u8> {
@@ -250,15 +254,17 @@ impl MemStore {
             .into_iter()
             .map(|p| (keccak256(&p), p.into()))
             .collect();
+        let rows = std::sync::Arc::new(ChangeRows::default());
         Self::open(Disk {
             mdbx: Mdbx {
+                rows: rows.clone(),
                 generation: 1,
                 manifest: Some(manifest.encode()),
                 canonical: BTreeMap::from([(number, hash)]),
                 records: HashMap::from([(hash, rec)]),
                 stateless: HashMap::new(),
                 tags: (None, None),
-                state: StateProvider::new(flat, number, hash, retention),
+                state: StateProvider::new(flat, number, hash, retention).with_source(rows),
                 committed: None,
                 segidx,
                 staged_headers: BTreeMap::new(),
@@ -269,8 +275,6 @@ impl MemStore {
                 anchor: None,
             },
             segs,
-            journal_tmp: None,
-            journal: None,
             quarantine: Vec::new(),
             blocks_per_file,
         })
@@ -293,15 +297,17 @@ impl MemStore {
 
     /// A new, empty datadir.
     pub fn empty(blocks_per_file: u64) -> Self {
+        let rows = std::sync::Arc::new(ChangeRows::default());
         Self::open(Disk {
             mdbx: Mdbx {
+                rows: rows.clone(),
                 generation: 0,
                 manifest: None,
                 canonical: BTreeMap::new(),
                 records: HashMap::new(),
                 stateless: HashMap::new(),
                 tags: (None, None),
-                state: StateProvider::new(MemFlat::default(), 0, B256::ZERO, 0),
+                state: StateProvider::new(MemFlat::default(), 0, B256::ZERO, 0).with_source(rows),
                 committed: None,
                 segidx: BTreeMap::new(),
                 staged_headers: BTreeMap::new(),
@@ -312,8 +318,6 @@ impl MemStore {
                 anchor: None,
             },
             segs: Default::default(),
-            journal_tmp: None,
-            journal: None,
             quarantine: Vec::new(),
             blocks_per_file,
         })
@@ -347,12 +351,6 @@ impl MemStore {
                     };
                     f.bytes.truncate(keep);
                 }
-            }
-            if d.journal_tmp.as_ref().is_some_and(|(_, synced)| !synced) {
-                d.journal_tmp = None;
-            }
-            if let Some((b, false)) = d.journal.take() {
-                d.journal_tmp = Some((b, true)); // the rename did not reach the disk
             }
         }
         d
@@ -454,31 +452,6 @@ impl MemStore {
         Err(e)
     }
 
-    fn write_journal(
-        &mut self,
-        kind: u8,
-        number: u64,
-        hash: B256,
-        first: KillPoint,
-        second: KillPoint,
-    ) -> Result<(), StoreError> {
-        let b = journal_bytes(kind, self.d.mdbx.generation + 1, number, hash);
-        self.d.journal_tmp = Some((b, false));
-        self.step(first)?;
-        if let Some((_, s)) = self.d.journal_tmp.as_mut() {
-            *s = true; // fsync
-        }
-        if first == KillPoint::K02 {
-            self.step(KillPoint::K03)?;
-        }
-        self.d.journal = self.d.journal_tmp.take().map(|(b, _)| (b, false));
-        self.step(second)?;
-        if let Some((_, dir)) = self.d.journal.as_mut() {
-            *dir = true; // fsync of the journal directory
-        }
-        Ok(())
-    }
-
     fn apply_commit(
         &mut self,
         rec: &Record,
@@ -490,6 +463,14 @@ impl MemStore {
         let m = &mut self.d.mdbx;
         // The one fallible step goes first: the rest of the transaction is plain map writes.
         m.state.commit_block(b.hash(), b.parent(), &rec.diff)?;
+        // the rows of the block, before it is older than the hot window
+        if let Some((n, cs)) = m.state.changesets_above(b.number() - 1).pop() {
+            m.rows
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(n, (*cs).clone());
+        }
         for p in rec
             .diff
             .accounts
@@ -622,9 +603,6 @@ impl Store for MemStore {
         let Some(old) = self.d.manifest() else {
             return Err(StoreError::Unwind(head_number));
         };
-        // S1 journal
-        self.step(K01)?;
-        self.write_journal(1, b.number(), b.hash(), K02, K04)?;
         // S2 execute: an open MDBX transaction, no durable effect
         self.step(K05)?;
         // S3 stage
@@ -701,10 +679,7 @@ impl Store for MemStore {
         self.apply_commit(rec, committed, ends, &manifest)?;
         self.step(K16)?;
         // S7 publish
-        self.step(K17)?;
-        self.d.journal = None;
-        self.step(K18)?;
-        self.step(K19)
+        self.step(K17)
     }
 
     fn unwind_to(&mut self, number: u64, blocks: Unwound) -> Result<(), StoreError> {
@@ -722,8 +697,6 @@ impl Store for MemStore {
         if number >= head_number || number < old.entries[0].first_block {
             return Err(StoreError::Unwind(number));
         }
-        // U1 journal
-        self.write_journal(2, number, target, U1a, U1b)?;
         // U2 read-only: the new lengths and digests
         let mut ends = [(0u64, 0usize, 0usize); 3];
         for (i, e) in ends.iter_mut().enumerate() {
@@ -760,6 +733,11 @@ impl Store for MemStore {
         if m.state.unwind_to(number).is_err() {
             return Err(StoreError::Unwind(number));
         }
+        m.rows
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .split_off(&(number + 1));
         for n in number + 1..=head_number {
             if let Some(h) = m.canonical.remove(&n) {
                 if blocks == Unwound::Drop {
@@ -787,11 +765,7 @@ impl Store for MemStore {
                 self.step(U4a)?;
             }
         }
-        self.step(U4b)?;
-        // U5 journal
-        self.d.journal = None;
-        self.step(U5a)?;
-        self.step(U5b)
+        self.step(U4b)
     }
 
     fn put_side(&mut self, rec: &Record) -> Result<(), StoreError> {
@@ -1043,7 +1017,12 @@ impl Store for MemStore {
             .map(|h| (h.hash(), h.clone()))
             .collect();
         m.records = s.records.into_iter().map(|r| (r.block.hash(), r)).collect();
-        m.state = StateProvider::new(flat, number, hash, s.retention);
+        m.rows
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        m.state = StateProvider::new(flat, number, hash, s.retention).with_source(m.rows.clone());
         m.pre = s
             .preimages
             .iter()
@@ -1209,9 +1188,6 @@ impl Store for MemStore {
                 f.synced = f.synced.min(to);
             }
         }
-        // Idempotent publication: the journal is an input log, never replayed here.
-        self.d.journal_tmp = None;
-        self.d.journal = None;
         Ok(())
     }
 }

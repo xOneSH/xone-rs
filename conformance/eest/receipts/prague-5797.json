@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "run_id": "a5797-prague-2026-12-12-one-case",
+  "date_utc": "2026-12-12",
+  "scope": "Local offline execution state test, Linux x86_64. No live node or peer.",
+  "corpus": {
+    "source": "https://github.com/ethereum/execution-specs/releases/tag/tests%40v21.0.3",
+    "tag": "tests@v21.0.3",
+    "source_commit": "391d8a05d5cb182542ac7e7330c858b6ee03f990",
+    "archive": "fixtures.tar.gz",
+    "archive_sha256": "46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24",
+    "fixture_path": "fixtures/state_tests/for_prague/prague/eip7702_set_code_tx/set_code_txs/delegation_clearing_and_set_preserves_storage.json",
+    "fixture_file_sha256": "5770d2e52bff5c37d0540d74182816deda7d4cdeb23d6b1f4348e9ce2938c574",
+    "upstream_fixture_hash": "0x675fad7baf48e981784ea0e84bd03cb99cbca7732eb21843d7fb0ea89b3b0f97",
+    "id": "tests/prague/eip7702_set_code_tx/test_set_code_txs.py::test_delegation_clearing_and_set_preserves_storage[fork_Prague-state_test]",
+    "fork": "Prague",
+    "post_index": 0,
+    "transaction_indexes": {
+      "data": 0,
+      "gas": 0,
+      "value": 0
+    }
+  },
+  "expectation": {
+    "outcome": "pass",
+    "state_root": "0x96af9625bb15ffba73289a591a8fbe30a564f78dc22f08173af509ab15a14096",
+    "logs_hash": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+    "log_case": "empty log list"
+  },
+  "xoners": {
+    "release": "v0.2.19",
+    "binary_sha256": "4095393b7410dcd5d8a5bfa9f6dd7400e9595972cdb441369d4f7dd723e08928",
+    "artifact": "https://dl.xone.sh/xone/v0.2.19/xone-rs-v0.2.19-linux-amd64",
+    "identity_verified_against": "SHA-256 pinned in the xOne.sh installer",
+    "backend": "revm, block-executor path, Ethereum fork rules",
+    "argv": [
+      "evm",
+      "statetest",
+      "--state.eth",
+      "--exec.backend",
+      "revm",
+      "case.json"
+    ],
+    "exit_status": 0,
+    "counts": {
+      "expected": 1,
+      "executed": 1,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "unsupported": 0
+    },
+    "artifact_version": "v0.2.19 (Linux x86_64)"
+  },
+  "reference": {
+    "source_pin_from": "conformance/goevmlab/run.sh",
+    "source_version": "v1.17.10",
+    "source_commit": "1df30b18d9ed35ee9d28ffd4648442c2204554ad",
+    "module_checksum": "h1:b3WO+xux3pItpm13kqT5Xddv01zOxBFZxQgk/Ate4/M=",
+    "toolchain": "go1.27.5 linux/amd64",
+    "toolchain_archive_sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91",
+    "binary_sha256": "cf2c1d59ffa12dea717b635827dc86ce3a765816bbbffe39929f926b7fd505df",
+    "backend": "independent native state-test executor, hash state scheme",
+    "argv": [
+      "statetest",
+      "--statetest.fork",
+      "Prague",
+      "--statetest.index",
+      "0",
+      "case.json"
+    ],
+    "exit_status": 0,
+    "counts": {
+      "expected": 1,
+      "executed": 1,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "unsupported": 0
+    }
+  },
+  "comparison": {
+    "matched": "name, fork, single post index, pass, and computed state root",
+    "logs": "both validators enforce the expected fixture logs hash; the CLI summaries do not print a separate actual logs digest",
+    "result": "MATCHED_ONE_CASE",
+    "source_state": "xOneRS v0.2.19 artifact, not a build of main",
+    "independent_review": "pending",
+    "unrun": [
+      "other cases and forks",
+      "xOneRS main and v0.2.21",
+      "evm2",
+      "negative cases",
+      "nonempty-log cases",
+      "Engine/Hive or paired consensus-client runs",
+      "B0 signers"
+    ]
+  },
+  "raw": {
+    "xone.stdout.json": {
+      "text": "[{\"name\":\"tests/prague/eip7702_set_code_tx/test_set_code_txs.py::test_delegation_clearing_and_set_preserves_storage[fork_Prague-state_test]\",\"pass\":true,\"fork\":\"Prague\",\"stateRoot\":\"0x96af9625bb15ffba73289a591a8fbe30a564f78dc22f08173af509ab15a14096\"}]\n",
+      "sha256": "ad5ac3c47d6fe7987335dced7a4d4b4dc0f6c12c1b36e7cfc8c88d84108ff4cf"
+    },
+    "xone.stderr": {
+      "text": "statetest: 1 file(s), 1 case(s) run, 1 passed, 0 failed, 0 unreadable file(s)\n",
+      "sha256": "076eb215f92790e794d7d9b17853a6d3da2c14c55226181cdc842beee83f63fb"
+    },
+    "reference.stdout.json": {
+      "text": "[\n  {\n    \"name\": \"tests/prague/eip7702_set_code_tx/test_set_code_txs.py::test_delegation_clearing_and_set_preserves_storage[fork_Prague-state_test]\",\n    \"pass\": true,\n    \"stateRoot\": \"0x96af9625bb15ffba73289a591a8fbe30a564f78dc22f08173af509ab15a14096\",\n    \"fork\": \"Prague\"\n  }\n]\n",
+      "sha256": "6f1fc1caa9c4b6cf3c4a228afbaf7eb3b1b926976641fa275a42619e5276d42d"
+    },
+    "reference.stderr": {
+      "text": "{\"stateRoot\": \"0x96af9625bb15ffba73289a591a8fbe30a564f78dc22f08173af509ab15a14096\"}\n",
+      "sha256": "5336b172bf6f952ec38bb3197f1fc35629e841c65d48375db52a8b5567e217ec"
+    },
+    "xone.exit": {
+      "text": "0\n",
+      "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    "reference.exit": {
+      "text": "0\n",
+      "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    }
+  }
+}

@@ -10,11 +10,12 @@
 mod common;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
-use common::{account, MapState};
+use common::account;
 use std::{cell::RefCell, collections::BTreeSet, collections::HashMap, sync::Arc};
 use xone_builder::txpool::{pending::ResetKind, special::Authority, Config, Pool, PoolTx};
 use xone_chainspec::Network;
 use xone_executor::tx::Tx;
+use xone_state::testkit::MemState;
 use xone_state::{Account, StateRead};
 
 const HEAD: u64 = 85_000_000; // Apothem: Prague, one fee tier
@@ -50,8 +51,10 @@ fn tx(from: Address, nonce: u64, price: u128) -> Arc<PoolTx> {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         },
+        pq: None,
     })
 }
 
@@ -67,7 +70,7 @@ fn new_pool(number: u64) -> Pool {
 }
 
 /// A state that counts the `account` reads per address.
-struct Counting<'a>(&'a MapState, RefCell<HashMap<Address, usize>>);
+struct Counting<'a>(&'a MemState, RefCell<HashMap<Address, usize>>);
 impl StateRead for Counting<'_> {
     fn account(&self, a: Address) -> Option<Account> {
         *self.1.borrow_mut().entry(a).or_default() += 1;
@@ -79,7 +82,7 @@ impl StateRead for Counting<'_> {
 }
 
 /// Everything a caller can see of a pool.
-fn view(p: &mut Pool, s: &MapState, seen: &[Arc<PoolTx>]) -> String {
+fn view(p: &mut Pool, s: &MemState, seen: &[Arc<PoolTx>]) -> String {
     let (pend, queued) = p.content();
     let hashes = |m: std::collections::BTreeMap<Address, Vec<Arc<PoolTx>>>| {
         m.into_iter()
@@ -110,10 +113,10 @@ impl Rng {
     }
 }
 
-fn rich() -> MapState {
-    let mut s = MapState::default();
+fn rich() -> MemState {
+    let mut s = MemState::default();
     for i in 0..ACCOUNTS {
-        s.0.insert(
+        s.accounts.insert(
             who(i),
             account(0, U256::from(10u64).pow(U256::from(24)), &[]),
         );
@@ -139,7 +142,7 @@ fn incremental_equals_full_over_generated_blocks() {
                 // transactions: nonces from the state nonce to three above it (gaps queue them)
                 0..=3 => {
                     let i = u8::try_from(rng.next(u64::from(ACCOUNTS))).unwrap();
-                    let n = s.0[&who(i)].nonce + rng.next(4);
+                    let n = s.accounts[&who(i)].nonce + rng.next(4);
                     let t = tx(who(i), n, TIER + u128::from(rng.next(3)) * 1_000_000_000);
                     seen.push(t.clone());
                     let ra = a.add_batch(&s, NOW, std::slice::from_ref(&t));
@@ -151,7 +154,7 @@ fn incremental_equals_full_over_generated_blocks() {
                     let mut touched = BTreeSet::new();
                     for _ in 0..rng.next(4) {
                         let i = u8::try_from(rng.next(u64::from(ACCOUNTS))).unwrap();
-                        let acc = s.0.get_mut(&who(i)).unwrap();
+                        let acc = s.accounts.get_mut(&who(i)).unwrap();
                         acc.nonce += rng.next(3);
                         let low = rng.next(3) == 0;
                         acc.balance = if low {
@@ -254,7 +257,7 @@ fn an_empty_block_reads_no_pooled_sender() {
         .sum();
     assert_eq!(reads, 0, "an empty block rereads no pooled sender");
     // one sender changed: only it is read
-    s.0.get_mut(&who(2)).unwrap().nonce = 1;
+    s.accounts.get_mut(&who(2)).unwrap().nonce = 1;
     let c = Counting(&s, RefCell::default());
     let mut touched = BTreeSet::new();
     touched.insert(who(2));
@@ -300,5 +303,46 @@ fn a_raised_gas_tier_floor_sweeps_the_priced_out_transactions() {
             0,
             "the pending nonce is not stuck past the dropped ones"
         );
+    }
+}
+
+/// The same sweep over generated pools: whatever mix of prices, nonces and gaps is
+/// held below the old floor, no transaction priced below the new floor survives either reset path,
+/// (and the pool is not empty before the reset).
+#[test]
+fn no_generated_pool_keeps_a_transaction_below_a_raised_floor() {
+    const TIER_BLOCK: u64 = 83_600_000;
+    let s = rich();
+    for seed in 1..=24u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut p = new_pool(TIER_BLOCK - 10);
+        p.reset(&s, NOW, TIER_BLOCK - 10, GAS_LIMIT).unwrap();
+        for _ in 0..24 {
+            let i = u8::try_from(rng.next(u64::from(ACCOUNTS))).unwrap();
+            let price = if rng.next(2) == 0 {
+                12_500_000_001 + u128::from(rng.next(5))
+            } else {
+                TIER + u128::from(rng.next(5))
+            };
+            let _ = p.add_batch(&s, NOW, &[tx(who(i), rng.next(4), price)]);
+        }
+        let (before, _) = p.stats();
+        assert!(
+            before > 0,
+            "seed {seed}: the generated pool holds transactions"
+        );
+        if rng.next(2) == 0 {
+            p.reset(&s, NOW, TIER_BLOCK - 1, GAS_LIMIT).unwrap();
+        } else {
+            p.reset_touched(&s, NOW, TIER_BLOCK - 1, GAS_LIMIT, &BTreeSet::new())
+                .unwrap();
+        }
+        let (pend, queued) = p.content();
+        for t in pend.values().chain(queued.values()).flatten() {
+            assert!(
+                t.tx.gas_price >= U256::from(TIER),
+                "seed {seed}: a transaction below the new floor survived"
+            );
+        }
     }
 }

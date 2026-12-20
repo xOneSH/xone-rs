@@ -78,6 +78,7 @@ The record changes only through `decide`, `observe_*` and `sight`, which only ra
 - `BlockWriter::unwind_to`, operator `SetHead`, datadir restore, and snapshot import do not read or write `datadir/xone/safety/`.
 - Any tool that copies `datadir/xone/safety/` back from a backup is an operator action outside the node. The node cannot tell, so it treats every start as unproven (section 8).
 - After a chain rollback the record stays high: the signer may refuse to vote in rounds it re-visits. That is the intended cost.
+- PQ role keys (design only, not implemented): the signer deletes a rotated-out key once its `valid_to_epoch` has passed, and a restored backup or datadir copy must not bring it back. This extends the rule above from the record to key material. The test that a restored backup cannot sign for a finished epoch is written with the registry work. See `docs/pq/proposals/validators-qc-tc.md` section 3.1.
 
 ## 6. Write-ahead protocol
 
@@ -161,6 +162,8 @@ Residual risks (not claimed to be covered; the simulator covers none of them):
 
 This item does not add `xone-keys` or `Authorized`. The simulator's own driver follows the order of section 6, and its mutants show what breaks without it.
 
+Implemented (Dec 2026): the plan above named a crate `xone-keys`, a script `tests/signer/check-layering.sh` and a fixture `tests/signer/fixtures/bypass/`. None of them exists. The key is held by `xone-signer` behind `xone-consensus::unit::SafetyUnit`; `Authorized` is in `crates/xone-consensus/src/unit.rs` (with a `compile_fail` doctest); the dependent restriction is `RESTRICTED` in `ci/layering.py`, run by `ci/check-layering.sh`. Read `xone-keys` in this section as `xone-signer`.
+
 ## 11. What the simulator proves
 
 `sim/` runs one validator from a seed (SplitMix64): proposals with random chain facts, timeouts with an occasional different gap, leader proposals, QCs, TCs, ticks, kills at seven points (before the write, written not synced, fsync error, synced no ack, after the ack, after sign, after send), spontaneous restarts, stale restores (an older durable record, or a wiped one), partitions (inbound messages dropped), degraded storage, and re-delivery of earlier intents. Oracle: the set of emitted signatures. Failures: two digests for one kind and round; a new vote for a round below an earlier emitted timeout (one vote in the timed-out round is allowed, geth G11); a record that went down across a non-stale restart.
@@ -203,6 +206,74 @@ Decision [D]: a separate, explicit **handover wait**. The window `W` of section 
 - Mainnet is still refused. A `--dev` key has no window to lower.
 
 Residual risk R3: in handover mode the first signatures can go out before an old signer's last in-flight messages arrive. The operator must stop the old signer first (`xone signer clear-identity` or a stop) and only then load the key. The record raise on the first sighting prevents a second digest for a round the old signer signed, as with a stale restore (R1). Tests: `a_conflicting_signature_during_a_handover_still_blocks_signing` (`crates/xone-builder/tests/producer_unit.rs`), `a_handover_wait_below_the_default_is_accepted_and_warns` (`crates/xone-node/tests/producer_plan.rs`), step 6 of `runtime_signer_swap_from_standby_and_back_with_audit_log` (`crates/xone-node/tests/signer_swap.rs`).
+
+## 16. Addendum: cold start of a private network
+
+Evidence: on a 4-masternode private devnet (chain 5052, 2026-12-08) all signers were stopped and started again. No node could sign: section 8 point 2 counts a second only after valid gossip, and with every fence closed nobody sends a vote or a timeout. The only way out was `--miner.handover 0`, which drops the first wait entirely.
+
+Decision [D]: `--miner.coldstart` (config `mining.cold_start`), private networks only. Until this process has heard its first valid vote or timeout, a V2 head counts connected time with at least `FENCE_MIN_PEERS` peers as if gossip were fresh (`fence_heard` in `crates/xone-node/src/services/producer.rs`, the same rule that already applies at block 0 and on a V1 head). After the first valid gossip the rule of section 8 applies unchanged.
+
+- The full window `W` still has to pass, with the peers connected. Sightings (section 8 point 3) still close the fence and restart `W`. The safety record still refuses a second digest for any kind and round, so a restarted signer cannot sign twice in a round it signed before the stop.
+- Chain ids 50 and 51: `plan` refuses the flag and `fence_heard` ignores it. Every network that does not set it (net2040 and any spec loaded from a file) keeps section 8 unchanged.
+- `xone network init` writes it to each generated `config.toml`.
+- Residual risk: a live signer on the same key that is not connected to this node is not seen during the silence (as R2). On a private network the operator owns every key.
+
+Test: `a_cold_start_counts_silent_connected_time_on_a_private_v2_head_only` (producer unit test), `a_cold_start_is_refused_on_mainnet_and_apothem` (`crates/xone-node/tests/producer_plan.rs`), and a local 4-signer devnet stopped and started at once.
+
+### 16.1 Retries count as live gossip
+
+Evidence: on a 4-masternode private devnet (chain 5053, 2026-12-08) all signers were stopped and started one at a time, one of them with `--miner.coldstart`. That one opened, sealed the next block and sent its vote and timeout. The other three heard them once, counted 5 s, then stayed fenced ("no valid vote or timeout for 10 s") with 15 s of the window left. The open signer re-signed the same timeout on every timer, but the copy was byte-identical: the sender's per-peer filter (`Gossip::originate`, `targets`) did not send it again, and a receiver's global filter would have dropped it as a duplicate. No 3 of 4 timeouts, so no TC and no new round: a permanent stall that only `--miner.handover 0` on two more signers ended. `--miner.coldstart` on every node does not avoid it, since it stops counting at the first valid gossip heard.
+
+Decision [D]: a retry of the same message is sent again and counted again.
+
+- Sender: the second and later timeout of a round (the round did not advance since the last timer) and our vote of that round go to every peer again (`Gossip::resend`, `Peers::resend_bft`), not only to peers that never had them. The first timeout of a round still goes once to each peer.
+- Receiver: a copy whose hash was first seen, or last handed on, at least `REPEAT_AFTER` (5 s) ago is `Receive::Repeat` and goes to the engine like a new message, at most once per `REPEAT_AFTER` per hash. Relays of one send arrive well within 5 s and stay duplicates. The engine checks the signature as for any message, finds it already held and changes nothing; a verified signature of another masternode sets `heard_at`, so the fence counts as under section 8 point 2.
+- Nothing about what may be signed changes. The fence still needs `W` s of connected time with valid gossip and `FENCE_MIN_PEERS` peers; a repeat only carries a signature some open signer already made, so with every fence closed there is still nothing to hear (section 16 above is still the way out of that). Sightings still close the fence and restart `W`. The safety record still refuses a second digest for any kind and round; a resend reuses the record entry of the first copy (a same-digest retry), so it can never be a second signature.
+- Mainnet and Apothem: a retry only happens in a round that already timed out once and did not advance, the liveness path. There it costs one timeout and at most one vote per peer per timeout period (60 s on mainnet); a geth peer drops the copy as known. A receiver verifies at most one repeat per hash per 5 s, so a peer replaying old messages costs no more than one sending new ones. A round that advances on time sends exactly what it sent before.
+
+Test: `a_full_stop_restart_resumes_when_one_signer_opens_first` and `a_full_stop_restart_without_any_cold_start_still_waits` (producer unit tests: a model of 4 signers, a full stop and starts 60 s apart, built from the real gossip filter, fence and `fence_heard`; without the retry it never forms a TC, with 15 s left on the fenced signers), `a_retry_is_sent_again_and_repeated_once_per_window` (`crates/xone-net/src/bft_gossip.rs`).
+
+Runbook (full stop of a private network): start every signer with `--miner.coldstart` (`xone network init` sets it in `config.toml`; the lab devnet script passes it). Start them in any order. The first fence to open signs; its retries open the others within a few timeout periods. `--miner.handover 0` is not needed; keep it for a planned key handover only.
+
+### 16.2 A silence after gossip is a stalled network again
+
+Evidence: on the 5052 devnet (2026-12-10) three xOneRS signers with `--miner.coldstart` and one xOneTS signer were stopped and started together after the hybrid switch, at block 3,514. xOneTS has no fence: it signed the timeout of round 2852 after 10 s and sent it once; its retries hit its own per-peer filter. The three xOneRS signers heard that one copy, so the cold start ended for good; they counted 5 s, then "no valid vote or timeout for 10 s" with 5 to 12 s of the window left. Nobody else could sign, so nothing more was heard: no TC, chain stalled at 3,514. Three restarts gave the same stall.
+
+Decision [D]: with `--miner.coldstart`, connected time counts whenever no valid vote or timeout arrived in the last bridge (`fence_bridge`, one timeout period plus 5 s; section 16.3), not only before the first one (`fence_heard`).
+
+- A live signer on our key that is connected to us sends a vote or a timeout at least once per timeout period (section 8). A silence longer than that is the same evidence as no gossip yet: every signer is fenced. Section 16 already accepts that evidence on a private network; this only stops one stray message from cancelling it.
+- Within the bridge the rule of section 8 applies unchanged. Sightings still close the fence and restart `W`. The safety record still refuses a second digest for any kind and round and any vote below the highest voted round.
+- Chain ids 50 and 51 and any node without the flag: unchanged.
+- xOneTS and xOnePy now send a timeout retry to every peer again, as section 16.1 does here (`resendBft`, `resend_bft`).
+
+Test: `a_full_stop_restart_resumes_when_a_peer_sends_one_timeout_and_goes_quiet` (producer unit test: the model of section 16.1 with one unfenced signer that sends once; before, no TC in 15 minutes), `a_cold_start_counts_silent_connected_time_on_a_private_v2_head_only`, and the 5052 devnet stopped and started at once, before and after the hybrid switch, with xOneRS only, with xOneTS and with xOnePy.
+
+### 16.3 A timeout round is longer than one timeout period
+
+Evidence: box smoke runs of lab chain 6961, 15 Dec 2026, with 4 validators and a 60 s timeout period. One validator
+was stopped and restarted. The 160-bit leanXMSS profile was used, and the 144-bit run of the same day behaves the
+same way. While the restarted signer is fenced, every fourth round is its own leader round, and that round times
+out. The next valid message it hears is a timeout of another signer. That message comes one full period after the
+round started, plus delivery and check time, so the gap since the last vote was just over 60 s. With a bridge of
+exactly one period, the gap counted as silence, and only the 5 s tail of the last vote was credited. As a result:
+
+- the 120 s window lost about 9 s per 62 s cycle;
+- after 600 s, 5 to 10 s were still left;
+- the restarted signer did not sign again within the 600 s test cap.
+
+The 144-bit run signed again after 390 s only because a cold-start credit at the restart covered about 60 s.
+
+Decision [D]: the bridge is one timeout period plus `FENCE_GOSSIP_FRESH` (5 s).
+
+- A live network still has to send a valid vote or timeout within each bridge. The extra 5 s covers delivery and
+  check time, not a missed period.
+- Sightings, the safety record and the peer minimum are unchanged.
+- The cold-start rule of section 16.2 waits 5 s longer before it treats a silence as "every signer is fenced".
+- Mainnet and Apothem: 65 s instead of 60 s.
+
+Test: `a_timeout_round_is_bridged_so_the_window_opens_in_wall_time` (producer unit test: three 2 s rounds and
+one timeout round arriving one period plus 1 s later, for periods of 10 s and 60 s; the window of 120 s opens
+within 140 s, and the old bridge is shown to be slower). The full-stop models of sections 16.1 and 16.2 still pass.
 
 ## Owner acceptance record
 

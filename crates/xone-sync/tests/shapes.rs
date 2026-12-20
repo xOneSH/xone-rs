@@ -4,7 +4,7 @@
     clippy::as_conversions,
     clippy::disallowed_methods
 )]
-//! The sibling shapes of the chain-import work on real blocks: net2040 619,712/619,713 and Apothem
+//! The sibling shapes of the chain-import work on real blocks: Apothem
 //! 85,209,326/85,209,327 and 85,214,323/85,214,324. The archive serves the canonical blocks only
 //! (`tools/fetch_shapes.py`); the stale sibling S of the canonical block X is X with another
 //! timestamp, and T is an empty child of S. Each shape runs every `shape/*` scenario of the geth
@@ -18,7 +18,7 @@ use alloy_trie::EMPTY_ROOT_HASH;
 use common::{accept, scenarios, Accept, Mode, Mutant};
 use serde::Deserialize;
 use std::{collections::BTreeMap, str::FromStr};
-use xone_chainspec::{apothem, devnet, ChainSpec, ForkBlock};
+use xone_chainspec::{apothem, devnet, ChainSpec};
 use xone_consensus::verify::{Body, BodyError};
 use xone_primitives::{BlockInfo, ExtraFieldsV2, Header, QuorumCert, WideBalance};
 use xone_state::{Account, FlatRead, FlatWrite, MemFlat, StateDiff, StateRead};
@@ -149,10 +149,6 @@ fn build(sh: &Shape, v2: bool, edit: &dyn Fn(&mut Header)) -> Built {
     } else {
         devnet()
     };
-    if sh.network == "net2040" {
-        // The net2040 headers carry the block access list hash: Amsterdam is active.
-        spec.amsterdam = ForkBlock::At(0);
-    }
     match (v2, sh.network.as_str()) {
         (false, _) => spec.xdpos.v2 = None,
         (true, "apothem") => {}
@@ -377,14 +373,14 @@ fn real_blocks_choose_like_geth() {
         }
     }
     println!("real shapes: {runs} runs, {events} events, 0 mismatches with geth");
-    assert_eq!(runs, 24);
+    assert_eq!(runs, 16);
 }
 
 #[test]
 fn a_sibling_runs_on_its_own_parent_not_on_the_head() {
     // [S, X, Y]: X is executed while S is the head. On the head's state its recorded pre-state does
     // not hold, so the mutant store fails the import; the real store accepts it.
-    let sh = &shapes()[2]; // Apothem 85,214,323: two transactions, real receipts
+    let sh = &shapes()[1]; // Apothem 85,214,323: two transactions, real receipts
     let b = build(sh, true, &|_| {});
     let mk = |s: &Built| MemStore::with_anchor(s.anchor.clone(), s.flat.clone(), 64, 100_000);
     let chain = Chain::new(
@@ -410,7 +406,7 @@ fn a3_85214323_sibling_runs_on_its_own_parent_not_on_the_head() {
 /// (the sibling) must be refused; executing it on its parent must pass.
 #[test]
 fn a3_85209327_sibling_runs_on_its_own_parent_not_on_the_head() {
-    let sh = &shapes()[1]; // Apothem 85,209,326 / 85,209,327
+    let sh = &shapes()[0]; // Apothem 85,209,326 / 85,209,327
     assert_eq!(sh.name, "apothem-85209326");
     let b = build(sh, true, &|_| {});
     let mk = |s: &Built| MemStore::with_anchor(s.anchor.clone(), s.flat.clone(), 64, 100_000);
@@ -427,7 +423,7 @@ fn a3_85209327_sibling_runs_on_its_own_parent_not_on_the_head() {
 
 #[test]
 fn receipts_and_body_are_checked_on_real_blocks() {
-    let sh = &shapes()[2]; // two transactions with real receipts
+    let sh = &shapes()[1]; // two transactions with real receipts
     let run = |sh: &Shape, edit: &dyn Fn(&mut Header)| {
         let b = build(sh, true, edit);
         let store = MemStore::with_anchor(b.anchor.clone(), b.flat.clone(), 64, 100_000);
@@ -470,25 +466,21 @@ fn receipts_and_body_are_checked_on_real_blocks() {
         let n = v.len();
         v.replace_range(n - 2..n, if v.ends_with("00") { "01" } else { "00" });
     };
-    let mut bad = shapes().remove(2);
+    let mut bad = shapes().remove(1);
     flip(&mut bad.x.receipts[0]);
     assert!(matches!(run(&bad, &|_| {}), Err(InsertError::Body(_))));
-    let mut bad = shapes().remove(2);
+    let mut bad = shapes().remove(1);
     flip(&mut bad.x.txs[0]);
     assert!(matches!(run(&bad, &|_| {}), Err(InsertError::Body(_))));
-    // net2040 is past Amsterdam: the block access list hash of the header is compared with the
-    // executor's (geth `ValidateState`, block_validator.go:247).
-    let net = &shapes()[0];
-    assert_eq!(run(net, &|_| {}), Ok(xone_sync::chain::Outcome::Extended));
-    // EIP-7685: when the executor reports a requests hash (Ethereum rules), a header hash that
-    // differs from it is refused. The XDC executor reports none, so XDC never compares.
-    let r = run(net, &|h| h.requests_hash = Some(B256::repeat_byte(1)));
-    assert!(matches!(r, Err(InsertError::RequestsHash { .. })), "{r:?}");
-    let r = run(net, &|h| {
+    // an XDC header has no access list hash at any fork: the body check refuses one
+    let r = run(sh, &|h| {
         h.block_access_list_hash = Some(B256::repeat_byte(1))
     });
     assert!(
-        matches!(r, Err(InsertError::AccessListHash { .. })),
+        matches!(
+            r,
+            Err(InsertError::Body(BodyError::AccessListHashUnexpected))
+        ),
         "{r:?}"
     );
 }

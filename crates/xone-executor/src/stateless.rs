@@ -54,11 +54,26 @@ impl ExtWitness {
             }
             Ok(out)
         };
+        let layout = if ethereum_layout {
+            xone_primitives::HeaderLayout::Ethereum
+        } else {
+            xone_primitives::HeaderLayout::Xdc
+        };
+        // geth-XDC answers `headers` as JSON header objects, geth as hex RLP strings.
         let mut headers = Vec::new();
-        for raw in list("headers")? {
-            let h = Header::decode_with_layout(&mut &raw[..], ethereum_layout)
-                .map_err(|e| format!("witness: {e}"))?;
-            headers.push(h);
+        for x in v
+            .get("headers")
+            .and_then(|x| x.as_array())
+            .ok_or("witness: no headers")?
+        {
+            headers.push(if x.is_object() {
+                header_from_object(x, layout)?
+            } else {
+                let s = x.as_str().ok_or("witness: bad headers")?;
+                let raw = alloy_primitives::hex::decode(s.strip_prefix("0x").unwrap_or(s))
+                    .map_err(|e| format!("witness: {e}"))?;
+                Header::decode_as(&mut &raw[..], layout).map_err(|e| format!("witness: {e}"))?
+            });
         }
         headers.reverse();
         let xdpos = v
@@ -73,6 +88,79 @@ impl ExtWitness {
             xdpos,
         })
     }
+}
+
+/// A header from the JSON object of `eth_getBlockByNumber` (geth `Header.UnmarshalJSON` keys, XDC
+/// `validators`/`validator`/`penalties` included). The `hash` the object names, when present,
+/// must be the hash of the decoded header.
+fn header_from_object(
+    v: &serde_json::Value,
+    layout: xone_primitives::HeaderLayout,
+) -> Result<Header, String> {
+    use alloy_primitives::U64;
+    fn get<T: serde::de::DeserializeOwned>(
+        v: &serde_json::Value,
+        k: &str,
+    ) -> Result<Option<T>, String> {
+        v.get(k)
+            .filter(|x| !x.is_null())
+            .map(|x| serde_json::from_value(x.clone()))
+            .transpose()
+            .map_err(|e| format!("witness: header {k}: {e}"))
+    }
+    fn req<T: serde::de::DeserializeOwned>(v: &serde_json::Value, k: &str) -> Result<T, String> {
+        get(v, k)?.ok_or(format!("witness: header lacks {k}"))
+    }
+    let qty = |k: &str| -> Result<u64, String> { Ok(req::<U64>(v, k)?.to()) };
+    let optq = |k: &str| -> Result<Option<u64>, String> { Ok(get::<U64>(v, k)?.map(|x| x.to())) };
+    // the XDC tail is required of an XDC header; an Ethereum header has none
+    let xdc = |k: &str| -> Result<alloy_primitives::Bytes, String> {
+        if layout == xone_primitives::HeaderLayout::Ethereum {
+            Ok(alloy_primitives::Bytes::new())
+        } else {
+            req(v, k)
+        }
+    };
+    let h = Header {
+        parent_hash: req(v, "parentHash")?,
+        uncle_hash: req(v, "sha3Uncles")?,
+        coinbase: req(v, "miner")?,
+        state_root: req(v, "stateRoot")?,
+        tx_root: req(v, "transactionsRoot")?,
+        receipt_root: req(v, "receiptsRoot")?,
+        bloom: req(v, "logsBloom")?,
+        difficulty: req(v, "difficulty")?,
+        number: qty("number")?,
+        gas_limit: qty("gasLimit")?,
+        gas_used: qty("gasUsed")?,
+        timestamp: qty("timestamp")?,
+        extra_data: req(v, "extraData")?,
+        mix_digest: req(v, "mixHash")?,
+        nonce: xone_primitives::BlockNonce(req(v, "nonce")?),
+        validators: xdc("validators")?,
+        validator: xdc("validator")?,
+        penalties: xdc("penalties")?,
+        base_fee: get(v, "baseFeePerGas")?,
+        withdrawals_hash: get(v, "withdrawalsRoot")?,
+        blob_gas_used: optq("blobGasUsed")?,
+        excess_blob_gas: optq("excessBlobGas")?,
+        parent_beacon_root: get(v, "parentBeaconBlockRoot")?,
+        requests_hash: get(v, "requestsHash")?,
+        block_access_list_hash: get(v, "blockAccessListHash")?,
+        slot_number: optq("slotNumber")?,
+        layout,
+        ..Header::default()
+    };
+    if let Some(named) = get::<B256>(v, "hash")? {
+        if named != h.hash() {
+            return Err(format!(
+                "witness: header {} hash {named} is not the hash {} of its fields",
+                h.number,
+                h.hash()
+            ));
+        }
+    }
+    Ok(h)
 }
 
 /// RLP `[[header..], [code..], [node..]]`, headers in the Ethereum layout.
@@ -90,7 +178,8 @@ pub fn decode(raw: &[u8]) -> Result<ExtWitness, String> {
     let (mut hs, rest) = buf.split_at(hl.payload_length);
     let mut headers = Vec::new();
     while !hs.is_empty() {
-        headers.push(Header::decode_with_layout(&mut hs, true).map_err(e)?);
+        headers
+            .push(Header::decode_as(&mut hs, xone_primitives::HeaderLayout::Ethereum).map_err(e)?);
     }
     buf = rest;
     let codes = Vec::<Bytes>::decode(&mut buf).map_err(e)?;
@@ -223,6 +312,11 @@ impl BlockReader for View {
 }
 
 impl StateRead for View {
+    /// A witness lacks nodes that execution never reads (an empty block never touches the author),
+    /// so a read-ahead of them must not fail the block.
+    fn read_ahead(&self) -> bool {
+        false
+    }
     fn account(&self, address: Address) -> Option<Account> {
         let mut t = self.accounts.borrow_mut();
         let raw = t.get(keccak256(address));
@@ -321,7 +415,7 @@ pub fn execute(
     w: &ExtWitness,
 ) -> Result<BlockOutcome, String> {
     let mut headers: Vec<&Header> = w.headers.iter().collect();
-    headers.sort_by(|a, b| b.number.cmp(&a.number));
+    headers.sort_by_key(|h| std::cmp::Reverse(h.number));
     let parent = *headers
         .first()
         .ok_or("witness must contain at least one header")?;
@@ -437,6 +531,55 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 24,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        /// A witness DAG of any depth, any set of branch slots naming the one child, loads in
+        /// bounded time and any account lookup finds every node on its path by hash.
+        #[test]
+        fn a_generated_dag_witness_is_read_by_hash(
+            depth in 1usize..=8,
+            slots in proptest::collection::btree_set(0usize..16, 2..=16),
+            addr in proptest::prelude::any::<[u8; 20]>(),
+        ) {
+            use alloy_rlp::Encodable;
+            let list = |payload: Vec<u8>| {
+                let mut out = Vec::new();
+                alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+                out.extend(payload);
+                Bytes::from(out)
+            };
+            let mut leaf = Vec::new();
+            [&[0x20u8][..], &[0u8; 28]].concat().as_slice().encode(&mut leaf);
+            [1u8; 32].as_slice().encode(&mut leaf);
+            let mut state = vec![list(leaf)];
+            for _ in 0..depth {
+                let child = keccak256(state.last().unwrap());
+                let mut br = Vec::new();
+                for i in 0..16 {
+                    if slots.contains(&i) {
+                        child.encode(&mut br);
+                    } else {
+                        br.push(alloy_rlp::EMPTY_STRING_CODE);
+                    }
+                }
+                br.push(alloy_rlp::EMPTY_STRING_CODE);
+                state.push(list(br));
+            }
+            let root = keccak256(state.last().unwrap());
+            let w = ExtWitness { headers: vec![], codes: vec![], state, xdpos: None };
+            let t = std::time::Instant::now();
+            let view = View::new(&w, root, BTreeMap::new());
+            let _ = view.account(Address::from(addr));
+            proptest::prop_assert!(view.missing.borrow().is_none());
+            proptest::prop_assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        }
+    }
+
     fn spec() -> ChainSpec {
         ChainSpec::from_ethereum_genesis_json(
             &serde_json::json!({
@@ -512,7 +655,7 @@ mod tests {
             gas_limit: 30_000_000,
             timestamp: 100,
             base_fee: Some(U256::from(1_000_000_000u64)),
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             withdrawals_hash: Some(EMPTY_ROOT_HASH),
             ..Header::default()
         };
@@ -530,7 +673,7 @@ mod tests {
             gas_limit: 30_000_000,
             timestamp: 112,
             base_fee: Some(U256::from(875_000_000u64)),
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             withdrawals_hash: Some(B256::ZERO),
             ..Header::default()
         };
@@ -566,6 +709,47 @@ mod tests {
         assert_eq!(Miss::parse("invalid gas used (remote: 1 local: 2)"), None);
     }
 
+    /// A witness holds the paths of the keys the block reads, not the block author's when the
+    /// block never reads it (geth-XDC pays the fees to the 0x88 owner, and an empty block pays
+    /// nothing). The executor's read-ahead of the author must not make such a witness fail.
+    #[test]
+    fn a_witness_without_the_unread_author_path_runs() {
+        let (flat, parent, mut header, mut body, nodes) = fixture();
+        // only address 8 is paid: its path is all the block reads or writes
+        body.withdrawals = Some(vec![withdrawal(Address::with_last_byte(8), 3)]);
+        let paid = Address::with_last_byte(8);
+        let author = Address::repeat_byte(0xcb);
+        header.coinbase = author;
+        let reads = |state: &[Bytes], a: Address| {
+            let w = ExtWitness {
+                state: state.to_vec(),
+                ..Default::default()
+            };
+            let v = View::new(&w, parent.state_root, BTreeMap::new());
+            let _ = v.account(a);
+            let found = v.missing.borrow().is_none();
+            found
+        };
+        // a node on the author's path that the paid account's path does not hold
+        let short: Vec<Bytes> = (0..nodes.len())
+            .map(|skip| {
+                let mut s = nodes.clone();
+                s.remove(skip);
+                s
+            })
+            .find(|s| reads(s, paid) && !reads(s, author))
+            .expect("a node only the author's path holds");
+        let w = ExtWitness {
+            headers: vec![parent],
+            codes: vec![],
+            state: short,
+            ..Default::default()
+        };
+        let out = execute(&spec(), &header, &body, &w).unwrap();
+        assert_eq!(out.state_root, root_after(&flat, &out.diff));
+        assert!(!out.diff.accounts.contains_key(&author));
+    }
+
     /// The text `View` writes is what `Miss::parse` reads: an empty witness misses the parent's
     /// account first.
     #[test]
@@ -577,6 +761,28 @@ mod tests {
         };
         let e = execute(&spec(), &header, &body, &w).unwrap_err();
         assert!(matches!(Miss::parse(&e), Some(Miss::Account(_))), "{e}");
+    }
+
+    /// An empty block reads no account, so a witness that holds only the root node is enough: the
+    /// read-ahead of the block author (a geth-XDC witness leaves it out) must not fail the block.
+    #[test]
+    fn an_empty_block_does_not_need_the_author_in_the_witness() {
+        let (_, parent, mut header, _, nodes) = fixture();
+        let root = nodes
+            .into_iter()
+            .find(|n| keccak256(n) == parent.state_root);
+        header.state_root = parent.state_root;
+        let w = ExtWitness {
+            headers: vec![parent],
+            state: root.into_iter().collect(),
+            ..Default::default()
+        };
+        let author = xone_evm::fees::block_author(&spec(), &header).unwrap_or(header.coinbase);
+        let r = execute(&spec(), &header, &Body::default(), &w);
+        assert!(
+            !r.as_ref().is_err_and(|e| e.contains(&author.to_string())),
+            "{r:?}"
+        );
     }
 
     #[test]
@@ -916,6 +1122,51 @@ mod tests {
         (spec, chain, parent, header, nodes)
     }
 
+    /// geth-XDC answers `headers` as JSON header objects: the object and the hex RLP of
+    /// the same header read the same, and an object whose `hash` is not its header's is refused.
+    #[test]
+    fn witness_headers_read_as_json_objects_or_hex_rlp() {
+        let (_, _, parent, _, _) = xdc_v2_epoch_switch_block();
+        let q = |n: u64| format!("{n:#x}");
+        let mut obj = serde_json::json!({
+            "hash": format!("{:#x}", parent.hash()),
+            "parentHash": format!("{:#x}", parent.parent_hash),
+            "sha3Uncles": format!("{:#x}", parent.uncle_hash),
+            "miner": format!("{:#x}", parent.coinbase),
+            "stateRoot": format!("{:#x}", parent.state_root),
+            "transactionsRoot": format!("{:#x}", parent.tx_root),
+            "receiptsRoot": format!("{:#x}", parent.receipt_root),
+            "logsBloom": format!("{:#x}", parent.bloom),
+            "difficulty": format!("{:#x}", parent.difficulty),
+            "number": q(parent.number),
+            "gasLimit": q(parent.gas_limit),
+            "gasUsed": q(parent.gas_used),
+            "timestamp": q(parent.timestamp),
+            "extraData": format!("{:#x}", parent.extra_data),
+            "mixHash": format!("{:#x}", parent.mix_digest),
+            "nonce": format!("{:#x}", parent.nonce.0),
+            "validators": format!("{:#x}", parent.validators),
+            "validator": format!("{:#x}", parent.validator),
+            "penalties": format!("{:#x}", parent.penalties),
+        });
+        if let Some(b) = parent.base_fee {
+            obj["baseFeePerGas"] = format!("{b:#x}").into();
+        }
+        let with =
+            |h: serde_json::Value| serde_json::json!({"state": [], "codes": [], "headers": [h]});
+        let hex = format!(
+            "0x{}",
+            alloy_primitives::hex::encode(alloy_rlp::encode(&parent))
+        );
+        let a = ExtWitness::from_rpc(&with(hex.into()), false).unwrap();
+        let b = ExtWitness::from_rpc(&with(obj.clone()), false).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(b.headers[0].hash(), parent.hash());
+        obj["gasUsed"] = q(parent.gas_used + 1).into();
+        let e = ExtWitness::from_rpc(&with(obj), false).unwrap_err();
+        assert!(e.contains("is not the hash"), "{e}");
+    }
+
     /// a V2 epoch-switch block replays from the witness alone to the node's own state and
     /// receipts roots; the witness carries the masternodes of the switch at block 31, and without
     /// them the replay fails with a typed missing-input error.
@@ -1059,7 +1310,7 @@ mod tests {
             gas_limit: 30_000_000,
             timestamp: 100,
             base_fee: Some(U256::from(1_000_000_000u64)),
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             withdrawals_hash: Some(EMPTY_ROOT_HASH),
             ..Header::default()
         };
@@ -1110,7 +1361,7 @@ mod tests {
             timestamp: 112,
             coinbase: Address::repeat_byte(0xcb),
             base_fee: Some(U256::from(875_000_000u64)),
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             withdrawals_hash: Some(EMPTY_ROOT_HASH),
             ..Header::default()
         };

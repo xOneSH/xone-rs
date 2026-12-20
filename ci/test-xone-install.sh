@@ -10,6 +10,9 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/tree/ops" "$T/tree/keys" "$T/ms"
 chmod 700 "$T/ms"
 minisign -G -W -p "$T/tree/keys/xone-release.minisign.pub" -s "$T/ms/minisign.key" >/dev/null 2>&1
+# a second, first-key fixture (keys/xone-release-2026-v1.minisign.pub): its signatures are accepted too
+mkdir -p "$T/ms1"; chmod 700 "$T/ms1"
+minisign -G -W -p "$T/tree/keys/xone-release-2026-v1.minisign.pub" -s "$T/ms1/minisign.key" >/dev/null 2>&1
 cp ops/xone-install.sh "$T/tree/ops/xone-install.sh"
 I=$T/tree/ops/xone-install.sh
 arch=$(uname -m)
@@ -64,4 +67,13 @@ mkdir "$T/bk"; echo x > "$T/bk/f"
 ok "use: rollback with a backup and roll forward switch the link"
 "$I" install --from "$T/r1" --version 1.0.0 --no-activate | grep -q 'already installed' || fail "repeat install"
 ok "install: repeat is a no-op"
+# a release signed by the first key installs; one signed by a key that is not pinned does not
+rel "$T/r3" 1.2.0 'xOne/v1.2.0-abcd1236-16112026/linux/rustc1'
+(cd "$T/r3" && minisign -S -W -s "$T/ms1/minisign.key" -m SHA256SUMS -x SHA256SUMS.minisig >/dev/null 2>&1)
+"$I" install --from "$T/r3" --version 1.2.0 --no-activate >/dev/null || fail "release signed by the first key refused"
+mkdir -p "$T/ms2"; chmod 700 "$T/ms2"; minisign -G -W -p "$T/other.pub" -s "$T/ms2/minisign.key" >/dev/null 2>&1
+rel "$T/r4" 1.3.0 'xOne/v1.3.0-abcd1237-17112026/linux/rustc1'
+(cd "$T/r4" && minisign -S -W -s "$T/ms2/minisign.key" -m SHA256SUMS -x SHA256SUMS.minisig >/dev/null 2>&1)
+"$I" install --from "$T/r4" --version 1.3.0 --no-activate >/dev/null 2>&1 && fail "release signed by an unpinned key accepted"
+ok "install: a signature by either pinned key is accepted, another key is not"
 echo "xone-install: all fixtures pass"

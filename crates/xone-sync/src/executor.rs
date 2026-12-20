@@ -1,5 +1,5 @@
 //! What the chain manager needs from block execution. The real executor implements
-//! [`BlockExecutor`]; [`crate::testkit::VectorExecutor`] replays recorded results.
+//! [`BlockExecutor`]; `testkit::VectorExecutor` (feature `testkit`) replays recorded results.
 
 use alloy_primitives::{Bloom, Bytes, B256};
 use xone_consensus::verify::Body;

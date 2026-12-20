@@ -1,13 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["crates/xone-primitives", "crates/xone-chainspec", "crates/xone-db", "crates/xone-state", "crates/xone-consensus", "crates/xone-signer", "crates/xone-node", "sim", "bin/xone", "spikes/wide-balance", "spikes/net", "labs/pq", "crates/xone-evm", "crates/xone-xdcx-precompiles", "conformance/sweep", "conformance/harness", "conformance/negative-gen", "crates/xone-net", "crates/xone-executor", "crates/xone-sync", "crates/xone-builder", "crates/xone-rpc", "crates/xone-rpc-client", "conformance/rpc-parity", "crates/xone-snap", "conformance/snap", "conformance/sync", "tests/fault"]
-# Closed spikes and the PQ lab stay out of the default build. Run one with `cargo test -p net-spike|wide-balance-spike|pq-lab`, or all with `--workspace`.
-default-members = ["crates/xone-primitives", "crates/xone-chainspec", "crates/xone-db", "crates/xone-state", "crates/xone-consensus", "crates/xone-signer", "crates/xone-node", "sim", "bin/xone", "crates/xone-evm", "crates/xone-xdcx-precompiles", "conformance/sweep", "conformance/harness", "conformance/negative-gen", "crates/xone-net", "crates/xone-executor", "crates/xone-sync", "crates/xone-builder", "crates/xone-rpc", "crates/xone-rpc-client", "conformance/rpc-parity", "crates/xone-snap", "conformance/snap", "conformance/sync", "tests/fault"]
+members = ["crates/xone-primitives", "crates/xone-keccak", "crates/xone-chainspec", "crates/xone-db", "crates/xone-state", "crates/xone-consensus", "crates/xone-signer", "crates/xone-node", "sim", "bin/xone", "labs/pq", "crates/xone-evm", "crates/xone-xdcx-precompiles", "conformance/sweep", "conformance/harness", "conformance/negative-gen", "crates/xone-net", "crates/xone-executor", "crates/xone-sync", "crates/xone-builder", "crates/xone-rpc", "crates/xone-rpc-client", "crates/xone-tls", "conformance/rpc-parity", "crates/xone-snap", "conformance/snap", "tests/fault", "fuzz", "crates/xone-pq-profile"]
+# The PQ lab stays out of the default build. Run it with `cargo test -p pq-lab`, or everything with `--workspace`.
+default-members = ["crates/xone-primitives", "crates/xone-keccak", "crates/xone-chainspec", "crates/xone-db", "crates/xone-state", "crates/xone-consensus", "crates/xone-signer", "crates/xone-node", "sim", "bin/xone", "crates/xone-evm", "crates/xone-xdcx-precompiles", "conformance/sweep", "conformance/harness", "conformance/negative-gen", "crates/xone-net", "crates/xone-executor", "crates/xone-sync", "crates/xone-builder", "crates/xone-rpc", "crates/xone-rpc-client", "crates/xone-tls", "conformance/rpc-parity", "crates/xone-snap", "conformance/snap", "tests/fault"]
+
+# Lab tools with their own workspace and lockfile (no member depends on them): the public tree drops labs/pq/eip8483-reg
+# (ci/public-snapshot-exclude.txt), so it is neither a member nor a path the root manifest needs. Run it from its directory.
+exclude = ["labs/pq/eip8483-reg"]
 
 [workspace.package]
-version = "0.2.13"
+version = "0.2.21"
 edition = "2021"
-rust-version = "1.94"
+rust-version = "1.100"
 license = "AGPL-3.0-or-later"
 publish = false
 
@@ -15,12 +19,18 @@ publish = false
 alloy-primitives = { version = "1.7", features = ["serde", "rlp", "asm-keccak", "keccak-cache-global"] }
 alloy-rlp = { version = "0.3", features = ["derive"] }
 alloy-trie = { version = "0.9", features = ["ethereum"] }
+imbl = "7"
 num-bigint = "0.4"
 proptest = "1"
 clap = { version = "4.6", features = ["derive"] }
 k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
-# ecrecover (xone-primitives): libsecp256k1, as geth-XDC (cgo) and ethrex.
-secp256k1 = { version = "0.30", default-features = false, features = ["recovery", "alloc"] }
+# ecrecover (xone-primitives): libsecp256k1, as geth-XDC (cgo) and ethrex. 0.33 is the version reth-ecies
+# v2.11.0 uses, so one copy serves ecrecover, signing and the transport.
+secp256k1 = { version = "0.33", default-features = false, features = ["recovery", "alloc"] }
+# RLPx transport (ADR-002 decision 3): reth by git revision, unmodified. One entry so a bump moves
+# every user at once; ci/check-reth-pin.sh refuses the revision in a member manifest. Tag v2.11.0.
+reth-ecies = { git = "https://github.com/paradigmxyz/reth", rev = "b9abbcc1b982755baa9021e6874e2e58936ca65f" }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth", rev = "b9abbcc1b982755baa9021e6874e2e58936ca65f" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -31,12 +41,12 @@ aes = "0.8"
 ctr = "0.9"
 getrandom = "0.3"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-scrypt = { version = "0.10", default-features = false }
-sha1 = "0.10"
+scrypt = { version = "0.11", default-features = false }
 sha2 = "0.10"
 tracing = "0.1"
 zeroize = "1"
 xone-primitives = { path = "crates/xone-primitives" }
+xone-keccak = { path = "crates/xone-keccak" }
 xone-chainspec = { path = "crates/xone-chainspec" }
 xone-db = { path = "crates/xone-db" }
 xone-state = { path = "crates/xone-state" }
@@ -49,6 +59,7 @@ xone-signer = { path = "crates/xone-signer" }
 xone-sync = { path = "crates/xone-sync" }
 xone-rpc = { path = "crates/xone-rpc" }
 xone-rpc-client = { path = "crates/xone-rpc-client" }
+xone-tls = { path = "crates/xone-tls" }
 xone-snap = { path = "crates/xone-snap" }
 # The one crate in the tree that may hold unsafe code for MDBX (docs/assurance/unsafe-ffi-audit). Pinned exactly.
 libmdbx = "=0.6.6"
@@ -71,6 +82,11 @@ disallowed_types = "deny"
 
 # The keystore vector tests run scrypt N=2^18 (geth standard); unoptimized it takes ~35 s.
 [profile.dev.package.scrypt]
+opt-level = 3
+# The leanXMSS key builds of the lab tests hash thousands of one-time keys.
+[profile.dev.package.lean_xmss]
+opt-level = 3
+[profile.dev.package.keccak256]
 opt-level = 3
 [profile.dev.package.pbkdf2]
 opt-level = 3
@@ -102,6 +118,16 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.num-bigint]
 opt-level = 2
+# The PQ registry tests sign and verify every SLH-DSA parameter set.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.fips205]
+opt-level = 3
+# The pq-lab leanSPHINCS test signer hashes a few million times.
+[profile.dev.package.sha3]
+opt-level = 2
+[profile.dev.package.keccak]
+opt-level = 2
 [profile.dev.package.xone-evm]
 opt-level = 2
 [profile.dev.package.xone-xdcx-precompiles]
@@ -121,6 +147,28 @@ codegen-units = 1
 strip = "symbols"
 panic = "unwind"
 debug = false
+
+# `release` with debug assertions on: `ci/release-assert-replay.sh` runs the replay vectors and an
+# import in it, so the `debug_assert!`s of the hot path (the executor receipt roots in
+# `xone-sync` `chain/insert.rs`) run on real history at release speed. Not shipped.
+[profile.release-assert]
+inherits = "release"
+debug-assertions = true
+
+# Release with symbols for `--features profiling`: the pprof endpoints and the Pyroscope push
+# resolve function names from the binary's own symbol table, which `release` strips.
+# Build with `cargo build --profile profiling --features profiling -p xone`.
+[profile.profiling]
+inherits = "release"
+strip = "none"
+debug = "line-tables-only"
+
+# Devnet build with symbols: `ci/devnet-manifest.sh build` splits them into xone.debug and
+# strips the shipped binary. `release` itself stays stripped.
+[profile.devnet]
+inherits = "release"
+strip = "none"
+debug = "limited"
 
 # Optional faster binary: fat LTO, one codegen unit. Links more slowly than
 # `release` (thin LTO). The default `release` profile stays portable and is what

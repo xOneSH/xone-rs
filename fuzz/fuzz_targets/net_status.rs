@@ -9,11 +9,17 @@ use xone_net::eth::{self, codes, Framing};
 use xone_net::rlpx::{decode_frame, DisconnectReason, Hello};
 
 fuzz_target!(|data: &[u8]| {
-    let local = Local { network_id: 5551, genesis: B256::ZERO };
+    let local = Local {
+        network_id: 5551,
+        genesis: B256::ZERO,
+    };
     if let Ok(s) = Status62::decode(&mut &data[..]) {
         let _ = s.validate(&local, 101);
         let _ = s.rank();
-        assert_eq!(Status62::decode(&mut &alloy_rlp::encode(&s)[..]).unwrap(), s);
+        assert_eq!(
+            Status62::decode(&mut &alloy_rlp::encode(&s)[..]).unwrap(),
+            s
+        );
     }
     for f in [Framing::Bare, Framing::RequestId] {
         let _ = eth::decode(f, codes::STATUS, data);

@@ -4,10 +4,6 @@
 //! `callTracer`, `prestateTracer`, `4byteTracer`, `noopTracer`, `muxTracer` and the default struct
 //! (opcode) logger (`logger/logger.go`)
 //! (`tracers/native/call.go`, `prestate.go`, `4byte.go`, `noop.go`, `mux.go`). Class C3.
-//! With `--features js-tracer`, a geth JS tracer object (or the bundled `opcountTracer`) is also
-//! accepted on canonical traces, raw-block `debug_traceBlock` / `debug_traceBadBlock`,
-//! `debug_traceSequence`, and as a sub-tracer inside `muxTracer`. `debug_traceSequence`
-//! takes every tracer, `muxTracer` included (it re-runs the sequence once per sub-tracer).
 
 use crate::{
     api::{CallFrame, CallLog, CallRequest, PreAccount, TraceOut, Tracer},
@@ -21,9 +17,7 @@ use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use serde_json::{json, Map, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "js-tracer")]
-use std::time::{Duration, Instant};
-use xone_state::{propose, Proposal, StateDiff, StateRead};
+use xone_state::{HashedDiff, StateDiff, StateRead};
 use xone_sync::bootstrap::retention::Class;
 
 pub fn register(r: &mut Registry) {
@@ -123,8 +117,7 @@ pub fn register(r: &mut Registry) {
         trace_block(c, p, BlockRef::Hash(p.hash(0)?))
     });
     r.add("debug_getBadBlocks", Cost::C1, bad_blocks);
-    // Nethermind, geth, Besu database and maintenance methods
-    crate::db_maint::register_debug(r);
+    // geth and Besu database and maintenance methods
     r.add("debug_setHead", Cost::C0, set_head);
     r.add("debug_chaindbProperty", Cost::C1, chaindb_property);
     r.add("debug_dbAncients", Cost::C1, |c, _p| {
@@ -141,6 +134,7 @@ pub fn register(r: &mut Registry) {
     });
     r.add("debug_accountRange", Cost::C2, account_range);
     r.add("debug_dumpBlock", Cost::C2, dump_block);
+    r.add("debug_stateSize", Cost::C3, state_size);
     r.add("debug_printBlock", Cost::C1, print_block);
     r.add("debug_getAccessibleState", Cost::C1, |c, p| {
         let from = p.number_or_latest(0)?;
@@ -452,7 +446,7 @@ fn raw_tx(c: &Ctx, p: &Params) -> R {
         .values()
         .chain(queued.values())
         .flatten()
-        .find(|raw| keccak256(raw) == h);
+        .find(|raw| xone_executor::tx::tx_hash(raw) == h);
     Ok(hex(pooled.map_or(&[][..], |t| &t[..])))
 }
 
@@ -486,6 +480,22 @@ fn dump_block(c: &Ctx, p: &Params) -> R {
         c.be.chain
             .account_page(block, B256::ZERO, STATE_PAGE, false, false, true, c.cancel)?;
     Ok(account_page_json(&page, false, false))
+}
+
+/// `debug_stateSize(block)` (bsc, bor): counts and bytes of the accounts, slots and codes of the
+/// state after `block`. One read-only walk, stopped by the request's cancel flag.
+fn state_size(c: &Ctx, p: &Params) -> R {
+    let block = hash_of(c, p.block_ref(0)?)?;
+    let z = c.be.chain.state_size(block, c.cancel)?;
+    Ok(json!({
+        "block": h256(block),
+        "accounts": q(z.accounts),
+        "accountBytes": q(z.account_bytes),
+        "storages": q(z.storages),
+        "storageBytes": q(z.storage_bytes),
+        "codes": q(z.codes),
+        "codeBytes": q(z.code_bytes),
+    }))
 }
 
 /// Upper bound on `debug_printBlock` text. Enough for a header and a long hash list;
@@ -567,7 +577,11 @@ fn format_block(b: &crate::api::BlockView) -> String {
     line(&mut s, "transactions", &b.txs.len().to_string());
     for raw in &b.txs {
         // hashes only: never the raw payload
-        line(&mut s, "  tx", &format!("{:#x}", keccak256(raw)));
+        line(
+            &mut s,
+            "  tx",
+            &format!("{:#x}", xone_executor::tx::tx_hash(raw)),
+        );
         if s.len() > PRINT_BLOCK_MAX {
             break;
         }
@@ -710,6 +724,9 @@ fn start_key(p: &Params, i: usize) -> Result<B256, RpcError> {
                     "invalid argument: hex string has wrong length for a start key",
                 ));
             }
+            if !crate::types::all_hex(h) {
+                return Err(RpcError::invalid_params("invalid hex string"));
+            }
             let raw = alloy_primitives::hex::decode(h)
                 .map_err(|_| RpcError::invalid_params("invalid hex string"))?;
             let mut buf = [0u8; 32];
@@ -799,14 +816,6 @@ enum Choice {
         include_precompiles: bool,
     },
     Mux(Vec<(String, Choice)>),
-    /// Geth-compatible JS tracer, only when the `js-tracer` feature is on.
-    #[cfg(feature = "js-tracer")]
-    Js {
-        source: String,
-        config: Option<String>,
-        timeout: Duration,
-        budget: u64,
-    },
 }
 
 fn reexec(p: &Params, i: usize) -> Result<u64, RpcError> {
@@ -884,7 +893,7 @@ fn erc7562_config(
                 .map(|v| {
                     v.as_str()
                         .and_then(|s| s.strip_prefix("0x"))
-                        .and_then(|s| u64::from_str_radix(s, 16).ok())
+                        .and_then(crate::types::hex_u64)
                         .and_then(|n| u8::try_from(n).ok())
                         .ok_or_else(|| bad("ignoredOpcodes"))
                 })
@@ -951,88 +960,16 @@ fn choice(
                 .unwrap_or_else(Vec::new);
             Ok(Choice::Mux(subs))
         }
-        // Unknown names: with `js-tracer`, a bundled JS tracer or a JS object is accepted.
         other => {
-            #[cfg(feature = "js-tracer")]
-            {
-                if crate::js_tracer::is_js_tracer(other) {
-                    let source = crate::js_tracer::bundled(other).unwrap_or(other).to_owned();
-                    let config = tc.map(|o| Value::Object(o.clone()).to_string());
-                    return Ok(Choice::Js {
-                        source,
-                        config,
-                        timeout: trace_timeout(trace_cfg),
-                        budget: trace_budget(trace_cfg),
-                    });
-                }
-            }
             let _ = trace_cfg;
+            if other.trim_start().starts_with('{') || other.contains("function") {
+                return Err(RpcError::server(
+                    "JavaScript tracers are not supported by this client",
+                ));
+            }
             Err(RpcError::server(format!("tracer not found: {other}")))
         }
     }
-}
-
-/// Hard cap on `stepBudget`. The default when the field is omitted is the same value.
-#[cfg(feature = "js-tracer")]
-const MAX_JS_STEP_BUDGET: u64 = 10_000_000;
-
-/// Cap a JS tracer's wall-clock timeout at the C3 class deadline.
-#[cfg(feature = "js-tracer")]
-fn cap_timeout(timeout: Duration, class_deadline: Duration) -> Duration {
-    timeout.min(class_deadline)
-}
-
-#[cfg(feature = "js-tracer")]
-fn cap_js_timeout(c: &Ctx, timeout: Duration) -> Duration {
-    cap_timeout(timeout, c.limits.deadline[Cost::C3.index()])
-}
-
-/// Cap a JS tracer's opcode-step budget at the server maximum.
-#[cfg(feature = "js-tracer")]
-fn cap_js_budget(budget: u64) -> u64 {
-    budget.min(MAX_JS_STEP_BUDGET)
-}
-
-#[cfg(feature = "js-tracer")]
-fn trace_timeout(cfg: Option<&Map<String, Value>>) -> Duration {
-    match cfg.and_then(|o| o.get("timeout")) {
-        Some(Value::String(s)) => parse_go_duration(s).unwrap_or(Duration::from_secs(5)),
-        Some(Value::Number(n)) => Duration::from_secs(n.as_u64().unwrap_or(5)),
-        _ => Duration::from_secs(5),
-    }
-}
-
-#[cfg(feature = "js-tracer")]
-fn trace_budget(cfg: Option<&Map<String, Value>>) -> u64 {
-    cap_js_budget(
-        cfg.and_then(|o| o.get("stepBudget"))
-            .and_then(Value::as_u64)
-            .unwrap_or(MAX_JS_STEP_BUDGET),
-    )
-}
-
-#[cfg(feature = "js-tracer")]
-fn parse_go_duration(s: &str) -> Option<Duration> {
-    let s = s.trim();
-    if let Some(n) = s.strip_suffix("ms") {
-        return n.parse().ok().map(Duration::from_millis);
-    }
-    if let Some(n) = s.strip_suffix('s') {
-        return n.parse().ok().map(Duration::from_secs);
-    }
-    if let Some(n) = s.strip_suffix('m') {
-        return n
-            .parse()
-            .ok()
-            .map(|m: u64| Duration::from_secs(m.saturating_mul(60)));
-    }
-    if let Some(n) = s.strip_suffix('h') {
-        return n
-            .parse()
-            .ok()
-            .map(|h: u64| Duration::from_secs(h.saturating_mul(3600)));
-    }
-    s.parse().ok().map(Duration::from_secs)
 }
 
 /// geth `fourByteTracer.OnEnter`: count `selector-(len(input)-4)` for each CALL, CALLCODE,
@@ -1056,10 +993,18 @@ fn four_byte(f: &CallFrame, precompiles: &BTreeSet<Address>, ids: &mut BTreeMap<
 
 /// geth `vm.ActivePrecompiles` at `number` (the access-list set, without the XDCx ones).
 pub(crate) fn active_precompiles(c: &Ctx, number: u64) -> Result<BTreeSet<Address>, RpcError> {
+    Ok(precompile_row(c, number)?.warm())
+}
+
+/// The precompile row of block `number` on this chain.
+pub(crate) fn precompile_row(
+    c: &Ctx,
+    number: u64,
+) -> Result<xone_evm::precompiles::PrecompileRow, RpcError> {
     let spec = c.be.chain.spec();
     let rules = xone_evm::spec::rules(spec, number)
         .map_err(|e| RpcError::server(format!("fork rules: {e}")))?;
-    Ok(xone_evm::precompiles::row(spec, &rules, number).warm())
+    Ok(xone_evm::precompiles::row(spec, &rules, number))
 }
 
 /// Runs `t` on transaction `index` (or every transaction) of `block`; one result per transaction.
@@ -1098,54 +1043,14 @@ fn run_each(
     let at = |k: usize| Where {
         block_hash: Some(block),
         block_number: number,
-        tx_hash: txs.get(first + k).map(keccak256),
+        tx_hash: txs.get(first + k).map(|t| xone_executor::tx::tx_hash(t)),
         tx_index: u64::try_from(first + k).unwrap_or(u64::MAX),
     };
     let src: &Source<'_> = &|n, sink| {
         c.be.state
             .trace_each_reexec(block, index, n, reexec, c.cancel, sink)
     };
-    #[cfg(feature = "js-tracer")]
-    {
-        let js = js_run(c, number, move |hook, budget, deadline| {
-            c.be.state
-                .trace_live(block, index, hook, budget, deadline, reexec, c.cancel)
-        });
-        return run_with_each(c, number, t, src, &at, emit, Some(&js));
-    }
-    #[cfg(not(feature = "js-tracer"))]
     run_with_each(c, number, t, src, &at, emit)
-}
-
-#[cfg(feature = "js-tracer")]
-fn run_js_call(c: &Ctx, block: B256, number: u64, req: &CallRequest, t: &Choice) -> R {
-    let Choice::Js {
-        source,
-        config,
-        timeout,
-        budget,
-    } = t
-    else {
-        return Err(RpcError::internal("not a JS tracer"));
-    };
-    let pre = active_precompiles(c, number)?;
-    let timeout = cap_js_timeout(c, *timeout);
-    let budget = cap_js_budget(*budget);
-    let deadline = Some(Instant::now() + timeout);
-    crate::js_tracer::with_request_cancel(c.cancel, || {
-        let js = crate::js_tracer::JsTracer::new(
-            source,
-            config.as_deref(),
-            pre,
-            crate::js_tracer::JsLimits::new(budget, deadline),
-        )
-        .map_err(RpcError::server)?;
-        let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
-        let out =
-            c.be.state
-                .trace_call_live(block, req, hook, budget, deadline, c.cancel)?;
-        Ok(out.result)
-    })
 }
 
 /// The traces of `t` from `src`, which runs one native tracer on the transactions in question
@@ -1153,66 +1058,18 @@ fn run_js_call(c: &Ctx, block: B256, number: u64, req: &CallRequest, t: &Choice)
 type Source<'a> =
     dyn Fn(&Tracer, &mut dyn FnMut(TraceOut) -> Result<(), RpcError>) -> Result<(), RpcError> + 'a;
 
-#[cfg(feature = "js-tracer")]
-type JsRun<'a> = dyn Fn(&str, Option<&str>, Duration, u64) -> Result<Vec<Value>, RpcError> + 'a;
-
-/// Build a JS tracer and run `exec` (canonical, raw, or sequence) to collect per-tx results.
-#[cfg(feature = "js-tracer")]
-fn js_run<'a, F>(
-    c: &'a Ctx,
-    number: u64,
-    exec: F,
-) -> impl Fn(&str, Option<&str>, Duration, u64) -> Result<Vec<Value>, RpcError> + 'a
-where
-    F: Fn(
-            std::rc::Rc<std::cell::RefCell<crate::js_tracer::JsTracer>>,
-            u64,
-            Option<Instant>,
-        ) -> Result<Vec<xone_executor::live::LiveTxOutcome>, RpcError>
-        + 'a,
-{
-    move |source, config, timeout, budget| {
-        let pre = active_precompiles(c, number)?;
-        let timeout = cap_js_timeout(c, timeout);
-        let budget = cap_js_budget(budget);
-        let deadline = Some(Instant::now() + timeout);
-        crate::js_tracer::with_request_cancel(c.cancel, || {
-            let js = crate::js_tracer::JsTracer::new(
-                source,
-                config,
-                pre,
-                crate::js_tracer::JsLimits::new(budget, deadline),
-            )
-            .map_err(RpcError::server)?;
-            let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
-            let outs = exec(hook, budget, deadline)?;
-            Ok(outs.into_iter().map(|o| o.result).collect())
-        })
-    }
-}
-
 fn run_with(
     c: &Ctx,
     number: u64,
     t: &Choice,
     src: &Source<'_>,
     at: &dyn Fn(usize) -> Where,
-    #[cfg(feature = "js-tracer")] js: Option<&JsRun<'_>>,
 ) -> Result<Vec<Value>, RpcError> {
     let mut out = Vec::new();
-    run_with_each(
-        c,
-        number,
-        t,
-        src,
-        at,
-        &mut |v| {
-            out.push(v);
-            Ok(())
-        },
-        #[cfg(feature = "js-tracer")]
-        js,
-    )?;
+    run_with_each(c, number, t, src, at, &mut |v| {
+        out.push(v);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -1223,7 +1080,6 @@ fn run_with_each(
     src: &Source<'_>,
     at: &dyn Fn(usize) -> Where,
     emit: &mut dyn FnMut(Value) -> Result<(), RpcError>,
-    #[cfg(feature = "js-tracer")] js: Option<&JsRun<'_>>,
 ) -> Result<(), RpcError> {
     let call_frames = |only_top_call, sink: &mut dyn FnMut(TraceOut) -> Result<(), RpcError>| {
         src(
@@ -1274,15 +1130,7 @@ fn run_with_each(
             // subs finish, then emitted one object at a time.
             let mut per_tx: Vec<Map<String, Value>> = Vec::new();
             for (name, sub) in subs {
-                let out = run_with(
-                    c,
-                    number,
-                    sub,
-                    src,
-                    at,
-                    #[cfg(feature = "js-tracer")]
-                    js,
-                )?;
+                let out = run_with(c, number, sub, src, at)?;
                 if per_tx.len() < out.len() {
                     per_tx.resize_with(out.len(), Map::new);
                 }
@@ -1296,23 +1144,6 @@ fn run_with_each(
             }
             for m in per_tx {
                 emit(Value::Object(m))?;
-            }
-            Ok(())
-        }
-        #[cfg(feature = "js-tracer")]
-        Choice::Js {
-            source,
-            config,
-            timeout,
-            budget,
-        } => {
-            let Some(js) = js else {
-                return Err(RpcError::invalid_params(
-                    "JavaScript tracers are not supported on this trace path",
-                ));
-            };
-            for v in js(source, config.as_deref(), *timeout, *budget)? {
-                emit(v)?;
             }
             Ok(())
         }
@@ -1438,34 +1269,6 @@ fn seq_run_by(
     t: &Choice,
     used: &Cell<usize>,
 ) -> Result<Vec<Value>, RpcError> {
-    #[cfg(feature = "js-tracer")]
-    if let Choice::Js {
-        source,
-        config,
-        timeout,
-        budget,
-    } = t
-    {
-        let pre = active_precompiles(c, number)?;
-        let timeout = cap_js_timeout(c, *timeout);
-        let budget = cap_js_budget(*budget);
-        let deadline = Some(Instant::now() + timeout);
-        return crate::js_tracer::with_request_cancel(c.cancel, || {
-            let js = crate::js_tracer::JsTracer::new(
-                source,
-                config.as_deref(),
-                pre,
-                crate::js_tracer::JsLimits::new(budget, deadline),
-            )
-            .map_err(RpcError::server)?;
-            let hook = std::rc::Rc::new(std::cell::RefCell::new(js));
-            let mut arr = Vec::new();
-            live(hook, budget, deadline, &mut |o| {
-                keep_within(c, used, &mut arr, o.result)
-            })?;
-            within_budget(c, used, arr)
-        });
-    }
     let tracer = match t {
         Choice::Native(n) => n.clone(),
         Choice::Noop | Choice::FourByte => Tracer::Call {
@@ -1493,8 +1296,6 @@ fn seq_run_by(
             }
             return Ok(per_item.into_iter().map(Value::Object).collect());
         }
-        #[cfg(feature = "js-tracer")]
-        Choice::Js { .. } => unreachable!("handled above"),
     };
     let _ = (number, live);
     let mut arr = Vec::new();
@@ -1512,8 +1313,6 @@ fn seq_run_by(
             }
             Choice::Flat { .. } => trace_json_limited(&o, usize::MAX),
             Choice::Mux(_) => unreachable!("handled above"),
-            #[cfg(feature = "js-tracer")]
-            Choice::Js { .. } => unreachable!("handled above"),
         };
         keep_within(c, used, &mut arr, v)
     })?;
@@ -1545,8 +1344,8 @@ fn parse_seq_items(c: &Ctx, v: &Value) -> Result<Vec<xone_executor::simulate::Se
             let s = tx
                 .as_str()
                 .ok_or_else(|| RpcError::invalid_params(format!("item {i}: tx must be hex")))?;
-            let raw = alloy_primitives::hex::decode(s.trim_start_matches("0x"))
-                .map_err(|e| RpcError::invalid_params(format!("item {i}: {e}")))?;
+            let raw = crate::types::parse_bytes(s)
+                .map_err(|e| RpcError::invalid_params(format!("item {i}: {}", e.message)))?;
             items.push(xone_executor::simulate::SeqItem::RawTx(raw.into()));
         } else {
             let call = obj.get("call").unwrap_or(el);
@@ -1569,10 +1368,6 @@ fn parse_seq_items(c: &Ctx, v: &Value) -> Result<Vec<xone_executor::simulate::Se
 
 /// [`run`] for one call.
 fn call_choice(c: &Ctx, block: B256, number: u64, req: &CallRequest, t: &Choice) -> R {
-    #[cfg(feature = "js-tracer")]
-    if let Choice::Js { .. } = t {
-        return run_js_call(c, block, number, req, t);
-    }
     let frames = |only_top_call| {
         c.be.state.trace_call(
             block,
@@ -1623,8 +1418,6 @@ fn call_choice(c: &Ctx, block: B256, number: u64, req: &CallRequest, t: &Choice)
             }
             Ok(Value::Object(m))
         }
-        #[cfg(feature = "js-tracer")]
-        Choice::Js { .. } => unreachable!("handled above"),
     }
 }
 
@@ -1657,10 +1450,17 @@ pub(crate) fn trace_block_raw(c: &Ctx, p: &Params) -> R {
     let s = p.str(0)?;
     let raw = s
         .strip_prefix("0x")
+        .filter(|h| crate::types::all_hex(h))
         .and_then(|h| alloy_primitives::hex::decode(h).ok())
         .ok_or_else(|| RpcError::invalid_params("invalid argument 0: invalid hex string"))?;
+    trace_rlp_block(c, p, &raw)
+}
+
+/// Trace every transaction of the RLP block `raw`, which need not be in the chain, on the
+/// state of its parent. Shared by `debug_traceBlock` and `debug_traceBadBlock`.
+fn trace_rlp_block(c: &Ctx, p: &Params, raw: &[u8]) -> R {
     let t = tracer(p, 1)?;
-    let (number, hashes) = c.be.state.decode_block(&raw)?;
+    let (number, hashes) = c.be.state.decode_block(raw)?;
     // ponytail: the raw block is not in the chain and its hash is not known here, so a flat trace
     // of it has `blockHash: null` where geth gives the block's hash.
     let at = |k: usize| Where {
@@ -1672,40 +1472,26 @@ pub(crate) fn trace_block_raw(c: &Ctx, p: &Params) -> R {
     let mut buf = vec![b'['];
     let mut first = true;
     let mut i = 0usize;
-    let src: &Source<'_> = &|n, sink| c.be.state.trace_raw_each(&raw, n, c.cancel, sink);
-    #[cfg(feature = "js-tracer")]
-    let js = js_run(c, number, |hook, budget, deadline| {
-        c.be.state
-            .trace_raw_live(&raw, hook, budget, deadline, c.cancel)
-    });
-    run_with_each(
-        c,
-        number,
-        &t,
-        src,
-        &at,
-        &mut |o| {
-            if c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(RpcError::server("request cancelled"));
-            }
-            let Some(h) = hashes.get(i).copied() else {
-                return Err(RpcError::internal("trace without transaction hash"));
-            };
-            i += 1;
-            if !first {
-                buf.push(b',');
-            }
-            first = false;
-            serde_json::to_writer(&mut buf, &json!({"txHash": h256(h), "result": o}))
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-            if buf.len() > c.limits.response_bytes {
-                return Err(RpcError::new(-32003, "response too large"));
-            }
-            Ok(())
-        },
-        #[cfg(feature = "js-tracer")]
-        Some(&js),
-    )?;
+    let src: &Source<'_> = &|n, sink| c.be.state.trace_raw_each(raw, n, c.cancel, sink);
+    run_with_each(c, number, &t, src, &at, &mut |o| {
+        if c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(RpcError::server("request cancelled"));
+        }
+        let Some(h) = hashes.get(i).copied() else {
+            return Err(RpcError::internal("trace without transaction hash"));
+        };
+        i += 1;
+        if !first {
+            buf.push(b',');
+        }
+        first = false;
+        serde_json::to_writer(&mut buf, &json!({"txHash": h256(h), "result": o}))
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        if buf.len() > c.limits.response_bytes {
+            return Err(RpcError::new(-32003, "response too large"));
+        }
+        Ok(())
+    })?;
     buf.push(b']');
     c.set_raw_result(buf);
     Ok(Value::Array(Vec::new()))
@@ -1740,7 +1526,7 @@ fn trace_block(c: &Ctx, p: &Params, r: BlockRef) -> R {
             first = false;
             serde_json::to_writer(
                 &mut buf,
-                &json!({"txHash": h256(keccak256(raw)), "result": o}),
+                &json!({"txHash": h256(xone_executor::tx::tx_hash(raw)), "result": o}),
             )
             .map_err(|e| RpcError::internal(e.to_string()))?;
             if buf.len() > c.limits.response_bytes {
@@ -1795,13 +1581,14 @@ fn frame(f: &CallFrame) -> Value {
     Value::Object(m)
 }
 
-/// geth `callLog` marshaling: `address`, `topics`, `data`, `position` (`hexutil.Uint`).
+/// geth `callLog` marshaling: `address`, `topics`, `data`, `position`, `index` (`hexutil.Uint`).
 fn log(l: &CallLog) -> Value {
     json!({
         "address": addr(l.address),
         "topics": l.topics.iter().map(|t| h256(*t)).collect::<Vec<_>>(),
         "data": hex(&l.data),
         "position": q(l.position),
+        "index": q(l.index),
     })
 }
 
@@ -1947,7 +1734,9 @@ pub(crate) fn opcode_gas(
             .map(|(name, v)| json!({"opcode": name, "count": v["count"], "gasUsed": v["gasCost"]}))
             .collect();
         ops.sort_by(|a, b| a["opcode"].as_str().cmp(&b["opcode"].as_str()));
-        out.push(json!({"transactionHash": h256(keccak256(raw)), "opcodeGas": ops}));
+        out.push(
+            json!({"transactionHash": h256(xone_executor::tx::tx_hash(raw)), "opcodeGas": ops}),
+        );
         Ok(())
     })?;
     Ok(out)
@@ -2090,54 +1879,7 @@ fn trace_bad_block(c: &Ctx, p: &Params) -> R {
         c.be.state
             .bad_block_rlp(h)?
             .ok_or_else(|| RpcError::server("block not found"))?;
-    let t = tracer(p, 1)?;
-    let (number, hashes) = c.be.state.decode_block(&raw)?;
-    let at = |k: usize| Where {
-        block_number: number,
-        tx_hash: hashes.get(k).copied(),
-        tx_index: u64::try_from(k).unwrap_or(u64::MAX),
-        ..Where::default()
-    };
-    let mut buf = vec![b'['];
-    let mut first = true;
-    let mut i = 0usize;
-    let src: &Source<'_> = &|n, sink| c.be.state.trace_raw_each(&raw, n, c.cancel, sink);
-    #[cfg(feature = "js-tracer")]
-    let js = js_run(c, number, |hook, budget, deadline| {
-        c.be.state
-            .trace_raw_live(&raw, hook, budget, deadline, c.cancel)
-    });
-    run_with_each(
-        c,
-        number,
-        &t,
-        src,
-        &at,
-        &mut |o| {
-            if c.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(RpcError::server("request cancelled"));
-            }
-            let Some(hx) = hashes.get(i).copied() else {
-                return Err(RpcError::internal("trace without transaction hash"));
-            };
-            i += 1;
-            if !first {
-                buf.push(b',');
-            }
-            first = false;
-            serde_json::to_writer(&mut buf, &json!({"txHash": h256(hx), "result": o}))
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-            if buf.len() > c.limits.response_bytes {
-                return Err(RpcError::new(-32003, "response too large"));
-            }
-            Ok(())
-        },
-        #[cfg(feature = "js-tracer")]
-        Some(&js),
-    )?;
-    buf.push(b']');
-    c.set_raw_result(buf);
-    Ok(Value::Array(Vec::new()))
+    trace_rlp_block(c, p, &raw)
 }
 
 /// geth `TraceChain`: traces every canonical block in `[start, end]` (inclusive), at most
@@ -2190,7 +1932,7 @@ fn trace_chain(c: &Ctx, p: &Params) -> R {
                 first = false;
                 serde_json::to_writer(
                     &mut buf,
-                    &json!({"txHash": h256(keccak256(raw)), "result": o}),
+                    &json!({"txHash": h256(xone_executor::tx::tx_hash(raw)), "result": o}),
                 )
                 .map_err(|e| RpcError::internal(e.to_string()))?;
                 if buf.len() > c.limits.response_bytes {
@@ -2264,11 +2006,6 @@ fn standard_trace_bad_block_to_file(c: &Ctx, p: &Params) -> R {
         tx_index: u64::try_from(k).unwrap_or(u64::MAX),
         ..Where::default()
     };
-    #[cfg(feature = "js-tracer")]
-    let js = js_run(c, number, |hook, budget, deadline| {
-        c.be.state
-            .trace_raw_live(&raw, hook, budget, deadline, c.cancel)
-    });
     let stem = format!("{h:#x}-{number}-bad");
     write_standard_trace(c, &stem, &mut |sink| {
         run_with_each(
@@ -2278,8 +2015,6 @@ fn standard_trace_bad_block_to_file(c: &Ctx, p: &Params) -> R {
             &|n, s| c.be.state.trace_raw_each(&raw, n, c.cancel, s),
             &at,
             &mut |v| sink(&v),
-            #[cfg(feature = "js-tracer")]
-            Some(&js),
         )
     })
 }
@@ -2327,16 +2062,17 @@ fn state_root_with_updates(c: &Ctx, p: &Params) -> R {
         .opt(0)
         .ok_or_else(|| RpcError::invalid_params("missing value for required argument 0"))?;
     let (_, at) = crate::eth::state_block(c, p, 1)?;
-    let proposal = c.be.state.query(at, |view| {
+    let (root, updates) = c.be.state.query(at, |view| {
         let diff = parse_state_diff(view, delta)?;
-        propose(view, &diff).map_err(|m| match m {
+        let root = view.root_with(&diff).map_err(|m| match m {
             xone_state::Missing::NoRoot => RpcError::server(
                 "this state cannot compute a state root (historical views may not serve debug_stateRootWithUpdates)",
             ),
             other => RpcError::server(other.to_string()),
-        })
-    })?;
-    Ok(proposal_json(&proposal?))
+        })?;
+        Ok::<_, RpcError>((root, diff.hashed()))
+    })??;
+    Ok(proposal_json(root, &updates))
 }
 
 fn parse_state_diff(view: &dyn StateRead, v: &Value) -> Result<StateDiff, RpcError> {
@@ -2349,7 +2085,7 @@ fn parse_state_diff(view: &dyn StateRead, v: &Value) -> Result<StateDiff, RpcErr
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("accounts must be an object"))?;
         for (k, val) in map {
-            let addr = parse_addr(k)?;
+            let addr = crate::types::parse_address(k)?;
             if val.is_null() {
                 diff.accounts.insert(addr, None);
                 continue;
@@ -2377,7 +2113,7 @@ fn parse_state_diff(view: &dyn StateRead, v: &Value) -> Result<StateDiff, RpcErr
                     .ok_or_else(|| RpcError::invalid_params("storage must be an object"))?;
                 for (slot, value) in sm {
                     diff.storage
-                        .insert((addr, parse_hash(slot)?), parse_u256(value)?);
+                        .insert((addr, crate::types::parse_hash(slot)?), parse_u256(value)?);
                 }
             }
             diff.accounts.insert(addr, Some(acc));
@@ -2388,22 +2124,21 @@ fn parse_state_diff(view: &dyn StateRead, v: &Value) -> Result<StateDiff, RpcErr
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("storage must be an object"))?;
         for (ak, slots) in map {
-            let addr = parse_addr(ak)?;
+            let addr = crate::types::parse_address(ak)?;
             let sm = slots
                 .as_object()
                 .ok_or_else(|| RpcError::invalid_params("storage slots must be an object"))?;
             for (slot, value) in sm {
                 diff.storage
-                    .insert((addr, parse_hash(slot)?), parse_u256(value)?);
+                    .insert((addr, crate::types::parse_hash(slot)?), parse_u256(value)?);
             }
         }
     }
     Ok(diff)
 }
 
-fn proposal_json(p: &Proposal) -> Value {
-    let accounts: Map<String, Value> = p
-        .updates
+fn proposal_json(root: B256, updates: &HashedDiff) -> Value {
+    let accounts: Map<String, Value> = updates
         .accounts
         .iter()
         .map(|(h, a)| {
@@ -2419,8 +2154,7 @@ fn proposal_json(p: &Proposal) -> Value {
             (format!("{h:#x}"), v)
         })
         .collect();
-    let storage: Vec<Value> = p
-        .updates
+    let storage: Vec<Value> = updates
         .storage
         .iter()
         .map(|((a, s), v)| {
@@ -2432,38 +2166,16 @@ fn proposal_json(p: &Proposal) -> Value {
         })
         .collect();
     json!({
-        "root": format!("{:#x}", p.root),
+        "root": format!("{root:#x}"),
         "updates": { "accounts": accounts, "storage": storage }
     })
-}
-
-fn parse_addr(s: &str) -> Result<Address, RpcError> {
-    let h = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
-    let bytes = alloy_primitives::hex::decode(h)
-        .map_err(|_| RpcError::invalid_params(format!("invalid address {s}")))?;
-    Address::try_from(bytes.as_slice())
-        .map_err(|_| RpcError::invalid_params(format!("invalid address {s}")))
-}
-
-fn parse_hash(s: &str) -> Result<B256, RpcError> {
-    let h = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
-    let bytes = alloy_primitives::hex::decode(h)
-        .map_err(|_| RpcError::invalid_params(format!("invalid hash {s}")))?;
-    B256::try_from(bytes.as_slice())
-        .map_err(|_| RpcError::invalid_params(format!("invalid hash {s}")))
 }
 
 fn parse_hash_value(v: &Value) -> Result<B256, RpcError> {
     let s = v
         .as_str()
         .ok_or_else(|| RpcError::invalid_params("expected a 0x hash"))?;
-    parse_hash(s)
+    crate::types::parse_hash(s)
 }
 
 fn parse_u64(v: &Value) -> Result<u64, RpcError> {
@@ -2476,7 +2188,7 @@ fn parse_u64(v: &Value) -> Result<u64, RpcError> {
                 .strip_prefix("0x")
                 .or_else(|| s.strip_prefix("0X"))
                 .unwrap_or(s);
-            u64::from_str_radix(h, 16).map_err(|_| RpcError::invalid_params("expected a nonce"))
+            crate::types::hex_u64(h).ok_or_else(|| RpcError::invalid_params("expected a nonce"))
         }
         _ => Err(RpcError::invalid_params("expected a nonce")),
     }
@@ -2500,7 +2212,7 @@ fn parse_u256(v: &Value) -> Result<U256, RpcError> {
     if h.is_empty() {
         return Ok(U256::ZERO);
     }
-    U256::from_str_radix(h, 16).map_err(|_| RpcError::invalid_params("expected a quantity"))
+    crate::types::parse_u256_hex(s).ok_or_else(|| RpcError::invalid_params("expected a quantity"))
 }
 
 fn parse_bytes(v: &Value) -> Result<Bytes, RpcError> {
@@ -2511,8 +2223,10 @@ fn parse_bytes(v: &Value) -> Result<Bytes, RpcError> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
-    let b = alloy_primitives::hex::decode(h)
-        .map_err(|_| RpcError::invalid_params("expected hex bytes"))?;
+    let b = Some(h)
+        .filter(|h| crate::types::all_hex(h))
+        .and_then(|h| alloy_primitives::hex::decode(h).ok())
+        .ok_or_else(|| RpcError::invalid_params("expected hex bytes"))?;
     Ok(Bytes::from(b))
 }
 
@@ -2561,6 +2275,18 @@ mod tests {
             calls,
             ..CallFrame::default()
         }
+    }
+
+    #[test]
+    fn proposal_json_has_the_root_and_the_hashed_updates() {
+        let mut u = HashedDiff::default();
+        u.accounts.insert(B256::repeat_byte(1), None);
+        u.storage
+            .insert((B256::repeat_byte(1), B256::repeat_byte(2)), U256::from(7));
+        let j = proposal_json(B256::repeat_byte(9), &u);
+        assert_eq!(j["root"], format!("{:#x}", B256::repeat_byte(9)));
+        assert!(j["updates"]["accounts"][format!("{:#x}", B256::repeat_byte(1))].is_null());
+        assert_eq!(j["updates"]["storage"][0]["value"], "0x7");
     }
 
     #[test]
@@ -2691,38 +2417,14 @@ mod tests {
             ]))
         );
         assert!(parse(json!({"tracer": "muxTracer", "tracerConfig": {"jsTracer": {}}})).is_err());
-        #[cfg(not(feature = "js-tracer"))]
         assert!(parse(json!({"tracer": "opcountTracer"})).is_err());
-        #[cfg(feature = "js-tracer")]
-        {
-            assert!(matches!(
-                parse(json!({"tracer": "opcountTracer"})).ok(),
-                Some(Choice::Js { .. })
-            ));
-            let mux = parse(json!({"tracer": "muxTracer", "tracerConfig": {
-                "callTracer": {},
-                "opcountTracer": {},
-            }}));
-            let Choice::Mux(subs) = mux.expect("mux with JS sub") else {
-                panic!("expected mux");
-            };
-            assert!(
-                subs.iter()
-                    .any(|(n, c)| n == "opcountTracer" && matches!(c, Choice::Js { .. })),
-                "{subs:?}"
-            );
-            let src = "{ count: 0, step: function() { this.count += 1; }, fault: function() {}, result: function() { return this.count; } }";
-            let mut cfg = Map::new();
-            cfg.insert(src.to_owned(), json!({}));
-            let mux = parse(json!({"tracer": "muxTracer", "tracerConfig": cfg}));
-            let Choice::Mux(subs) = mux.expect("mux with object-literal JS sub") else {
-                panic!("expected mux");
-            };
-            assert!(
-                subs.iter().any(|(_, c)| matches!(c, Choice::Js { .. })),
-                "{subs:?}"
-            );
-        }
+        let js = "{ count: 0, step: function() { this.count += 1; }, fault: function() {}, result: function() { return this.count; } }";
+        let e = parse(json!({"tracer": js})).expect_err("a JS tracer source is refused");
+        assert!(
+            e.message.contains("JavaScript tracers are not supported"),
+            "{}",
+            e.message
+        );
         assert_eq!(
             parse(json!({"enableMemory": true, "limit": 10})).ok(),
             Some(Choice::Native(Tracer::Struct {
@@ -2774,6 +2476,7 @@ mod tests {
             topics: vec![B256::repeat_byte(2)],
             data: Bytes::from_static(&[0xab]),
             position: 1,
+            index: 3,
         });
         let v = frame(&f);
         assert_eq!(
@@ -2783,36 +2486,8 @@ mod tests {
                 "topics": ["0x0202020202020202020202020202020202020202020202020202020202020202"],
                 "data": "0xab",
                 "position": "0x1",
+                "index": "0x3",
             }])
-        );
-    }
-
-    #[cfg(feature = "js-tracer")]
-    #[test]
-    fn cap_js_timeout_honours_the_class_deadline_and_budget_has_a_ceiling() {
-        use std::time::Duration;
-        let max = Duration::from_secs(30);
-        assert_eq!(
-            cap_timeout(Duration::from_secs(5), max),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            cap_timeout(Duration::from_secs(3600), max),
-            Duration::from_secs(30)
-        );
-        assert_eq!(cap_js_budget(1), 1);
-        assert_eq!(cap_js_budget(10_000_000), 10_000_000);
-        assert_eq!(cap_js_budget(u64::MAX), 10_000_000);
-        let obj = |v: Value| v.as_object().cloned().unwrap();
-        assert_eq!(trace_budget(Some(&obj(json!({"stepBudget": 1})))), 1);
-        assert_eq!(
-            trace_budget(Some(&obj(json!({"stepBudget": 99_999_999_999u64})))),
-            10_000_000
-        );
-        assert_eq!(trace_budget(None), 10_000_000);
-        assert_eq!(
-            cap_timeout(trace_timeout(Some(&obj(json!({"timeout": "1h"})))), max),
-            Duration::from_secs(30)
         );
     }
 }

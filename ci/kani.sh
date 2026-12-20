@@ -15,7 +15,7 @@ for c in "${crates[@]}"; do
   log=$(mktemp)
   # -Z stubbing: the codec proofs replace keccak256 with a constant.
   cargo kani -p "$c" -Z stubbing -Z unstable-options --harness-timeout "${KANI_TIMEOUT:-10m}" "$@" >"$log" 2>&1 || rc=1
-  grep -E '^Checking harness|^VERIFICATION|[Tt]ime ?out|^Verification Time|^Failed Checks|^Complete|^error' "$log"
+  grep -E '^Checking harness|^VERIFICATION|[Tt]ime ?out|^Verification Time|^Failed Checks|^Complete|^error|^CBMC failed' "$log"
   rm -f "$log"
 done
 exit $rc

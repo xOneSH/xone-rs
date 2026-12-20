@@ -14,10 +14,16 @@
 
 pub mod case;
 pub mod db;
+#[cfg(feature = "evm2-backend")]
+pub mod engines;
 pub mod replay;
+pub mod rpcfetch;
 
 pub use case::{Case, ERAS};
-pub use replay::{compare, replay, replay_with, Outcome, ReplayError};
+pub use replay::{
+    compare, engine_diff, replay, replay_on, replay_recording, replay_routed, replay_with, Outcome,
+    ReplayError,
+};
 pub mod fetch;
 pub mod mutants;
 pub mod special;

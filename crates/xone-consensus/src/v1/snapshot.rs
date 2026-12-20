@@ -66,18 +66,6 @@ impl Snapshot {
         self.signers = signers.into_iter().collect();
     }
 
-    /// geth `inturn` (`snapshot.go:266-272`): the signer at position `number % len(signers)`.
-    /// A signer that is not in the set is never in turn. No signers is a typed error (geth divides
-    /// by zero).
-    pub fn inturn(&self, number: u64, signer: Address) -> Result<bool, HeaderError> {
-        let len = u64::try_from(self.signers.len()).map_err(|_| HeaderError::MissingSigners)?;
-        if len == 0 {
-            return Err(HeaderError::MissingSigners);
-        }
-        let offset = self.signers.iter().take_while(|s| **s != signer).count();
-        Ok(u64::try_from(offset).is_ok_and(|o| number % len == o))
-    }
-
     fn cast(&mut self, address: Address, authorize: bool) -> bool {
         // geth `validVote`: voting to add a non-signer or to drop a signer.
         if self.signers.contains(&address) == authorize {

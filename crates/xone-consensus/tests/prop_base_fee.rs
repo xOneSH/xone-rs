@@ -33,7 +33,7 @@ fn parent(base_fee: U256, gas_used: u64) -> Header {
         timestamp: OSAKA + 100,
         base_fee: Some(base_fee),
         uncle_hash: EMPTY_OMMERS,
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         // zero blob gas keeps the excess-blob-gas rule independent of the base fee
         blob_gas_used: Some(0),
         excess_blob_gas: Some(0),

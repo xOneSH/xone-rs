@@ -218,6 +218,15 @@ func main() {
 		name string
 		cfg  *params.ChainConfig
 	}{"net2040", g2040.Config})
+	// qnet (chain 5051) is not in geth's params either, and its genesis file carries only the
+	// first fork rows. Its full fork table is the committed crates/xone-chainspec/genesis/
+	// qnet-forks.json, which xOneRS loads as the QNet chain spec; the oracle reads the same file
+	// on top of the genesis config, so geth and xOneRS are fed one table (no hand-written rows,
+	// no change to geth).
+	nets = append(nets, struct {
+		name string
+		cfg  *params.ChainConfig
+	}{"qnet", qnetConfig("../../../../crates/xone-chainspec/genesis/qnet-forks.json", "../../../../crates/xone-chainspec/genesis/qnet.json")})
 	// EIP-1559 active at genesis: devnet551 with `Eip1559Block = 0`.
 	atGenesis := *params.XDCDevnet551ChainConfig
 	atGenesis.Eip1559Block = big.NewInt(0)
@@ -234,7 +243,13 @@ func main() {
 		common.CopyXDCConstants(0)
 		common.CopyXDCConstants(n.cfg.ChainID.Uint64())
 		net := network{ChainID: n.cfg.ChainID.Uint64()}
-		for _, h := range heights(n.cfg) {
+		hs := heights(n.cfg)
+		if n.name == "qnet" {
+			// geth has no pqBlock row, so heights() never samples it; add the genesis pqBlock and
+			// its neighbours so a test that moves the PQ boundary has an oracle row on each side.
+			hs = withNeighbours(hs, qnetPQBlock("../../../../crates/xone-chainspec/genesis/qnet.json"))
+		}
+		for _, h := range hs {
 			num := new(big.Int).SetUint64(h)
 			rules := n.cfg.Rules(num, false, 0)
 			r := row{Number: h, Flags: map[string]bool{
@@ -288,6 +303,85 @@ func main() {
 		out["probes"] = m
 	}
 	printJSON(out)
+}
+
+// qnetPQBlock reads the xOneRS-only `pqBlock` row of the QNet genesis config.
+func qnetPQBlock(genesisPath string) uint64 {
+	raw, err := os.ReadFile(genesisPath)
+	if err != nil {
+		panic(err)
+	}
+	var g struct {
+		Config struct {
+			PQBlock *uint64 `json:"pqBlock"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(raw, &g); err != nil {
+		panic(err)
+	}
+	if g.Config.PQBlock == nil || *g.Config.PQBlock == 0 {
+		panic("qnet genesis has no pqBlock")
+	}
+	return *g.Config.PQBlock
+}
+
+// withNeighbours adds b-1, b and b+1 to the sorted height list hs.
+func withNeighbours(hs []uint64, b uint64) []uint64 {
+	set := map[uint64]bool{b - 1: true, b: true, b + 1: true}
+	for _, h := range hs {
+		set[h] = true
+	}
+	out := make([]uint64, 0, len(set))
+	for h := range set {
+		out = append(out, h)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// qnetConfig builds geth's ChainConfig for chain 5051: the "config" object of the QNet genesis file
+// (its XDPoS section, which makes geth treat the chain as XDC) with every fork row replaced by the
+// non-null `<name>Block` decimal string of the fork file.
+func qnetConfig(forksPath, genesisPath string) *params.ChainConfig {
+	var f struct {
+		Networks map[string]struct {
+			Blocks map[string]string `json:"blocks"`
+		} `json:"networks"`
+	}
+	var g struct {
+		Config map[string]json.RawMessage `json:"config"`
+	}
+	for p, v := range map[string]any{forksPath: &f, genesisPath: &g} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			panic(err)
+		}
+		if err := json.Unmarshal(raw, v); err != nil {
+			panic(err)
+		}
+	}
+	if len(f.Networks) != 1 || g.Config["XDPoS"] == nil {
+		panic("qnet fork file must hold one network row and the genesis an XDPoS config")
+	}
+	for _, n := range f.Networks {
+		for k, v := range n.Blocks {
+			if v != "" { // a null row: not scheduled
+				g.Config[k] = json.RawMessage(v)
+			}
+		}
+	}
+	b, err := json.Marshal(g.Config)
+	if err != nil {
+		panic(err)
+	}
+	var c params.ChainConfig
+	if err := json.Unmarshal(b, &c); err != nil {
+		panic(err)
+	}
+	if c.ChainID == nil || c.ChainID.Uint64() != 5051 {
+		panic("qnet genesis is not chain 5051")
+	}
+	return &c
 }
 
 func printJSON(v any) {

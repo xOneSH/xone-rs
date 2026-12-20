@@ -3,9 +3,9 @@
 //! The commitments of the result (transactions root, receipts root, bloom, state root, gas used)
 //! are computed here from the body and the executed state; the caller compares them with the
 //! header. The order is written down in `spec/execution/block-processing-order.md`.
-#![deny(unsafe_code)]
 
-pub mod analysis;
+#[cfg(feature = "dhat-heap")]
+pub mod alloc_profile;
 pub mod apply_token;
 mod bal;
 mod bal_catchup;
@@ -13,29 +13,45 @@ pub mod call;
 pub mod code_cache;
 pub mod console;
 pub mod dev_patch;
+mod engine2;
+pub use engine2::{
+    backend as exec_backend, counts as evm2_counts, set_backend as set_exec_backend,
+    Counts as Evm2Counts,
+};
 pub mod erc7562;
 pub mod frame_sim;
 #[cfg(test)]
 mod gas_bench;
+pub mod hybrid;
 pub mod live;
 mod overlay;
 mod parallel;
+#[cfg(feature = "pq-devnet")]
+pub mod pq_devnet;
+#[cfg(feature = "pq-devnet")]
+pub(crate) mod pq_v05_exec;
+pub mod prestate;
+#[cfg(test)]
+mod qnet_switch_tests;
 pub mod requests;
 pub mod simulate;
 pub mod stateless;
+/// The shared in-memory `Env` of the tests (feature `testkit`, tests only).
+#[cfg(any(test, feature = "testkit"))]
+pub mod test_env;
 pub mod trace;
 pub mod tx;
 pub mod witness;
 
 pub use bal::{
-    offer_hint, record_bal, verified_hint, Bal, BalTallies, Hint, HintRefuse, BAL_SIZE_BUCKETS,
-    BAL_TALLIES, HINT_KEYS_MAX,
+    offer_hint, record_bal, registration_record_width, verified_hint, Bal, BalTallies, Hint,
+    HintRefuse, BAL_SIZE_BUCKETS, BAL_TALLIES, HINT_KEYS_MAX,
 };
-pub use bal_catchup::{try_apply_bal_block, BalRefuse, LiveState};
+pub use bal_catchup::{max_code_len, try_apply_bal_block, BalRefuse, LiveState};
 pub use overlay::OverlayError;
 pub use parallel::{
     bal_blocks as bal_parallel_blocks, enabled as parallel_execution,
-    set_enabled as set_parallel_execution,
+    set_enabled as set_parallel_execution, speculative_blocks as speculative_parallel_blocks,
 };
 
 static TX_STATE_HIST: AtomicBool = AtomicBool::new(false);
@@ -49,6 +65,11 @@ pub struct SimFlags {
     pub disable_base_fee: bool,
     /// When set, skip the EIP-7825 `tx_gas_limit_cap` (geth `SkipExecutionGasCapCheck`).
     pub disable_tx_gas_cap: bool,
+}
+
+#[cfg(all(test, feature = "pq-devnet"))]
+thread_local! {
+    static TEST_FREEZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -140,7 +161,8 @@ pub fn signer_admits(spec: &ChainSpec, number: u64, timestamp: u64, ty: u8) -> b
         return true;
     }
     match ty {
-        1 | 2 => {
+        // a pq-devnet type 0x50 carries EIP-1559 fees
+        1 | 2 | xone_primitives::pq_tx::PQ_TX_TYPE => {
             spec.is_prague_at(number, timestamp)
                 || spec.is_cancun_at(number, timestamp)
                 || spec.is_eip1559(number)
@@ -200,20 +222,13 @@ pub use witness::{
     VERSION as WITNESS_VERSION,
 };
 
-use alloy_primitives::{address, keccak256, Address, Bloom, Bytes, B256, U256};
+#[cfg(test)]
+use alloy_primitives::keccak256;
+use alloy_primitives::{address, Address, Bloom, Bytes, B256, U256};
 use alloy_rlp::Decodable;
 use alloy_trie::root::ordered_trie_root_encoded;
 use live::{LiveHooks, LiveTxOutcome};
 use overlay::Overlay;
-use revm::{
-    context::{result::EVMError, ContextSetters, TxEnv},
-    context_interface::{
-        either::Either, result::ExecutionResult, transaction::SignedAuthorization, JournalTr,
-    },
-    handler::Handler,
-    inspector::InspectorHandler,
-    primitives::TxKind,
-};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -230,11 +245,22 @@ use xone_consensus::{
         HeaderVerifier,
     },
 };
+use xone_evm::backend::{
+    context::{result::EVMError, ContextSetters, TxEnv},
+    context_interface::{
+        either::Either,
+        result::ExecutionResult,
+        transaction::{RecoveredAuthority, RecoveredAuthorization, SignedAuthorization},
+    },
+    handler::Handler,
+    inspector::InspectorHandler,
+    primitives::TxKind,
+};
+use xone_evm::engine::{BlockEvm, SystemCallError, SystemOutcome};
 use xone_evm::{
     basefee::{self, BaseFeeError},
     fees::{self, block_author},
     handler::{build_evm_inspected, XdcHandler},
-    journal::account_true_balance,
     route::{route, Route},
     spec::{rules_at, SpecError, XdcBlock},
     special::{apply_empty_tx, apply_sign_tx, tip_signing_wipe, Receipt, SpecialError},
@@ -268,11 +294,6 @@ pub trait Env: BlockReader {
     fn wide_balances(&self) -> Vec<(Address, WideBalance)>;
     /// Contract code by hash.
     fn code(&self, hash: B256) -> Option<Bytes>;
-    /// Persisted jumpdest analysis for `hash`. `None` analyses the code from scratch.
-    fn analysis(&self, hash: B256) -> Option<Bytes> {
-        let _ = hash;
-        None
-    }
     /// geth `GetStandbynodes` (`engine_v2/engine.go:3351-3375`) for the epoch-switch header
     /// `switch`: the candidates of the epoch's gap snapshot minus its masternodes and penalties.
     /// `None` when the snapshot is not held.
@@ -331,6 +352,12 @@ pub enum ExecError {
     NoBurn(u64),
     #[error("not supported by the block executor: {0}")]
     Unsupported(&'static str),
+    #[error("state override of {address} sets {field}, which the EIP-7997 factory install owns at block {block}")]
+    FactoryStateOverride {
+        address: Address,
+        field: &'static str,
+        block: u64,
+    },
     /// EIP-7928 size constraint, geth-XDC `BlockAccessList.ValidateSize`
     /// (`core/types/bal/bal_encoding.go:96-120`): `items <= gas_limit / 2000`.
     #[error("block access list exceeds size constraint: items={items}, limit={limit}")]
@@ -414,8 +441,9 @@ pub struct BlockOutcome {
     pub bal_hash: Option<B256>,
     /// From Amsterdam: the encoded block access list this execution built.
     pub bal: Option<Bytes>,
-    /// JSON form of [`Self::bal`].
-    pub bal_json: Option<serde_json::Value>,
+    /// From Amsterdam: the EIP-8037 block counters after the last transaction, before the
+    /// withdrawals, as `(execution gas, state gas)`. `gas_used` is the larger of the two.
+    pub gas_dims: Option<(u64, u64)>,
     /// Return data of each transaction, in block order (`eth_simulateV1`).
     pub outputs: Vec<Bytes>,
     /// `MaxUsedGas` of each transaction, in block order (`eth_simulateV1`).
@@ -431,12 +459,27 @@ pub struct BlockOutcome {
     pub body_check: Result<(), BodyError>,
     /// Incremental per-transaction diffs when [`tx_state_history`] is on. `None` if off.
     pub tx_diffs: Option<Vec<StateDiff>>,
+    /// Wall time of each transaction, in block order (`--debug.logslowblock.tx`); under
+    /// `--exec.parallel` the time of its speculation, re-runs included.
+    pub tx_times: Vec<std::time::Duration>,
+    /// Wall time of the state root (`root_with`), cross-client `timing.state_hash_ms`.
+    pub state_hash: std::time::Duration,
     /// EIP-7685 requests this execution produced; `Some` on a Prague block under Ethereum rules
     /// only. The caller compares [`requests::requests_hash`] of it with the header.
     pub requests: Option<Vec<Bytes>>,
     /// With `--store-reward`: the reward record of a paying block (geth `--store-reward` file,
     /// amounts as decimal strings). `None` on any other block or with the flag off.
     pub reward: Option<xone_consensus::reward::Record>,
+}
+
+impl BlockOutcome {
+    /// JSON form of [`Self::bal`], built on request: the import path never reads it.
+    pub fn bal_json(&self) -> Option<serde_json::Value> {
+        self.bal
+            .as_deref()
+            .and_then(|raw| bal::Bal::decode(raw).ok())
+            .map(|b| b.json())
+    }
 }
 
 fn evm_error(index: usize, e: impl std::fmt::Display) -> ExecError {
@@ -452,7 +495,7 @@ fn evm_error(index: usize, e: impl std::fmt::Display) -> ExecError {
 /// checkpoints, V2 and Ethereum-layout blocks. It runs on block import, not in the header
 /// verifier, because only import holds the parent's state (geth runs it again in body validation
 /// for the same reason).
-fn verify_checkpoint_validators<V: StateRead>(
+pub fn verify_checkpoint_validators<V: StateRead>(
     spec: &ChainSpec,
     parent_view: &V,
     header: &Header,
@@ -463,7 +506,7 @@ fn verify_checkpoint_validators<V: StateRead>(
     let v1 = spec.xdpos.v2.as_ref().is_none_or(|v| n <= v.switch_block);
     if !v1
         || spec.ethereum_rules
-        || header.ethereum_layout
+        || header.is_ethereum_layout()
         || n == 0
         || !n.is_multiple_of(spec.xdpos.epoch)
         || !n.is_multiple_of(EPOCH_BLOCK_RANDOMIZE)
@@ -615,8 +658,8 @@ where
 
 /// The producer's execution of a block it is building: everything `execute_block` does after the
 /// header checks, for a header whose roots and seal do not exist yet. `author` is the creator that the
-/// seal will name. The sealed block is imported through `execute_block` in full, so no check is skipped
-/// for a block that leaves the node: this only computes the roots to put in the header.
+/// seal will name. The sealed block is imported with this outcome through [`adopt_built`] after the full
+/// header check, so no check is skipped for a block that leaves the node.
 pub fn execute_unsealed<V: StateRead, E: Env>(
     spec: &ChainSpec,
     parent_view: &V,
@@ -642,6 +685,33 @@ pub fn execute_unsealed<V: StateRead, E: Env>(
         true,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))
+}
+
+/// The producer's own sealed block, taken from the outcome [`execute_unsealed`] built for it with
+/// `author` instead of a second execution (geth-XDC `WriteBlockWithState`, reth `InsertExecutedBlock`).
+/// The checks `execute_verified` runs before execution run here; `None` when the outcome is not the
+/// one of this header (author, transactions or any root differs): the caller executes the block.
+pub fn adopt_built<V: StateRead>(
+    spec: &ChainSpec,
+    parent_view: &V,
+    header: &Header,
+    author: Address,
+    mut out: BlockOutcome,
+) -> Result<Option<BlockOutcome>, ExecError> {
+    basefee::verify(spec, header.number, header.base_fee)?;
+    verify_checkpoint_validators(spec, parent_view, header)?;
+    let bound = block_author(spec, header)? == author
+        && out.tx_root == header.tx_root
+        && out.state_root == header.state_root
+        && out.receipt_root == header.receipt_root
+        && out.bloom == header.bloom
+        && out.gas_used == header.gas_used
+        && out.bal_hash == header.block_access_list_hash;
+    if !bound {
+        return Ok(None);
+    }
+    out.hash = header.hash();
+    Ok(Some(out))
 }
 
 /// `--dev.fork-tx`: the state after the first `n` transactions of the sealed block
@@ -708,9 +778,6 @@ impl<E: Env> Env for NoBlockOps<'_, E> {
     }
     fn code(&self, hash: B256) -> Option<Bytes> {
         self.0.code(hash)
-    }
-    fn analysis(&self, hash: B256) -> Option<Bytes> {
-        self.0.analysis(hash)
     }
     fn standby_pool(&self, switch: u64) -> Option<Vec<Address>> {
         self.0.standby_pool(switch)
@@ -853,8 +920,9 @@ pub fn execute_simulated_filled<V: StateRead, E: Env>(
 /// What [`trace_block`] traces and collects or streams.
 struct BlockTrace<'a> {
     kind: Option<TraceKind>,
-    /// The one transaction to trace; `None` traces every transaction.
-    index: Option<usize>,
+    /// The transactions to trace (one, or a run for a parallel worker); `None` traces every transaction.
+    /// Execution stops after the last one.
+    want: Option<std::ops::Range<usize>>,
     out: Vec<TxTrace>,
     sink: Option<&'a mut dyn FnMut(TxTrace) -> Result<(), ExecError>>,
     cancel: Option<&'a AtomicBool>,
@@ -866,7 +934,11 @@ struct BlockTrace<'a> {
 
 impl BlockTrace<'_> {
     fn wants(&self, index: usize) -> bool {
-        self.index.is_none_or(|i| i == index)
+        self.want.as_ref().is_none_or(|r| r.contains(&index))
+    }
+
+    fn last_wanted(&self, index: usize) -> bool {
+        self.want.as_ref().is_some_and(|r| r.end == index + 1)
     }
 
     fn cancelled(&self) -> bool {
@@ -905,7 +977,7 @@ pub fn trace_block<V: StateRead, E: Env>(
     let author = block_author(spec, header)?;
     let mut t = BlockTrace {
         kind: Some(kind),
-        index,
+        want: index.map(|i| i..i + 1),
         out: Vec::new(),
         sink: None,
         cancel: None,
@@ -946,7 +1018,7 @@ pub fn trace_unsealed<V: StateRead, E: Env>(
 ) -> Result<Vec<TxTrace>, ExecError> {
     let mut t = BlockTrace {
         kind: Some(kind),
-        index: None,
+        want: None,
         out: Vec::new(),
         sink: None,
         cancel: None,
@@ -993,10 +1065,49 @@ pub fn trace_block_live<V: StateRead, E: Env>(
     if index.is_some_and(|i| i >= body.transactions.len()) {
         return Err(ExecError::Unsupported("transaction index out of range"));
     }
+    let want = index.map(|i| i..i + 1);
+    trace_block_live_range(
+        spec,
+        parent_view,
+        header,
+        body,
+        parent,
+        env,
+        want,
+        hook,
+        budget,
+        deadline,
+        cancel,
+    )
+}
+
+/// [`trace_block_live`] for the run `want` of transactions (`None`: all): the transactions before it
+/// execute untraced, execution stops after its last one. A parallel block trace gives each worker one run;
+/// the hook resets after every transaction, so the outcomes equal those of one serial pass.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_block_live_range<V: StateRead, E: Env>(
+    spec: &ChainSpec,
+    parent_view: &V,
+    header: &Header,
+    body: &Body,
+    parent: &Header,
+    env: &E,
+    want: Option<std::ops::Range<usize>>,
+    hook: Rc<RefCell<dyn LiveHooks>>,
+    budget: u64,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<LiveTxOutcome>, ExecError> {
+    if want
+        .as_ref()
+        .is_some_and(|r| r.is_empty() || r.end > body.transactions.len())
+    {
+        return Err(ExecError::Unsupported("transaction index out of range"));
+    }
     let author = block_author(spec, header)?;
     let mut t = BlockTrace {
         kind: None,
-        index,
+        want,
         out: Vec::new(),
         sink: None,
         cancel,
@@ -1057,8 +1168,8 @@ pub fn block_access_list<V: StateRead, E: Env>(
         false,
     )?
     .ok_or(ExecError::Unsupported("a traced run"))?;
-    match (out.bal_hash, out.bal, out.bal_json) {
-        (Some(h), Some(raw), Some(js)) => Ok(Some((h, raw, js))),
+    match (out.bal_hash, out.bal_json(), out.bal) {
+        (Some(h), Some(js), Some(raw)) => Ok(Some((h, raw, js))),
         _ => Ok(None),
     }
 }
@@ -1084,7 +1195,7 @@ pub fn trace_block_each<V: StateRead, E: Env>(
     let author = block_author(spec, header)?;
     let mut t = BlockTrace {
         kind: Some(kind),
-        index,
+        want: index.map(|i| i..i + 1),
         out: Vec::new(),
         sink: Some(sink),
         cancel,
@@ -1125,17 +1236,38 @@ fn note_tx_diff<V: StateRead, E: Env>(
 }
 
 fn intrinsic_of(spec: &ChainSpec, header: &Header, t: &tx::Tx) -> u64 {
-    let Ok(rules) = rules_at(spec, header.number, header.timestamp, header.difficulty) else {
-        return 21_000;
-    };
     let accounts = u64::try_from(t.access_list.len()).unwrap_or(u64::MAX);
     let slots = t
         .access_list
         .iter()
         .map(|i| u64::try_from(i.keys.len()).unwrap_or(0))
         .fold(0u64, u64::saturating_add);
-    xone_evm::gas::intrinsic_gas(&rules, &t.data, t.to.is_none(), accounts, slots, None)
-        .initial_total_gas()
+    intrinsic_of_parts(
+        spec,
+        header,
+        &t.data,
+        t.to.is_none(),
+        (accounts, slots),
+        t.value,
+        t.to == Some(t.from),
+    )
+}
+
+/// The intrinsic gas the tracer reports, from the parts of a message (shared with the call path).
+pub(crate) fn intrinsic_of_parts(
+    spec: &ChainSpec,
+    header: &Header,
+    data: &[u8],
+    create: bool,
+    (accounts, slots): (u64, u64),
+    value: U256,
+    self_transfer: bool,
+) -> u64 {
+    let Ok(rules) = rules_at(spec, header.number, header.timestamp, header.difficulty) else {
+        return 21_000;
+    };
+    let info = xone_evm::gas::eip2780(&rules, value, self_transfer);
+    xone_evm::gas::intrinsic_gas(&rules, data, create, accounts, slots, info).initial_total_gas()
 }
 
 /// EIP-8253: set the nonce of every listed account to one. The balance, code and storage stay; an
@@ -1175,6 +1307,25 @@ fn refuse_network_wrappers(raws: &[Bytes]) -> Result<(), ExecError> {
     }
 }
 
+/// Whether `a` holds an EIP-7851 `0xef0101` delegation on the block's state so far: its ECDSA
+/// key is retired.
+fn holds_retired_key<S: StateRead, E: Env>(
+    db: &mut Overlay<'_, S, E>,
+    a: Address,
+) -> Result<bool, ExecError> {
+    let Some(hash) = db
+        .account(a)
+        .map(|x| x.code_hash)
+        .filter(|h| *h != xone_evm::backend::primitives::KECCAK_EMPTY && !h.is_zero())
+    else {
+        return Ok(false);
+    };
+    let code = xone_evm::backend::Database::code_by_hash(db, hash)?;
+    Ok(xone_evm::special::holds_retired_key(
+        code.original_byte_slice(),
+    ))
+}
+
 /// Callback that tops up the pending transaction list up to a given length.
 type PullFn<'a> = dyn FnMut(&mut Vec<Tx>, usize) -> Result<(), ExecError> + 'a;
 
@@ -1204,9 +1355,21 @@ fn run_block<V: StateRead, E: Env>(
         SIM_BLOB_BASE_FEE.with(|c| c.set(None));
     }
     let number = header.number;
-    let r = rules_at(spec, number, header.timestamp, header.difficulty)?;
+    #[allow(unused_mut)]
+    let mut r = rules_at(spec, number, header.timestamp, header.difficulty)?;
+    // no chain spec row sets the freeze, so a test sets it for the thread
+    #[cfg(all(test, feature = "pq-devnet"))]
+    if TEST_FREEZE.with(|c| c.get()) {
+        r.ecdsa_freeze = true;
+    }
     let eip158 = spec.eip158.is_active(number);
     let homestead = spec.homestead.is_active(number);
+    // `proofFramesTime` selects the EIP-8141 PROOF profile; `bogotaTime` alone keeps bogota/2
+    let rules = DecodeRules {
+        homestead,
+        profile: r.frame_profile(),
+        pq_tx: r.pq_tx,
+    };
     let n_txs = body.transactions.len();
     refuse_network_wrappers(&body.transactions)?;
     let mut txs: Vec<Tx> = Vec::with_capacity(n_txs);
@@ -1220,7 +1383,7 @@ fn run_block<V: StateRead, E: Env>(
             body,
             senders,
             spec.chain_id,
-            homestead,
+            rules,
             &mut pull,
         )?;
     }
@@ -1239,8 +1402,48 @@ fn run_block<V: StateRead, E: Env>(
                 error: TxError::Type(t.ty),
             });
         }
+        // Devnet: a registered (hybrid) account sends only type 0x50, from the block after
+        // its registration, except a 0x88 candidate's sign transactions (`hybrid`). Off unless
+        // the rules flag, which only a `pqTxBlock` row sets.
+        #[cfg(feature = "pq-devnet")]
+        if hybrid::refuses_classical(
+            r.pq_tx,
+            matches!(route(&r, t.to), Route::SignTx),
+            t.ty,
+            t.from,
+            parent_view,
+        ) {
+            return Err(ExecError::Tx {
+                index,
+                error: TxError::Type(t.ty),
+            });
+        }
+        // devnet: a type 0x50 decodes only from `pqTxBlock` (`tx::decode_rules`). Of the
+        // routes that skip the EVM only the 0x89 sign route takes one, from a 0x88 candidate;
+        // its signatures are checked where it is applied (`pq_devnet::sign_in_block`).
+        #[cfg(feature = "pq-devnet")]
+        if t.ty == xone_primitives::pq_tx::PQ_TX_TYPE
+            && hybrid::refuses_pq_route(route(&r, t.to), t.from, parent_view)
+        {
+            return Err(ExecError::Tx {
+                index,
+                error: TxError::Type(t.ty),
+            });
+        }
+        // Devnet: P2 freeze, off unless the rules flag, which no chain spec row sets.
+        #[cfg(feature = "pq-devnet")]
+        if pq_devnet::refuses_frozen(&r, t.ty) {
+            return Err(ExecError::Tx {
+                index,
+                error: TxError::Type(t.ty),
+            });
+        }
         Ok(())
     };
+    #[cfg(feature = "pq-devnet")]
+    for t in txs.iter_mut() {
+        skip_registered_authorizations(&r, parent_view, t);
+    }
     for (index, t) in txs.iter().enumerate() {
         admit(index, t)?;
     }
@@ -1285,6 +1488,9 @@ fn run_block<V: StateRead, E: Env>(
     }
 
     let mut overlay = Overlay::new(parent_view, env);
+    overlay.pre_prague = !r
+        .spec_id
+        .is_enabled_in(xone_evm::backend::primitives::hardfork::SpecId::PRAGUE);
     BLOCK_OVERRIDES.with(|c| {
         for (a, o) in c.borrow().iter().flatten() {
             overlay.override_account(
@@ -1339,19 +1545,31 @@ fn run_block<V: StateRead, E: Env>(
         }
     }
     let amsterdam = spec.is_amsterdam_at(number, header.timestamp);
-    let mut bal = amsterdam.then(Bal::default);
+    // an XDC header has no access list hash (geth-XDC v3.0.0-testnet-2): only Ethereum rules build one
+    let mut bal = (amsterdam && spec.ethereum_rules).then(Bal::default);
     // EIP-4788 / EIP-2935 under Ethereum rules run through the EVM once it is built (below);
     // XDC has no EIP-4788 and keeps the native EIP-2935 path (geth-XDC `PreExecution`).
     if env.block_ops() && !spec.ethereum_rules && spec.is_prague_at(number, header.timestamp) {
-        let slot = ring_slot(number - 1);
-        let before = overlay.slot(HISTORY, slot);
-        prague_pre_execution(spec, &mut overlay, env, number, header.parent_hash)?;
-        // EIP-7928: the system call is block access index 0 (`core/state_processor.go:589-664`).
-        if let Some(b) = bal.as_mut() {
-            if before == overlay.slot(HISTORY, slot) {
-                b.storage_read(HISTORY, slot);
-            } else {
-                b.storage_write(0, HISTORY, slot, header.parent_hash);
+        prague_block_ops(
+            spec,
+            &mut overlay,
+            env,
+            number,
+            header.parent_hash,
+            bal.as_mut(),
+        )?;
+    }
+    if env.block_ops() && !spec.ethereum_rules && number != 0 {
+        let addr = xone_consensus::v2::pq_registry_a1::PQ_REGISTRY_A1_ADDRESS;
+        if spec.is_pq_registry_v2_upgrade_block(number) {
+            overlay.set_code(addr, pq_registry_upgrade_code()?)?;
+            if let Some(t) = root_task.as_ref() {
+                t.hint([addr], std::iter::empty());
+            }
+        } else if spec.is_pq_registry_upgrade_block(number) {
+            overlay.set_code(addr, pq_registry_v1_upgrade_code()?)?;
+            if let Some(t) = root_task.as_ref() {
+                t.hint([addr], std::iter::empty());
             }
         }
     }
@@ -1388,25 +1606,34 @@ fn run_block<V: StateRead, E: Env>(
         other => TxTracer::new(other.and_then(|t| t.kind)),
     };
     let mut evm = build_evm_inspected(overlay, spec, r.clone(), &block, owner, tracer);
+    let sim_flags = SIM_FLAGS.with(|c| c.get());
+    let sim_active = sim_flags.disable_nonce_check
+        || sim_flags.disable_eip3607
+        || sim_flags.disable_base_fee
+        || PRECOMPILE_MOVES.with(|c| !c.borrow().is_empty())
+        || SIM_GAS_FILL.with(|c| c.borrow().is_some())
+        || BLOCK_OVERRIDES.with(|c| c.borrow().is_some());
+    // `--exec.backend evm2`: the Ethereum system calls run on evm2 too (`engine2::system_call`),
+    // outside `eth_simulateV1`, whose overrides only the revm block EVM carries
+    let sys: SysEvm2<'_> = (engine2::backend() == xone_evm::api::Engine::Evm2 && !sim_active)
+        .then_some((spec, &r, &block));
     // geth `ProcessBeaconBlockRoot` / `ProcessParentBlockHash` (`core/state_processor.go:552-...`):
     // unchecked system calls at block access index 0; a failed call keeps its reads only.
     if env.block_ops() && spec.ethereum_rules {
         let cancun = spec.is_cancun_at(number, header.timestamp);
         let prague = spec.is_prague_at(number, header.timestamp);
         if bal.is_some() {
-            evm.ctx.journaled_state.db_and_state_mut().0.record();
+            evm.block_state().record();
         }
         // EIP-8253: the Bogota fork block sets the nonce of each listed account to one, before the
         // system calls and every transaction (`zero_nonce_storage_accounts.py`).
         if spec.is_bogota_fork_block(parent.timestamp, header.timestamp) {
-            bump_zero_nonce_accounts(
-                evm.ctx.journaled_state.db_and_state_mut().0,
-                &spec.zero_nonce_storage_accounts,
-            )?;
+            bump_zero_nonce_accounts(evm.block_state(), &spec.zero_nonce_storage_accounts)?;
         }
         if let (true, Some(root)) = (cancun, header.parent_beacon_root) {
             system_call_unchecked(
                 &mut evm,
+                sys,
                 BEACON_ROOTS,
                 Bytes::copy_from_slice(root.as_slice()),
                 eip158,
@@ -1415,19 +1642,18 @@ fn run_block<V: StateRead, E: Env>(
         if prague {
             system_call_unchecked(
                 &mut evm,
+                sys,
                 HISTORY,
                 Bytes::copy_from_slice(header.parent_hash.as_slice()),
                 eip158,
             )?;
         }
-        let adopted = std::mem::take(&mut evm.ctx.journaled_state.adopted);
         if let Some(b) = bal.as_mut() {
-            let db = evm.ctx.journaled_state.db_and_state_mut().0;
+            let db = evm.block_state();
             db.forget_account(bal::SYSTEM_ADDRESS);
-            finalise_bal(b, 0, db, BTreeMap::new(), &adopted)?;
+            finalise_bal(b, 0, db, BTreeMap::new())?;
         }
     }
-    let sim_flags = SIM_FLAGS.with(|c| c.get());
     if sim_flags.disable_nonce_check {
         evm.ctx.cfg.disable_nonce_check = true;
     }
@@ -1448,8 +1674,13 @@ fn run_block<V: StateRead, E: Env>(
     });
     // geth-XDC `BigBalance` (`core/state/state_object.go`): the journal carries the true balance of
     // every wide account in a side map that lives for the whole block (`xone_evm::journal`).
+    // `--exec.backend evm2`: the accounts above 2^256 so far, for the wide-balance guard
+    let mut wide_now = std::collections::BTreeSet::new();
     for (a, w) in env.wide_balances() {
-        evm.ctx.journaled_state.side.insert(a, w);
+        if w.is_wide() {
+            wide_now.insert(a);
+        }
+        evm.set_wide(a, w);
     }
 
     // TRC21 token fees: the capacity of every registered token is read once from the state before the
@@ -1476,7 +1707,7 @@ fn run_block<V: StateRead, E: Env>(
             body,
             senders,
             spec.chain_id,
-            homestead,
+            rules,
             &mut pull,
         )?;
         for (index, t) in txs.iter().enumerate().skip(already.saturating_sub(0)) {
@@ -1484,6 +1715,10 @@ fn run_block<V: StateRead, E: Env>(
                 continue;
             }
             admit(index, t)?;
+        }
+        #[cfg(feature = "pq-devnet")]
+        for t in txs.iter_mut().skip(already) {
+            skip_registered_authorizations(&r, parent_view, t);
         }
         if hint.is_none() {
             prefetch_parent(parent_view, author, &txs, PREFETCH_MAX);
@@ -1498,6 +1733,9 @@ fn run_block<V: StateRead, E: Env>(
     let mut outputs: Vec<Bytes> = Vec::with_capacity(n_txs);
     let mut max_used: Vec<u64> = Vec::with_capacity(n_txs);
     let mut halts: Vec<Option<String>> = Vec::with_capacity(n_txs);
+    // wall time of each transaction (the parallel path fills it from its speculations)
+    let mut tx_times: Vec<std::time::Duration> = Vec::with_capacity(n_txs);
+    let mut tx_clock: Option<Instant> = None;
     let mut used = 0u64;
     // EIP-8037 two-dimensional block gas (`core/gaspool.go:92-148`): the block uses the larger of the
     // execution and state sums; the receipts carry the sum of what each transaction paid.
@@ -1509,26 +1747,38 @@ fn run_block<V: StateRead, E: Env>(
     let mut tx_diffs = tx_state_history().then(Vec::new);
     let mut last_tx_diff = StateDiff::default();
     let mut skipped_serial = false;
-    let sim_active = sim_flags.disable_nonce_check
-        || sim_flags.disable_eip3607
-        || sim_flags.disable_base_fee
-        || PRECOMPILE_MOVES.with(|c| !c.borrow().is_empty())
-        || SIM_GAS_FILL.with(|c| c.borrow().is_some())
-        || BLOCK_OVERRIDES.with(|c| c.borrow().is_some());
+    #[cfg(feature = "pq-devnet")]
+    let mut pq_equivocation_enforced = 0usize;
     // a patched dev block runs sequentially: speculation reads the parent view, not the patch
     // a historical balance patch is applied by the serial loop only
-    let patched = txs
-        .iter()
-        .any(|t| xone_chainspec::historical_balance(number, t.from).is_some());
+    // and so does a block with a type 0x50: the serial loop checks its PQ part and writes the
+    // registry (`pq_devnet::in_block`); the parallel path does neither
+    let patched = txs.iter().any(|t| {
+        xone_chainspec::historical_balance(number, t.from).is_some()
+            || t.ty == xone_primitives::pq_tx::PQ_TX_TYPE
+    });
+    // the parallel path runs each transaction on the selected backend (`engine2`), as the serial
+    // loop does, with the same per-transaction fallback to revm
+    // v0.5 devnet: a block in an active migration stage runs serially, so the post-transaction
+    // Exit Path 2 dispatch sees every receipt in order.
+    #[cfg(feature = "pq-devnet")]
+    let pq_stage_serial = pq_v05_exec::stage_active(spec, number);
+    // v0.5 devnet: a block under an active PQ equivocation policy runs serially, so evidence
+    // submissions are enforced in receipt order.
+    #[cfg(feature = "pq-devnet")]
+    let pq_stage_serial = pq_stage_serial || pq_v05_exec::equivocation_active(spec, number);
+    #[cfg(not(feature = "pq-devnet"))]
+    let pq_stage_serial = false;
     if parallel::enabled()
         && trace.is_none()
         && !sim_active
         && dev_fix.is_none()
         && !dao
         && !patched
+        && !pq_stage_serial
         && !owner_per_tx
     {
-        let db = evm.ctx.journaled_state.db_and_state_mut().0;
+        let db = evm.block_state();
         if let (Some(b), Some(list)) = (bal.as_mut(), received.as_ref()) {
             // an Amsterdam block with its verified access list; a fallback runs serially
             if let Some(done) = parallel::try_run_bal(
@@ -1558,6 +1808,7 @@ fn run_block<V: StateRead, E: Env>(
                 outputs = done.outputs;
                 max_used = done.max_used;
                 halts = done.halts;
+                tx_times = done.times;
                 skipped_serial = true;
             }
         } else {
@@ -1582,6 +1833,7 @@ fn run_block<V: StateRead, E: Env>(
                     outputs = done.outputs;
                     max_used = done.max_used;
                     halts = done.halts;
+                    tx_times = done.times;
                     skipped_serial = true;
                 }
                 Ok(None) => {}
@@ -1591,17 +1843,26 @@ fn run_block<V: StateRead, E: Env>(
     }
     if !skipped_serial {
         for index in 0..n_txs {
+            // The whole iteration: decode, setup, execution and commit.
+            #[cfg(feature = "dhat-heap")]
+            let _alloc_tx = crate::alloc_profile::TxGuard::new(index);
+            // tx `index` owns its own sender pull, prefetch and execution.
+            if let Some(start) = tx_clock.replace(Instant::now()) {
+                tx_times.push(start.elapsed());
+            }
             fill_txs(
                 &mut txs,
                 index,
                 body,
                 senders,
                 spec.chain_id,
-                homestead,
+                rules,
                 &mut pull,
             )?;
             if txs.len() == index + 1 {
                 admit(index, &txs[index])?;
+                #[cfg(feature = "pq-devnet")]
+                skip_registered_authorizations(&r, parent_view, &mut txs[index]);
                 if hint.is_none() {
                     prefetch_parent(parent_view, author, &txs[index..index + 1], PREFETCH_MAX);
                 }
@@ -1632,7 +1893,7 @@ fn run_block<V: StateRead, E: Env>(
             };
             check_denylist(spec, number, index, t.from, t.to)?;
             if owner_per_tx {
-                let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                let db = evm.block_state();
                 evm.ctx.chain.fee_owner = validator_0x88::candidate_owner(&*db, author);
             }
             // geth `Process`: the apply-token probes before the transaction, on a copy of the
@@ -1642,7 +1903,7 @@ fn run_block<V: StateRead, E: Env>(
                     probe_head = Some(apply_token::ProbeHead::of(spec, parent)?);
                 }
                 if let Some(head) = probe_head.as_ref() {
-                    let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                    let db = evm.block_state();
                     apply_token::check_in_block(spec, head, db, t)
                         .map_err(|reason| ExecError::Execution { index, reason })?;
                 }
@@ -1709,7 +1970,7 @@ fn run_block<V: StateRead, E: Env>(
                     intrinsic_gas: 0,
                     block_hash: header.hash(),
                     tx_index: index,
-                    tx_hash: keccak256(&body.transactions[index]),
+                    tx_hash: tx::tx_hash(&body.transactions[index]),
                     coinbase: author,
                     result: serde_json::Value::Null,
                 };
@@ -1740,8 +2001,9 @@ fn run_block<V: StateRead, E: Env>(
                 {
                     return Err(frame_err(xone_evm::frame::FrameError::BlockGas));
                 }
-                evm.ctx.journaled_state.db_and_state_mut().0.record();
+                evm.block_state().record();
                 evm.ctx.chain.token_fee = None;
+                // frame transactions run on revm only
                 let run =
                     xone_evm::frame_exec::run(&mut evm, f, &checked).map_err(|e| match e {
                         xone_evm::frame_exec::RunError::Invalid(error) => frame_err(error),
@@ -1750,39 +2012,23 @@ fn run_block<V: StateRead, E: Env>(
                         }
                         xone_evm::frame_exec::RunError::Evm(other) => evm_error(index, other),
                     })?;
-                let state = evm.ctx.journaled_state.finalize();
-                let true_balances: BTreeMap<Address, WideBalance> = state
-                    .iter()
-                    .map(|(a, acct)| {
-                        (
-                            *a,
-                            account_true_balance(acct, evm.ctx.journaled_state.side.get(a)),
-                        )
-                    })
-                    .collect();
-                let touched: Vec<Address> = state.keys().copied().collect();
-                let db = evm.ctx.journaled_state.db_and_state_mut().0;
-                db.commit(state, |a, _| true_balances[a].clone(), eip158)?;
+                let touched = evm.commit_tx_touched(eip158)?;
+                if engine2::backend() == xone_evm::api::Engine::Evm2 {
+                    engine2::revm_ran(index);
+                    engine2::note_wide(evm.block_state(), touched.iter(), &mut wide_now);
+                }
                 if let Some(t) = root_task.as_ref() {
                     t.hint(touched.iter().copied(), std::iter::empty());
-                }
-                let gone: Vec<Address> = touched
-                    .into_iter()
-                    .filter(|a| db.account(*a).is_none())
-                    .collect();
-                for a in gone {
-                    evm.ctx.journaled_state.side.forget(&a);
                 }
                 used += run.gas_used;
                 exec_sum += run.block_exec;
                 state_sum += run.block_state;
-                let adopted = std::mem::take(&mut evm.ctx.journaled_state.adopted);
                 if let Some(b) = bal.as_mut() {
-                    let db = evm.ctx.journaled_state.db_and_state_mut().0;
-                    finalise_bal(b, bal_index, db, std::mem::take(&mut pending), &adopted)?;
+                    let db = evm.block_state();
+                    finalise_bal(b, bal_index, db, std::mem::take(&mut pending))?;
                 }
                 let receipt = Receipt::frame(
-                    used,
+                    if r.eip8116 { run.gas_used } else { used },
                     run.gas_used,
                     xone_evm::special::FrameTxReceipt {
                         payer: run.payer,
@@ -1793,30 +2039,154 @@ fn run_block<V: StateRead, E: Env>(
                 max_used.push(run.gas_used);
                 halts.push(None);
                 receipts.push(receipt);
-                let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                let db = evm.block_state();
                 note_tx_diff(db, &mut last_tx_diff, &mut tx_diffs);
+                #[cfg(feature = "pq-devnet")]
+                if pq_v05_exec::stage3_active(spec, number) {
+                    if let Some(rc) = receipts.last() {
+                        let ok = rc.success;
+                        let logs = rc.logs.clone();
+                        pq_v05_exec::exit_dispatch(
+                            &mut evm, spec, number, index, ok, &logs, eip158,
+                        )?;
+                    }
+                }
+                #[cfg(feature = "pq-devnet")]
+                if pq_v05_exec::equivocation_active(spec, number) {
+                    pq_v05_exec::enforce_equivocation(
+                        evm.block_state(),
+                        spec,
+                        number,
+                        t.to,
+                        &t.data,
+                        &mut pq_equivocation_enforced,
+                    );
+                }
+                // a frame transaction runs its frames outside the inspector: its trace is a top
+                // CALL frame from the sender with the gas the frames used, or an empty prestate
+                let traced = trace
+                    .as_deref()
+                    .filter(|b| b.wants(index))
+                    .and_then(|b| b.kind);
+                if let (Some(kind), Some(b)) = (traced, trace.as_deref_mut()) {
+                    let top = || Frame {
+                        kind: "CALL",
+                        from: t.from,
+                        to: t.to,
+                        value: Some(t.value),
+                        gas: t.gas,
+                        gas_used: run.gas_used,
+                        input: t.data.clone(),
+                        output: Some(Bytes::new()),
+                        ..Frame::default()
+                    };
+                    b.emit(match kind {
+                        TraceKind::Call { .. } => TxTrace::Call(top()),
+                        TraceKind::Prestate(cfg) => TxTrace::Prestate {
+                            pre: BTreeMap::new(),
+                            post: cfg.diff_mode.then(BTreeMap::new),
+                        },
+                        TraceKind::Struct(_) => TxTrace::Struct(StructResult::default()),
+                        TraceKind::Opcodes => TxTrace::Opcodes(trace::OpcodeSummary::default()),
+                        TraceKind::Console => TxTrace::Console(console::ConsoleTrace::default()),
+                        TraceKind::Keccak => TxTrace::Keccak(BTreeMap::new()),
+                        TraceKind::Erc7562(_) => TxTrace::Erc7562(erc7562::Erc7562Frame {
+                            call: top(),
+                            ..Default::default()
+                        }),
+                    })?;
+                }
+                let live_frame = trace
+                    .as_ref()
+                    .is_some_and(|b| b.live.is_some() && b.wants(index));
+                if live_frame {
+                    let outcome = LiveTxOutcome {
+                        typ: "CALL",
+                        from: t.from,
+                        to: t.to,
+                        input: t.data.clone(),
+                        gas: t.gas,
+                        gas_used: run.gas_used,
+                        gas_price: t.gas_price,
+                        value: t.value,
+                        block: header.number,
+                        output: Bytes::new(),
+                        error: None,
+                        intrinsic_gas: 0,
+                        block_hash: header.hash(),
+                        tx_index: index,
+                        tx_hash: tx::tx_hash(&body.transactions[index]),
+                        coinbase: author,
+                        result: serde_json::Value::Null,
+                    };
+                    let out = evm
+                        .inspector
+                        .live_finish(&mut evm.ctx, outcome)
+                        .map_err(|e| ExecError::Execution {
+                            index,
+                            reason: format!("JS tracer: {e}"),
+                        })?;
+                    if let Some(b) = trace.as_deref_mut() {
+                        b.live_out.push(out);
+                    }
+                }
+                if trace.as_deref().is_some_and(|b| b.last_wanted(index)) {
+                    return Ok(None);
+                }
                 continue;
+            }
+            // the XDC devnet row `setSelfDelegateBlock`: the routes that skip the EVM refuse a
+            // sender whose ECDSA key EIP-7851 retired, as EIP-3607 does in the EVM, on the state
+            // so far
+            if r.set_self_delegate
+                && matches!(route(&r, t.to), Route::SignTx | Route::XdcxEmpty)
+                && holds_retired_key(evm.block_state(), t.from)?
+            {
+                return Err(ExecError::Special {
+                    index,
+                    error: SpecialError::SenderKeyRetired(t.from),
+                });
             }
             // `RouteTransaction`, `core/state_processor.go:856-872`, used at `:235-258`.
             match route(&r, t.to) {
                 Route::SignTx => {
-                    let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                    let db = evm.block_state();
                     let state_nonce = db.account(t.from).map_or(0, |a| a.nonce);
-                    let cumulative = if amsterdam {
+                    // `used` is the receipt total; the block gas `max(exec, state)` is what QNet
+                    // 5051 history gives a sign receipt in Amsterdam, below `receiptGasFixBlock`
+                    let cumulative = if amsterdam && !spec.receipt_gas_fix.is_active(number) {
                         exec_sum.max(state_sum)
                     } else {
                         used
                     };
                     pending.clear();
                     pending.insert(t.from, state_nonce);
-                    let (nonce, receipt) =
+                    // Devnet: a type 0x50 sign transaction (mode 1, both signatures against
+                    // the registered key) has the classical sign effect; its receipt is typed
+                    #[allow(unused_mut)]
+                    let (nonce, mut receipt) =
                         apply_sign_tx(spec, number, state_nonce, t.nonce, cumulative)
                             .map_err(|error| ExecError::Special { index, error })?;
+                    #[cfg(feature = "pq-devnet")]
+                    if t.ty == xone_primitives::pq_tx::PQ_TX_TYPE {
+                        let raw = body.transactions.get(index).ok_or(ExecError::Unsupported(
+                            "a type 0x50 transaction without its bytes",
+                        ))?;
+                        let reg = xone_primitives::pq_tx::PQ_REGISTRY_ADDRESS;
+                        pq_devnet::sign_in_block(raw, spec.chain_id, t.from, &r, |s| {
+                            db.slot(reg, s)
+                        })
+                        .map_err(|reason| ExecError::Execution { index, reason })?;
+                        receipt.tx_type = t.ty;
+                    }
                     db.set_nonce(t.from, nonce)?;
+                    // the receipt log is a block log the call tracer never saw
+                    evm.inspector.skip_logs(receipt.logs.len());
                     outputs.push(Bytes::new());
                     max_used.push(receipt.gas_used);
                     halts.push(None);
                     receipts.push(receipt);
+                    let db = evm.block_state();
                     note_tx_diff(db, &mut last_tx_diff, &mut tx_diffs);
                 }
                 Route::XdcxEmpty if amsterdam => {
@@ -1829,11 +2199,12 @@ fn run_block<V: StateRead, E: Env>(
                         t.to.ok_or(ExecError::Unsupported("empty transaction without a target"))?;
                     let receipt = apply_empty_tx(spec, number, to, used)
                         .map_err(|error| ExecError::Special { index, error })?;
+                    evm.inspector.skip_logs(receipt.logs.len());
                     outputs.push(Bytes::new());
                     max_used.push(receipt.gas_used);
                     halts.push(None);
                     receipts.push(receipt);
-                    let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                    let db = evm.block_state();
                     note_tx_diff(db, &mut last_tx_diff, &mut tx_diffs);
                 }
                 Route::RandomizeTx | Route::Evm => {
@@ -1859,7 +2230,7 @@ fn run_block<V: StateRead, E: Env>(
                     if let Some(b) = xone_chainspec::historical_balance(number, t.from)
                         .filter(|_| !r.ethereum_rules)
                     {
-                        let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                        let db = evm.block_state();
                         db.override_account(t.from, Some(b), None, None, None, None);
                     }
                     // `gp.SubGas(msg.GasLimit)`, `core/state_transition.go`: the pool must hold the whole limit;
@@ -1874,7 +2245,7 @@ fn run_block<V: StateRead, E: Env>(
                         return Err(ExecError::GasLimitReached { index });
                     }
                     if amsterdam {
-                        evm.ctx.journaled_state.db_and_state_mut().0.record();
+                        evm.block_state().record();
                     }
                     // `preCheck` (`core/state_transition.go`): tip against fee cap at full width,
                     // before the fields are narrowed or repriced for a TRC21 token call
@@ -1889,10 +2260,46 @@ fn run_block<V: StateRead, E: Env>(
                             ),
                         });
                     }
+                    // Devnet type 0x50: both signatures and the registry transition
+                    // against the state before it (an invalid one makes the block invalid), and
+                    // its extra intrinsic gas
+                    #[cfg(feature = "pq-devnet")]
+                    let pq_in_block = if t.ty == xone_primitives::pq_tx::PQ_TX_TYPE {
+                        let raw = body.transactions.get(index).ok_or(ExecError::Unsupported(
+                            "a type 0x50 transaction without its bytes",
+                        ))?;
+                        let db = evm.block_state();
+                        let code = match db.account(t.from).map(|a| a.code_hash) {
+                            Some(h) if h != alloy_primitives::KECCAK256_EMPTY => {
+                                xone_evm::backend::Database::code_by_hash(db, h)?.original_bytes()
+                            }
+                            _ => Bytes::new(),
+                        };
+                        let reg = xone_primitives::pq_tx::PQ_REGISTRY_ADDRESS;
+                        Some(
+                            pq_devnet::in_block(raw, spec.chain_id, t.from, &code, &r, |s| {
+                                db.slot(reg, s)
+                            })
+                            .map_err(|reason| ExecError::Execution { index, reason })?,
+                        )
+                    } else {
+                        None
+                    };
+                    #[cfg(feature = "pq-devnet")]
+                    {
+                        let g = pq_in_block.as_ref().map_or(
+                            pq_devnet::PqGas {
+                                regular: 0,
+                                state: 0,
+                            },
+                            |x| x.gas,
+                        );
+                        evm.ctx.chain.pq_gas = g.regular;
+                        evm.ctx.chain.pq_state_gas = g.state;
+                    }
                     // `ApplyTRC21TokenFee`, `core/state_processor.go:977-993`
                     let token =
                         t.to.and_then(|to| tokens_fee.get(&to).map(|capacity| (to, *capacity)));
-                    let mut env = tx_env(spec, t);
                     if token.is_some() {
                         // geth `TransactionToMessage` replaces only `msg.GasPrice` with the token
                         // price; `preCheck` still tests the transaction's own fee cap and tip
@@ -1900,127 +2307,249 @@ fn run_block<V: StateRead, E: Env>(
                         // for any other call. With `token_fee` set, the handler then never compares
                         // the token price with the base fee (geth only sizes the capacity with it).
                         evm.ctx.chain.token_fee = None;
-                        evm.ctx.set_tx(env.clone());
+                        evm.ctx.set_tx(tx_env(spec, t));
                         XdcHandler::<Overlay<'_, V, E>, TxTracer>::default()
                             .validate_env(&mut evm)
                             .map_err(|e| evm_error(index, e))?;
-                        env.gas_price = token_price;
-                        env.gas_priority_fee = env.gas_priority_fee.map(|_| token_price);
                     }
                     evm.ctx.chain.token_fee = token.map(|(_, capacity)| capacity);
-                    evm.ctx.set_tx(env);
-                    let mut handler = XdcHandler::<Overlay<'_, V, E>, TxTracer>::default();
                     let live_this = trace
                         .as_ref()
                         .is_some_and(|b| b.live.is_some() && b.wants(index));
-                    let inspect = (traced.is_some() && evm.inspector.inspects()) || live_this;
-                    let result = if inspect {
-                        handler.inspect_run(&mut evm)
-                    } else {
-                        handler.run(&mut evm)
-                    }
-                    .map_err(|e| match e {
-                        EVMError::Database(e) => ExecError::State(e),
-                        other => evm_error(index, other),
-                    })?;
-                    let (gas, split, success, logs, output, halt) = match result {
-                        ExecutionResult::Success {
-                            gas, logs, output, ..
-                        } => (gas.tx_gas_used(), gas, true, logs, output.into_data(), None),
-                        ExecutionResult::Revert { gas, output, .. } => {
-                            (gas.tx_gas_used(), gas, false, vec![], output, None)
-                        }
-                        ExecutionResult::Halt { gas, reason, .. } => (
-                            gas.tx_gas_used(),
-                            gas,
-                            false,
-                            vec![],
-                            Bytes::new(),
-                            Some(crate::call::halt_text(&reason)),
-                        ),
-                    };
-                    let state = evm.ctx.journaled_state.finalize();
-                    if let (Some(kind), Some(b)) = (traced, trace.as_deref_mut()) {
-                        b.emit(match kind {
-                            TraceKind::Call { .. }
-                            | TraceKind::Struct(_)
-                            | TraceKind::Opcodes
-                            | TraceKind::Console
-                            | TraceKind::Keccak
-                            | TraceKind::Erc7562(_) => evm
-                                .inspector
-                                .finish(t.gas, gas, !success, output.clone())
-                                .ok_or(ExecError::Unsupported("a call trace without a frame"))?,
-                            TraceKind::Prestate(cfg) => trace::prestate(
-                                evm.ctx.journaled_state.db_and_state_mut().0,
-                                &state,
-                                cfg,
-                                evm.ctx.block.beneficiary,
-                            )?,
-                        })?;
-                    }
-                    if live_this {
-                        let error = if success {
+                    // `--exec.backend evm2`: a transaction outside `eth_simulateV1` runs on evm2
+                    // (`engine2`), traced when its tracer runs on the neutral hooks; `None` runs it
+                    // on revm
+                    let hooks = traced.is_some() && evm.inspector.inspects();
+                    let evm2 = if engine2::backend() == xone_evm::api::Engine::Evm2 {
+                        if t.ty == xone_primitives::pq_tx::PQ_TX_TYPE {
+                            // shortcut: no evm2 arm for 0x50 yet (its extra intrinsic gas is a
+                            // revm handler term); revm runs it
+                            engine2::on_revm("a PQ transaction (type 0x50)");
+                            None
+                        } else if live_this || sim_active {
+                            engine2::on_revm("a live-traced or simulated transaction");
+                            None
+                        } else if hooks && !evm.inspector.neutral() {
+                            engine2::on_revm("a tracer on revm's interpreter (XDC struct log)");
                             None
                         } else {
-                            halt.clone()
-                                .or_else(|| Some("execution reverted".to_owned()))
-                        };
-                        let outcome = LiveTxOutcome {
-                            typ: if t.to.is_none() { "CREATE" } else { "CALL" },
-                            from: t.from,
-                            to: t.to,
-                            input: t.data.clone(),
-                            gas: t.gas,
-                            gas_used: gas,
-                            gas_price: t.gas_price,
-                            value: t.value,
-                            block: header.number,
-                            output: output.clone(),
-                            error,
-                            intrinsic_gas: intrinsic_of(spec, header, t),
-                            block_hash: header.hash(),
-                            tx_index: index,
-                            tx_hash: keccak256(&body.transactions[index]),
-                            coinbase: author,
-                            result: serde_json::Value::Null,
-                        };
-                        let out =
-                            evm.inspector
-                                .live_finish(&mut evm.ctx, outcome)
-                                .map_err(|e| ExecError::Execution {
-                                    index,
-                                    reason: format!("JS tracer: {e}"),
-                                })?;
-                        if let Some(b) = trace.as_deref_mut() {
-                            b.live_out.push(out);
+                            let fee_owner = evm.ctx.chain.fee_owner;
+                            let db = &mut evm.ctx.journaled_state.inner.database;
+                            engine2::run(
+                                db,
+                                spec,
+                                &r,
+                                &block,
+                                fee_owner,
+                                &mut wide_now,
+                                t,
+                                token,
+                                token_price,
+                                eip158,
+                                index,
+                                hooks.then_some(&mut evm.inspector),
+                                match traced {
+                                    Some(TraceKind::Prestate(cfg)) => Some(cfg),
+                                    _ => None,
+                                },
+                                false,
+                            )?
                         }
+                    } else {
+                        None
+                    };
+                    // the revm `TxEnv` is only for a transaction revm runs (a fallback included);
+                    // evm2 takes the `Tx` itself
+                    if evm2.is_none() {
+                        let mut env = tx_env(spec, t);
+                        if token.is_some() {
+                            env.gas_price = token_price;
+                            env.gas_priority_fee = env.gas_priority_fee.map(|_| token_price);
+                        }
+                        evm.ctx.set_tx(env);
                     }
-                    let true_balances: BTreeMap<Address, WideBalance> = state
-                        .iter()
-                        .map(|(a, acct)| {
+                    let (
+                        gas,
+                        block_regular,
+                        block_state,
+                        total_spent,
+                        success,
+                        logs,
+                        output,
+                        halt,
+                        touched,
+                    ) = match evm2 {
+                        Some(mut x) => {
+                            evm.inspector.skip_logs(x.logs.len());
+                            if let (Some(p), Some(b)) = (x.prestate.take(), trace.as_deref_mut()) {
+                                b.emit(p)?;
+                            }
+                            // a traced transaction kept on evm2 ran with a neutral hook tracer
+                            if let (true, Some(b)) = (hooks, trace.as_deref_mut()) {
+                                b.emit(
+                                    evm.inspector
+                                        .finish(t.gas, x.gas, !x.success, x.output.clone())
+                                        .ok_or(ExecError::Unsupported(
+                                            "a call trace without a frame",
+                                        ))?,
+                                )?;
+                            }
                             (
-                                *a,
-                                account_true_balance(acct, evm.ctx.journaled_state.side.get(a)),
+                                x.gas,
+                                x.execution_gas,
+                                x.state_gas,
+                                x.total_gas_spent,
+                                x.success,
+                                x.logs,
+                                x.output,
+                                x.halt,
+                                x.touched,
                             )
-                        })
-                        .collect();
-                    let touched: Vec<Address> = state.keys().copied().collect();
-                    let db = evm.ctx.journaled_state.db_and_state_mut().0;
-                    db.commit(state, |a, _| true_balances[a].clone(), eip158)?;
+                        }
+                        None => {
+                            let mut handler = XdcHandler::<Overlay<'_, V, E>, TxTracer>::default();
+                            let inspect =
+                                (traced.is_some() && evm.inspector.inspects()) || live_this;
+                            let result = if inspect {
+                                handler.inspect_run(&mut evm)
+                            } else {
+                                handler.run(&mut evm)
+                            }
+                            .map_err(|e| match e {
+                                EVMError::Database(e) => ExecError::State(e),
+                                other => evm_error(index, other),
+                            })?;
+                            let (gas, split, success, logs, output, halt) = match result {
+                                ExecutionResult::Success {
+                                    gas, logs, output, ..
+                                } => (gas.tx_gas_used(), gas, true, logs, output.into_data(), None),
+                                ExecutionResult::Revert { gas, output, .. } => {
+                                    (gas.tx_gas_used(), gas, false, vec![], output, None)
+                                }
+                                ExecutionResult::Halt { gas, reason, .. } => (
+                                    gas.tx_gas_used(),
+                                    gas,
+                                    false,
+                                    vec![],
+                                    Bytes::new(),
+                                    Some(crate::call::halt_text(&reason)),
+                                ),
+                            };
+                            if halt.is_some() && traced.is_some() {
+                                use xone_evm::backend::context_interface::Cfg;
+                                let cap = evm.ctx.cfg.tx_gas_limit_cap();
+                                let input = crate::call::input_of(evm.ctx.tx.clone());
+                                evm.inspector.halt_top_frame(&r, cap, &input);
+                            }
+                            let state = evm.finish_tx();
+                            evm.inspector.skip_logs(logs.len());
+                            if let (Some(kind), Some(b)) = (traced, trace.as_deref_mut()) {
+                                b.emit(match kind {
+                                    TraceKind::Call { .. }
+                                    | TraceKind::Struct(_)
+                                    | TraceKind::Opcodes
+                                    | TraceKind::Console
+                                    | TraceKind::Keccak
+                                    | TraceKind::Erc7562(_) => evm
+                                        .inspector
+                                        .finish(t.gas, gas, !success, output.clone())
+                                        .ok_or(ExecError::Unsupported(
+                                            "a call trace without a frame",
+                                        ))?,
+                                    TraceKind::Prestate(cfg) => {
+                                        let beneficiary = evm.ctx.block.beneficiary;
+                                        trace::prestate(
+                                            evm.block_state(),
+                                            &state,
+                                            cfg,
+                                            beneficiary,
+                                        )?
+                                    }
+                                })?;
+                            }
+                            if live_this {
+                                let error = if success {
+                                    None
+                                } else {
+                                    halt.clone()
+                                        .or_else(|| Some("execution reverted".to_owned()))
+                                };
+                                let outcome = LiveTxOutcome {
+                                    typ: if t.to.is_none() { "CREATE" } else { "CALL" },
+                                    from: t.from,
+                                    to: t.to,
+                                    input: t.data.clone(),
+                                    gas: t.gas,
+                                    gas_used: gas,
+                                    gas_price: t.gas_price,
+                                    value: t.value,
+                                    block: header.number,
+                                    output: output.clone(),
+                                    error,
+                                    intrinsic_gas: intrinsic_of(spec, header, t),
+                                    block_hash: header.hash(),
+                                    tx_index: index,
+                                    tx_hash: tx::tx_hash(&body.transactions[index]),
+                                    coinbase: author,
+                                    result: serde_json::Value::Null,
+                                };
+                                let out = evm
+                                    .inspector
+                                    .live_finish(&mut evm.ctx, outcome)
+                                    .map_err(|e| ExecError::Execution {
+                                        index,
+                                        reason: format!("JS tracer: {e}"),
+                                    })?;
+                                if let Some(b) = trace.as_deref_mut() {
+                                    b.live_out.push(out);
+                                }
+                            }
+                            let touched = evm.commit_touched(state, eip158)?;
+                            if engine2::backend() == xone_evm::api::Engine::Evm2 {
+                                engine2::revm_ran(index);
+                                engine2::note_wide(
+                                    evm.block_state(),
+                                    touched.iter(),
+                                    &mut wide_now,
+                                );
+                            }
+                            (
+                                gas,
+                                split.block_regular_gas_used(),
+                                split.block_state_gas_used(),
+                                split.total_gas_spent(),
+                                success,
+                                logs,
+                                output,
+                                halt,
+                                touched,
+                            )
+                        }
+                    };
                     if let Some(t) = root_task.as_ref() {
                         t.hint(touched.iter().copied(), std::iter::empty());
                     }
-                    let gone: Vec<Address> = touched
-                        .into_iter()
-                        .filter(|a| db.account(*a).is_none())
-                        .collect();
-                    for a in gone {
-                        evm.ctx.journaled_state.side.forget(&a);
+                    // Devnet: a mode 0 registration takes effect whatever the call did (the
+                    // registration is the authentication, not the call). The registry account is
+                    // installed with nonce 1 at its first write, so EIP-161 never deletes it.
+                    #[cfg(feature = "pq-devnet")]
+                    {
+                        evm.ctx.chain.pq_gas = 0;
+                        evm.ctx.chain.pq_state_gas = 0;
+                        if let Some(x) = pq_in_block.filter(|x| !x.writes.is_empty()) {
+                            let reg = xone_primitives::pq_tx::PQ_REGISTRY_ADDRESS;
+                            let db = evm.block_state();
+                            if db.account(reg).is_none_or(|a| a.nonce == 0) {
+                                db.set_nonce(reg, 1)?;
+                            }
+                            for (k, v) in x.writes {
+                                db.set_slot(reg, k, v);
+                            }
+                        }
                     }
                     // `SettleTRC21TokenFee`, `core/state_processor.go:999-1010`
                     if let Some((token, capacity)) = token {
-                        let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                        let db = evm.block_state();
                         if !success {
                             pay_fee_on_failure(db, t.from, token);
                         }
@@ -2033,39 +2562,67 @@ fn run_block<V: StateRead, E: Env>(
                         total_fee_used += fee;
                     }
                     used += gas;
-                    exec_sum += split.block_regular_gas_used();
-                    state_sum += split.block_state_gas_used();
-                    let adopted = std::mem::take(&mut evm.ctx.journaled_state.adopted);
+                    exec_sum += block_regular;
+                    state_sum += block_state;
                     if let Some(b) = bal.as_mut() {
-                        let db = evm.ctx.journaled_state.db_and_state_mut().0;
-                        finalise_bal(b, bal_index, db, std::mem::take(&mut pending), &adopted)?;
+                        let db = evm.block_state();
+                        finalise_bal(b, bal_index, db, std::mem::take(&mut pending))?;
                     }
-                    let mut receipt = Receipt::new(t.ty, success, used, gas, logs);
+                    let mut receipt =
+                        Receipt::new(t.ty, success, if r.eip8116 { gas } else { used }, gas, logs);
                     if !spec.byzantium.is_active(number) {
-                        let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                        let db = evm.block_state();
                         receipt.post_state =
                             Some(StateRead::root_with(parent_view, &db.peek_diff())?);
                     }
                     outputs.push(output);
-                    max_used.push(split.total_gas_spent());
+                    max_used.push(total_spent);
                     halts.push(halt);
                     receipts.push(receipt);
 
-                    let db = evm.ctx.journaled_state.db_and_state_mut().0;
+                    let db = evm.block_state();
                     note_tx_diff(db, &mut last_tx_diff, &mut tx_diffs);
                 }
             }
-            if trace.as_deref().is_some_and(|b| b.index == Some(index)) {
+            #[cfg(feature = "pq-devnet")]
+            if pq_v05_exec::stage3_active(spec, number) {
+                if let Some(rc) = receipts.last() {
+                    let ok = rc.success;
+                    let logs = rc.logs.clone();
+                    pq_v05_exec::exit_dispatch(&mut evm, spec, number, index, ok, &logs, eip158)?;
+                }
+            }
+            #[cfg(feature = "pq-devnet")]
+            if pq_v05_exec::equivocation_active(spec, number) {
+                pq_v05_exec::enforce_equivocation(
+                    evm.block_state(),
+                    spec,
+                    number,
+                    t.to,
+                    &t.data,
+                    &mut pq_equivocation_enforced,
+                );
+            }
+            if trace.as_deref().is_some_and(|b| b.last_wanted(index)) {
                 return Ok(None);
             }
         }
+        if let Some(start) = tx_clock {
+            tx_times.push(start.elapsed());
+        }
     } // !skipped_serial
+      // v0.5 devnet: the gap-block PQKeysRoot commitment runs at the end of gap-block execution,
+      // after every transaction and before the block is finalised.
+    #[cfg(feature = "pq-devnet")]
+    if pq_v05_exec::stage_active(spec, number) {
+        pq_v05_exec::gap_commit(evm.block_state(), spec, number);
+    }
     if trace.is_some() {
         return Ok(None);
     }
 
     {
-        let db = evm.ctx.journaled_state.db_and_state_mut().0;
+        let db = evm.block_state();
         // EIP-7928 post-execution phase, index `n + 1`: withdrawals and the
         // EIP-7002 / EIP-7251 queue calls. Record reads from here so
         // `finalise_bal` sees them; the rewards after it are not listed.
@@ -2079,47 +2636,49 @@ fn run_block<V: StateRead, E: Env>(
             }
             db.debit(issuer, total_fee_used, eip158)?;
         }
-        apply_withdrawals(body, db, eip158)?;
+        if spec.ethereum_rules {
+            apply_withdrawals(body, db, eip158)?;
+        }
     }
     // EIP-7002 / EIP-7251, and from Amsterdam EIP-8282: system calls drain
     // the request queues and change state.
     let mut requests = None;
     // EIP-7928: the system caller of these calls is not an access; a read by a transaction or
     // a withdrawal before them stays listed.
-    let system_read = evm
-        .ctx
-        .journaled_state
-        .db_and_state_mut()
-        .0
-        .recorded_account(bal::SYSTEM_ADDRESS);
+    let system_read = evm.block_state().recorded_account(bal::SYSTEM_ADDRESS);
     if env.block_ops() && spec.ethereum_rules && spec.is_prague_at(number, header.timestamp) {
-        let (withdrawals, consolidations) = apply_prague_queue_calls(&mut evm, eip158)?;
+        let (withdrawals, consolidations) = apply_prague_queue_calls(&mut evm, sys, eip158)?;
         let mut parts = vec![
             (0u8, deposit_requests(spec, &receipts)?),
             (1, withdrawals.to_vec()),
             (2, consolidations.to_vec()),
         ];
         if spec.is_amsterdam_at(number, header.timestamp) {
-            let (deposits, exits) = apply_amsterdam_queue_calls(&mut evm, eip158)?;
+            let (deposits, exits) = apply_amsterdam_queue_calls(&mut evm, sys, eip158)?;
             parts.push((3, deposits.to_vec()));
             parts.push((4, exits.to_vec()));
+        }
+        // EIP-8483: after the calls above, in ascending request-type order.
+        if spec.is_bogota_at(number, header.timestamp) {
+            let (validators, builders) = apply_bogota_queue_calls(&mut evm, sys, eip158)?;
+            parts.push((5, validators.to_vec()));
+            parts.push((6, builders.to_vec()));
         }
         requests = Some(requests::request_list(parts));
     }
 
-    let adopted = std::mem::take(&mut evm.ctx.journaled_state.adopted);
-    let db = evm.ctx.journaled_state.db_and_state_mut().0;
+    let db = evm.block_state();
     if !system_read {
         db.forget_account(bal::SYSTEM_ADDRESS);
     }
     if let Some(b) = bal.as_mut() {
         let post_index = u32::try_from(txs.len() + 1).unwrap_or(u32::MAX);
-        finalise_bal(b, post_index, db, std::mem::take(&mut pending), &adopted)?;
-        let (items, limit) = (b.items(), header.gas_limit / bal::ITEM_COST);
+        finalise_bal(b, post_index, db, std::mem::take(&mut pending))?;
         // `eth_simulateV1` builds no block for import, and geth does not check
         // the size there (Hive ethSimulate-override-all-in-BlockStateCalls, gasLimit 0x3ec)
-        if items > limit && !SIMULATING.with(|c| c.get()) {
-            return Err(ExecError::AccessListTooLarge { items, limit });
+        if !SIMULATING.with(|c| c.get()) {
+            bal::within_cap(b.items(), header.gas_limit)
+                .map_err(|(items, limit)| ExecError::AccessListTooLarge { items, limit })?;
         }
     }
     // `Engine().Finalize` (rewards) runs after the access list is complete
@@ -2150,9 +2709,13 @@ fn run_block<V: StateRead, E: Env>(
         task.hint_diff(&diff);
         task.finish();
     }
+    let hash_time = std::cell::Cell::new(std::time::Duration::ZERO);
     let (tx_root, (receipt_encodings, receipt_root, bloom), state_root) =
         roots(&body.transactions, tx_root, &receipts, || {
-            StateRead::root_with(parent_view, &diff)
+            let t0 = Instant::now();
+            let r = StateRead::root_with(parent_view, &diff);
+            hash_time.set(t0.elapsed());
+            r
         });
     let state_root = state_root?;
     Ok(Some(BlockOutcome {
@@ -2173,7 +2736,7 @@ fn run_block<V: StateRead, E: Env>(
         tx_root,
         bal_hash: bal.as_ref().map(|b| b.hash()),
         bal: bal.as_ref().map(|b| Bytes::from(b.encode())),
-        bal_json: bal.as_ref().map(|b| b.json()),
+        gas_dims: amsterdam.then_some((exec_sum, state_sum)),
         requests,
         outputs,
         max_used,
@@ -2181,12 +2744,46 @@ fn run_block<V: StateRead, E: Env>(
         body_check: Ok(()),
         tx_diffs,
         reward,
+        tx_times,
+        state_hash: hash_time.get(),
     }))
+}
+
+/// Devnet decision 2a: an EIP-7702 authorization signed only with secp256k1 is invalid for a
+/// registered (hybrid) account, so it is skipped like any invalid tuple and the delegation is
+/// not applied. Read against the parent registry state.
+#[cfg(feature = "pq-devnet")]
+fn skip_registered_authorizations<V: xone_state::StateRead>(
+    r: &xone_evm::spec::XdcRules,
+    parent_view: &V,
+    t: &mut Tx,
+) {
+    if !r.pq_tx || t.ty != 4 {
+        return;
+    }
+    if t.authorities.len() < t.authorizations.len() {
+        t.recover_authorities();
+    }
+    for a in t.authorities.iter_mut() {
+        if let Some(authority) = *a {
+            if pq_devnet::refuses_secp256k1_authorization(r, authority, |slot| {
+                parent_view.storage(xone_primitives::pq_tx::PQ_REGISTRY_ADDRESS, slot)
+            }) {
+                *a = None;
+            }
+        }
+    }
 }
 
 fn tx_env(spec: &ChainSpec, t: &Tx) -> TxEnv {
     TxEnv {
-        tx_type: t.ty,
+        // pq-devnet type 0x50 is an EIP-1559 call to revm (fee checks included; revm skips
+        // them for a type it does not know); the PQ part is checked before it runs
+        tx_type: if t.ty == xone_primitives::pq_tx::PQ_TX_TYPE {
+            2
+        } else {
+            t.ty
+        },
         caller: t.from,
         gas_limit: t.gas,
         gas_price: t.gas_price_u128(),
@@ -2199,10 +2796,12 @@ fn tx_env(spec: &ChainSpec, t: &Tx) -> TxEnv {
         access_list: t
             .access_list
             .iter()
-            .map(|i| revm::context::transaction::AccessListItem {
-                address: i.address,
-                storage_keys: i.keys.clone(),
-            })
+            .map(
+                |i| xone_evm::backend::context::transaction::AccessListItem {
+                    address: i.address,
+                    storage_keys: i.keys.clone(),
+                },
+            )
             .collect::<Vec<_>>()
             .into(),
         blob_hashes: t.blob_hashes.clone(),
@@ -2210,17 +2809,21 @@ fn tx_env(spec: &ChainSpec, t: &Tx) -> TxEnv {
         authorization_list: t
             .authorizations
             .iter()
-            .map(|a| {
-                Either::Left(SignedAuthorization::new_unchecked(
-                    revm::context_interface::transaction::Authorization {
-                        chain_id: a.chain_id,
-                        address: a.address,
-                        nonce: a.nonce,
-                    },
-                    a.y,
-                    a.r,
-                    a.s,
-                ))
+            .enumerate()
+            .map(|(i, a)| {
+                let inner = xone_evm::backend::context_interface::transaction::Authorization {
+                    chain_id: a.chain_id,
+                    address: a.address,
+                    nonce: a.nonce,
+                };
+                match t.authorities.get(i) {
+                    // recovered once at decode: an invalid one is skipped, as revm skips it
+                    Some(signer) => Either::Right(RecoveredAuthorization::new_unchecked(
+                        inner,
+                        signer.map_or(RecoveredAuthority::Invalid, RecoveredAuthority::Valid),
+                    )),
+                    None => Either::Left(SignedAuthorization::new_unchecked(inner, a.y, a.r, a.s)),
+                }
             })
             .collect(),
     }
@@ -2248,7 +2851,37 @@ fn pay_fee_on_failure<S: xone_state::StateRead, E: Env>(
     db.set_slot(token, issuer_key, issuer_balance.wrapping_add(used));
 }
 
+/// Historical v1 upgraded runtime bytecode (18,938 bytes) for standalone Option A1 `PQRegistry`
+/// (`0x009b`), installed in place at [`ChainSpec::pq_registry_upgrade_block`] (block 46,500 on
+/// QNet 5051) while preserving all storage.
+pub fn pq_registry_v1_upgrade_code() -> Result<Bytes, ExecError> {
+    let hex_str = include_str!("../../xone-consensus/contracts/PQRegistry.v1.bin-runtime")
+        .trim()
+        .trim_start_matches("0x");
+    alloy_primitives::hex::decode(hex_str)
+        .map(Bytes::from)
+        .map_err(|_| ExecError::Unsupported("the PQRegistry v1 runtime code"))
+}
+
+/// Pinned v2 upgraded runtime bytecode (19,102 bytes, `voterNonces` slot 13 + voter-as-owner
+/// guard) for standalone Option A1 `PQRegistry` (`0x009b`), installed in place at
+/// [`ChainSpec::pq_registry_v2_upgrade_block`] while preserving all storage.
+pub fn pq_registry_upgrade_code() -> Result<Bytes, ExecError> {
+    let hex_str = include_str!("../../xone-consensus/contracts/PQRegistry.bin-runtime")
+        .trim()
+        .trim_start_matches("0x");
+    alloy_primitives::hex::decode(hex_str)
+        .map(Bytes::from)
+        .map_err(|_| ExecError::Unsupported("the PQRegistry runtime code"))
+}
+
 const MULTICALL3: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
+/// EIP-7997 deterministic deployment factory address.
+const FACTORY_7997: Address = address!("4e59b44847b379578588920cA78FbF26c0B4956C");
+/// EIP-7997 factory runtime code (the EIP's 69 bytes, keccak `0x2fa86add...4989`).
+const FACTORY_7997_CODE: [u8; 69] = alloy_primitives::hex!(
+    "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3"
+);
 const HISTORY: Address = address!("0000F90827F1C53a10cb7A02335B175320002935");
 const BEACON_ROOTS: Address = address!("000F3df6D732807Ef1319fB7B8bb8522d0Beac02");
 /// EIP-7002 withdrawal-request contract.
@@ -2259,6 +2892,55 @@ const CONSOLIDATION_REQUESTS: Address = address!("0000bbddc7ce488642fb579f8b00f3
 const BUILDER_DEPOSIT: Address = address!("0000bff46984e3725691fa540a8c7589300d8282");
 /// EIP-8282 builder-exit contract.
 const BUILDER_EXIT: Address = address!("000064d678505ad48f8ccb093bc65613800e8282");
+/// EIP-8483 validator PQ registration request contract. The EIP leaves the address "TBD"; this is
+/// the provisional predeploy of the `tests-hegota-devnet@v0.1.0` fixtures and hegota-devnet-0.
+pub const VALIDATOR_PQ_REGISTRATION: Address = address!("0000a087e18201adfab5f03b33cb571f7e158344");
+/// EIP-8483 builder PQ registration request contract (provisional, as above).
+pub const BUILDER_PQ_REGISTRATION: Address = address!("00001d225e8c1148b8f9c412a514727f9808ee20");
+
+/// [`prague_pre_execution`] plus its entries in the block access list (index 0), when the block has
+/// one. The EIP-7997 factory account is read only on a block where the install runs and a list is
+/// kept: anywhere else the read would be an extra account access, which a witness would record.
+fn prague_block_ops<S: xone_state::StateRead, E: Env>(
+    spec: &ChainSpec,
+    overlay: &mut Overlay<'_, S, E>,
+    env: &E,
+    number: u64,
+    parent_hash: B256,
+    bal: Option<&mut Bal>,
+) -> Result<(), ExecError> {
+    let slot = ring_slot(number - 1);
+    let before = overlay.slot(HISTORY, slot);
+    let factory_before = (bal.is_some()
+        && !spec.ethereum_rules
+        && number != 0
+        && spec.is_eip7997_install_at(number))
+    .then(|| overlay.account(FACTORY_7997));
+    prague_pre_execution(spec, overlay, env, number, parent_hash)?;
+    // EIP-7928: the system call is block access index 0 (`core/state_processor.go:589-664`).
+    let Some(b) = bal else {
+        return Ok(());
+    };
+    if before == overlay.slot(HISTORY, slot) {
+        b.storage_read(HISTORY, slot);
+    } else {
+        b.storage_write(0, HISTORY, slot, parent_hash);
+    }
+    // The EIP-7997 install is a pre-transaction write too: its code, and its nonce when the
+    // install moved it.
+    if let Some(factory_before) = factory_before {
+        let after = overlay.account(FACTORY_7997);
+        let code_of = |a: &Option<xone_state::Account>| a.as_ref().map(|x| x.code_hash);
+        let nonce_of = |a: &Option<xone_state::Account>| a.as_ref().map_or(0, |x| x.nonce);
+        if code_of(&factory_before) != code_of(&after) {
+            b.code(0, FACTORY_7997, Bytes::from_static(&FACTORY_7997_CODE));
+            if nonce_of(&factory_before) != nonce_of(&after) {
+                b.nonce(0, FACTORY_7997, nonce_of(&after));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// geth `PreExecution` on a Prague block (`core/state_processor.go:331-353`), in its order:
 ///
@@ -2272,6 +2954,13 @@ const BUILDER_EXIT: Address = address!("000064d678505ad48f8ccb093bc65613800e8282
 ///    blocks `max(number - 8191, pragueBlock - 1) ..= number - 1` (`:618-636`, a block without a
 ///    known hash is skipped). Then the system call stores the parent hash at `(number - 1) % 8191`
 ///    (`:670-677`, the contract's own code does the same SSTORE).
+///
+/// Between the two, on an Amsterdam block, geth-XDC `ApplyEIP7997HardFork`
+/// (`core/state_processor.go:131-152`, called from `ApplyBlockLevelHooks` `:154-164`): where the
+/// EIP-7997 factory address has no code its runtime code is installed, and a zero nonce becomes
+/// 1; balance, storage and a non-zero nonce stay. It runs on every such block, so a lost account
+/// comes back, and never at block 0 or under Ethereum rules. Other code at the address is a
+/// panic in geth, an error here.
 fn prague_pre_execution<S: xone_state::StateRead, E: Env>(
     spec: &ChainSpec,
     db: &mut Overlay<'_, S, E>,
@@ -2306,6 +2995,7 @@ fn prague_pre_execution<S: xone_state::StateRead, E: Env>(
             }
         }
     }
+    eip7997_install(spec, db, number)?;
     match code_of(db, HISTORY) {
         Some(x) if x.code_hash != alloy_primitives::keccak256(HISTORY_CODE) => {
             return Err(ExecError::Unsupported("other code at the EIP-2935 address"));
@@ -2343,6 +3033,35 @@ fn prague_pre_execution<S: xone_state::StateRead, E: Env>(
     Ok(())
 }
 
+/// geth-XDC `ApplyEIP7997HardFork` (`core/state_processor.go:131-152`), see
+/// [`prague_pre_execution`].
+fn eip7997_install<S: xone_state::StateRead, E: Env>(
+    spec: &ChainSpec,
+    db: &mut Overlay<'_, S, E>,
+    number: u64,
+) -> Result<(), ExecError> {
+    if spec.ethereum_rules || number == 0 || !spec.is_eip7997_install_at(number) {
+        return Ok(());
+    }
+    match db
+        .account(FACTORY_7997)
+        .map(|x| x.code_hash)
+        .filter(|h| *h != alloy_primitives::KECCAK256_EMPTY)
+    {
+        None => {
+            db.set_code(FACTORY_7997, Bytes::from_static(&FACTORY_7997_CODE))?;
+            if db.account(FACTORY_7997).is_some_and(|x| x.nonce == 0) {
+                db.set_nonce(FACTORY_7997, 1)?;
+            }
+            Ok(())
+        }
+        Some(h) if h == alloy_primitives::keccak256(FACTORY_7997_CODE) => Ok(()),
+        Some(_) => Err(ExecError::Unsupported(
+            "other code at the EIP-7997 factory address",
+        )),
+    }
+}
+
 /// geth `finaliseAmsterdam` (`core/state/statedb.go:887-953`) for one transaction at `index`: every
 /// account and slot it read is listed; a slot whose value changed is a write of its new value
 /// (`state_object.go:255-285`), and a balance, nonce or code that differs from its value before the
@@ -2355,7 +3074,6 @@ fn finalise_bal<S: StateRead, E: Env>(
     index: u32,
     db: &mut Overlay<'_, S, E>,
     pending: BTreeMap<Address, u64>,
-    adopted: &[Address],
 ) -> Result<(), ExecError> {
     let reads = db.take_reads().ok_or(ExecError::Unsupported(
         "an access list without its read record",
@@ -2384,13 +3102,10 @@ fn finalise_bal<S: StateRead, E: Env>(
         if pending.get(a).copied().unwrap_or(nonce(before)) != nonce(&now) {
             b.nonce(index, *a, nonce(&now));
         }
-        if code_hash(before) != code_hash(&now) && adopted.contains(a) {
-            // EIP-8298 `AdoptedCodeChange`: the hash, not the bytecode
-            b.adopted_code(index, *a, code_hash(&now));
-        } else if code_hash(before) != code_hash(&now) {
+        if code_hash(before) != code_hash(&now) {
             let code = match code_hash(&now) {
                 h if h == alloy_primitives::KECCAK256_EMPTY => Bytes::new(),
-                h => revm::Database::code_by_hash(db, h)?.original_bytes(),
+                h => xone_evm::backend::Database::code_by_hash(db, h)?.original_bytes(),
             };
             b.code(index, *a, code);
         }
@@ -2483,6 +3198,9 @@ fn prefetch_parent<V: StateRead>(view: &V, author: Address, txs: &[Tx], budget: 
 
 /// Warm `keys` on `view` (in parallel first where the backend can), then read each once.
 fn warm_view<V: StateRead + ?Sized>(view: &V, keys: &[(Address, Option<B256>)]) {
+    if !view.read_ahead() {
+        return;
+    }
     // a disk-backed view reads the rows on several threads first; the serial reads below
     // then find the pages in memory. The parity oracle turns it off (`set_prewarm`).
     if PREWARM.load(Ordering::Relaxed) {
@@ -2566,7 +3284,7 @@ fn fill_txs(
     body: &Body,
     senders: Option<&[Address]>,
     chain_id: u64,
-    homestead: bool,
+    rules: DecodeRules,
     pull: &mut Option<&mut PullFn<'_>>,
 ) -> Result<(), ExecError> {
     if body.transactions.is_empty() {
@@ -2593,20 +3311,48 @@ fn fill_txs(
                 .zip(from)
                 .enumerate()
                 .map(|(index, (raw, a))| {
-                    tx::decode_at(raw, chain_id, Some(*a), homestead)
-                        .map_err(|error| ExecError::Tx { index, error })
+                    tx::decode_rules(
+                        raw,
+                        chain_id,
+                        Some(*a),
+                        rules.homestead,
+                        rules.profile,
+                        rules.pq_tx,
+                    )
+                    .map_err(|error| ExecError::Tx { index, error })
                 })
                 .collect::<Result<Vec<_>, _>>()?
         }
-        None => decode_all(&body.transactions, chain_id, homestead)?,
+        None => decode_all(&body.transactions, chain_id, rules)?,
     };
     Ok(())
 }
 
-fn decode_all(raws: &[Bytes], chain_id: u64, homestead: bool) -> Result<Vec<Tx>, ExecError> {
+/// What a block's rules say about decoding its transactions: `homestead` (a Frontier block admits
+/// a high-`s` legacy signature), the frame-transaction profile (`proofFramesTime`) and `pq_tx`
+/// (type `0x50` from `pqTxBlock`, [`tx::decode_rules`]).
+#[derive(Clone, Copy)]
+struct DecodeRules {
+    homestead: bool,
+    profile: xone_evm::frame::Profile,
+    pq_tx: bool,
+}
+
+fn decode_all(raws: &[Bytes], chain_id: u64, rules: DecodeRules) -> Result<Vec<Tx>, ExecError> {
     let one = move |index: usize, raw: &Bytes| {
-        tx::decode_at(raw, chain_id, None, homestead)
-            .map_err(|error| ExecError::Tx { index, error })
+        tx::decode_rules(
+            raw,
+            chain_id,
+            None,
+            rules.homestead,
+            rules.profile,
+            rules.pq_tx,
+        )
+        .map(|mut t| {
+            t.recover_authorities();
+            t
+        })
+        .map_err(|error| ExecError::Tx { index, error })
     };
     let cores = xone_primitives::cpus::cpus();
     let chunk = decode_chunk(raws.len(), cores);
@@ -2642,11 +3388,24 @@ fn ring_slot(number: u64) -> B256 {
 /// geth / EELS Amsterdam: EIP-8282 builder deposit (0x03) then builder exit (0x04).
 fn apply_amsterdam_queue_calls<V: StateRead, E: Env, I>(
     evm: &mut xone_evm::handler::XdcEvm<Overlay<'_, V, E>, I>,
+    sys: SysEvm2<'_>,
     eip158: bool,
 ) -> Result<(Bytes, Bytes), ExecError> {
     Ok((
-        system_queue_call(evm, BUILDER_DEPOSIT, eip158)?,
-        system_queue_call(evm, BUILDER_EXIT, eip158)?,
+        system_queue_call(evm, sys, BUILDER_DEPOSIT, eip158)?,
+        system_queue_call(evm, sys, BUILDER_EXIT, eip158)?,
+    ))
+}
+
+/// EIP-8483 (Bogota): validator PQ registration (0x05) then builder PQ registration (0x06).
+fn apply_bogota_queue_calls<V: StateRead, E: Env, I>(
+    evm: &mut xone_evm::handler::XdcEvm<Overlay<'_, V, E>, I>,
+    sys: SysEvm2<'_>,
+    eip158: bool,
+) -> Result<(Bytes, Bytes), ExecError> {
+    Ok((
+        system_queue_call(evm, sys, VALIDATOR_PQ_REGISTRATION, eip158)?,
+        system_queue_call(evm, sys, BUILDER_PQ_REGISTRATION, eip158)?,
     ))
 }
 
@@ -2667,111 +3426,111 @@ fn deposit_requests(spec: &ChainSpec, receipts: &[Receipt]) -> Result<Vec<u8>, E
 /// data (withdrawals, consolidations) and updates the contract storage.
 fn apply_prague_queue_calls<V: StateRead, E: Env, I>(
     evm: &mut xone_evm::handler::XdcEvm<Overlay<'_, V, E>, I>,
+    sys: SysEvm2<'_>,
     eip158: bool,
 ) -> Result<(Bytes, Bytes), ExecError> {
     Ok((
-        system_queue_call(evm, WITHDRAWAL_REQUESTS, eip158)?,
-        system_queue_call(evm, CONSOLIDATION_REQUESTS, eip158)?,
+        system_queue_call(evm, sys, WITHDRAWAL_REQUESTS, eip158)?,
+        system_queue_call(evm, sys, CONSOLIDATION_REQUESTS, eip158)?,
     ))
+}
+
+/// `Some` when the block's system calls run on evm2 (`--exec.backend evm2`, outside
+/// `eth_simulateV1`): the chain, rules and block evm2 runs them with ([`engine2::system_call`]).
+type SysEvm2<'a> = Option<(&'a ChainSpec, &'a xone_evm::spec::XdcRules, &'a XdcBlock)>;
+
+/// The system call to `to` on evm2 when `sys` says so, committed; `None`: it runs on revm.
+fn system_call_on_evm2<V: StateRead, E: Env, I>(
+    evm: &mut xone_evm::handler::XdcEvm<Overlay<'_, V, E>, I>,
+    sys: SysEvm2<'_>,
+    to: Address,
+    data: &Bytes,
+    eip158: bool,
+) -> Result<Option<SystemOutcome>, ExecError> {
+    match sys {
+        Some((spec, r, block)) => {
+            engine2::system_call(evm.block_state(), spec, r, block, to, data.clone(), eip158)
+        }
+        None => Ok(None),
+    }
 }
 
 /// A system call whose revert or halt is ignored (EIP-4788, EIP-2935); its state is committed
 /// either way, so the reads of a failed call stay listed.
 fn system_call_unchecked<V: StateRead, E: Env, I>(
     evm: &mut xone_evm::handler::XdcEvm<Overlay<'_, V, E>, I>,
+    sys: SysEvm2<'_>,
     to: Address,
     data: Bytes,
     eip158: bool,
 ) -> Result<(), ExecError> {
-    evm.ctx
-        .set_tx(<TxEnv as revm::handler::SystemCallTx>::new_system_tx(
-            to, data,
-        ));
-    XdcHandler::<Overlay<'_, V, E>, I>::default()
-        .run_system_call(evm)
-        .map_err(|e| match e {
-            EVMError::Database(err) => ExecError::State(err),
-            other => ExecError::Execution {
-                index: 0,
-                reason: format!("system call to {to}: {other}"),
-            },
-        })?;
-    let state = evm.ctx.journaled_state.finalize();
-    let true_balances: BTreeMap<Address, WideBalance> = state
-        .iter()
-        .map(|(a, acct)| {
-            (
-                *a,
-                account_true_balance(acct, evm.ctx.journaled_state.side.get(a)),
-            )
-        })
-        .collect();
-    let db = evm.ctx.journaled_state.db_and_state_mut().0;
-    db.commit(state, |a, _| true_balances[a].clone(), eip158)?;
+    if system_call_on_evm2(evm, sys, to, &data, eip158)?.is_some() {
+        return Ok(());
+    }
+    evm.system_call(to, data).map_err(|e| match e {
+        SystemCallError::State(err) => ExecError::State(err),
+        SystemCallError::Evm(other) => ExecError::Execution {
+            index: 0,
+            reason: format!("system call to {to}: {other}"),
+        },
+    })?;
+    evm.commit_tx(eip158)?;
     Ok(())
 }
 
 fn system_queue_call<V: StateRead, E: Env, I>(
     evm: &mut xone_evm::handler::XdcEvm<Overlay<'_, V, E>, I>,
+    sys: SysEvm2<'_>,
     to: Address,
     eip158: bool,
 ) -> Result<Bytes, ExecError> {
     // EELS `process_checked_system_transaction`: a contract with no code (read through the
-    // block's own state, so a deploy earlier in the block counts) makes the block invalid.
-    if evm
-        .ctx
-        .journaled_state
-        .load_account_with_code(to)?
-        .info
-        .is_empty_code_hash()
-    {
+    // block's own state, so a deploy earlier in the block counts) makes the block invalid. On
+    // evm2 the code is read from the block state, not loaded into the revm journal evm2 bypasses.
+    let has_code = if sys.is_some() {
+        xone_evm::backend::Database::basic(evm.block_state(), to)?
+            .is_some_and(|a| !a.is_empty_code_hash())
+    } else {
+        evm.has_code(to)?
+    };
+    if !has_code {
         return Err(ExecError::Execution {
             index: 0,
             reason: format!("system contract {to} has no code"),
         });
     }
-    // XdcHandler, not revm's MainnetHandler: its `tx_gas` splits the EIP-8037 system-call budget.
-    evm.ctx
-        .set_tx(<TxEnv as revm::handler::SystemCallTx>::new_system_tx(
-            to,
-            Bytes::new(),
-        ));
-    let result = XdcHandler::<Overlay<'_, V, E>, I>::default()
-        .run_system_call(evm)
-        .map_err(|e| match e {
-            EVMError::Database(err) => ExecError::State(err),
-            other => ExecError::Execution {
-                index: 0,
-                reason: format!("prague system call to {to}: {other}"),
-            },
-        })?;
+    let result = match system_call_on_evm2(evm, sys, to, &Bytes::new(), eip158)? {
+        Some(r) => r,
+        None => {
+            let r = evm.system_call(to, Bytes::new()).map_err(|e| match e {
+                SystemCallError::State(err) => ExecError::State(err),
+                SystemCallError::Evm(other) => ExecError::Execution {
+                    index: 0,
+                    reason: format!("prague system call to {to}: {other}"),
+                },
+            })?;
+            if let SystemOutcome::Success(output) = r {
+                evm.commit_tx(eip158)?;
+                return Ok(output);
+            }
+            r
+        }
+    };
     let output = match result {
-        ExecutionResult::Success { output, .. } => output.into_data(),
-        ExecutionResult::Revert { output, .. } => {
+        SystemOutcome::Success(output) => output,
+        SystemOutcome::Revert(output) => {
             return Err(ExecError::Execution {
                 index: 0,
                 reason: format!("prague system call to {to} reverted: {output}"),
             });
         }
-        ExecutionResult::Halt { reason, .. } => {
+        SystemOutcome::Halt(reason) => {
             return Err(ExecError::Execution {
                 index: 0,
-                reason: format!("prague system call to {to} halted: {reason:?}"),
+                reason: format!("prague system call to {to} halted: {reason}"),
             });
         }
     };
-    let state = evm.ctx.journaled_state.finalize();
-    let true_balances: BTreeMap<Address, WideBalance> = state
-        .iter()
-        .map(|(a, acct)| {
-            (
-                *a,
-                account_true_balance(acct, evm.ctx.journaled_state.side.get(a)),
-            )
-        })
-        .collect();
-    let db = evm.ctx.journaled_state.db_and_state_mut().0;
-    db.commit(state, |a, _| true_balances[a].clone(), eip158)?;
     Ok(output)
 }
 
@@ -3092,11 +3851,64 @@ mod decode_tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        /// Invariant 41 (docs/assurance/invariants.tsv): the receipts root and bloom `roots` derives
+        /// agree with the receipts. A header that carries them passes `verify_receipts` (which derives
+        /// them again from the encodings) and `verify_receipt_roots` (which compares), and a root or
+        /// bloom changed by one bit fails both. Counts cover both sides of [`PARALLEL_ROOTS`].
+        #[test]
+        fn derived_receipt_roots_agree_with_the_receipts(
+            specs in proptest::collection::vec(
+                (0u8..3, proptest::bool::ANY, 0u64..1_000_000, proptest::collection::vec((0u8..=255, 0u8..=255), 0..3)),
+                0..130,
+            ),
+        ) {
+            let receipts: Vec<Receipt> = specs
+                .iter()
+                .map(|(t, ok, gas, logs)| {
+                    let logs = logs
+                        .iter()
+                        .map(|(a, topic)| {
+                            alloy_primitives::Log::new_unchecked(
+                                Address::with_last_byte(*a),
+                                vec![B256::with_last_byte(*topic)],
+                                Bytes::from_static(b"x"),
+                            )
+                        })
+                        .collect();
+                    Receipt::new(*t, *ok, *gas, 21_000, logs)
+                })
+                .collect();
+            let (_, (enc, root, bloom), ()) = roots(&vec![Bytes::new(); receipts.len()], Some(B256::ZERO), &receipts, || ());
+            let spec = xone_chainspec::mainnet();
+            let v = BodyVerifier::new(&spec);
+            let n = receipts.len();
+            let header = Header { receipt_root: root, bloom, ..Header::default() };
+            proptest::prop_assert!(v.verify_receipts(&header, n, &enc).is_ok());
+            proptest::prop_assert!(v.verify_receipt_roots(&header, n, n, bloom, root).is_ok());
+            let bad_root = Header { receipt_root: B256::repeat_byte(0xaa), ..header.clone() };
+            proptest::prop_assert!(v.verify_receipts(&bad_root, n, &enc).is_err());
+            proptest::prop_assert!(v.verify_receipt_roots(&bad_root, n, n, bloom, root).is_err());
+            let bad_bloom = Header { bloom: bloom | Bloom::repeat_byte(1), ..header.clone() };
+            if bad_bloom.bloom != bloom {
+                proptest::prop_assert!(v.verify_receipts(&bad_bloom, n, &enc).is_err());
+                proptest::prop_assert!(v.verify_receipt_roots(&bad_bloom, n, n, bloom, root).is_err());
+            }
+        }
+    }
+
+    const OLD_RULES: DecodeRules = DecodeRules {
+        homestead: true,
+        profile: xone_evm::frame::Profile::Hegota0,
+        pq_tx: false,
+    };
+
     #[test]
     fn threaded_decode_is_the_sequential_one() {
         let good = Bytes::from(alloy_primitives::hex::decode(TX).unwrap());
         let mut raws = vec![good.clone(); 2_000];
-        let all = decode_all(&raws, 2040, true).unwrap();
+        let all = decode_all(&raws, 2040, OLD_RULES).unwrap();
         assert_eq!(all.len(), 2_000);
         let want = tx::decode(&good, 2040).ok().map(|t| t.from);
         assert!(want.is_some() && all.iter().all(|t| Some(t.from) == want));
@@ -3104,7 +3916,7 @@ mod decode_tests {
         raws[1_700] = Bytes::from_static(&[0xc0]);
         raws[700] = Bytes::from_static(&[0xc0]);
         assert!(matches!(
-            decode_all(&raws, 2040, true),
+            decode_all(&raws, 2040, OLD_RULES),
             Err(ExecError::Tx { index: 700, .. })
         ));
     }
@@ -3127,7 +3939,7 @@ mod decode_tests {
         raws[250] = Bytes::from_static(&[0xc0]);
         raws[40] = Bytes::from_static(&[0xc0]);
         assert!(matches!(
-            decode_all(&raws, 2040, true),
+            decode_all(&raws, 2040, OLD_RULES),
             Err(ExecError::Tx { index: 40, .. })
         ));
     }
@@ -3177,61 +3989,19 @@ mod denylist_tests {
 mod prague_tests {
     use super::*;
     use alloy_primitives::b256;
-    use xone_consensus::chain::{BlockReader, SignTx};
     use xone_state::Account;
 
     const HISTORY_CODE_HEX: &str = "3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500";
 
-    #[derive(Default)]
-    struct Mem {
-        accounts: BTreeMap<Address, Account>,
-        hashes: BTreeMap<u64, B256>,
-        codes: BTreeMap<B256, Bytes>,
-    }
-    impl StateRead for Mem {
-        fn account(&self, a: Address) -> Option<xone_state::Account> {
-            self.accounts.get(&a).cloned()
-        }
-        fn storage(&self, _: Address, _: B256) -> U256 {
-            U256::ZERO
-        }
-        fn root_with(&self, _: &xone_state::StateDiff) -> Result<B256, xone_state::Missing> {
-            Ok(B256::ZERO)
-        }
-    }
-    impl BlockReader for Mem {
-        fn header(&self, _: B256, _: u64) -> Option<xone_consensus::chain::HeaderView> {
-            None
-        }
-        fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<SignTx>> {
-            None
-        }
-    }
-    impl Env for Mem {
-        fn hash_of(&self, n: u64) -> Option<B256> {
-            self.hashes.get(&n).copied()
-        }
-        fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
-            vec![]
-        }
-        fn code(&self, h: B256) -> Option<Bytes> {
-            // the only code these tests install is the EIP-2935 history contract, which runs
-            // through the EVM under Ethereum rules
-            let hist = Bytes::from(alloy_primitives::hex::decode(HISTORY_CODE_HEX).unwrap());
-            if let Some(c) = self.codes.get(&h) {
-                return Some(c.clone());
-            }
-            (h == alloy_primitives::keccak256(&hist)).then_some(hist)
-        }
-        fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn burn(&self, _: u64) -> Option<U256> {
-            None
-        }
+    use crate::test_env::MemEnv as Mem;
+
+    /// A `Mem` that already holds the EIP-2935 history contract code; the only code these tests
+    /// install runs through the EVM under Ethereum rules.
+    fn mem() -> Mem {
+        let mut m = Mem::default();
+        let hist = Bytes::from(alloy_primitives::hex::decode(HISTORY_CODE_HEX).unwrap());
+        m.codes.insert(alloy_primitives::keccak256(&hist), hist);
+        m
     }
 
     fn rlp_list(payload: Vec<u8>) -> Vec<u8> {
@@ -3322,7 +4092,7 @@ mod prague_tests {
         let spec = xone_chainspec::EthereumNetwork::Mainnet.spec().unwrap();
         let (cons, _) = zero_blob_tx();
         let sender = tx::decode(&cons, 1).unwrap().from;
-        let mut m = Mem::default();
+        let mut m = mem();
         m.accounts.insert(
             sender,
             Account {
@@ -3356,6 +4126,25 @@ mod prague_tests {
             withdrawals: Some(vec![]),
         };
         execute_unsealed(&spec, &m, &header, Address::ZERO, &body, &parent, &m)
+    }
+
+    /// P2 freeze: the admission hook refuses a type `<= 4` transaction under `ecdsa_freeze` and
+    /// admits the same block with the flag off.
+    #[cfg(feature = "pq-devnet")]
+    #[test]
+    fn run_block_refuses_classical_types_under_the_freeze() {
+        let (cons, _) = zero_blob_tx();
+        run_blob_body(vec![cons.clone()]).expect("flag off");
+        TEST_FREEZE.with(|c| c.set(true));
+        let frozen = run_blob_body(vec![cons]);
+        TEST_FREEZE.with(|c| c.set(false));
+        assert!(matches!(
+            frozen,
+            Err(ExecError::Tx {
+                index: 0,
+                error: TxError::Type(3)
+            })
+        ));
     }
 
     /// a precompile move and a blob price left on the thread by a simulation do
@@ -3448,7 +4237,7 @@ mod prague_tests {
     #[test]
     fn zero_nonce_accounts_get_nonce_one() {
         let (a, b) = (Address::repeat_byte(0x11), Address::repeat_byte(0x22));
-        let mut m = Mem::default();
+        let mut m = mem();
         m.accounts.insert(
             a,
             Account {
@@ -3482,7 +4271,7 @@ mod prague_tests {
     fn prague_block_installs_multicall3_and_history() {
         let spec = xone_chainspec::apothem();
         let n = fork(&spec);
-        let mut m = Mem::default();
+        let mut m = mem();
         m.accounts.insert(
             MULTICALL3,
             Account {
@@ -3511,7 +4300,7 @@ mod prague_tests {
     fn existing_code_is_kept_and_conflicting_code_fails_closed() {
         let spec = xone_chainspec::apothem();
         let n = fork(&spec) + 5;
-        let mut m = Mem::default();
+        let mut m = mem();
         let hist = Bytes::from(alloy_primitives::hex::decode(HISTORY_CODE_HEX).unwrap());
         for (a, code, nonce) in [(MULTICALL3, multicall_code(), 1), (HISTORY, hist, 1)] {
             m.accounts.insert(
@@ -3531,7 +4320,7 @@ mod prague_tests {
             U256::from_be_bytes(PARENT.0)
         );
         for a in [MULTICALL3, HISTORY] {
-            let mut bad = Mem::default();
+            let mut bad = mem();
             bad.accounts.insert(
                 a,
                 Account {
@@ -3547,6 +4336,236 @@ mod prague_tests {
         }
     }
 
+    /// An XDC spec (Apothem's rows) with Prague, Osaka and Amsterdam all at block `n`.
+    fn amsterdam_at(n: u64) -> ChainSpec {
+        let mut s = xone_chainspec::apothem();
+        s.prague = ForkBlock::At(n);
+        s.osaka = ForkBlock::At(n);
+        s.amsterdam = ForkBlock::At(n);
+        s
+    }
+
+    /// The tracer's `intrinsic_gas` prices the EIP-2780 base from Amsterdam: a zero-value call to
+    /// another account costs 15,000 there (geth-XDC `intrinsicBaseGasEIP2780`), 21,000 before.
+    #[test]
+    fn tracer_intrinsic_gas_uses_the_eip2780_base_from_amsterdam() {
+        let spec = amsterdam_at(10);
+        let t = Tx {
+            ty: 2,
+            chain_id: Some(51),
+            nonce: 0,
+            gas_price: U256::from(1),
+            priority_fee: None,
+            gas: 100_000,
+            to: Some(FACTORY_7997),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            access_list: vec![],
+            from: Address::with_last_byte(1),
+            blob_fee_cap: None,
+            blob_hashes: vec![],
+            authorizations: vec![],
+            authorities: vec![],
+            frame: None,
+        };
+        let at = |number| Header {
+            number,
+            ..Header::default()
+        };
+        assert_eq!(intrinsic_of(&spec, &at(9), &t), 21_000);
+        assert_eq!(intrinsic_of(&spec, &at(10), &t), 15_000);
+    }
+
+    fn factory(db: &Overlay<'_, Mem, Mem>) -> Option<(B256, u64, U256)> {
+        db.account(FACTORY_7997)
+            .map(|x| (x.code_hash, x.nonce, x.balance.low()))
+    }
+
+    fn factory_reads(m: &Mem) -> usize {
+        m.reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| **a == FACTORY_7997)
+            .count()
+    }
+
+    /// EIP-7997 on XDC: the factory runtime code is the EIP's 69 bytes with the reference hash.
+    #[test]
+    fn eip7997_factory_code_is_the_reference_runtime_code() {
+        assert_eq!(FACTORY_7997_CODE.len(), 69);
+        assert_eq!(
+            alloy_primitives::keccak256(FACTORY_7997_CODE),
+            b256!("2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989")
+        );
+    }
+
+    /// EIP-7997 on XDC at the activation height, with the reference fork-gate test's numbers (all
+    /// forks at 10): block 9 leaves the address untouched, block 10 installs the code with nonce 1,
+    /// and the Prague pre-execution of block 10 still writes the parent hash. Block 0 never
+    /// installs and a chain active from genesis installs at block 1. The order of the install
+    /// against the history write is not observable here: neither reads the other's state.
+    #[test]
+    fn eip7997_factory_is_installed_from_the_amsterdam_block() {
+        let spec = amsterdam_at(10);
+        let m = mem();
+        let code_hash = alloy_primitives::keccak256(FACTORY_7997_CODE);
+
+        let mut db = Overlay::new(&m, &m);
+        eip7997_install(&spec, &mut db, 9).unwrap();
+        assert_eq!(factory(&db), None, "installed before Amsterdam");
+
+        let mut db = Overlay::new(&m, &m);
+        prague_pre_execution(&spec, &mut db, &m, 10, PARENT).unwrap();
+        assert_eq!(factory(&db), Some((code_hash, 1, U256::ZERO)));
+        assert_eq!(
+            db.slot(HISTORY, ring_slot(9)),
+            U256::from_be_bytes(PARENT.0)
+        );
+
+        let genesis = amsterdam_at(0);
+        let mut db = Overlay::new(&m, &m);
+        eip7997_install(&genesis, &mut db, 0).unwrap();
+        assert_eq!(factory(&db), None, "installed at block 0");
+        eip7997_install(&genesis, &mut db, 1).unwrap();
+        assert_eq!(factory(&db), Some((code_hash, 1, U256::ZERO)));
+    }
+
+    /// With the reference tests' numbers (Amsterdam at 2): block 9 reinstalls missing code, and
+    /// keeps a non-zero nonce and the balance; canonical code at block 2 is left alone with its
+    /// nonce and balance; other code fails closed.
+    #[test]
+    fn eip7997_factory_is_reinstalled_and_never_overwritten() {
+        let spec = amsterdam_at(2);
+        let code_hash = alloy_primitives::keccak256(FACTORY_7997_CODE);
+        let with = |acc: Account| {
+            let mut m = mem();
+            m.accounts.insert(FACTORY_7997, acc);
+            m
+        };
+
+        let m = mem();
+        let mut db = Overlay::new(&m, &m);
+        eip7997_install(&spec, &mut db, 9).unwrap();
+        assert_eq!(factory(&db), Some((code_hash, 1, U256::ZERO)));
+
+        let m = with(Account {
+            nonce: 42,
+            ..Account::default()
+        });
+        let mut db = Overlay::new(&m, &m);
+        eip7997_install(&spec, &mut db, 9).unwrap();
+        assert_eq!(factory(&db), Some((code_hash, 42, U256::ZERO)));
+
+        let m = with(Account {
+            balance: WideBalance::from(U256::from(7u64)),
+            ..Account::default()
+        });
+        let mut db = Overlay::new(&m, &m);
+        eip7997_install(&spec, &mut db, 9).unwrap();
+        assert_eq!(factory(&db), Some((code_hash, 1, U256::from(7u64))));
+
+        let m = with(Account {
+            nonce: 42,
+            balance: WideBalance::from(U256::from(7u64)),
+            code_hash,
+            ..Account::default()
+        });
+        let mut db = Overlay::new(&m, &m);
+        eip7997_install(&spec, &mut db, 2).unwrap();
+        assert_eq!(factory(&db), Some((code_hash, 42, U256::from(7u64))));
+
+        let m = with(Account {
+            code_hash: alloy_primitives::keccak256([0x60, 0x00]),
+            ..Account::default()
+        });
+        let mut db = Overlay::new(&m, &m);
+        assert!(matches!(
+            eip7997_install(&spec, &mut db, 2),
+            Err(ExecError::Unsupported(_))
+        ));
+    }
+
+    /// The block access list entry of the install (index 0): a fresh install lists the code and
+    /// nonce 1; an account that kept nonce 42 lists the code only; canonical code already in place
+    /// lists nothing.
+    #[test]
+    fn eip7997_install_is_listed_in_the_block_access_list() {
+        let spec = amsterdam_at(2);
+        let code_hash = alloy_primitives::keccak256(FACTORY_7997_CODE);
+        let run = |m: &Mem| {
+            let mut db = Overlay::new(m, m);
+            let mut bal = Bal::default();
+            prague_block_ops(&spec, &mut db, m, 9, PARENT, Some(&mut bal)).unwrap();
+            bal
+        };
+        let code = Bytes::from_static(&FACTORY_7997_CODE);
+
+        let bal = run(&mem());
+        let x = bal.get(FACTORY_7997).expect("fresh install is listed");
+        assert_eq!(x.code.get(&0), Some(&code));
+        assert_eq!(x.code.len(), 1);
+        assert_eq!(x.nonce.get(&0), Some(&1));
+        assert_eq!(x.nonce.len(), 1);
+
+        let mut m = mem();
+        m.accounts.insert(
+            FACTORY_7997,
+            Account {
+                nonce: 42,
+                ..Account::default()
+            },
+        );
+        let bal = run(&m);
+        let x = bal.get(FACTORY_7997).expect("a reinstall is listed");
+        assert_eq!(x.code.get(&0), Some(&code));
+        assert!(x.nonce.is_empty(), "a kept nonce is not a change");
+
+        let mut m = mem();
+        m.accounts.insert(
+            FACTORY_7997,
+            Account {
+                nonce: 42,
+                code_hash,
+                ..Account::default()
+            },
+        );
+        assert!(run(&m).get(FACTORY_7997).is_none());
+    }
+
+    /// The factory account is read only where the install runs and a list is kept. An XDC Prague
+    /// block before Amsterdam reads it not at all, so a witness of such a block holds no extra
+    /// account access.
+    #[test]
+    fn eip7997_factory_account_is_not_read_outside_the_install() {
+        // Prague at 2, Amsterdam at 10: block 5 is a Prague block before Amsterdam
+        let mut prague = amsterdam_at(2);
+        prague.amsterdam = ForkBlock::At(10);
+        for with_list in [false, true] {
+            let m = mem();
+            let mut db = Overlay::new(&m, &m);
+            let mut bal = Bal::default();
+            prague_block_ops(
+                &prague,
+                &mut db,
+                &m,
+                5,
+                PARENT,
+                with_list.then_some(&mut bal),
+            )
+            .unwrap();
+            assert_eq!(factory_reads(&m), 0, "Prague block 5, list {with_list}");
+            assert!(bal.get(FACTORY_7997).is_none());
+        }
+        // control: the block that installs does read it, and lists the install
+        let m = mem();
+        let mut db = Overlay::new(&m, &m);
+        let mut bal = Bal::default();
+        prague_block_ops(&prague, &mut db, &m, 10, PARENT, Some(&mut bal)).unwrap();
+        assert!(factory_reads(&m) > 0);
+        assert!(bal.get(FACTORY_7997).is_some());
+    }
+
     /// Recorded from the Apothem archive on $XONE_ARCHIVE_SSH (pin 6fc8e8c2), block 84,333,000 (`pragueBlock`):
     /// the state of the two addresses before (84,332,999) and after, and the ring slot.
     #[test]
@@ -3555,7 +4574,7 @@ mod prague_tests {
         let n = 84_333_000;
         assert_eq!(fork(&spec), n);
         let one_eth = U256::from(10u64).pow(U256::from(18u64));
-        let mut m = Mem::default();
+        let mut m = mem();
         // before: the account holds 1 ETH and has no code (codeHash keccak(""), nonce 0)
         m.accounts.insert(
             MULTICALL3,
@@ -3595,7 +4614,7 @@ mod prague_tests {
         let n = 18_000;
         assert_eq!(fork(&spec), n);
         let parent = b256!("74860c8e52127597287bbb4c8735ab0cf7a79004bf1ef1f4171401aeb891492b");
-        let m = Mem::default();
+        let m = mem();
         let mut db = Overlay::new(&m, &m);
         prague_pre_execution(&spec, &mut db, &m, n, parent).unwrap();
         let mc = db.account(MULTICALL3).unwrap();
@@ -3619,7 +4638,7 @@ mod prague_tests {
     /// Run `system_queue_call` to `to` on an Ethereum-rules Prague (or Amsterdam) block, with
     /// `code` at `to` (none: an account with no code).
     fn queue_call(code: Option<&str>, amsterdam: bool) -> Result<Bytes, ExecError> {
-        let mut m = Mem::default();
+        let mut m = mem();
         if let Some(c) = code {
             let c = Bytes::from(alloy_primitives::hex::decode(c).unwrap());
             let code_hash = keccak256(&c);
@@ -3646,7 +4665,7 @@ mod prague_tests {
         let r = xone_evm::spec::rules_at(&spec, block.number, block.timestamp, U256::ZERO).unwrap();
         let overlay = Overlay::new(&m, &m);
         let mut evm = xone_evm::handler::build_evm_with_rules(overlay, &spec, r, &block, None);
-        system_queue_call(&mut evm, WITHDRAWAL_REQUESTS, true)
+        system_queue_call(&mut evm, None, WITHDRAWAL_REQUESTS, true)
     }
 
     /// GAS, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN: returns the gas it was given.
@@ -3685,7 +4704,7 @@ mod prague_tests {
         let spec = xone_chainspec::net2040();
         let f = fork(&spec);
         let n = f + 5;
-        let mut m = Mem::default();
+        let mut m = mem();
         for i in (f - 3)..n {
             if i != f + 2 {
                 m.hashes.insert(i, hash_of(i));
@@ -3707,7 +4726,7 @@ mod prague_tests {
     fn a_late_install_far_above_the_fork_fills_the_whole_window_with_wraparound() {
         let spec = xone_chainspec::net2040();
         let n = fork(&spec) + 20_000;
-        let mut m = Mem::default();
+        let mut m = mem();
         for i in 0..n {
             m.hashes.insert(i, hash_of(i));
         }
@@ -3737,6 +4756,8 @@ mod prague_tests {
             CONSOLIDATION_REQUESTS,
             BUILDER_DEPOSIT,
             BUILDER_EXIT,
+            VALIDATOR_PQ_REGISTRATION,
+            BUILDER_PQ_REGISTRATION,
         ] {
             m.accounts.insert(
                 a,
@@ -3748,16 +4769,32 @@ mod prague_tests {
         }
     }
 
-    /// net2040 block 852529 (0xaeab0cd3...e657): no transactions, the first block of epoch 952. Its
-    /// header commits to the list that holds the EIP-2935 parent-hash write at index 0 and nothing
+    /// net2040 block 852529 (0xaeab0cd3...e657): no transactions, the first block of epoch 952.
+    /// Its header commits to a list that holds the EIP-2935 parent-hash write at index 0 and nothing
     /// else: no EIP-4788 write (XDC runs none) and no reward (geth `Finalize` runs after the list is
-    /// complete). `bal_852529` gives the block's inputs; `spec` decides the rules.
+    /// complete). `bal_852529` gives the block's inputs; `spec` decides the rules. With
+    /// `factory_present` the EIP-7997 factory already holds its canonical code, so the install
+    /// changes nothing and lists nothing; without it the block installs the factory (code and nonce
+    /// 1 at index 0).
     fn bal_852529(
         spec: &ChainSpec,
         beacon: Option<B256>,
         coinbase: Address,
+        factory_present: bool,
     ) -> (B256, serde_json::Value) {
-        let mut m = Mem::default();
+        bal_852529_at(spec, beacon, coinbase, factory_present, 0x1902_6d45)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn bal_852529_at(
+        spec: &ChainSpec,
+        beacon: Option<B256>,
+        coinbase: Address,
+        factory_present: bool,
+        gas_limit: u64,
+    ) -> Result<Option<(B256, serde_json::Value)>, ExecError> {
+        let mut m = mem();
         m.accounts.insert(
             HISTORY,
             Account {
@@ -3768,51 +4805,36 @@ mod prague_tests {
                 ..Account::default()
             },
         );
+        if factory_present {
+            m.accounts.insert(
+                FACTORY_7997,
+                Account {
+                    nonce: 1,
+                    code_hash: alloy_primitives::keccak256(FACTORY_7997_CODE),
+                    ..Account::default()
+                },
+            );
+        }
         install_request_contracts(&mut m);
         let parent = Header {
             number: 852_528,
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             ..Header::default()
         };
         let header = Header {
             number: 852_529,
             parent_hash: b256!("fad0e8c27c01bf3379ad27b7158b383fd05c50df63e42441e59698c2fb7fb80f"),
             timestamp: 0x6af9_a6d1,
-            gas_limit: 0x1902_6d45,
+            gas_limit,
             base_fee: Some(U256::from(0x91_84e7_2a00u64)),
             parent_beacon_root: beacon,
             coinbase,
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             ..Header::default()
         };
         let body = Body::default();
-        let (hash, _, json) = block_access_list(spec, &m, &header, &body, &parent, &m)
-            .unwrap()
-            .unwrap();
-        (hash, json)
-    }
-    const BAL_852529: B256 =
-        b256!("f7d4d9044bd301bcd193711765edd560c39e11558250d6002f72384cae32d9b5");
-
-    type Keys = Vec<(Address, Option<B256>)>;
-    /// A view that records what the executor asks it to warm.
-    struct Rec {
-        m: Mem,
-        warmed: std::sync::Mutex<Vec<Keys>>,
-    }
-    impl StateRead for Rec {
-        fn account(&self, a: Address) -> Option<xone_state::Account> {
-            self.m.account(a)
-        }
-        fn storage(&self, a: Address, k: B256) -> U256 {
-            self.m.storage(a, k)
-        }
-        fn root_with(&self, _: &xone_state::StateDiff) -> Result<B256, xone_state::Missing> {
-            Ok(B256::ZERO)
-        }
-        fn warm(&self, keys: &[(Address, Option<B256>)]) {
-            self.warmed.lock().unwrap().push(keys.to_vec());
-        }
+        Ok(block_access_list(spec, &m, &header, &body, &parent, &m)?
+            .map(|(hash, _, json)| (hash, json)))
     }
 
     /// a block access list that the header commits to is the read-ahead of its block, once:
@@ -3821,9 +4843,9 @@ mod prague_tests {
     /// A list that is not the header's, is not canonical RLP or has no commitment gives no hint.
     #[test]
     fn a_verified_access_list_warms_exactly_its_keys_and_changes_no_result() {
-        let mut spec = xone_chainspec::net2040();
-        spec.xdpos.v2 = None;
-        let mut m = Mem::default();
+        let mut spec = xone_chainspec::net2040().with_ethereum_rules();
+        spec.merge = ForkBlock::Never;
+        let mut m = mem();
         m.accounts.insert(
             HISTORY,
             Account {
@@ -3834,15 +4856,10 @@ mod prague_tests {
                 ..Account::default()
             },
         );
-        let mut m = m;
         install_request_contracts(&mut m);
-        let rec = Rec {
-            m,
-            warmed: Default::default(),
-        };
         let parent = Header {
             number: 852_528,
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             ..Header::default()
         };
         let mut header = Header {
@@ -3851,16 +4868,16 @@ mod prague_tests {
             timestamp: 0x6af9_a6d1,
             gas_limit: 0x1902_6d45,
             base_fee: Some(U256::from(0x91_84e7_2a00u64)),
-            ethereum_layout: true,
+            layout: xone_primitives::HeaderLayout::Ethereum,
             ..Header::default()
         };
         let body = Body::default();
         let run = |h: &Header| {
-            rec.warmed.lock().unwrap().clear();
-            let out = block_access_list(&spec, &rec, h, &body, &parent, &rec.m)
+            m.warmed.lock().unwrap().clear();
+            let out = block_access_list(&spec, &m, h, &body, &parent, &m)
                 .unwrap()
                 .unwrap();
-            (out.0, out.1, rec.warmed.lock().unwrap().clone())
+            (out.0, out.1, m.warmed.lock().unwrap().clone())
         };
         let (hash, raw, guessed) = run(&header);
         assert_eq!(guessed.len(), 1, "no list: the guess of the transactions");
@@ -3898,18 +4915,52 @@ mod prague_tests {
         assert!(run(&header).2 == guessed);
     }
 
-    /// An XDC block with the zero `parentBeaconRoot` placeholder lists no EIP-4788 write (main
-    /// listed the timestamp slot of the beacon-roots contract at index 0).
+    /// An XDC block builds no access list at any fork: geth-XDC v3.0.0-testnet-2 has no
+    /// `BlockAccessListHash` header field. Block 852529 of net2040 is past its Amsterdam block.
     #[test]
-    fn net2040_852529_lists_no_beacon_root() {
+    fn an_xdc_amsterdam_block_builds_no_access_list() {
         let mut spec = xone_chainspec::net2040();
-        // the header is built in the Ethereum layout (no seal); without V2 the block is no
-        // checkpoint, so only the pre-execution phase is under test
         spec.xdpos.v2 = None;
-        assert_eq!(
-            bal_852529(&spec, Some(B256::ZERO), Address::ZERO).0,
-            BAL_852529
-        );
+        assert!(spec.is_amsterdam_at(852_529, 0x6af9_a6d1));
+        let out = bal_852529_at(&spec, None, Address::ZERO, false, 0x1902_6d45).unwrap();
+        assert!(out.is_none(), "{out:?}");
+    }
+
+    /// EIP-7928 size cap (P1): for any gas limit the block is refused exactly when its list
+    /// has more items than `gas_limit / 2000`, items counted from the JSON form as addresses plus
+    /// storage keys (changed and read).
+    #[test]
+    fn the_access_list_size_cap_is_gas_limit_over_2000() {
+        use proptest::prelude::*;
+        let mut spec = xone_chainspec::net2040().with_ethereum_rules();
+        spec.merge = ForkBlock::Never;
+        let run =
+            |gl: u64| bal_852529_at(&spec, None, Address::ZERO, false, gl).map(|o| o.unwrap());
+        let json = run(0x1902_6d45).unwrap().1;
+        let len = |v: &serde_json::Value| u64::try_from(v.as_array().unwrap().len()).unwrap();
+        let items: u64 = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| 1 + len(&a["storageChanges"]) + len(&a["storageReads"]))
+            .sum();
+        assert!(items > 1, "{json}");
+        let limit = |gl: u64| gl / 2000;
+        proptest!(ProptestConfig::with_cases(512), |(gl in prop_oneof![
+            0..=2000 * (items + 2),
+            Just(2000 * items),
+            Just(2000 * items - 1),
+            any::<u64>(),
+        ])| {
+            match run(gl) {
+                Ok(_) => prop_assert!(items <= limit(gl), "gl {gl}"),
+                Err(ExecError::AccessListTooLarge { items: i, limit: l }) => {
+                    prop_assert_eq!((i, l), (items, limit(gl)));
+                    prop_assert!(items > limit(gl), "gl {gl}");
+                }
+                Err(e) => prop_assert!(false, "{e}"),
+            }
+        });
     }
 
     /// The block reward is paid after the list is complete and is not in it (main listed the
@@ -3920,7 +4971,7 @@ mod prague_tests {
         let mut spec = xone_chainspec::net2040().with_ethereum_rules();
         spec.merge = ForkBlock::Never;
         let coinbase = Address::repeat_byte(0x50);
-        let (_, json) = bal_852529(&spec, None, coinbase);
+        let (_, json) = bal_852529(&spec, None, coinbase, false);
         let listed: Vec<&str> = json
             .as_array()
             .unwrap()
@@ -3972,8 +5023,34 @@ mod prefetch_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         }
+    }
+
+    /// The authorities recovered at decode reach revm as given; an unrecovered one is skipped.
+    #[test]
+    fn tx_env_passes_recovered_authorities() {
+        use xone_evm::backend::context_interface::transaction::AuthorizationTr;
+        let auth = |y| tx::Auth {
+            chain_id: U256::from(1),
+            address: ROUTER,
+            nonce: 0,
+            y,
+            r: U256::from(1),
+            s: U256::from(1),
+        };
+        let mut t = swap(1, 0);
+        t.authorizations = vec![auth(0), auth(2)];
+        // y = 2 never recovers; the first signature is garbage but its authority is given
+        t.authorities = vec![Some(TOKEN), tx::recover_authority(&auth(2))];
+        let env = tx_env(&xone_chainspec::mainnet(), &t);
+        let got: Vec<_> = env
+            .authorization_list
+            .iter()
+            .map(|a| a.authority())
+            .collect();
+        assert_eq!(got, vec![Some(TOKEN), None]);
     }
 
     #[test]
@@ -4045,55 +5122,9 @@ mod prefetch_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure report
 mod fee_owner_tests {
     use super::*;
-    use xone_consensus::chain::{HeaderView, SignTx};
     use xone_state::{system_contracts::mapping_slot, Account};
 
-    #[derive(Default)]
-    struct Mem {
-        accounts: BTreeMap<Address, Account>,
-        slots: BTreeMap<(Address, B256), U256>,
-        codes: BTreeMap<B256, Bytes>,
-    }
-
-    impl StateRead for Mem {
-        fn account(&self, a: Address) -> Option<xone_state::Account> {
-            self.accounts.get(&a).cloned()
-        }
-        fn storage(&self, a: Address, k: B256) -> U256 {
-            self.slots.get(&(a, k)).copied().unwrap_or(U256::ZERO)
-        }
-        fn root_with(&self, _: &StateDiff) -> Result<B256, Missing> {
-            Ok(B256::ZERO)
-        }
-    }
-    impl BlockReader for Mem {
-        fn header(&self, _: B256, _: u64) -> Option<HeaderView> {
-            None
-        }
-        fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<SignTx>> {
-            None
-        }
-    }
-    impl Env for Mem {
-        fn hash_of(&self, _: u64) -> Option<B256> {
-            None
-        }
-        fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
-            vec![]
-        }
-        fn code(&self, h: B256) -> Option<Bytes> {
-            self.codes.get(&h).cloned()
-        }
-        fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn burn(&self, _: u64) -> Option<U256> {
-            None
-        }
-    }
+    use crate::test_env::MemEnv as Mem;
 
     fn funded() -> Account {
         Account {
@@ -4118,6 +5149,7 @@ mod fee_owner_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         }
         .unsigned_raw()
@@ -4325,6 +5357,7 @@ mod fee_owner_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         }
         .unsigned_raw();
@@ -4425,6 +5458,7 @@ mod fee_owner_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         }
         .unsigned_raw();
@@ -4515,11 +5549,157 @@ mod fee_owner_tests {
         assert!(author.is_none());
     }
 
+    // As a property: wherever the owner changes in a block of any length, each fee goes to
+    // the owner of the live state when its transaction starts under `coinbaseOwnerPerTxBlock`,
+    // and every fee to the owner of the block start before it.
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+        #[test]
+        fn the_fee_owner_follows_the_live_state_when_per_tx_and_the_block_start_otherwise(
+            n in 2usize..=8,
+            k in 0usize..8,
+            per_tx in proptest::prelude::any::<bool>(),
+        ) {
+            let k = k % n;
+            let at = if per_tx {
+                xone_chainspec::ForkBlock::At(0)
+            } else {
+                xone_chainspec::ForkBlock::Never
+            };
+            let (fees, old, new, author) = owner_change_block_of(at, n, k);
+            let sum = |r: std::ops::Range<usize>| fees[r].iter().fold(U256::ZERO, |a, f| a + *f);
+            let split = if per_tx { k + 1 } else { n };
+            proptest::prop_assert_eq!(old, Some(WideBalance::from(sum(0..split))));
+            let rest = sum(split..n);
+            proptest::prop_assert_eq!(
+                new,
+                (!rest.is_zero()).then(|| WideBalance::from(rest))
+            );
+            proptest::prop_assert!(author.is_none());
+        }
+    }
+
+    /// A SELFDESTRUCT inside a writable STATICCALL (Apothem before `TIPXDCXCancellationFee`): the
+    /// STATICCALL does not touch its callee, and the block commit kept the destroyed callee with its
+    /// balance while the beneficiary was credited. Canonical XDPoSChain deletes it (see
+    /// `xone-evm/tests/static_call_selfdestruct.rs`).
+    #[test]
+    fn a_callee_destroyed_in_a_writable_staticcall_is_deleted_by_the_block() {
+        let spec = xone_chainspec::Network::Apothem.spec();
+        let (sender, a, b) = (
+            Address::repeat_byte(0x10),
+            Address::repeat_byte(0xc1),
+            Address::repeat_byte(0xc2),
+        );
+        // PUSH1 0 x4, PUSH20 b, PUSH2 0xffff, STATICCALL, POP, STOP
+        let mut code_a = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
+        code_a.extend_from_slice(b.as_slice());
+        code_a.extend_from_slice(&[0x61, 0xff, 0xff, 0xfa, 0x50, 0x00]);
+        // PUSH20 a, SELFDESTRUCT
+        let mut code_b = vec![0x73];
+        code_b.extend_from_slice(a.as_slice());
+        code_b.push(0xff);
+        let mut mem = Mem::default();
+        mem.accounts.insert(sender, funded());
+        for (addr, code, balance) in [(a, code_a, 0u64), (b, code_b, 7)] {
+            let code_hash = keccak256(&code);
+            mem.codes.insert(code_hash, Bytes::from(code));
+            mem.accounts.insert(
+                addr,
+                Account {
+                    nonce: 1,
+                    balance: WideBalance::from(U256::from(balance)),
+                    code_hash,
+                    ..Account::default()
+                },
+            );
+        }
+        let raw = Tx {
+            ty: 0,
+            chain_id: Some(51),
+            nonce: 0,
+            gas_price: U256::from(250_000_000u64),
+            priority_fee: None,
+            gas: 100_000,
+            to: Some(a),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            access_list: vec![],
+            from: sender,
+            blob_fee_cap: None,
+            blob_hashes: vec![],
+            authorizations: vec![],
+            authorities: vec![],
+            frame: None,
+        }
+        .unsigned_raw();
+        let body = Body {
+            transactions: vec![raw],
+            uncles: vec![],
+            withdrawals: None,
+        };
+        let parent = Header {
+            number: 9,
+            gas_limit: 50_000_000,
+            timestamp: 1_600_000_000,
+            ..Header::default()
+        };
+        let header = Header {
+            number: 10,
+            gas_limit: 50_000_000,
+            timestamp: 1_600_000_002,
+            parent_hash: parent.hash(),
+            ..Header::default()
+        };
+        let out = execute_simulated(
+            &spec,
+            &mem,
+            &header,
+            Address::repeat_byte(0xcb),
+            &body,
+            &[sender],
+            &parent,
+            &mem,
+            SimFlags::default(),
+        )
+        .expect("block executes");
+        assert!(out.receipts.iter().all(|r| r.success), "{:?}", out.receipts);
+        assert_eq!(
+            out.diff.accounts.get(&b),
+            Some(&None),
+            "the callee is deleted"
+        );
+        assert_eq!(
+            out.diff
+                .accounts
+                .get(&a)
+                .and_then(|x| x.as_ref())
+                .map(|x| x.balance.clone()),
+            Some(WideBalance::from(U256::from(7u64))),
+            "the beneficiary has the callee's 7 wei, once"
+        );
+    }
+
     /// The fee of each transaction and the balances of the old owner, the new owner and the author
     /// after the block of [`audit_f20641_the_fee_owner_is_the_one_of_the_start_of_the_block`].
     #[allow(clippy::type_complexity)]
     fn owner_change_block(
         per_tx: xone_chainspec::ForkBlock,
+    ) -> (
+        Vec<U256>,
+        Option<WideBalance>,
+        Option<WideBalance>,
+        Option<WideBalance>,
+    ) {
+        owner_change_block_of(per_tx, 2, 0)
+    }
+
+    /// As [`owner_change_block`] with `n` transactions where transaction `k` changes the owner.
+    #[allow(clippy::type_complexity)]
+    fn owner_change_block_of(
+        per_tx: xone_chainspec::ForkBlock,
+        n: usize,
+        k: usize,
     ) -> (
         Vec<U256>,
         Option<WideBalance>,
@@ -4541,9 +5721,12 @@ mod fee_owner_tests {
         code.extend_from_slice(&[0x55, 0x00]); // PUSH32 new, PUSH32 slot, SSTORE, STOP
         let code_hash = keccak256(&code);
         let mut mem = Mem::default();
-        let (s0, s1) = (Address::repeat_byte(0x10), Address::repeat_byte(0x11));
-        mem.accounts.insert(s0, funded());
-        mem.accounts.insert(s1, funded());
+        let senders: Vec<Address> = (0..u8::try_from(n).expect("at most 8"))
+            .map(|i| Address::repeat_byte(0x10 + i))
+            .collect();
+        for s in &senders {
+            mem.accounts.insert(*s, funded());
+        }
         mem.accounts.insert(
             validator_0x88::ADDRESS,
             Account {
@@ -4563,10 +5746,17 @@ mod fee_owner_tests {
         assert_eq!(validator_0x88::candidate_owner(&mem, author), Some(old));
         let price = 700_000_000_000u128;
         let body = Body {
-            transactions: vec![
-                tx(s0, validator_0x88::ADDRESS, 100_000, price),
-                tx(s1, Address::repeat_byte(0xdd), 21_000, price),
-            ],
+            transactions: senders
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    if i == k {
+                        tx(*s, validator_0x88::ADDRESS, 100_000, price)
+                    } else {
+                        tx(*s, Address::repeat_byte(0xdd), 21_000, price)
+                    }
+                })
+                .collect(),
             uncles: vec![],
             withdrawals: None,
         };
@@ -4604,7 +5794,7 @@ mod fee_owner_tests {
             &header,
             author,
             &body,
-            &[s0, s1],
+            &senders,
             &parent,
             &mem,
             SimFlags::default(),
@@ -4740,6 +5930,7 @@ mod fee_owner_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         }
         .unsigned_raw()
@@ -4894,17 +6085,8 @@ mod checkpoint_validators_tests {
     use super::*;
 
     /// A state with no 0x90 entries: every masternode's randomize value is 0.
-    struct Empty;
-    impl StateRead for Empty {
-        fn account(&self, _: Address) -> Option<xone_state::Account> {
-            None
-        }
-        fn storage(&self, _: Address, _: B256) -> U256 {
-            U256::ZERO
-        }
-        fn root_with(&self, _: &xone_state::StateDiff) -> Result<B256, xone_state::Missing> {
-            Ok(B256::ZERO)
-        }
+    fn empty() -> xone_state::testkit::MemState {
+        xone_state::testkit::MemState::default().with_root(B256::ZERO)
     }
 
     fn checkpoint(number: u64, validators: Vec<u8>) -> Header {
@@ -4929,17 +6111,18 @@ mod checkpoint_validators_tests {
         let good = xone_consensus::v1::m2::validators(&vec![(vec![], B256::ZERO); 3]);
         let mut bad = good.clone();
         bad[3] ^= 1;
-        verify_checkpoint_validators(&spec, &Empty, &checkpoint(1800, good.clone())).unwrap();
+        verify_checkpoint_validators(&spec, &empty(), &checkpoint(1800, good.clone())).unwrap();
         assert!(matches!(
-            verify_checkpoint_validators(&spec, &Empty, &checkpoint(1800, bad.clone())),
+            verify_checkpoint_validators(&spec, &empty(), &checkpoint(1800, bad.clone())),
             Err(ExecError::Header(HeaderError::InvalidCheckpointValidators))
         ));
-        assert!(verify_checkpoint_validators(&spec, &Empty, &checkpoint(1800, vec![])).is_err());
-        verify_checkpoint_validators(&spec, &Empty, &checkpoint(1801, bad.clone())).unwrap();
-        verify_checkpoint_validators(&spec, &Empty, &checkpoint(27_307_800, bad.clone())).unwrap();
+        assert!(verify_checkpoint_validators(&spec, &empty(), &checkpoint(1800, vec![])).is_err());
+        verify_checkpoint_validators(&spec, &empty(), &checkpoint(1801, bad.clone())).unwrap();
+        verify_checkpoint_validators(&spec, &empty(), &checkpoint(27_307_800, bad.clone()))
+            .unwrap();
         let mut apothem = spec.clone();
         apothem.chain_id = 51;
-        verify_checkpoint_validators(&apothem, &Empty, &checkpoint(1800, bad)).unwrap();
+        verify_checkpoint_validators(&apothem, &empty(), &checkpoint(1800, bad)).unwrap();
     }
 }
 
@@ -5115,6 +6298,49 @@ mod minted_record_first_checkpoint_tests {
             db.slot(minted::ADDRESS, minted::post_burned(epoch)),
             burn * U256::from(period) // blocks 0..=899
         );
+    }
+
+    // A V2 network that switches at genesis, any reward period, and its first counted epoch switch at
+    // any block from 2 up to the period (missed rounds put it below the period). The hook runs: the
+    // MintedRecord account records the switch block and the burns of the blocks before it.
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        #[test]
+        fn a_v2_epoch_switch_at_or_below_the_checkpoint_writes_the_minted_record(
+            (period, number) in proptest::strategy::Strategy::prop_flat_map(30u64..=900, |p| (proptest::strategy::Just(p), 2..=p)),
+            burn in 1u64..1_000,
+        ) {
+            let mut spec = xone_chainspec::apothem();
+            let v2 = spec.xdpos.v2.as_mut().unwrap();
+            v2.switch_block = 0;
+            v2.switch_epoch = 0;
+            spec.xdpos.epoch = period;
+            spec.xdpos.reward_checkpoint = period;
+            spec.tip_fixed_reward = ForkBlock::At(0);
+            spec.tip_proportional_reward = ForkBlock::Never;
+            let burn = U256::from(burn);
+            let env = Chain::new(number - 1, burn);
+            let parent = Header {
+                number: number - 1,
+                parent_hash: blk_hash(number - 2),
+                ..Header::default()
+            };
+            let mut header = v2_switch_header(number, period, &parent);
+            header.parent_hash = blk_hash(number - 1);
+            let mut db = Overlay::new(&env, &env);
+            let rec = pay_checkpoint_reward(&spec, &parent, &env, &env, &header, &mut db, true).unwrap();
+            proptest::prop_assert!(rec.is_some(), "the hook skipped block {} of period {}", number, period);
+            proptest::prop_assert_eq!(db.account(minted::ADDRESS).map(|a| a.nonce), Some(1));
+            proptest::prop_assert_eq!(db.slot(minted::ADDRESS, minted::onset_block()), U256::from(number));
+            proptest::prop_assert_eq!(
+                db.slot(minted::ADDRESS, minted::post_reward_block(1)),
+                U256::from(number)
+            );
+            proptest::prop_assert_eq!(
+                db.slot(minted::ADDRESS, minted::post_burned(1)),
+                burn * U256::from(number)
+            );
+        }
     }
 
     /// The V1 `number <= period` skip is unchanged: a V1 checkpoint at the first period still

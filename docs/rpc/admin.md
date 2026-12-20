@@ -194,8 +194,9 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
 ## `admin_enableValidatorKey`
 
 - Class: C1 (5 units, 10 s)
-- Parameters: 1 required, at most 1 (positional)
+- Parameters: 1 required, at most 2 (positional)
   - `arg0` (required)
+  - `arg1` (optional)
 - Result: JSON-RPC result for this method (shape is method-specific)
 - Errors: the common set above; `-32000` when the block or state is outside the retained window
 
@@ -269,6 +270,20 @@ Example:
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"admin_generateLogBloomCache","params":[]}'
+```
+
+## `admin_getMaxPeers`
+
+- Class: C0 (1 units, 2 s)
+- Parameters: not arity-checked (see the method handler)
+- Result: JSON-RPC result for this method (shape is method-specific)
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"admin_getMaxPeers","params":[]}'
 ```
 
 ## `admin_importChain`
@@ -493,6 +508,21 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"admin_prune","params":[]}'
 ```
 
+## `admin_quit`
+
+- Class: C0 (1 units, 2 s)
+- Parameters: 0 required, at most 1 (positional)
+  - `arg0` (optional)
+- Result: `"stopping"`; once that reply (the whole batch reply in a batch) has been written and flushed, the node runs the clean stop of SIGTERM (every service in order, database flushed, unclean-stop record removed, exit 0). Served over IPC or to a JWT-authenticated HTTP/WS caller only (else `-32601`). `arg0` is an optional `force` bool: without it a validator inside its signing window (`xone_restartWindow` `idleSeconds` under 30) is refused with `-32000`. A repeated call answers the same. See [restart.md](../ops/restart.md).
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"admin_quit","params":[]}'
+```
+
 ## `admin_removePeer`
 
 - Class: C0 (1 units, 2 s)
@@ -608,6 +638,20 @@ Example:
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"admin_setGasFloor","params":["<arg0>"]}'
+```
+
+## `admin_setMaxPeers`
+
+- Class: C0 (1 units, 2 s)
+- Parameters: not arity-checked (see the method handler)
+- Result: JSON-RPC result for this method (shape is method-specific)
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"admin_setMaxPeers","params":[]}'
 ```
 
 ## `admin_setMinTip`

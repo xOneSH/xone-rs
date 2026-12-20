@@ -4,9 +4,8 @@ Current instructions only. Dated run records are history: [apothem-follow](apoth
 [net2040-follow](net2040-follow.md), [first-follow](first-follow.md). The status of each path is in the
 [support matrix](support-matrix.md); a path that is not `working` there is not offered below.
 
-Build and network of every path: **xone built from this repository (`rust-toolchain.toml`, Rust 1.94.0, Linux
-x86_64 or aarch64) or the verified release of [ops/install.md](../../ops/install.md); network Apothem (chain 51) or
-net2040 (chain 2040).** Mainnet (chain 50) is not qualified: do not follow it with this guide. No path here
+Build and network of every path: **xone built from this repository (`rust-toolchain.toml`, Rust 1.100.1, Linux
+x86_64 or aarch64) or the verified release of [ops/install.md](../../ops/install.md); network Apothem (chain 51).** net2040 (chain 2040) was retired on 2026-12-01 and has no public peers. Mainnet (chain 50) is not qualified: do not follow it with this guide. No path here
 holds a key. Commands in the blocks are checked against `docs/cli/flags.md` and the CLI source by
 `ci/check-onboarding.py`; a rehearsal of every block on a clean VM is not done yet.
 
@@ -60,7 +59,7 @@ peer in seconds; the upstream geth-XDC bootnodes follow as the fallback. To pin 
 `snap-mainnet.xdc.dev` and `snap-apothem.xdc.dev` name the same host; its snap/1 nodes are already in the lists. The seed
 serves discv4 only (no discv5 ENR, no EIP-1459 tree).
 
-The RPC listens on 127.0.0.1:8545. For net2040 use the command of [net2040-follow](net2040-follow.md). Stop with
+The RPC listens on 127.0.0.1:8545. Stop with
 Ctrl-C or SIGTERM; the node stops within 5 s and the next start resumes at the same head.
 
 ## 5. First healthy head

@@ -42,6 +42,15 @@ fn apothem_replay_window_has_no_difference_and_compares_real_rows() {
         r["summary"]
     );
     assert!(eq("eth_createAccessList") >= 110, "{}", r["summary"]);
+    // The V1 block signers and finality recorded from the archive are compared, not skipped
+    for m in [
+        "eth_getBlockSignersByNumber",
+        "eth_getBlockSignersByHash",
+        "eth_getBlockFinalityByNumber",
+        "eth_getBlockFinalityByHash",
+    ] {
+        assert!(eq(m) >= 19, "{m}: {}", r["summary"]);
+    }
     // eth_config: three nulls, as the archive
     assert!(r["methods"]
         .as_array()

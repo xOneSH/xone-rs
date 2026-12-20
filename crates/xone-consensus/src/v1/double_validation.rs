@@ -22,7 +22,7 @@ const M2_BYTE_LENGTH: usize = 4;
 /// ends. One bad token empties the whole list, as in geth; [`m1_m2`] then fails on its length.
 pub fn m2_tokens(bytes: &[u8]) -> Vec<i64> {
     let mut out = vec![];
-    for chunk in bytes.chunks_exact(M2_BYTE_LENGTH) {
+    for chunk in bytes.as_chunks::<M2_BYTE_LENGTH>().0 {
         let text = match (
             chunk.iter().position(|b| *b != 0),
             chunk.iter().rposition(|b| *b != 0),
@@ -72,13 +72,18 @@ pub fn m1_m2(
         0
     };
     for (m1, token) in masternodes.iter().zip(tokens) {
-        // Go: `uint64(validators[i] % int64(maxMNs))`; a negative remainder wraps.
-        let wrapped = u64::from_ne_bytes((token % m_signed).to_ne_bytes());
-        let index = usize::try_from(wrapped.wrapping_add(move_m2) % m)
+        let index = usize::try_from(m2_index(*token, m_signed, move_m2))
             .map_err(|_| HeaderError::M2Assignment)?;
         out.insert(*m1, masternodes[index]);
     }
     Ok(out)
+}
+
+/// Index of the M2 for one token among `m` masternodes, `m >= 1`.
+fn m2_index(token: i64, m: i64, move_m2: u64) -> u64 {
+    // Go: `uint64(validators[i] % int64(maxMNs))`; a negative remainder wraps.
+    let wrapped = u64::from_ne_bytes((token % m).to_ne_bytes());
+    wrapped.wrapping_add(move_m2) % m.unsigned_abs()
 }
 
 /// The M2 assigned to `creator` for the block `h` (geth `GetValidator` and
@@ -198,32 +203,17 @@ mod tests {
     }
 }
 
-/// Kani harness, invariant 29 (`ci/kani.sh`). Bound: up to 3 masternodes and 3 tokens
-/// (every `i64`), every `u64` number and epoch.
+/// Kani harness, invariant 29 (`ci/kani.sh`). Bound: none; every `i64` token, every
+/// `u64` shift, every positive `m`. The old harness ran `m1_m2` end to end (BTreeMap of addresses)
+/// and timed out; `m1_m2` indexes `masternodes` only through `m2_index`.
 #[cfg(kani)]
 mod proofs {
     use super::*;
 
-    /// Invariant 29: every M2 index is below `m`: no panic, and each M2 is one of the masternodes.
+    /// Invariant 29: every M2 index is below `m`.
     #[kani::proof]
-    #[kani::unwind(5)]
     fn m2_index_below_m() {
-        let n: usize = kani::any_where(|n: &usize| *n <= 3);
-        let all = [
-            Address::repeat_byte(1),
-            Address::repeat_byte(2),
-            Address::repeat_byte(3),
-        ];
-        let tokens: [i64; 3] = kani::any();
-        let k: usize = kani::any_where(|k: &usize| *k <= 3);
-        if let Ok(m) = m1_m2(
-            &all[..n],
-            &tokens[..k],
-            kani::any(),
-            kani::any(),
-            kani::any(),
-        ) {
-            assert!(m.values().all(|v| all[..n].contains(v)));
-        }
+        let m: i64 = kani::any_where(|m: &i64| *m >= 1);
+        assert!(m2_index(kani::any(), m, kani::any()) < m.unsigned_abs());
     }
 }

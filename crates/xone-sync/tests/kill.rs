@@ -4,7 +4,7 @@
     clippy::as_conversions,
     clippy::disallowed_methods
 )]
-//! Crash and failure at every ADR-005 kill point (K01-K19, U1a-U5b) during insert, reorg, sibling
+//! Crash and failure at every ADR-005 kill point (K05-K17, U3a-U4b) during insert, reorg, sibling
 //! adoption and set-head; 100 randomized restart sequences; `kill -9` during a sync-like burst.
 //! After every crash the datadir is opened by `Chain::open` (reconcile, repair, head checks) with no
 //! other help. The recovered head must equal the head the store had published when it died, the state
@@ -342,9 +342,9 @@ fn seq(p: &Parts, labels: &[String], seed: u64) -> usize {
         if step == 0 || rng.below(4) != 0 {
             // commit points are in every insert; the unwind points only in a reorg or a set-head
             let range = if step > 0 && rng.below(4) == 0 {
-                27
+                17
             } else {
-                19
+                13
             };
             let mut kp = KillPoint::ALL[rng.below(range) as usize];
             if step == 0 && kp == KillPoint::K09 {
@@ -430,9 +430,8 @@ fn kill9_during_a_sync_burst_recovers_by_rollback_never_by_wipe() {
         for l in &labels[..5] {
             chain.insert(p.t.block(l), 0).unwrap();
         }
-        // ten points: journal, execute, each segment, chunk creation, sync, txn, commit, publish
+        // eight points: execute, each segment, chunk creation, sync, txn, commit, publish
         let points = [
-            KillPoint::K02,
             KillPoint::K05,
             KillPoint::K07,
             KillPoint::K09,
@@ -441,7 +440,6 @@ fn kill9_during_a_sync_burst_recovers_by_rollback_never_by_wipe() {
             KillPoint::K14,
             KillPoint::K15,
             KillPoint::K17,
-            KillPoint::K18,
         ];
         for (i, kp) in points.iter().enumerate() {
             let mut store = chain.into_store();

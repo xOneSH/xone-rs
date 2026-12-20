@@ -80,7 +80,10 @@ fn bulk_answers_are_empty_after_the_budget_and_headers_and_blocks_still_flow() {
 
     let rt = Runtime::new().unwrap();
     let pc = PeersConfig::new("fake", 51, built.core.genesis);
-    let (fake, mut rx) = Peers::new(pc, secp256k1::SecretKey::from_slice(&[9u8; 32]).unwrap());
+    let (fake, mut rx) = Peers::new(
+        pc,
+        secp256k1::SecretKey::from_secret_bytes([9u8; 32]).unwrap(),
+    );
     let (a, b) = tokio::io::duplex(1 << 20);
     let (ours, our_id) = (built.net.peers.clone(), built.net.id);
     let (r1, r2) =

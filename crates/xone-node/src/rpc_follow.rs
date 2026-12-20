@@ -8,7 +8,7 @@
 //! the same path a consensus client drives, and it still executes and checks every block; only the
 //! choice of head is trusted.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use alloy_primitives::{keccak256, B256};
 use serde_json::{json, Value};
 
 use crate::observe::wire;
+use crate::services::gaprpc::{http_json, read_answer, ANSWER_DEADLINE};
 
 /// The deepest reorg the follower walks back.
 pub const MAX_REORG: u64 = 64;
@@ -69,15 +70,9 @@ impl Endpoint for Http {
             body.len()
         );
         s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        let mut raw = Vec::new();
-        let r = (&mut s).take(MAX_ANSWER + 1).read_to_end(&mut raw);
-        if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_ANSWER {
-            return Err(format!("{method}: answer above {MAX_ANSWER} bytes"));
-        }
-        if raw.is_empty() {
-            return Err(r.err().map_or("empty answer".into(), |e| e.to_string()));
-        }
-        let v = crate::fork::http_json(&raw).map_err(|e| format!("{method}: {e}"))?;
+        let raw = read_answer(&mut s, MAX_ANSWER, ANSWER_DEADLINE)
+            .map_err(|e| format!("{method}: {e}"))?;
+        let v = http_json(&raw).map_err(|e| format!("{method}: {e}"))?;
         if let Some(e) = v.get("error") {
             let msg = e.get("message").and_then(Value::as_str).unwrap_or("error");
             return Err(format!("{method}: {msg}"));

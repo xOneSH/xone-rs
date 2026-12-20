@@ -85,12 +85,12 @@ impl SupplyConfig {
     }
 }
 
-/// Check a `--vmtrace` name: `supply` and `firehose` are built in.
+/// Check a `--vmtrace` name: `supply` is built in.
 pub fn check_name(name: &str) -> Result<(), String> {
     match name {
-        "supply" | "firehose" => Ok(()),
+        "supply" => Ok(()),
         other => Err(format!(
-            "unknown tracer {other:?}: the built-in tracers are: supply, firehose"
+            "unknown tracer {other:?}: the built-in tracer is: supply"
         )),
     }
 }
@@ -380,16 +380,6 @@ mod tests {
         assert!(v["baseFeeTotal"].is_null());
     }
 
-    struct Parent(std::collections::BTreeMap<Address, xone_state::Account>);
-    impl xone_state::StateRead for Parent {
-        fn account(&self, a: Address) -> Option<xone_state::Account> {
-            self.0.get(&a).cloned()
-        }
-        fn storage(&self, _: Address, _: B256) -> alloy_primitives::U256 {
-            alloy_primitives::U256::ZERO
-        }
-    }
-
     fn acct(wei: u64) -> xone_state::Account {
         xone_state::Account {
             balance: xone_primitives::WideBalance::from_be_bytes(&wei.to_be_bytes()),
@@ -405,11 +395,8 @@ mod tests {
             Address::repeat_byte(3),
             Address::repeat_byte(0xcb),
         );
-        let parent = Parent(
-            [(a, acct(100)), (x, acct(7)), (cb, acct(1))]
-                .into_iter()
-                .collect(),
-        );
+        let parent =
+            xone_state::testkit::MemState::accounts([(a, acct(100)), (x, acct(7)), (cb, acct(1))]);
         let mut diff = xone_state::StateDiff::default();
         diff.accounts.insert(a, Some(acct(70))); // paid 30
         diff.accounts.insert(x, None); // destroyed 7

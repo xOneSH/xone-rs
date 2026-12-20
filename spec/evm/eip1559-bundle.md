@@ -12,3 +12,5 @@
 **Networks.** All. The row is `effective.eip1559` (apothem 71,550,000).
 
 **Rust.** `XdcRules::eip1559_bundle`, `SpecId::SHANGHAI` (then `CANCUN`, `PRAGUE` from their own rows). The vector test `rule_flags_equal_geth_at_every_fork_row` compares the flag with geth's `IsEIP1559`, `IsEIP2929` and `IsEIP3860` at every fork row, on the four built-in networks and on devnet551 with `Eip1559Block = 0` (EIP-1559 active at genesis), which the oracle builds as a copy of that config.
+
+**Note: Ethereum base fee above 64 bits (decision).** Under Ethereum rules the header base fee stays in 64 bits. A parent base fee above `u64::MAX` is refused, and the child's base fee saturates at `u64::MAX`. execution-specs uses unbounded integers, so the two differ from 18 ETH/gas on Ethereum rules; no real chain reaches that, and alloy and reth also carry the base fee as `u64`. XDC is not affected: its base fee is a fixed tier (`base-fee-tiers.md`). Test: `eth_header_refuses_a_parent_fee_above_u64_and_saturates_the_child` in `crates/xone-consensus/tests/prop_eth_header.rs`.

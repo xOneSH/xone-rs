@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
+#![expect(clippy::unwrap_used)] // integration test: a panic is the failure report
 //! Server and client against each other: an in-memory state of 10,000 accounts (wide balances,
 //! storage, code) goes through the real codec and the real server, and the downloaded state must
 //! hash to the exact root.

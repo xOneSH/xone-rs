@@ -1,1 +1,0 @@
-../../../conformance/hive/xoners/mapper.py

@@ -4,7 +4,7 @@
 
 ## Checklist (operator)
 
-1. On a macOS arm64 machine with the pinned toolchain from `rust-toolchain.toml` (1.94.0):
+1. On a macOS arm64 machine with the pinned toolchain from `rust-toolchain.toml` (1.100.1):
 
    ```
    ci/release-macos.sh

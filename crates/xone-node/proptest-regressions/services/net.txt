@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 13ea9337956e4012cd6fc6855fdcdbb28f2e907686ba1e6b7b8d373ac76b1f21 # shrinks to ops = [Add(0), Add(2)]
+cc 59e099240c5f35d0576e0c8a58ede759c9c828f2892668acb9f4093fcaeb9f4d # shrinks to onlynet = "proxy", nat = None

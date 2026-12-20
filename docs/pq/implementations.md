@@ -4,6 +4,8 @@ Work item: the PQ standards register and cost lab issue, post-quantum track A. R
 
 **Status of every library in this file: lab input until reviewed.** Nothing here approves a library for any shipping crate, key, validator or release. The `xone-rs-pq-readiness` skill rule applies: a pure-Rust implementation, or a FIPS algorithm name, is not module validation (see `standards.md` section 7).
 
+Register note, 4 Dec 2026: reserved id `0x0004` is named SLH-DSA-SHA2-128s since 7 Dec 2026 (the `fips205` 0.5.0 row below, feature `slh-dsa-sha2-128s`; the cost lab measured the SHAKE set, see `algorithm-ids.md`). Reserved id `0x0006` is `leanXMSS-Keccak256-2L16`, exercised only in the separate `labs/pq/leanvm` workspace at leanVM `351f7ae4` (bindings 0.19.0). Neither id is active. No independent audit of the leanXMSS implementation was found. See [algorithm-ids.md](algorithm-ids.md) and [kat-sources.md](kat-sources.md).
+
 Access date for every web source: **2026-11-11**. Standards pins are in [`standards.md`](standards.md). Measured speed is in [`lab-results-2026-11-11.md`](lab-results-2026-11-11.md). Speed is not assurance.
 
 ## 1. Method and evidence tags
@@ -20,14 +22,30 @@ Access date for every web source: **2026-11-11**. Standards pins are in [`standa
 
 | Role | Crate and pin | Why |
 |---|---|---|
-| ML-DSA, primary | RustCrypto `ml-dsa =0.1.2`, features `alloc`, `getrandom` | Pure Rust, no `unsafe` in `src/`. Owned by the RustCrypto signatures team. Stable since 0.1.0 (2026-05-17), latest release 2026-10-31. Its CHANGELOG shows active constant-time fixes. Not audited |
-| ML-DSA, cross-check | `fips204 =0.5.0`, features `default-rng` and the three sets | Pure Rust, no `unsafe`. States a source-level constant-time claim with dudect measurements. One maintainer. Used to show how far two pure-Rust libraries differ on the same loop |
-| SLH-DSA | `fips205 =0.5.0`, features `default-rng`, `slh-dsa-shake-128s`, `-128f`, `-192f` | Pure Rust, no `unsafe`. Only stable pure-Rust FIPS 205 crate with a release in 2026 (0.5.0 on 2026-10-23). RustCrypto `slh-dsa` is not used: its stable line is 0.1.0 of 2024-08-18 and its 0.2 line is still a release candidate (section 3, row R3) |
+| ML-DSA, primary | RustCrypto `ml-dsa =0.1.2`, features `alloc`, `getrandom`, `zeroize` | Pure Rust, no `unsafe` in `src/`. Owned by the RustCrypto signatures team. Stable since 0.1.0 (2026-05-17), latest release 2026-10-31. Its CHANGELOG shows active constant-time fixes. Not audited |
+| ML-DSA, cross-check | `fips204 =0.5.1`, features `default-rng` and the three sets | Pure Rust, no `unsafe`. States a source-level constant-time claim with dudect measurements. One maintainer. Used to show how far two pure-Rust libraries differ on the same loop |
+| SLH-DSA | `fips205 =0.5.0`, features `default-rng`, `slh-dsa-sha2-128s`, `slh-dsa-shake-128s`, `-128f`, `-192f` | Pure Rust, no `unsafe`. Only stable pure-Rust FIPS 205 crate with a release in 2026 (0.5.0 on 2026-10-23). RustCrypto `slh-dsa` is not used: its stable line is 0.1.0 of 2024-08-18 and its 0.2 line is still a release candidate (section 3, row R3) |
 | ECDSA baseline | `k256 0.13.4`, the workspace pin (feature `ecdsa` only) | What `xone-primitives` uses today. Same loop |
+| TLS provider | `rustls =0.23.46` with `aws-lc-rs =1.19.0` (`aws-lc-sys =0.47.0`), `prefer-post-quantum` | Gives X25519MLKEM768 first with X25519, P-256 and P-384 kept, on every rustls config (RPC, signer, ethstats, rpc-client). RPC listeners also take the opt-in `--rpc.tls.policy tls13` and `--rpc.tls.policy pq-only` (`X25519MLKEM768` only); see [`docs/ops/rpc-tls.md`](../ops/rpc-tls.md). C and assembly in `aws-lc-sys`; pins and build needs in [`keystore.md`](keystore.md) section 3 |
 | ML-KEM-768 | `fips203 =0.5.0`, features `default-rng`, `ml-kem-768` | Pure Rust, no `unsafe`, the same maintainer and constant-time claim as `fips204`. Lab input for the hybrid handshake prototype (`labs/pq/src/kem.rs`) only. A shipping KEM needs its own review and audit row first |
-| Lab precompiles | `ml-dsa =0.1.2` (EIP-8355), `sha3 =0.10.9` (SHAKE256 for Falcon hash-to-point), Falcon-512 verify written in `labs/pq/src/precompile.rs`, `secp256k1 0.30` as the ECRECOVER reference | Models EIP-8355 and EIP-8052 call shapes and gas. The Falcon code is lab code checked against 200 KATs, not a reviewed implementation. Results: [`precompile-lab.md`](precompile-lab.md) |
+| BEP-708 RLPx v5 lab | `curve25519-dalek =5.1.0` (X25519 via `MontgomeryPoint::mul_clamped`, all-zero output rejected), `hmac =0.12.1` with `sha2 0.10` (HKDF-SHA256 per RFC 5869, written in `labs/pq/src/rlpx_v5.rs`), `fips203 =0.5.0` (ML-KEM-768) | Models BSC draft BEP-708 (`docs/pq/hybrid-kem.md`). Checked against RFC 5869 case 1, RFC 7748 section 6.1, and a lab vector that the Go standard library (`crypto/mlkem`, `crypto/ecdh`, `crypto/hkdf`) reproduces byte for byte (`labs/pq/xcheck/bep708`). Lab input only; a shipping RLPx KEM would use `aws-lc-rs` and needs its own row |
+| Lab precompiles | `ml-dsa =0.1.2` (EIP-8355), `sha3 =0.10.9` (SHAKE256 for Falcon hash-to-point), Falcon-512 verify written in `labs/pq/src/precompile.rs`, `secp256k1 0.33` as the ECRECOVER reference | Models EIP-8355 and EIP-8052 call shapes and gas. The Falcon code is lab code checked against 200 KATs, not a reviewed implementation. Results: [`precompile-lab.md`](precompile-lab.md) |
+| Falcon-512, profile pair (`ecdsa+falcon512`) | `fn-dsa =0.4.0` (Thomas Pornin), no default features, in `xone-pq-profile` only | Pure Rust, keygen and verify integer-only; signing uses native `f64` on x86_64 and aarch64 (SSE2/NEON, strict IEEE-754) and emulated floats elsewhere, constant-time on a best-effort basis per its README. Implements the pre-draft FN-DSA (FIPS 206 not published): its README says keys and signatures may change before 1.0, hence the exact pin. The profile stores header `0x29` and restores `0x39` for the pinned FN-DSA verifier. The NTT key representation and little-endian hash-to-point differ from the round-3 EVM verifier. See the [5053 wire notes](../../labs/pq/signet/README.md#the-5053-run). Not audited |
+| Falcon-1024, profile pair (`ecdsa+falcon1024`) | Same `fn-dsa =0.4.0` pin, degree 1,024 | Uses NTT key coefficients and little-endian hash-to-point. The profile stores header `0x2a` and restores `0x3a` for FN-DSA verification. See the [Falcon-1024 vectors](../../spec/pq/vectors/README.md#files). Not audited |
 
 Not in the lab: FFI libraries (R7-R10), `libcrux` (R11, R12). Reasons are in the rows. A pure-Rust choice means no C toolchain and no FFI in the lab, as the task asked.
+
+### 2b. Shipping code path, `rlpx-pq` feature only (7 Dec 2026)
+
+| Role | Crate and pin | Where it is used | Rollback |
+|---|---|---|---|
+| ML-KEM-768 (`aws_lc_rs::kem::ML_KEM_768`), X25519 (`aws_lc_rs::agreement`), HKDF-SHA256 (`aws_lc_rs::hkdf`) | `aws-lc-rs =1.19.0` (`aws-lc-sys =0.47.0`), already linked for rustls; features `aws-lc-sys`, `alloc` | `crates/xone-net/src/ecies_pq/kem.rs`, built only with the default-off cargo feature `rlpx-pq` (BEP-708 RLPx v5, experimental, devnet-only, `--rlpx.pq`). Not in any release profile. | Delete the feature and `src/ecies_pq`: one revert, no datadir or wire state survives. |
+
+This row is a use of a library that is already in the tree, not an approval of it. It is not module validation and it carries no assurance claim; section 4 and section 8 apply to it as they do to the TLS provider above. ML-KEM key generation and encapsulation are random in this API, so the deterministic lab vector covers the key schedule and X25519 only.
+
+### 2a. Secret destruction rule (pass/fail)
+
+A PQ library that a fork ships must destroy its secret and intermediate values as soon as it no longer needs them. FIPS 203 s.3.3, FIPS 204 s.3.6.3, FIPS 205 s.3.1 and SP 800-227 s.3.2 rule RS5 state this duty. The library must enable its `zeroize` feature, or show an equal behavior. A library that does neither fails the rule. Section 6, column "Zeroization of secrets", records the state of each row. The lab follows the same rule: `pqkey` keeps the root, derived seeds and stored secrets in `zeroize::Zeroizing`.
 
 ## 3. Register: identity and supply chain
 
@@ -66,6 +84,25 @@ Excluded: `pqcrypto-dilithium 0.5.0` (2023-10-16) and `pqc_dilithium 0.2.0`. The
 | R12 | **none stated**. README: portable and AVX2 code, and the generic high-level code, formally verified (`hax`, F*). Status file `proofs/verification_status.md` not in the `.crate` | README: constant-time is "best-effort"; `check-secret-independence` feature type-checks secret independence at compile time for the portable path; off by default | Not re-run | none for `libcrux-ml-kem` itself; shares the `libcrux-sha3`, `-secrets`, `-intrinsics` advisories above |
 | B1 | NCC Group, report linked from the README: `research.nccgroup.com/2023/08/30/public-report-entropy-rust-cryptography-review/`. README: two high severity issues were found (ECDSA and Schnorr) and "have since been corrected". The audited version is not stated in the README. Scope beyond that was not read | README: designed so secret-dependent operations run in constant time using `subtle`. "Not suitable" for processors with variable-time multiplication | Not run | See section 5: `crypto-bigint 0.5.5` |
 
+## 4a. Machine-checked assurance decision (7 Dec 2026)
+
+Option (a) chosen, 2026-12-07: no formal-verification work now.
+
+Why: R11 (`libcrux-ml-dsa 0.0.11`) is pre-1.0, its `hax` and F* verification covers a subset of the code, it has 35 `unsafe` lines, and RUSTSEC-2026-0076, -0077, -0125 and -0126 were read against it. The lab pins `ml-dsa =0.1.2` and `fips204 =0.5.1`.
+
+Stated assurance level for the PQ verifiers a fork would ship: known-answer vectors (ACVP, Wycheproof) plus differential fuzzing across two implementations. Nothing more is claimed. This register makes no correctness or security claim.
+
+Machine-checked scope per register row:
+
+| Rows | Machine-checked scope |
+|---|---|
+| R11, R12 | A subset only: portable and AVX2 field arithmetic, NTT and serialization, via `hax` and F*, as the README says. Not read or re-run by us. |
+| R1 to R10, B1 | None stated in the README; not checked further. |
+
+Constant time stays the dudect item in [cost-lab-plan.md](cost-lab-plan.md).
+
+Revisit before gate Q-3 (independent audit) of any governed fork ([proposals/governance-activation.md](proposals/governance-activation.md)), or earlier when a 1.0 library has a verified verify path and no open advisories.
+
 ## 5. Observation for the security owner: shipping tree, not PQ
 
 `cargo tree -p xone -e normal -i crypto-bigint` shows `crypto-bigint 0.5.5` in the shipping binary through `k256 0.13.4` (`xone-primitives`). RustSec has **RUSTSEC-2026-0387** (2026-10-23, `crypto-bigint`): "Multiple timing variability issues in operations intended to be constant-time", patched from 0.7.6, no unaffected range listed, so 0.5.5 is not patched. Whether the 0.5.x line contains the listed branches was not checked. The shipping paths use ECDSA recovery and verification on public data; the exposure is signing with a secret key (test code, the planned signer). A `k256 0.14.0` exists (2026-07-08). Upgrading `k256` is a separate item; this lab does not change the shipping tree. The same advisory database also lists `cmov`, `ctutils` and `keccak` entries that the lab's PQ tree already satisfies (`cmov 0.5.4`, `ctutils 0.4.8`, `keccak 0.1.6` are above the patched versions).
@@ -74,7 +111,7 @@ Excluded: `pqcrypto-dilithium 0.5.0` (2023-10-16) and `pqc_dilithium 0.2.0`. The
 
 | Id | Entropy source | Zeroization of secrets | Platform support | unsafe, asm and FFI (grep, not geiger) |
 |---|---|---|---|---|
-| R1 | OS RNG through the `getrandom` feature (`Generate`). `sign_randomized` takes a caller `TryCryptoRng` (rand_core 0.10). The default `Signer` impl is the deterministic FIPS 204 variant | Optional feature `zeroize`, **off by default**. `SigningKey` has a `Drop`; `ZeroizeOnDrop` only with the feature. 0.1.2 wires `shake/zeroize`. The lab does not enable it (no real keys) | `no_std`. MSRV 1.87. Pure Rust with no `unsafe`, so no SIMD intrinsics: portable code only | 0 `unsafe` in 3,899 lines of `src/`. No `forbid(unsafe_code)` attribute, so it is not enforced. No asm, no FFI |
+| R1 | OS RNG through the `getrandom` feature (`Generate`). `sign_randomized` takes a caller `TryCryptoRng` (rand_core 0.10). The default `Signer` impl is the deterministic FIPS 204 variant | Optional feature `zeroize`, **off by default**. `SigningKey` has a `Drop`; `ZeroizeOnDrop` only with the feature. 0.1.2 wires `shake/zeroize`. The lab enables it, pinned at `=0.1.2` (section 2a) | `no_std`. MSRV 1.87. Pure Rust with no `unsafe`, so no SIMD intrinsics: portable code only | 0 `unsafe` in 3,899 lines of `src/`. No `forbid(unsafe_code)` attribute, so it is not enforced. No asm, no FFI |
 | R2 | OS RNG or caller RNG | Optional feature `zeroize` ("memory zeroing for all cryptographic secrets"), off by default | `no_std`. MSRV 1.87 | 0 `unsafe` in 2,603 lines |
 | R3a | Caller `rand_core 0.6` RNG | No `zeroize` reference in `src/` (0) and no `Drop` impls | MSRV 1.75 | 0 in 3,370 lines |
 | R3b | Same | Optional `zeroize` feature, 2 `Drop` impls | `no_std`, MSRV 1.85 | 0 in 3,631 lines |
@@ -111,10 +148,67 @@ SHA-256 of the `.crate` files read. Re-pinning needs a new row and a new access 
 | `libcrux-ml-dsa-0.0.11` | `31f8706f014055bed7b2706efb8e646e4590d95e447dfc146be2ed4705920dda` |
 | `libcrux-ml-kem-0.0.11` | `4ceed00367748ec0b545bc4a7b0521f8c9fd476d02484340f0a95b0f45f828cd` |
 
+## 7a. Vector sources run against the lab verifiers (2026-12-05)
+
+| Source | Pin | Run against | Result |
+|---|---|---|---|
+| Bor pull request `mldsa65Verify.json`, sha256 `a478e1d1f5d2233e43f02afca387d535689b5bac5c1c962a5116d95bf412a88d` | head `133a55d9252d4b21c140fe1a3d1507dc71d14493` | lab `MLDSA65` precompile (`ml-dsa` 0.1.2) and `fips204` 0.5.0 | 362 of 362 rows give Bor's 1/0 (three ACVP-derived rows not copied) |
+| Bor pull request `slhdsaSha2128sVerify.json`, sha256 `f9b5034d7fd4f0ba1688c198a147bfa5a18d8081d24db0e73643e4c67193838d` | same head | `fips205` 0.5.0, SLH-DSA-SHA2-128s (the scheme of id `0x0004`) | 76 of 76 rows match |
+| C2SP Wycheproof `mldsa_{44,65,87}_sign_{seed,noseed}_test.json` (Apache-2.0) | `d17cc89fa5c8f4f4d378b5385ebf75da5d0926c9` | `ml-dsa` (seed files) and `fips204` (all) | 438 of 438 non-`Internal` rows |
+| NIST ACVP-Server ML-DSA keyGen, sigGen, sigVer (private tree, no licence file) | `c719d09ba78c58c8a2083f0967c23fafb2e088bc` | `ml-dsa` and `fips204` | subset passes |
+| `ml-dsa` vs `fips204` sign/verify cross-test (44, 65, 87) | n/a | `labs/pq/tests/mldsa_cross.rs` | passes |
+
+Committed subsets and the commands for the full runs: `labs/pq/testdata/bor-2516/README.md`, `wycheproof-sign/README.md`. Lab only; no scheme is active.
+
+## 7b. Verdict-freeze rule for consensus verify libraries
+
+A consensus verify library is a crate whose accept or reject answer decides block, transaction, precompile or quorum-certificate validity. Rule:
+
+1. A version change of a consensus verify library is a consensus change, not a dependency refresh. This includes a change of the native code it resolves to (for example `secp256k1-sys`), even when only `Cargo.lock` changes.
+2. Before merge, the change shows identical verdicts between the old and the new version across the full KAT, ACVP, Wycheproof and project vector sets of that library. "Identical" means the same accept or reject on every row, not only the same pass count.
+3. Any verdict change ships only behind a fork row: the bump merges only as that fork row's change, the verdicts stay identical until the row activates, and every differing row is listed in the record of item 4 and covered by the row. A bump with a verdict change and no fork row does not merge. Adding a fork row is an owner decision; this section adds none and sets no fork block.
+4. The vector run is part of the bump itself, and its result (old and new version, vector sets, row counts, date) is recorded in the table below.
+
+Covered crates. Pins are from `Cargo.toml` and `Cargo.lock` at the head this section was written against.
+
+| crate | pin | vector sets | last verdict check |
+|---|---|---|---|
+| `ml-dsa` | `=0.1.2` (`crates/xone-evm/Cargo.toml`, optional, feature `pq-devnet`; lock 0.1.2) | Bor `mldsa65Verify.json`, Wycheproof ML-DSA seed files, ACVP subset, `ml-dsa` vs `fips204` cross-test (section 7a) | unknown: section 7a records runs on this pin only; there is no old-versus-new record |
+| `fips205` | `=0.5.0` (`crates/xone-evm/Cargo.toml`, optional, feature `pq-devnet`, feature `slh-dsa-sha2-128s`; lock 0.5.0) | Bor `slhdsaSha2128sVerify.json`, ACVP SLH-DSA subset (section 7a) | unknown: section 7a records runs on this pin only; there is no old-versus-new record |
+| `secp256k1` (libsecp256k1 binding: ecrecover, and the recovery step of seal and quorum-certificate checks via `xone-primitives`) | `0.33` (workspace `Cargo.toml`, range, not exact; lock 0.33.1 with `secp256k1-sys` 0.14.1) | project vector: `crates/xone-evm/tests/precompile_backends.rs` against `tests/data/precompile_backends.txt` (output hashes recorded on the previous backends); Wycheproof and other sets for this crate: unknown | unknown: the test compares to a file recorded on the previous backends, with no dated old-versus-new run on file |
+| `k256` (low-S check of seals and quorum certificates in `xone-consensus`) | `0.13` (workspace `Cargo.toml`, range, not exact; lock 0.13.4; the lock file also holds 0.14.0 for other dependents) | project unit tests in `crates/xone-consensus/src/v2/cert.rs`; other sets: unknown | unknown: no old-versus-new record |
+
+15 Dec 2026: `Cargo.lock` now holds `lean_xmss` 0.1.0 twice. One is the existing 144-bit pin, leanVM `c61a17c4`, unchanged. The other is a second lab-only package, `lean_xmss_160`, which is [leanVM’s 160-bit change](https://github.com/leanEthereum/leanVM/pull/1182) at `54f18e6c` (160-bit set, 40-byte public key, 2,264-byte signature). `ci/verdict-freeze.lock` records both. This is not a version change of the 144-bit library. Every 144-bit accept and reject path still resolves to the same source, so there is no old-versus-new pair for item 2. The 160-bit library is a new verify path of a new lab row pair (`ecdsa+leanxmss160`), off in every default and release build. Its verdicts are covered by the `xone-pq-profile` and `xone-consensus` lab tests: accepted at its leaf, refused by the 144-bit verifier and for another message. No KAT, ACVP or Wycheproof set exists for it yet. If upstream changes the parameters, this is a new pin and keys made on `54f18e6c` must be regenerated.
+
+16 Dec 2026: the 160-bit leanVM pull request merged on 15 Dec 2026 as `f8e8dad1` (head `1c463adf`). Between `54f18e6c` and the merge commit `crates/lean_xmss` changes only in secret wiping and a `hash_secret` refactor of the same hashes, and `crates/lean_xmss/tests/` (the known answer, its 11 reject cases and the pinned pruned public keys) is byte-identical (SOURCE-READ, `git diff`). Those upstream known answers are now copied to `conformance/pq-sig/leanxmss160/` and run against the pin by `crates/xone-pq-profile/tests/leanxmss160_upstream_kat.rs`, through the serial and the parallel key build. The pin stays on the fork commit `0f4c99b4`, because upstream has no parallel key build; no key made on the pin changes.
+
+15 Dec 2026, leanxmss160 parallel keygen: `lean_xmss_160` moves to the fork commit `0f4c99b4` (`AnilChinchawaleXDC/leanVM`, branch `xmss-parallel-keygen`), which is `54f18e6c` plus a parallel, resumable key build (`pruned_parallel`). The verify path, the signature and the public key are unchanged (the commit adds a build function and touches no verify code), so there is no old-versus-new verdict pair; `ci/verdict-freeze.lock` is unchanged (still `lean_xmss 0.1.0 0.1.0`). The lab tests of `xone-pq-profile` and `xone-consensus` still pass on it. See `docs/pq/leanxmss160-parallel-keygen-2026-12-15.md`.
+
+17 Dec 2026: the record also names `sha3` (every version the lock holds: `0.10.9`, `0.11.0`, `0.12.0`), `fn-dsa` `0.4.0` and `slh-dsa` `0.2.0`, and the resolved commit of each `lean_xmss` git source. No version of those crates moved. Check (b) now requires an exact pin for `sha3`, `fn-dsa` and `slh-dsa` as well. `labs/pq/tests/verdict_freeze.rs` compares Falcon-512 and Falcon-1024: each fitting round-3 known-answer vector through the devnet verifier and through `fn-dsa`, one fixed `fn-dsa` signature per degree, a flipped message byte of every fitting vector, and a flipped signature byte of the first vector and of the fixed signature. The two verifiers do not accept each other's signatures. Both reject a mutated one.
+
+17 Dec 2026: `fips204` moves from `=0.5.0` to `=0.5.1`. The 0.5.1 release is the same API. It reduces every input of the inverse NTT, which closes a possible 32-bit overflow while verifying a chosen public key and signature (RUSTSEC-2026-0682). The release notes say results are unchanged except on inputs that overflowed, and that no such input is known. `ci/verdict-freeze.lock` records 0.5.1. The rows of `labs/pq/testdata/verdict-freeze/verdicts.tsv` are `ml-dsa` and `fips205`; they do not call `fips204`, so that file is unchanged. The crate is a dev-dependency of the node crates and a normal dependency of `pq-lab` and the fuzz crate.
+
+Two of the four rows are ranges, not exact pins. A range lets `cargo update` change a verdict path without a diff in `Cargo.toml`, only in `Cargo.lock`.
+
+Lab check for `ml-dsa` and `fips205` (implemented, lab only): `labs/pq/tests/verdict_freeze.rs` runs the committed Bor and Wycheproof rows and fixed mutations of the Bor rows (bit flips, truncation) through the pinned libraries and compares each accept or reject with `labs/pq/testdata/verdict-freeze/verdicts.tsv`; it lists every differing row. It also fails when `Cargo.lock` or the exact pin in `crates/xone-evm/Cargo.toml` or `labs/pq/Cargo.toml` differs from the `# pin` lines of that record, so a bump cannot merge without the record being re-made on purpose (`PQ_LAB_VERDICT_BLESS=1`; the reviewer checks that no verdict moved, or that the move is behind a fork row). It compares one version with the record of the previous one; it does not run old and new side by side. `secp256k1` and `k256` are not covered by it.
+
+Local check for every covered crate (implemented; no workflow edit while Actions is on hold): `ci/check-verdict-freeze.sh`, run by `make premerge` with the lab run `cargo test -p pq-lab --test verdict_freeze`. It (a) fails when `Cargo.lock` holds another version of a covered crate than `ci/verdict-freeze.lock` says (`ml-dsa`, `fips204`, `fips205`, `sha3`, `fn-dsa`, `slh-dsa`, `lean_xmss`, `secp256k1` and its native `secp256k1-sys`, `k256`; every version in the lock, so a lockfile-only bump fails too). For a git package, (a) also compares the resolved commit, so a `lean_xmss` revision change fails while the version stays `0.1.0`. It (b) fails when a `Cargo.toml` declares `ml-dsa`, `fips204`, `fips205`, `sha3`, `fn-dsa` or `slh-dsa` without an exact `=` pin, and (c) fails when the `# pin` lines of the lab verdict record are not the recorded versions. A bump therefore lands only in a change that also edits `ci/verdict-freeze.lock`, which is where the reviewer asks for the old-versus-new vector run of item 2 and the dated row of the table above. It does not run the old version itself; for `secp256k1` and `k256` the vector sets of item 2 are still to be named.
+
 ## 8. What this register does not establish
 
-- No library was reviewed by a person. No library was run against NIST vectors by this work.
-- No constant-time test was run. Claims above are the crates' own statements or advisories.
+- No library was reviewed by a person. Vector runs are listed in section 7a; they are not an audit.
+- A reduced dudect-style harness exists (`labs/pq/tests/timing_dudect.rs`, row Q10 of [cost-lab-plan.md](cost-lab-plan.md)) for R1, R4, R5 and R6 (sign, decapsulate). R2, R11 and R12 are not covered. No Valgrind harness exists. Stock Valgrind memcheck would not flag variable-latency instructions such as division, so it could not have found the R1 advisory class. Claims above are the crates' own statements or advisories.
+- Timing results, dudect only, wording "no leak detected at n samples" or "leak detected". Label: shared build host under load; a pass is weak evidence, not a constant-time claim. Run of 7 Dec 2026, release build, one pinned core, n = 20,000, threshold max |t| > 4.5, load average 11.9 to 19.3 around the runs:
+
+| Id | Operation | dudect result | memcheck result |
+|---|---|---|---|
+| R1 | ML-DSA-65 sign | no leak detected at n=20,000 (max \|t\| 1.76), after the harness fix below | no harness |
+| R4 | ML-DSA-65 sign | no leak detected at n=20,000 (max \|t\| 1.65) | no harness |
+| R5 | ML-KEM-768 decapsulate | no leak detected at n=20,000 (max \|t\| 1.13) | no harness |
+| R6 | SLH-DSA-SHAKE-128f sign | no leak detected at n=20,000 (max \|t\| 1.87) | no harness |
+
+- R1 first run reported "leak detected" (max |t| 63.62 at n=20,000; 199.53 at n=200,000). The attempt-count check found a harness confound: `ml-dsa` `Signer::sign` is deterministic, so the fixed-key class had one constant rejection-attempt count. With a fresh random `rnd` per call the row shows no leak at n=20,000. R1 was not marked ineligible.
+- Proposed rule (approved by the owner 7 Dec 2026): "no leak detected" at the written n is required for a library to be eligible before Gate Q-3. A result is input to the audit, not a replacement for it.
 - Counts of `unsafe` do not include dependencies and are not a `cargo geiger` report.
 - RustSec was read as of 2026-11-11. An empty result means no entry in that database, not that no bug exists.
 - Not covered: `mldsa-native` and `slhdsa-c` (the upstream C code liboqs 0.16.0 now uses), other languages, hardware modules, and any library not on crates.io.

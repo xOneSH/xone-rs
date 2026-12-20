@@ -2,7 +2,7 @@
 """The turn table of one validator, from chain data only (the mint-gate skill: count turns from the chain, not from
 the candidate's log). Reads a geth-XDC node over its loopback HTTP RPC.
 
-    turns.py GETH_URL VALIDATOR [FROM [TO|latest]]
+    turns.py GETH_URL VALIDATOR [FROM [TO|latest [EPOCH]]]
 
 For every V2 round from the round of block FROM to the round of block TO, the leader is
 `masternodes[round % epoch % len]` in the masternode list of the round's epoch (geth `engine_v2/mining.go:67`;
@@ -14,7 +14,7 @@ import json, sys, urllib.request
 
 url, me = sys.argv[1], sys.argv[2].lower()
 lo = int(sys.argv[3]) if len(sys.argv) > 3 else 31
-EPOCH = 30
+EPOCH = int(sys.argv[5]) if len(sys.argv) > 5 else 30  # 30 is the Gate D devnet; Apothem and mainnet use 900
 
 
 def call(method, params):

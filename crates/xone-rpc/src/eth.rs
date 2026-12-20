@@ -23,7 +23,6 @@ pub fn register(r: &mut Registry) {
     // (`ChainConfig.Timestamp(f)` is nil for all of them): the archive answers three nulls
     // on Apothem and net2040 (`conformance/vectors/rpc/*/eth_config.jsonl`).
     r.add("eth_config", Cost::C0, eth_config);
-    crate::db_maint::register_eth(r);
     r.add("eth_capabilities", Cost::C0, capabilities);
     r.add("eth_chainId", Cost::C0, |c, _| {
         Ok(q(c.be.chain.spec().chain_id))
@@ -258,7 +257,8 @@ fn fork_config(
     activation: u64,
     at: u64,
 ) -> Value {
-    let fork = xone_chainspec::eip7910::fork_hash_at(spec.genesis_hash, info, at);
+    // The peers' fork list: every block fork passed, the time forks up to `at`.
+    let fork = spec.fork_schedule.id(spec.genesis_hash, u64::MAX, at).hash;
     let mut m = serde_json::Map::new();
     m.insert("activationTime".into(), json!(activation));
     if let Some(b) = xone_chainspec::eip7910::active_blob_schedule(info, at) {
@@ -498,7 +498,7 @@ pub(crate) fn state_at(c: &Ctx, p: &Params, i: usize) -> Result<StateAt, RpcErro
 /// of its last slot change. A backend that serves no proofs answers `row`.
 pub(crate) fn storage_root(c: &Ctx, block: B256, a: Address, row: B256) -> B256 {
     c.be.state
-        .get_proof(block, a, &[])
+        .get_proof(block, a, &[], c.cancel)
         .map_or(row, |p| p.storage_root)
 }
 
@@ -672,19 +672,25 @@ pub(crate) fn block_receipts(c: &Ctx, p: &Params) -> R {
 pub(crate) fn receipts_json(c: &Ctx, b: &BlockView) -> R {
     c.be.chain.history(Class::Receipt, b.header.number)?;
     let rc = c.receipts_of(b.hash, || RpcError::server("receipts not found"))?;
-    let id = c.be.chain.spec().chain_id;
+    let spec = c.be.chain.spec();
     let mut out = Vec::with_capacity(b.txs.len());
-    // One pass: the first log index of each receipt is the running count of the ones before.
+    // One pass: the first log index and, under EIP-8116, the gas sum of the receipts before.
     let mut first_log = 0usize;
+    let mut sum_before = 0u64;
+    let per_tx = spec.is_eip8116_at(b.header.timestamp);
     for (i, t) in b.txs.iter().enumerate() {
         out.push(receipt_json_at(
             t,
             &rc,
             i,
             first_log,
-            &loc(c.be.chain.spec(), b, i),
-            id,
+            sum_before,
+            &loc(spec, b, i),
+            spec,
         )?);
+        if per_tx {
+            sum_before = sum_before.saturating_add(rc.get(i).map_or(0, |r| r.cumulative_gas_used));
+        }
         first_log += rc.get(i).map_or(0, |r| r.logs.len());
     }
     Ok(Value::Array(out))
@@ -717,7 +723,7 @@ pub(crate) fn parse_index(s: &str) -> Result<usize, RpcError> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .ok_or_else(bad)?;
-    if d.is_empty() || (d.len() > 1 && d.starts_with('0')) {
+    if d.is_empty() || (d.len() > 1 && d.starts_with('0')) || !crate::types::all_hex(d) {
         return Err(bad());
     }
     let v = u64::from_str_radix(d, 16).map_err(|_| bad())?;
@@ -764,7 +770,7 @@ fn raw_tx_by_hash(c: &Ctx, p: &Params) -> R {
         .values()
         .chain(queued.values())
         .flatten()
-        .find(|raw| keccak256(raw) == h)
+        .find(|raw| xone_executor::tx::tx_hash(raw) == h)
         .map_or(Value::Null, |t| hex(t)))
 }
 
@@ -806,7 +812,8 @@ fn tx_by_sender_and_nonce(c: &Ctx, p: &Params) -> R {
         .chain(queued.get(&who))
         .flatten()
     {
-        if xone_executor::tx::decode(raw, chain_id).is_ok_and(|t| t.from == who && t.nonce == nonce)
+        if xone_executor::tx::decode_stored(raw, chain_id, None)
+            .is_ok_and(|t| t.from == who && t.nonce == nonce)
         {
             return tx_json(raw, chain_id, None);
         }
@@ -854,7 +861,7 @@ pub(crate) fn receipt_of(c: &Ctx, hash: B256) -> R {
         &rc,
         i,
         &loc(c.be.chain.spec(), &b, i),
-        c.be.chain.spec().chain_id,
+        c.be.chain.spec(),
     )
 }
 
@@ -867,7 +874,10 @@ fn balance(c: &Ctx, p: &Params) -> R {
 
 fn tx_count(c: &Ctx, p: &Params) -> R {
     let a = p.address(0)?;
-    if matches!(p.opt(1).and_then(Value::as_str), Some("pending")) {
+    // under `--rpc.pending-block empty` and `none` the pending nonce is the head state's, as the
+    // pending balance is: the pending block holds no pool transaction
+    if matches!(p.opt(1).and_then(Value::as_str), Some("pending")) && c.be.pool.pending_shows_pool()
+    {
         if let Some(n) = c.be.pool.pending_nonce(a) {
             return Ok(q(n));
         }
@@ -904,6 +914,9 @@ fn storage(c: &Ctx, p: &Params) -> R {
             "storage key too long (want at most 32 bytes): \"{key}\""
         )));
     }
+    if !crate::types::all_hex(digits) {
+        return Err(RpcError::invalid_params("invalid storage key"));
+    }
     let k = U256::from_str_radix(digits, 16)
         .map_err(|_| RpcError::invalid_params("invalid storage key"))?;
     let v = query_at(c, p, 2, |s| s.storage(a, B256::from(k)))?;
@@ -911,13 +924,13 @@ fn storage(c: &Ctx, p: &Params) -> R {
 }
 
 pub(crate) fn proof_slot_key(s: &str) -> Result<B256, RpcError> {
-    let k = U256::from_str_radix(
-        s.strip_prefix("0x")
-            .or_else(|| s.strip_prefix("0X"))
-            .ok_or_else(|| RpcError::invalid_params("invalid storage key"))?,
-        16,
-    )
-    .map_err(|_| RpcError::invalid_params("invalid storage key"))?;
+    let d = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .filter(|d| crate::types::all_hex(d))
+        .ok_or_else(|| RpcError::invalid_params("invalid storage key"))?;
+    let k =
+        U256::from_str_radix(d, 16).map_err(|_| RpcError::invalid_params("invalid storage key"))?;
     Ok(B256::from(k))
 }
 
@@ -962,7 +975,7 @@ pub(crate) fn get_proof(c: &Ctx, p: &Params) -> R {
             "eth_getProof is not served on pending",
         ));
     };
-    let proof = c.be.state.get_proof(h, a, &slots)?;
+    let proof = c.be.state.get_proof(h, a, &slots, c.cancel)?;
     // A missing account has zero code hash and storage root, as geth reports them on every chain
     // (`StateDB.GetCodeHash`/`GetStorageRoot` of a nil object; the same on Ethereum). geth-XDC xdc.28
     // answers the same on Apothem; XDPoSChain does not serve eth_getProof.
@@ -1080,7 +1093,7 @@ fn get_multi_proof(c: &Ctx, p: &Params) -> R {
         ));
     };
     let header = c.be.chain.header(h).ok_or_else(no_header)?;
-    let proofs = c.be.state.get_multi_proof(h, &targets)?;
+    let proofs = c.be.state.get_multi_proof(h, &targets, c.cancel)?;
     Ok(json!({
         "blockHash": h256(h),
         "stateRoot": h256(header.state_root),
@@ -1091,13 +1104,32 @@ fn get_multi_proof(c: &Ctx, p: &Params) -> R {
     }))
 }
 
+/// The call of argument 0, run at block argument 1. Under XDC rules its `authorizationList` is kept where
+/// the chain takes type 4 at that block ([`call_block`]), as [`fork_gate`] judges Ethereum call fields.
 fn call_request(c: &Ctx, p: &Params) -> Result<CallRequest, RpcError> {
-    crate::call_args::parse(
-        p.obj(0)?,
-        c.limits.call_gas_cap,
-        c.be.chain.spec().chain_id,
-        c.be.chain.spec().ethereum_rules,
-    )
+    let o = p.obj(0)?;
+    let spec = c.be.chain.spec();
+    let listed = o.get("authorizationList").is_some_and(|v| !v.is_null());
+    // the block is resolved only for a list, so every other call keeps its error order
+    let (number, time) = if listed && !spec.ethereum_rules {
+        call_block(c, p, 1)?
+    } else {
+        (0, 0)
+    };
+    crate::call_args::parse_at(o, c.limits.call_gas_cap, spec, number, time)
+}
+
+/// The number and time of the block a call at block argument `i` runs on: the block itself, or on
+/// pending the next block (head + 1) with the head's time, a lower bound of its time.
+fn call_block(c: &Ctx, p: &Params, i: usize) -> Result<(u64, u64), RpcError> {
+    let time = |h: B256| c.be.chain.header(h).map_or(0, |h| h.timestamp);
+    Ok(match state_at(c, p, i)? {
+        StateAt::Block(n, h) => (n, time(h)),
+        StateAt::Pending => {
+            let (n, h) = c.be.chain.head();
+            (n.saturating_add(1), time(h))
+        }
+    })
 }
 
 /// The call of argument 0 with the overrides of arguments 2 (state) and 3 (block).
@@ -1202,6 +1234,20 @@ fn create_access_list(c: &Ctx, p: &Params) -> R {
 }
 
 pub(crate) fn send_raw(c: &Ctx, p: &Params) -> R {
+    // `--rpc.validator`: every route to the pool (eth_, debug_batchSendRawTransaction, graphql, bundles) ends here
+    if c.limits.deny_submission {
+        return Err(RpcError::new(
+            -32601,
+            "transaction submission is not available on a validator node",
+        ));
+    }
+    // forward-only keeps nothing in the pool, so an exact duplicate the upstream took lately
+    // would be decoded, recovered and checked again: answer it from the bounded duplicate cache
+    if forward_only(c) {
+        if let Some(h) = c.limits.txforward.known(p.opt(0)) {
+            return Ok(h);
+        }
+    }
     let raw = p.bytes(0)?;
     // geth `Transaction.UnmarshalBinary`: a typed envelope needs a type byte and a payload
     if raw.len() <= 1 && raw.first().is_none_or(|b| *b <= 0x7f) {
@@ -1211,15 +1257,45 @@ pub(crate) fn send_raw(c: &Ctx, p: &Params) -> R {
     // before the pool sees the transaction. Bytes that do not decode go on to the pool, which
     // reports why. The sender is not needed: no recovery.
     if let Ok(t) =
-        xone_executor::tx::decode_from(&raw, c.be.chain.spec().chain_id, Some(Address::ZERO))
+        xone_executor::tx::decode_stored(&raw, c.be.chain.spec().chain_id, Some(Address::ZERO))
     {
         if xone_evm::route::is_special_tx(t.to) {
             return Err(RpcError::server(
                 "don't allow transaction sent to BlockSigners & RandomizeSMC smart contract via API",
             ));
         }
-        check_tx_fee(t.gas_price, t.gas, c.limits.tx_fee_cap)?;
+        let spec = c.be.chain.spec();
+        check_tx_fee(
+            t.gas_price,
+            t.gas,
+            fee_cap_for(t.to, spec.pq_devnet(), c.limits.tx_fee_cap),
+            if spec.ethereum_rules { "ether" } else { "XDC" },
+        )?;
         check_protected(&t, c.limits.allow_unprotected_txs)?;
+    }
+    // `--rpc.send-policy`: recover the sender only when a policy is set, refuse before the pool
+    if let Some(sp) = &c.limits.send_policy {
+        let mut t = xone_executor::tx::decode_stored(&raw, c.be.chain.spec().chain_id, None)
+            .map_err(|e| RpcError::server(e.to_string()))?;
+        t.recover_authorities();
+        let auths: Vec<_> = t
+            .authorities
+            .iter()
+            .zip(&t.authorizations)
+            .map(|(a, auth)| (*a, auth.address))
+            .collect();
+        // warn-only logs the broken rule and returns Ok; a hard refusal is Err
+        sp.check(
+            &t.from,
+            t.to.as_ref(),
+            t.value,
+            t.gas,
+            t.gas_price,
+            &t.data,
+            &auths,
+            xone_executor::tx::tx_hash(&raw),
+        )
+        .map_err(RpcError::server)?;
     }
     if forward_only(c) {
         // every admission check, then the server forwards it; nothing is kept here
@@ -1255,7 +1331,7 @@ fn send_raw_sync(c: &Ctx, p: &Params) -> R {
         Some(Value::Number(n)) => n.as_u64(),
         Some(Value::String(s)) => Some(
             s.strip_prefix("0x")
-                .map_or_else(|| s.parse().ok(), |h| u64::from_str_radix(h, 16).ok())
+                .map_or_else(|| crate::types::dec_u64(s), crate::types::hex_u64)
                 .ok_or_else(|| RpcError::invalid_params("invalid argument 1: not a uint64"))?,
         ),
         Some(_) => return Err(RpcError::invalid_params("invalid argument 1: not a uint64")),
@@ -1353,9 +1429,27 @@ pub(crate) fn check_protected(t: &xone_executor::tx::Tx, allow: bool) -> Result<
     ))
 }
 
+/// The `--rpc.txfeecap` for a transaction to `to`: none for a call to the PQ role-key
+/// registry or the v0.5 `PQRegistry` on a chain that has it (one `register` is about 7.1M gas, about 4.5 XDC at 625 gwei),
+/// the configured cap for every other transaction.
+pub(crate) fn fee_cap_for(to: Option<Address>, pq_devnet: bool, cap: f64) -> f64 {
+    let registry = to == Some(xone_primitives::pq_registry::PQ_ROLE_REGISTRY_ADDRESS)
+        || to == Some(xone_consensus::v2::pq_registry_a1::PQ_REGISTRY_A1_ADDRESS);
+    if registry && pq_devnet {
+        0.0
+    } else {
+        cap
+    }
+}
+
 /// geth `internal/ethapi/api.go` `checkTxFee`: `gasPrice * gas` in ether (the fee cap for a type 2
 /// transaction) above `cap` is refused; a `cap` of 0 is no cap.
-pub(crate) fn check_tx_fee(gas_price: U256, gas: u64, cap: f64) -> Result<(), RpcError> {
+pub(crate) fn check_tx_fee(
+    gas_price: U256,
+    gas: u64,
+    cap: f64,
+    unit: &str,
+) -> Result<(), RpcError> {
     if cap == 0.0 {
         return Ok(());
     }
@@ -1363,7 +1457,7 @@ pub(crate) fn check_tx_fee(gas_price: U256, gas: u64, cap: f64) -> Result<(), Rp
     let fee = wei.to_string().parse::<f64>().unwrap_or(f64::INFINITY) / 1e18;
     if fee > cap {
         return Err(RpcError::server(format!(
-            "tx fee ({fee:.2} ether) exceeds the configured cap ({cap:.2} ether)"
+            "tx fee ({fee:.2} {unit}) exceeds the configured cap ({cap:.2} {unit})"
         )));
     }
     Ok(())
@@ -1444,6 +1538,7 @@ pub(crate) fn log_blocks(
         // The same retention refusal as a range query, never an empty list.
         c.be.chain
             .history_logs_filtered(header.number, header.number, &filter.addresses)?;
+        c.methods.logs_range(1);
         vec![(None, bh)]
     } else {
         // Same type and pending checks as the polling-filter path.
@@ -1461,6 +1556,9 @@ pub(crate) fn log_blocks(
             end("fromBlock", tip.head.0, tip.finalized, tip.safe)?,
             end("toBlock", tip.head.0, tip.finalized, tip.safe)?,
         );
+        // the span as asked, before any limit refuses it: wide scans show even when refused
+        c.methods
+            .logs_range(to.saturating_sub(from).saturating_add(1));
         // geth-XDC eth/filters/filter.go:148-150 refuses an over-wide range before
         // filter.go:233 checks the head, so a huge `toBlock` reports the range limit.
         // Under `ethereum_rules` the head check comes first (Hive rpc-compat).
@@ -1484,9 +1582,6 @@ pub(crate) fn log_blocks(
         c.be.chain
             .history_logs_filtered(from, to, &filter.addresses)?;
         let view = c.be.chain.chain_view(Some((from, to.min(tip.head.0))));
-        if view.generation != tip.generation {
-            return Err(chain_changed());
-        }
         let want = to.min(view.head.0).saturating_sub(from).saturating_add(1);
         if from <= view.head.0 && u64::try_from(view.hashes.len()) != Ok(want) {
             let missing = (from..=to.min(view.head.0))
@@ -1501,8 +1596,9 @@ pub(crate) fn log_blocks(
 
 pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
     let o = p.obj(0)?;
-    let filter = LogFilter::parse(o).map_err(|e| crate::types::arg_err(0, e))?;
-    let (tip, blocks) = log_blocks(c, o, &filter)?;
+    let filter = LogFilter::parse_with(o, c.limits.log_query_limit)
+        .map_err(|e| crate::types::arg_err(0, e))?;
+    let (_, blocks) = log_blocks(c, o, &filter)?;
     // when the log index covers a block, only candidate blocks are loaded.
     // Uncovered retained blocks still take the bloom/receipt path. Missing coverage
     // is never treated as "no matches".
@@ -1571,9 +1667,20 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
                             buf.push(b',');
                         }
                         first = false;
-                        let v = log_json(lg, &l, r.tx_hash, r.tx_index, r.log_offset + j, false);
-                        serde_json::to_writer(&mut buf, &v)
-                            .map_err(|e| RpcError::internal(e.to_string()))?;
+                        crate::json::write_log_json(
+                            &mut buf,
+                            lg,
+                            &l,
+                            r.tx_hash,
+                            r.tx_index,
+                            crate::json::log_index(
+                                c.be.chain.spec(),
+                                h.timestamp,
+                                r.log_offset + j,
+                                j,
+                            ),
+                            false,
+                        );
                         n += 1;
                     }
                 }
@@ -1599,10 +1706,9 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
             Err(_) if b.txs.is_empty() => Default::default(),
             Err(e) => return Err(e),
         };
-        // A new store generation (reorg, prune, persist) mid-scan means the receipts may
-        // not belong to the pinned branch. The client retries. The pinned hashes already
-        // describe one branch, so a later canonical-number flip is not mixed in.
-        if c.be.chain.generation() != tip.generation {
+        // The store generation moves on every commit, so it cannot tell a reorg from a new head.
+        // A pinned block that is no longer canonical at its number is a reorg: the client retries.
+        if at.is_some_and(|n| c.be.chain.hash_by_number(n) != Some(bh)) {
             return Err(chain_changed());
         }
         let _ = at;
@@ -1614,15 +1720,20 @@ pub(crate) fn get_logs(c: &Ctx, p: &Params) -> R {
             let l = loc(c.be.chain.spec(), &b, i);
             // `rc.len() == b.txs.len()` above; the hash is taken only for a matching log.
             let mut tx = None;
-            for lg in &r.logs {
+            for (j, lg) in r.logs.iter().enumerate() {
                 if filter.matches(lg.address, lg.data.topics()) {
                     if !first {
                         buf.push(b',');
                     }
                     first = false;
                     let tx = *tx.get_or_insert_with(|| keccak256(&b.txs[i]));
-                    serde_json::to_writer(&mut buf, &log_json(lg, &l, tx, l.index, idx, false))
-                        .map_err(|e| RpcError::internal(e.to_string()))?;
+                    let at = crate::json::log_index(
+                        c.be.chain.spec(),
+                        l.time,
+                        idx,
+                        u64::try_from(j).unwrap_or(u64::MAX),
+                    );
+                    crate::json::write_log_json(&mut buf, lg, &l, tx, l.index, at, false);
                     n += 1;
                 }
                 idx += 1;
@@ -1655,8 +1766,9 @@ fn packed_logs_with_proof_len(items: usize, logs: usize, proofs: usize) -> usize
 /// error; a partial list is never served.
 pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
     let o = p.obj(0)?;
-    let filter = LogFilter::parse(o).map_err(|e| crate::types::arg_err(0, e))?;
-    let (tip, blocks) = log_blocks(c, o, &filter)?;
+    let filter = LogFilter::parse_with(o, c.limits.log_query_limit)
+        .map_err(|e| crate::types::arg_err(0, e))?;
+    let (_, blocks) = log_blocks(c, o, &filter)?;
     let skip = {
         let useful = !filter.addresses.is_empty() || filter.topics.iter().any(|t| !t.is_empty());
         let lo = blocks.iter().find_map(|(n, _)| *n);
@@ -1716,7 +1828,7 @@ pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
                 });
             }
         };
-        if c.be.chain.generation() != tip.generation {
+        if at.is_some_and(|n| c.be.chain.hash_by_number(n) != Some(bh)) {
             return Err(chain_changed());
         }
         if raw.len() != b.txs.len() {
@@ -1737,12 +1849,18 @@ pub(crate) fn get_logs_with_proof(c: &Ctx, p: &Params) -> R {
             let tx = b
                 .txs
                 .get(i)
-                .map(keccak256)
+                .map(|t| xone_executor::tx::tx_hash(t))
                 .ok_or_else(|| RpcError::internal("receipt without transaction"))?;
             let mut hit = false;
-            for lg in &r.logs {
+            for (j, lg) in r.logs.iter().enumerate() {
                 if filter.matches(lg.address, lg.data.topics()) {
-                    let v = log_json(lg, &l, tx, l.index, idx, false);
+                    let at = crate::json::log_index(
+                        c.be.chain.spec(),
+                        l.time,
+                        idx,
+                        u64::try_from(j).unwrap_or(u64::MAX),
+                    );
+                    let v = log_json(lg, &l, tx, l.index, at, false);
                     bytes += json_len(&v)?;
                     logs.push(v);
                     hit = true;
@@ -1835,8 +1953,8 @@ fn parse_count(p: &Params, i: usize, default: u64) -> Result<u64, RpcError> {
     match p.opt(i) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::String(s)) => match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            Some(h) => u64::from_str_radix(h, 16).map_err(|_| bad()),
-            None => s.parse::<u64>().map_err(|_| bad()),
+            Some(h) => crate::types::hex_u64(h).ok_or_else(bad),
+            None => crate::types::dec_u64(s).ok_or_else(bad),
         },
         Some(Value::Number(n)) => n.as_u64().ok_or_else(bad),
         Some(_) => Err(bad()),
@@ -1903,6 +2021,32 @@ fn effective_gas_price(fee_cap: U256, tip_cap: Option<U256>, base: U256) -> U256
     }
 }
 
+/// Effective per-gas price paid by a decoded transaction in a block with `base` and `blob_price`.
+/// For an EIP-8141 frame transaction, uses `FrameTx::fees` rather than the total `max_fee` field.
+fn tx_effective_price(t: &xone_executor::tx::Tx, base: U256, blob_price: U256) -> U256 {
+    if let Some(f) = &t.frame {
+        return f
+            .fees(f.max_gas(), base, blob_price)
+            .map(|fees| fees.price)
+            .unwrap_or(base);
+    }
+    effective_gas_price(t.gas_price, t.priority_fee, base)
+}
+
+/// Effective per-gas tip paid by a decoded transaction in a block with `base` and `blob_price`.
+/// For an EIP-8141 frame transaction, derives the per-gas tip from `FrameTx::fees` so a high
+/// nominal `max_priority_fee` with `max_fee == max_gas * base` samples as a zero tip.
+fn tx_effective_tip(t: &xone_executor::tx::Tx, base: Option<U256>, blob_price: U256) -> U256 {
+    if let Some(f) = &t.frame {
+        let b = base.unwrap_or(U256::ZERO);
+        return f
+            .fees(f.max_gas(), b, blob_price)
+            .map(|fees| fees.price.saturating_sub(b))
+            .unwrap_or(U256::ZERO);
+    }
+    effective_tip(t.gas_price, t.priority_fee.unwrap_or(t.gas_price), base)
+}
+
 fn gas_price_histogram(c: &Ctx, p: &Params) -> R {
     let count = parse_count(p, 0, HISTOGRAM_DEFAULT_BLOCKS)?.clamp(1, HISTOGRAM_MAX_BLOCKS);
     let (head, _) = c.be.chain.head();
@@ -1933,10 +2077,18 @@ fn gas_price_histogram(c: &Ctx, p: &Params) -> R {
         };
         sampled += 1;
         let base = b.header.base_fee.unwrap_or(U256::ZERO);
+        let blob_price = U256::from(
+            crate::json::loc_blob_fee(
+                c.be.chain.spec(),
+                b.header.timestamp,
+                b.header.excess_blob_gas,
+            )
+            .unwrap_or(0),
+        );
         for raw in &b.txs {
-            let t = xone_executor::tx::decode(raw, id)
+            let t = xone_executor::tx::decode_stored(raw, id, None)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
-            let price = effective_gas_price(t.gas_price, t.priority_fee, base);
+            let price = tx_effective_price(&t, base, blob_price);
             if price < U256::from(2) {
                 skipped_special += 1;
                 continue;
@@ -1994,7 +2146,7 @@ fn reward_row(block_gas_used: u64, mut txs: Vec<(U256, u64)>, pct: &[f64]) -> Ve
     if txs.is_empty() {
         return pct.iter().map(|_| q(0)).collect();
     }
-    txs.sort_by(|a, b| a.0.cmp(&b.0));
+    txs.sort_by_key(|a| a.0);
     let mut idx = 0usize;
     let mut sum = txs.first().map_or(0, |t| t.1);
     pct.iter()
@@ -2041,15 +2193,23 @@ fn fee_rows(
             "receipts of block {n} do not match its transactions"
         )));
     }
+    let blob_price = U256::from(
+        crate::json::loc_blob_fee(spec, b.header.timestamp, b.header.excess_blob_gas).unwrap_or(0),
+    );
     let mut txs: Vec<(U256, u64)> = Vec::with_capacity(b.txs.len());
     let mut prev = 0u64;
     for (t, r) in b.txs.iter().zip(rc.iter()) {
-        let tx = xone_executor::tx::decode(t, spec.chain_id)
+        let tx = xone_executor::tx::decode_stored(t, spec.chain_id, None)
             .map_err(|e| RpcError::internal(e.to_string()))?;
-        let tip_cap = tx.priority_fee.unwrap_or(tx.gas_price);
-        let used = r.cumulative_gas_used.saturating_sub(prev);
+        let used = crate::json::tx_gas_of_receipt(
+            spec,
+            n,
+            b.header.timestamp,
+            r.cumulative_gas_used,
+            prev,
+        )?;
         prev = r.cumulative_gas_used;
-        txs.push((effective_tip(tx.gas_price, tip_cap, base), used));
+        txs.push((tx_effective_tip(&tx, base, blob_price), used));
     }
     let rows = std::sync::Arc::new(txs);
     lock().put(b.hash, rows.clone());
@@ -2061,8 +2221,10 @@ fn fee_history(c: &Ctx, p: &Params) -> R {
     let bad = || RpcError::invalid_params("invalid argument 0: invalid block count");
     let count = match p.opt(0) {
         Some(Value::String(s)) => match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            Some(h) => u64::from_str_radix(h, 16).map_err(|_| bad())?,
-            None => s.parse::<u64>().map_err(|_| bad())?,
+            Some(h) if crate::types::all_hex(h) => u64::from_str_radix(h, 16).map_err(|_| bad())?,
+            Some(_) => return Err(bad()),
+            None if crate::types::all_hex(s) => s.parse::<u64>().map_err(|_| bad())?,
+            None => return Err(bad()),
         },
         Some(Value::Number(n)) => n.as_u64().ok_or_else(bad)?,
         _ => return Err(bad()),
@@ -2112,9 +2274,6 @@ fn fee_history(c: &Ctx, p: &Params) -> R {
     let count = count.min(FEE_HISTORY_MAX_BLOCKS).min(last + 1);
     let first = last + 1 - count;
     let view = c.be.chain.chain_view(Some((first, last)));
-    if view.generation != tip.generation {
-        return Err(chain_changed());
-    }
     if u64::try_from(view.hashes.len()) != Ok(last.saturating_sub(first).saturating_add(1)) {
         return Err(no_header());
     }
@@ -2126,7 +2285,7 @@ fn fee_history(c: &Ctx, p: &Params) -> R {
     let mut blob_fees_next = q(0);
     for (n, h) in &view.hashes {
         let n = *n;
-        if c.be.chain.generation() != view.generation {
+        if c.be.chain.hash_by_number(n) != Some(*h) {
             return Err(chain_changed());
         }
         let b = block_of(c, BlockRef::Hash(*h))?.ok_or_else(no_header)?;
@@ -2208,15 +2367,37 @@ mod fee_tests {
     fn tx_fee_cap_matches_geth() {
         // 1 XDC cap: 21000 gas at 50 gwei is fine, 1e6 gas at 2000 gwei (2 XDC) is not
         let g = |x: u128| U256::from(x);
-        assert!(super::check_tx_fee(g(50_000_000_000), 21_000, 1.0).is_ok());
-        let e = super::check_tx_fee(g(2_000_000_000_000), 1_000_000, 1.0).unwrap_err();
+        assert!(super::check_tx_fee(g(50_000_000_000), 21_000, 1.0, "ether").is_ok());
+        let e = super::check_tx_fee(g(2_000_000_000_000), 1_000_000, 1.0, "ether").unwrap_err();
         assert_eq!(
             e.to_value()["message"],
             "tx fee (2.00 ether) exceeds the configured cap (1.00 ether)"
         );
-        assert!(super::check_tx_fee(g(2_000_000_000_000), 1_000_000, 0.0).is_ok());
-        assert!(super::check_tx_fee(g(u128::MAX), u64::MAX, 1e9).is_err());
-        assert!(super::check_tx_fee(U256::MAX, u64::MAX, 1e9).is_err());
+        let xdc = super::check_tx_fee(g(2_000_000_000_000), 1_000_000, 1.0, "XDC").unwrap_err();
+        assert_eq!(
+            xdc.to_value()["message"],
+            "tx fee (2.00 XDC) exceeds the configured cap (1.00 XDC)"
+        );
+        assert!(super::check_tx_fee(g(2_000_000_000_000), 1_000_000, 0.0, "ether").is_ok());
+        assert!(super::check_tx_fee(g(u128::MAX), u64::MAX, 1e9, "ether").is_err());
+        assert!(super::check_tx_fee(U256::MAX, u64::MAX, 1e9, "ether").is_err());
+    }
+
+    /// A `register` to the PQ role-key registry at 625 gwei passes the default 1 XDC cap
+    /// on a PQ chain; a 5 XDC fee to another address, or to 0x...5051 on a chain without the
+    /// registry, is still refused.
+    #[test]
+    fn pq_registry_calls_pass_the_fee_cap() {
+        use alloy_primitives::{address, Address};
+        let reg = Some(xone_primitives::pq_registry::PQ_ROLE_REGISTRY_ADDRESS);
+        let gwei625 = U256::from(625_000_000_000u64);
+        let cap = |to, pq| super::fee_cap_for(to, pq, 1.0);
+        assert!(super::check_tx_fee(gwei625, 7_140_000, cap(reg, true), "XDC").is_ok());
+        assert!(super::check_tx_fee(gwei625, 7_140_000, cap(reg, false), "XDC").is_err());
+        let other: Option<Address> = Some(address!("00000000000000000000000000000000000000ff"));
+        // 8,000,000 gas at 625 gwei = 5 XDC
+        assert!(super::check_tx_fee(gwei625, 8_000_000, cap(other, true), "XDC").is_err());
+        assert!(super::check_tx_fee(gwei625, 8_000_000, cap(None, true), "XDC").is_err());
     }
 
     #[test]
@@ -2236,6 +2417,7 @@ mod fee_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         };
         let e = super::check_protected(&tx(None), false).unwrap_err();
@@ -2629,15 +2811,21 @@ fn sample_tip(c: &Ctx, last: U256) -> Result<U256, RpcError> {
     tip_from(c.be.chain.head().0, last, &o, |n| {
         let b = block_of(c, BlockRef::Number(n))?.ok_or_else(no_header)?;
         // `EffectiveGasTip`: min(tip cap, fee cap - base fee), a missing base fee counting as 0.
+        // Frame transactions use `FrameTx::fees` so zero-tip frames cannot inflate suggested tips.
         let base = b.header.base_fee.unwrap_or(U256::ZERO);
+        let blob_price = U256::from(
+            crate::json::loc_blob_fee(
+                c.be.chain.spec(),
+                b.header.timestamp,
+                b.header.excess_blob_gas,
+            )
+            .unwrap_or(0),
+        );
         let mut tips = vec![];
         for raw in &b.txs {
-            let t = xone_executor::tx::decode(raw, id)
+            let t = xone_executor::tx::decode_stored(raw, id, None)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
-            let tip = t
-                .priority_fee
-                .unwrap_or(t.gas_price)
-                .min(t.gas_price.saturating_sub(base));
+            let tip = tx_effective_tip(&t, Some(base), blob_price);
             tips.push((tip, t.from));
         }
         Ok(block_tips(
@@ -2656,6 +2844,72 @@ mod tip_tests {
     const TWO: U256 = U256::from_limbs([2, 0, 0, 0]);
 
     /// each `--gpo.*` knob changes the suggestion; the defaults keep geth's answer.
+    #[test]
+    fn frame_tx_zero_tip_does_not_inflate_oracle_or_histogram() {
+        let base = gwei(10);
+        let u256_bytes = |v: U256| -> alloy_primitives::Bytes {
+            let b = v.to_be_bytes::<32>();
+            let first = b.iter().position(|&x| x != 0).unwrap_or(32);
+            alloy_primitives::Bytes::copy_from_slice(&b[first..])
+        };
+        let make_frame = |max_fee: U256, max_priority_fee: U256| {
+            let frame = xone_evm::frame::FrameTx {
+                chain_id: 1,
+                profile: xone_evm::frame::Profile::Hegota0,
+                nonce_seq: 0,
+                nonce_keys: vec![],
+                sender: Address::repeat_byte(0x11),
+                frames: vec![xone_evm::frame::Frame {
+                    mode: xone_evm::frame::Mode::Default,
+                    flags: 0,
+                    to: Some(Address::repeat_byte(0x22)),
+                    execution_gas: 50_000,
+                    state_gas: 0,
+                    value: U256::ZERO,
+                    data: alloy_primitives::Bytes::new(),
+                }],
+                max_fee: u256_bytes(max_fee),
+                max_priority_fee: u256_bytes(max_priority_fee),
+                blob_hashes: vec![],
+            };
+            let max_gas = frame.max_gas();
+            let raw = frame.encode();
+            let decoded = xone_executor::tx::decode_stored(&raw, 1, None).unwrap();
+            (decoded, max_gas)
+        };
+
+        // 1. Exploit case: max_fee == max_gas * base (zero real tip), high nominal max_priority_fee.
+        let (_, max_gas) = make_frame(U256::ZERO, U256::ZERO);
+        let (zero_tip_tx, _) = make_frame(U256::from(max_gas) * base, gwei(500));
+        assert_eq!(
+            tx_effective_tip(&zero_tip_tx, Some(base), U256::ZERO),
+            U256::ZERO
+        );
+        assert_eq!(tx_effective_price(&zero_tip_tx, base, U256::ZERO), base);
+
+        // 2. Partial real tip: max_fee funds 2 gwei/gas above base while max_priority_fee is 500 gwei.
+        let (two_gwei_tx, _) = make_frame(U256::from(max_gas) * (base + gwei(2)), gwei(500));
+        assert_eq!(
+            tx_effective_tip(&two_gwei_tx, Some(base), U256::ZERO),
+            gwei(2)
+        );
+        assert_eq!(
+            tx_effective_price(&two_gwei_tx, base, U256::ZERO),
+            base + gwei(2)
+        );
+
+        // 3. Priority-fee-capped real tip: max_fee funds 10 gwei/gas above base, cap is 3 gwei.
+        let (three_gwei_tx, _) = make_frame(U256::from(max_gas) * (base + gwei(10)), gwei(3));
+        assert_eq!(
+            tx_effective_tip(&three_gwei_tx, Some(base), U256::ZERO),
+            gwei(3)
+        );
+        assert_eq!(
+            tx_effective_price(&three_gwei_tx, base, U256::ZERO),
+            base + gwei(3)
+        );
+    }
+
     #[test]
     fn oracle_settings_change_the_suggestion() {
         // block n carries one tip of n gwei
@@ -2845,113 +3099,6 @@ mod fork_gate_tests {
         );
         assert_eq!(check(50, json!({"to": null})), Ok(()));
     }
-}
-
-/// Nethermind `debug_config`: every configured fork in activation order (genesis, the
-/// block forks, the time forks), each in the `eth_config` entry shape with `activationBlock` for a
-/// block fork and `active: true` on the one in force at the head. A chain without EIP-7910 material
-/// (the XDC networks) has no list.
-pub(crate) fn config_forks(c: &Ctx) -> Value {
-    let spec = c.be.chain.spec();
-    let Some(info) = spec.eip7910.as_ref().filter(|_| spec.ethereum_rules) else {
-        return json!({ "forks": [] });
-    };
-    let (number, hash) = c.be.chain.head();
-    let ts = c.be.chain.header(hash).map_or(0, |h| h.timestamp);
-    // geth `gatherForks`: block and time activations, each deduplicated, genesis (0) left out
-    let mut blocks: Vec<u64> = info
-        .block_forks
-        .iter()
-        .map(|(b, _)| *b)
-        .filter(|b| *b != 0)
-        .collect();
-    blocks.sort_unstable();
-    blocks.dedup();
-    let mut times: Vec<u64> = info
-        .time_forks
-        .iter()
-        .map(|(t, _)| *t)
-        .filter(|t| *t != 0)
-        .collect();
-    times.sort_unstable();
-    times.dedup();
-    // (is_time, activation); the genesis fork is a time fork when a time fork starts at 0
-    let genesis_time = info.time_forks.iter().any(|(t, _)| *t == 0);
-    let mut forks = vec![(genesis_time, 0u64)];
-    forks.extend(blocks.iter().map(|b| (false, *b)));
-    forks.extend(times.iter().map(|t| (true, *t)));
-    let reached = |(is_time, at): (bool, u64)| if is_time { at <= ts } else { at <= number };
-    let current = forks.iter().rposition(|f| reached(*f)).unwrap_or(0);
-    let entries: Vec<Value> = forks
-        .iter()
-        .enumerate()
-        .map(|(i, &(is_time, at))| {
-            // EIP-2124 updates up to and including this fork
-            let updates: Vec<u64> = if is_time {
-                blocks
-                    .iter()
-                    .chain(times.iter().filter(|t| **t <= at))
-                    .copied()
-                    .collect()
-            } else {
-                blocks.iter().filter(|b| **b <= at).copied().collect()
-            };
-            let fork = xone_chainspec::eip7910::fork_hash(spec.genesis_hash, &updates);
-            // a block fork runs before every non-genesis time fork
-            let time = if is_time { at } else { 0 };
-            let mut precompiles = ethereum_precompiles(info, time);
-            if !is_time {
-                let on = |k: &str| xone_chainspec::eip7910::block_fork_active(info, k, at);
-                if let Some(m) = precompiles.as_object_mut() {
-                    if !on("byzantiumBlock") {
-                        for k in ["MODEXP", "BN254_ADD", "BN254_MUL", "BN254_PAIRING"] {
-                            m.remove(k);
-                        }
-                    }
-                    if !on("istanbulBlock") {
-                        m.remove("BLAKE2F");
-                    }
-                }
-            }
-            let mut m = serde_json::Map::new();
-            m.insert(
-                "activationTime".into(),
-                if is_time { json!(at) } else { Value::Null },
-            );
-            m.insert(
-                "activationBlock".into(),
-                if is_time { Value::Null } else { json!(at) },
-            );
-            if i == current {
-                m.insert("active".into(), json!(true));
-            }
-            m.insert(
-                "blobSchedule".into(),
-                xone_chainspec::eip7910::active_blob_schedule(info, time).map_or(
-                    Value::Null,
-                    |b| {
-                        json!({
-                            "baseFeeUpdateFraction": b.base_fee_update_fraction,
-                            "max": b.max,
-                            "target": b.target,
-                        })
-                    },
-                ),
-            );
-            m.insert("chainId".into(), q(spec.chain_id));
-            m.insert(
-                "forkId".into(),
-                json!(format!("0x{}", alloy_primitives::hex::encode(fork))),
-            );
-            m.insert("precompiles".into(), precompiles);
-            m.insert(
-                "systemContracts".into(),
-                ethereum_system_contracts(info, time),
-            );
-            Value::Object(m)
-        })
-        .collect();
-    json!({ "forks": entries })
 }
 
 #[cfg(test)]

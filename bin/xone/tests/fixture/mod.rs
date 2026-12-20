@@ -155,8 +155,22 @@ impl DevNode {
         tail(&self.dir.join("node.log"))
     }
 
-    /// One JSON-RPC call over HTTP; returns the `result` (or the whole reply on error).
+    /// One JSON-RPC call over HTTP; returns the `result` (or the whole reply on error). A
+    /// `-32005` refusal (the node's per-client rate bucket, which a test's own workers can empty)
+    /// is asked again after the retry delay the node names, for 30 s at most.
     pub fn rpc(&self, method: &str, params: &str) -> serde_json::Value {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let v = self.rpc_once(method, params);
+            if v["error"]["code"] != -32005 || Instant::now() > end {
+                return v;
+            }
+            let secs = v["error"]["data"].as_f64().unwrap_or(1.0).clamp(0.1, 2.0);
+            std::thread::sleep(Duration::from_secs_f64(secs));
+        }
+    }
+
+    fn rpc_once(&self, method: &str, params: &str) -> serde_json::Value {
         let hostport = self
             .http
             .trim_start_matches("http://")

@@ -3,11 +3,11 @@
 
 use std::slice::from_ref;
 
-use xone_primitives::{Timeout, TimeoutCert};
+use xone_primitives::{pq_registry::Role, Timeout, TimeoutCert};
 
 use super::{Bft, Chain, Effect, Outbound, Peer};
 use crate::v2::{
-    cert::{min_signers, timeout_digest, unique_signers_with, Scheme},
+    cert::{min_signers, timeout_digest, timeout_payload, unique_signers_with, Scheme},
     safety::{Intent, Kind},
     syncinfo,
 };
@@ -42,8 +42,33 @@ pub(super) fn on_timeout<S: Scheme, C: Chain>(
         return;
     };
     let digest = timeout_digest(t.round, t.gap_number);
-    let signer = match unique_signers_with(&m.scheme, &digest, from_ref(&t.signature), &candidates)
-    {
+    let recovered = {
+        // lab only: a chain with a profile row verifies by the profile; a missing input is pending
+        #[cfg(feature = "pq-profiles-lab")]
+        let profile = match crate::v2::profile::timeout_scheme(c, t.round, t.gap_number) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        #[cfg(feature = "pq-profiles-lab")]
+        let scheme = match profile {
+            Some(p) => super::Pick::Profile(Box::new(p)),
+            None => match m.pick(c, Role::Timeout, t.gap_number, || {
+                timeout_payload(t.round, t.gap_number)
+            }) {
+                Ok(s) => s,
+                Err(e) => return super::score(from, &e, fx),
+            },
+        };
+        #[cfg(not(feature = "pq-profiles-lab"))]
+        let scheme = match m.pick(c, Role::Timeout, t.gap_number, || {
+            timeout_payload(t.round, t.gap_number)
+        }) {
+            Ok(s) => s,
+            Err(e) => return super::score(from, &e, fx),
+        };
+        unique_signers_with(&scheme, &digest, from_ref(&t.signature), &candidates)
+    };
+    let signer = match recovered {
         Ok(s) => match s.into_iter().next() {
             Some(a) => a,
             None => return,

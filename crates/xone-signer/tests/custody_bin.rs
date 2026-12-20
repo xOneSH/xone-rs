@@ -1,4 +1,4 @@
-//! Smoke check of the `xone-custody` binary's stderr logger.
+//! Smoke checks of the `xone-custody` binary.
 #![allow(clippy::unwrap_used)] // test code: a panic is the failure report
 
 use std::io::Write;
@@ -46,4 +46,24 @@ fn a_warning_reaches_stderr_and_the_token_does_not() {
     assert!(err.contains("/nonexistent/libnone.so"), "{err}");
     assert!(!err.contains(&token), "token leaked: {err}");
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn tls_policy_accepts_four_names_and_refuses_removed_flags() {
+    let error = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_xone-custody"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(error(&["--tls-policy", "compatible"]).contains("--state-dir"));
+    for policy in ["tls13", "pq-only", "mlkem1024"] {
+        let args = format!("--tls-policy={policy}");
+        assert!(error(&[&args]).contains("--tls-policy needs --tls-cert"));
+    }
+    assert!(error(&["--tls-policy", "1.3"])
+        .contains("expected compatible, tls13, pq-only or mlkem1024"));
+    assert!(error(&["--tls-min-version", "1.3"]).contains("unknown flag --tls-min-version"));
 }

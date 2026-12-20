@@ -90,9 +90,10 @@ pub fn is_epoch_switch(number: u64, epoch: u64) -> bool {
 }
 
 /// Official `IsGapPlusOneBlock`: block 1, or `number % epoch == epoch - gap + 1`. The `+ 1`
-/// wraps as Go's `uint64` does (only at `epoch = u64::MAX, gap = 0`).
+/// wraps as Go's `uint64` does (only at `epoch = u64::MAX, gap = 0`). `gap == epoch` is a legal
+/// config (`validate` refuses only `gap > epoch`) and gives `number % epoch == 1`, as in Go.
 pub fn is_gap_plus_one(number: u64, epoch: u64, gap: u64) -> bool {
-    if epoch == 0 || gap >= epoch {
+    if epoch == 0 || gap > epoch {
         return false;
     }
     if number == 1 {
@@ -313,6 +314,10 @@ mod tests {
         assert!(!is_gap_plus_one(2, 90, 45)); // 90-45+1 = 46, not 2
         assert!(is_gap_plus_one(0, u64::MAX, 0)); // Go's uint64: MAX - 0 + 1 wraps to 0
         assert!(!is_gap_plus_one(2, u64::MAX, 0));
+        // gap == epoch: Go `epoch - gap + 1` is 1
+        assert!(is_gap_plus_one(901, 900, 900));
+        assert!(is_gap_plus_one(1801, 900, 900));
+        assert!(!is_gap_plus_one(900, 900, 900));
     }
 
     #[test]

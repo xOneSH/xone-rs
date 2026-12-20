@@ -103,6 +103,11 @@ pub trait ChainApi: Send + Sync {
     fn block_diff(&self, _hash: B256) -> Option<xone_state::StateDiff> {
         None
     }
+    /// The EIP-8037 gas counters `(execution, state)` after the last transaction of block `hash`,
+    /// when this node executed it recently. `None`: not kept, or a block before Amsterdam.
+    fn block_gas_dims(&self, _hash: B256) -> Option<(u64, u64)> {
+        None
+    }
     fn spec(&self) -> &ChainSpec;
     fn head(&self) -> (u64, B256);
     /// `admin_chainStatus`.
@@ -123,6 +128,10 @@ pub trait ChainApi: Send + Sync {
         Ok(None)
     }
     fn header(&self, hash: B256) -> Option<Header>;
+    /// Header of `hash` on the canonical chain or on a stored side branch (Engine API checks).
+    fn engine_header(&self, hash: B256) -> Option<Header> {
+        self.header(hash)
+    }
     /// `Receipt.MarshalBinary` of every receipt of the block.
     fn receipts(&self, hash: B256) -> Option<Vec<Bytes>>;
     /// The canonical block and index of a transaction.
@@ -328,14 +337,6 @@ pub trait ChainApi: Send + Sync {
     fn bad_blocks(&self) -> Vec<(B256, u64, String)> {
         Vec::new()
     }
-    /// The blocks held at height `number` (Nethermind `debug_getChainLevel`): the canonical
-    /// one first, then the side blocks. `None` when none is held.
-    fn chain_level(&self, number: u64) -> Result<Option<Vec<LevelBlock>>, RpcError> {
-        let _ = number;
-        Err(RpcError::server(
-            "debug_getChainLevel is not served by this backend",
-        ))
-    }
     /// Rewind the canonical head (`debug_setHead`). Must refuse a target below the committed
     /// floor and must not run while this node produces blocks.
     fn set_head(&self, _number: u64) -> Result<(), RpcError> {
@@ -419,6 +420,17 @@ pub trait ChainApi: Send + Sync {
             "debug_storageRangeAt is not served by this backend",
         ))
     }
+    /// Counts and bytes of the flat state after `block` (`debug_stateSize`). `cancel` is checked
+    /// between rows.
+    fn state_size(
+        &self,
+        _block: B256,
+        _cancel: &AtomicBool,
+    ) -> Result<xone_sync::store::StateSize, RpcError> {
+        Err(RpcError::server(
+            "debug_stateSize is not served by this backend",
+        ))
+    }
     /// Addresses written by the state diffs of blocks `from..=to` (`debug_getModifiedAccounts*`).
     /// The caller caps the span; `cancel` is checked between blocks.
     fn modified_accounts(
@@ -482,6 +494,8 @@ pub struct CallRequest {
     pub authorizations: Vec<xone_executor::tx::Auth>,
     /// `stateOverride` / `blockOverrides` (geth `internal/ethapi/override`), for this call only.
     pub overrides: xone_executor::call::Overrides,
+    /// `mode` and `pqAlg` given, the call is priced as a type `0x50` (`pq_json::call_fields`).
+    pub pq: Option<xone_executor::call::PqCall>,
 }
 
 /// One EIP-2930 access-list entry (geth `types.AccessTuple`).
@@ -562,6 +576,8 @@ pub struct CallLog {
     pub data: Bytes,
     /// The number of child calls made by the frame before the log was emitted.
     pub position: u64,
+    /// The receipt log index.
+    pub index: u64,
 }
 
 /// One account of the `prestateTracer` output (geth `tracers/native/prestate.go`).
@@ -701,17 +717,6 @@ pub struct BlobsBundle {
     pub blobs: Vec<Bytes>,
 }
 
-/// One block of a chain level (`debug_getChainLevel`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LevelBlock {
-    pub hash: B256,
-    /// `None` when the total difficulty is not known (a block stored without its parent).
-    pub total_difficulty: Option<U256>,
-    /// Executed: its post-state was computed.
-    pub processed: bool,
-    pub canonical: bool,
-}
-
 pub trait StateApi: Send + Sync {
     /// Runs `f` on the post-state of `block`, pinned for the whole call; `Missing` below the
     /// retained window. A caller reads through `f` so a retention move cannot turn into a default.
@@ -732,8 +737,9 @@ pub trait StateApi: Send + Sync {
         block: B256,
         address: Address,
         slots: &[B256],
+        cancel: &AtomicBool,
     ) -> Result<xone_state::trie::AccountProof, RpcError> {
-        let _ = (block, address, slots);
+        let _ = (block, address, slots, cancel);
         Err(RpcError::server(
             "eth_getProof is not served by this backend",
         ))
@@ -743,8 +749,9 @@ pub trait StateApi: Send + Sync {
         &self,
         block: B256,
         targets: &[(Address, Vec<B256>)],
+        cancel: &AtomicBool,
     ) -> Result<Vec<(Address, xone_state::trie::AccountProof)>, RpcError> {
-        let _ = (block, targets);
+        let _ = (block, targets, cancel);
         Err(RpcError::server(
             "eth_getMultiProof is not served by this backend",
         ))
@@ -826,21 +833,6 @@ pub trait StateApi: Send + Sync {
         let _ = reexec;
         self.trace(block, index, tracer, cancel)
     }
-    /// Like [`Self::trace`], but each transaction's trace is handed to `sink` and dropped.
-    /// The default collects [`Self::trace`] and then feeds the sink.
-    fn trace_each(
-        &self,
-        block: B256,
-        index: Option<usize>,
-        tracer: &Tracer,
-        cancel: &AtomicBool,
-        sink: &mut dyn FnMut(TraceOut) -> Result<(), RpcError>,
-    ) -> Result<(), RpcError> {
-        for o in self.trace(block, index, tracer, cancel)? {
-            sink(o)?;
-        }
-        Ok(())
-    }
     fn trace_each_reexec(
         &self,
         block: B256,
@@ -918,7 +910,7 @@ pub trait StateApi: Send + Sync {
             "eth_createAccessList is not served by this backend",
         ))
     }
-    /// `eth_simulateV1` / `eth_callMany` / `eth_callBundle`: run the blocks on a throw-away
+    /// `eth_simulateV1`: run the blocks on a throw-away
     /// overlay of the post-state of `block`. Must not write the stored state.
     fn simulate(
         &self,
@@ -1087,6 +1079,29 @@ pub trait StateApi: Send + Sync {
             "JavaScript tracers are not served by this backend",
         ))
     }
+    /// [`StateApi::trace_live`] for the run `range` of the block's transactions, for one worker of a
+    /// parallel block trace. The default traces the whole block and keeps the run (same outcomes, no speed-up).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "as trace_live, with a run of transactions instead of one index"
+    )]
+    fn trace_live_range(
+        &self,
+        block: B256,
+        range: std::ops::Range<usize>,
+        hook: Rc<RefCell<dyn LiveHooks>>,
+        budget: u64,
+        deadline: Option<Instant>,
+        reexec: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<LiveTxOutcome>, RpcError> {
+        let all = self.trace_live(block, None, hook, budget, deadline, reexec, cancel)?;
+        Ok(all
+            .into_iter()
+            .skip(range.start)
+            .take(range.len())
+            .collect())
+    }
     /// Live step hooks on a `debug_traceCall` message.
     fn trace_call_live(
         &self,
@@ -1167,22 +1182,6 @@ pub trait StateApi: Send + Sync {
             "debug_traceSequence is not served by this backend",
         ))
     }
-    /// Signed `raws` in order on the state after `block`, under `header` (the next block), with the
-    /// fee recipient's balance before and after each (`mev_simBundle`). `gas_pool` bounds the total
-    /// gas of the bundle; the header's own gas limit is what the GASLIMIT opcode reads. Writes nothing.
-    fn balances_after_each(
-        &self,
-        _block: B256,
-        _header: xone_primitives::Header,
-        _raws: Vec<Bytes>,
-        _coinbase: Option<Address>,
-        _gas_pool: u64,
-        _cancel: &AtomicBool,
-    ) -> Result<xone_executor::simulate::BundleRun, RpcError> {
-        Err(RpcError::server(
-            "mev_simBundle is not served by this backend",
-        ))
-    }
     /// Simulated blocks on the state after `block`, every call traced by `tracer`, flattened in
     /// block then call order (`debug_simulateV1`, `trace_simulateV1`). Writes nothing.
     fn simulate_traced(
@@ -1251,7 +1250,7 @@ pub trait PoolApi: Send + Sync {
             .into_values()
             .chain(queued.into_values())
             .flatten()
-            .find(|raw| alloy_primitives::keccak256(raw) == hash)
+            .find(|raw| xone_executor::tx::tx_hash(raw) == hash)
     }
     /// Admits a transaction; the message of a refusal is geth's.
     fn add_raw(&self, raw: &[u8]) -> Result<B256, String>;
@@ -1267,6 +1266,13 @@ pub trait PoolApi: Send + Sync {
     }
     /// Next nonce with the executable pool transactions applied (`eth_getTransactionCount` `pending`).
     fn pending_nonce(&self, who: Address) -> Option<u64>;
+    /// Whether the `pending` tag shows the pool (`--rpc.pending-block full`, the default): the
+    /// pool's next nonce in `eth_getTransactionCount` and the pool's pending transactions in
+    /// GraphQL `pending`. `false` under `empty` and `none`, where the pending block has no
+    /// transactions and a pending nonce is the head state's.
+    fn pending_shows_pool(&self) -> bool {
+        true
+    }
     fn gas_price(&self) -> U256;
     /// Why transaction `hash` is where it is in the pool: `{"status": "pending" |
     /// "queued" | "replaced" | "unknown", ...}`, a queued one with `reason` and its fields. `None`:
@@ -1347,6 +1353,9 @@ pub struct PeerInfo {
     pub r#static: bool,
     /// the ASN of the remote address, when `--p2p.asmap` covers it.
     pub asn: Option<u32>,
+    /// `(name, version)` of the EIP-7636 `client` entry in this peer's node record; `None` when
+    /// discovery has seen none. Self-declared, so informational only.
+    pub enr_client: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1378,6 +1387,18 @@ pub struct SignerSwapInfo {
     pub quiet_window: u32,
 }
 
+/// The connection an `admin_quit` came over, for the node's log line. The remote address is
+/// only classified there (loopback, private, public); it is not logged whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuitCaller {
+    /// `ipc`, `http` or `ws`.
+    pub transport: &'static str,
+    /// A JWT was verified for the request.
+    pub authenticated: bool,
+    /// The remote IP of an HTTP or WebSocket connection.
+    pub client: Option<std::net::IpAddr>,
+}
+
 /// `xone_restartWindow`: next own turn, next epoch switch and idle seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartWindowInfo {
@@ -1402,6 +1423,17 @@ pub struct ValidatorKeyInfo {
     pub has_safety: bool,
 }
 
+/// One `admin_bannedPeers` row.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BannedPeer {
+    /// Hex id: 128 digits for a node key, 64 for a geth `enode.ID`.
+    pub id: String,
+    /// `flag`, `file` or `rpc`.
+    pub source: String,
+    /// Unix seconds when this process applied the ban.
+    pub since: u64,
+}
+
 pub trait NetApi: Send + Sync {
     /// The one stamp function of the build (`xone --version`, the P2P hello and this are equal).
     fn client_version(&self) -> String;
@@ -1424,11 +1456,22 @@ pub trait NetApi: Send + Sync {
     fn ban_peer(&self, _who: &str) -> Result<bool, RpcError> {
         Err(RpcError::server("peer bans are not served by this node"))
     }
+    /// `admin_setMaxPeers`: change the peer cap of the running node (not persisted).
+    fn set_max_peers(&self, _n: u64) -> Result<bool, RpcError> {
+        Err(RpcError::server(
+            "the peer cap is not changeable on this node",
+        ))
+    }
+    /// `admin_getMaxPeers`: the peer cap now in force.
+    fn max_peers(&self) -> Result<u64, RpcError> {
+        Err(RpcError::server(
+            "the peer cap is not reported by this node",
+        ))
+    }
     /// `admin_unbanPeer`: `false` when the node was not banned.
     fn unban_peer(&self, _who: &str) -> Result<bool, RpcError> {
         Err(RpcError::server("peer bans are not served by this node"))
     }
-    /// `admin_bannedPeers`: the banned node ids.
     /// Why the node is not ready, as `/readyz` names it (`syncing`, `stale_head`, ...); empty when
     /// ready, `None` when the node has no readiness source.
     fn not_ready_reasons(&self) -> Option<Vec<String>> {
@@ -1513,7 +1556,9 @@ pub trait NetApi: Send + Sync {
     fn discovery_v4_table(&self) -> Result<serde_json::Value, RpcError> {
         Err(RpcError::server("discovery is not running"))
     }
-    fn banned_peers(&self) -> Vec<String> {
+    /// `admin_bannedPeers`: each ban's hex id, where it came from (`flag`, `file` or `rpc`) and
+    /// the Unix time, in seconds, when this process applied it.
+    fn banned_peers(&self) -> Vec<BannedPeer> {
         Vec::new()
     }
     /// `perm_getNodesAllowlist`. Off until the node was started with `--permissions.nodes`.
@@ -1607,7 +1652,12 @@ pub trait NetApi: Send + Sync {
             "the key manager is not served by this node",
         ))
     }
-    fn enable_validator_key(&self, _address: Address) -> Result<ValidatorKeyInfo, RpcError> {
+    /// `force`: enable without a safety record of this key (the node logs it).
+    fn enable_validator_key(
+        &self,
+        _address: Address,
+        _force: bool,
+    ) -> Result<ValidatorKeyInfo, RpcError> {
         Err(RpcError::server(
             "the key manager is not served by this node",
         ))
@@ -1655,6 +1705,13 @@ pub trait NetApi: Send + Sync {
         Err(RpcError::server(
             "restart window inspection is not served by this node",
         ))
+    }
+    /// `admin_quit`: start the clean stop SIGTERM starts once the reply is written
+    /// ([`crate::server::after_reply`]). `force` skips the producer's signing-window refusal;
+    /// `caller` is what the log may say about the connection. A repeated call while the stop is
+    /// pending answers the same and starts nothing new.
+    fn quit(&self, _force: bool, _caller: &QuitCaller) -> Result<String, RpcError> {
+        Err(RpcError::server("process stop is not served by this node"))
     }
     /// `admin_dropNonReservedPeers`: refuse and disconnect ordinary peers.
     fn drop_non_reserved(&self) -> Result<u64, RpcError> {
@@ -1805,6 +1862,23 @@ pub trait ConsensusApi: Send + Sync {
             "reward folder not configured; start node with --store-reward to enable reward history",
         ))
     }
+    /// Verified Option B PQ epoch proof cached locally or relayed over `0xe6..=0xe8`.
+    #[cfg(feature = "pq-devnet")]
+    fn pq_epoch_proof(&self, _epoch: Option<u64>) -> Option<PqEpochProofView> {
+        None
+    }
+}
+
+/// Read-only view of a verified Option B PQ epoch proof for `eth_getPqEpochProof`.
+#[cfg(feature = "pq-devnet")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqEpochProofView {
+    pub epoch: u64,
+    pub circuit_version: u16,
+    pub last_block_hash: B256,
+    pub headers_root: B256,
+    pub pq_keys_root: B256,
+    pub proof: Bytes,
 }
 
 /// Everything a handler may read.
@@ -1815,4 +1889,22 @@ pub struct Backend {
     pub pool: Arc<dyn PoolApi>,
     pub net: Arc<dyn NetApi>,
     pub consensus: Arc<dyn ConsensusApi>,
+}
+
+#[cfg(test)]
+mod banned_peer_json {
+    use super::BannedPeer;
+
+    #[test]
+    fn a_banned_peer_row_is_id_source_and_since() {
+        let v = serde_json::to_value(BannedPeer {
+            id: "ab".into(),
+            source: "file".into(),
+            since: 9,
+        })
+        .unwrap();
+        assert_eq!(v["id"], "ab");
+        assert_eq!(v["source"], "file");
+        assert_eq!(v["since"], 9);
+    }
 }

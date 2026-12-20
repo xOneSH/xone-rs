@@ -2,10 +2,6 @@
 # Native Windows follower zip. Must run on Windows.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# the workspace .cargo/config.toml points CC at a POSIX wrapper. This
-# script is native MSVC; do not use that wrapper (or its -DUSE_ASM_X86_64).
-export CC="${CC:-cl}"
-export CXX="${CXX:-cl}"
 os=$(uname -s 2>/dev/null || echo unknown)
 case "$os" in
   *MINGW*|*MSYS*|*CYGWIN*|Windows_NT) ;;
@@ -18,6 +14,8 @@ case "$os" in
 esac
 target=x86_64-pc-windows-msvc
 rustup target add "$target"
+# aws-lc-sys assembles NASM sources on Windows x86_64 unless told to use its prebuilt objects.
+export AWS_LC_SYS_PREBUILT_NASM=1
 cargo build --release --locked -p xone --target "$target" --no-default-features
 bin=target/$target/release/xone.exe
 [ -f "$bin" ] || { echo "release-windows: missing $bin" >&2; exit 1; }

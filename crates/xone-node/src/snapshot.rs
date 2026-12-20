@@ -162,8 +162,12 @@ pub fn network_of(datadir: &Path) -> Result<Network, String> {
 }
 
 pub(crate) fn open_core(spec: &ChainSpec, genesis: &Genesis, dir: &Path) -> Result<Core, String> {
-    match Core::open(spec.clone(), genesis, dir, 0) {
-        Err(CoreError::Anchored) => Core::open_with(spec.clone(), genesis, dir, 0, true, false),
+    // `dir` is `<datadir>/xone`; the datadir records a disk-state mode
+    let disk = dir.parent().is_some_and(crate::config::recorded_state_disk);
+    match Core::open_full(spec.clone(), genesis, dir, 0, false, false, disk) {
+        Err(CoreError::Anchored) => {
+            Core::open_full(spec.clone(), genesis, dir, 0, true, false, disk)
+        }
         r => r,
     }
     .map_err(|e| e.to_string())

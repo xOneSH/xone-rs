@@ -131,7 +131,7 @@ fn d2_segments_with_no_mdbx_authority_are_not_cut() {
     );
     // a kill before any segment byte leaves a datadir that is simply new
     let mut s = MdbxStore::open(&sc.path().join("c2.mdbx"), MemDir::new(), cfg(64, 4)).unwrap();
-    s.arm(KillPoint::K03, Fault::Kill, 0);
+    s.arm(KillPoint::K05, Fault::Kill, 0);
     assert!(s.init_anchor(g.clone(), Default::default()).is_err());
     let d = take(s);
     let (isc, img) = d.image(Pick::Everything);

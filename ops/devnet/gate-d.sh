@@ -15,6 +15,7 @@
 #   gate-d.sh signs   WORKDIR [FROM [TO]]         the 0x89 sign transactions of every sign block (ops/devnet/signs.py)
 #   gate-d.sh record  WORKDIR                     the safety record of x (ops/devnet/record.py)
 #   gate-d.sh sealkill WORKDIR                    kill -9 x in the seal-to-import window (ops/devnet/kill-at-seal.py)
+#   gate-d.sh heal    WORKDIR                     rewind a geth that lost the V1 race at block 2-3 (up runs it)
 #   gate-d.sh note    WORKDIR TEXT                a line in WORKDIR/events.log
 #   gate-d.sh down    WORKDIR                     stop everything (the datadirs stay; rm -rf WORKDIR after)
 # No public network: --nodiscover, --netrestrict 127.0.0.0/8, a private chain id (4747), loopback listeners.
@@ -22,7 +23,9 @@ set -u
 cmd=$1; W=$2; here=$(cd "$(dirname "$0")" && pwd)
 C=$W/chain
 ts() { date +%T; }
-stamp() { awk '{ print strftime("%T"), $0; fflush() }'; }   # xone logs carry no time of their own
+# xone logs carry no time of their own. bash's printf stamps each line: awk's strftime is gawk-only, and mawk
+# (the Debian/Ubuntu awk) failed at the first line, so x.log and f.log stayed empty.
+stamp() { local l; while IFS= read -r l || [ -n "$l" ]; do printf '%(%T)T %s\n' -1 "$l"; done; }
 log() { echo "[$(ts)] $*" | tee -a "$W/events.log"; }
 mn() { python3 -c "import json;print(json.load(open('$C/chain.json'))['masternodes'][$1])"; }
 keydir() { # the key directory of masternode index $1
@@ -67,7 +70,7 @@ start() {
     x) local k; k=$(keydir 0)
       nohup "$X" --datadir "$W/x" --override.genesis "$C/genesis.json" --networkid 4747 --mine \
         --keystore "$k/keystore.json" --password "$k/password" --port 12571 --nodiscover --nat extip:127.0.0.1 \
-        --maxpeers 10 --http --http.addr 127.0.0.1 --http.port 12471 --http.api eth,net,admin,XDPoS \
+        --maxpeers 10 --http --http.addr 127.0.0.1 --http.port 12471 --http.api eth,net,admin,XDPoS --metrics --metrics.port 12481 \
         --ipcdisable > >(stamp >> "$W/x.log") 2>&1 &
       echo $! > "$W/x.pid" ;;
     f) nohup "$X" --datadir "$W/f" --override.genesis "$C/genesis.json" --networkid 4747 --port 12572 \
@@ -84,16 +87,44 @@ mesh() { # geth peers are static on both ends' side that called addPeer: they re
   for i in 0 1 2; do for j in 0 1 2 3 4; do [ "$i" = "$j" ] || gx "${all[$i]}" "admin.addPeer('${e[$j]}')" >/dev/null; done; done
 }
 
+# The halted-tip fallback releases the three geth validators at the same moment, so V1 can fork at block 2 or 3,
+# and a geth that lost never reorgs (its sync asks for the block after its own head: "unknown ancestor"). Once x
+# is at 12, a geth whose block 10 is not x's is rewound to 1 and syncs the canonical branch.
+heal() {
+  local h want g got
+  for _ in $(seq 1 600); do
+    h=$(xr x eth_blockNumber | python3 -c 'import json,sys
+try: print(int(json.load(sys.stdin)["result"],16))
+except Exception: print(-1)')
+    [ "$h" -ge 12 ] && break; sleep 1
+  done
+  [ "$h" -ge 12 ] || { log "heal: x did not reach block 12"; return 1; }
+  hash10() { xr "$1" eth_getBlockByNumber '["0xa",false]' | python3 -c 'import json,sys
+try: print(json.load(sys.stdin)["result"]["hash"])
+except Exception: print("-")'; }
+  want=$(hash10 x)
+  for g in g0 g1 g2; do
+    got=$(hash10 $g)
+    [ "$got" = "$want" ] && continue
+    xr $g debug_setHead '["0x1"]' >/dev/null && log "heal: $g had $got at block 10, x has $want: rewound to 1"
+  done
+  log "heal: done"
+}
+
 case $cmd in
   up)
     X=$3; G=$4; mkdir -p "$W"; echo "$X" > "$W/xone.bin"; echo "$G" > "$W/geth.bin"
-    python3 "$here/gen-gate-d.py" "$C" "$G" 4 | tee "$W/gen.out"
+    # opt-in, not mainnet-like: a 30-block epoch and the Reward 2.0 tier row the rehearsal upgrades to
+    python3 "$here/gen-gate-d.py" "$C" "$G" 4 --short-epoch --tier-rewards \
+      --treasury "${TREASURY:-0x7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e}" | tee "$W/gen.out"
     for n in g0 g1 g2; do
       "$G" --datadir "$W/$n" init "$C/genesis.json" > /dev/null 2>&1
       mkdir -p "$W/$n/keystore"; cp "$(keydir "$(idx $n)")/keystore.json" "$W/$n/keystore/key.json"
     done
     for n in g0 g1 g2 x f; do start $n; done
-    sleep 8; mesh; log "mesh up" ;;
+    sleep 8; mesh; log "mesh up"
+    ( heal ) </dev/null >/dev/null 2>&1 & ;;
+  heal) heal ;;
   start) start "$3" ;;
   kill9) p=$(mypid "$3") && { log "kill -9 $3 pid $p"; kill -9 "$p"; } ;;
   stop) p=$(mypid "$3") && { log "stop $3 pid $p"; kill "$p"; while kill -0 "$p" 2>/dev/null; do sleep 0.2; done; } ;;

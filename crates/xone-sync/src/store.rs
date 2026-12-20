@@ -1,5 +1,5 @@
 //! The storage the chain manager runs on. One trait, implemented by the MDBX binding (later) and by
-//! [`crate::testkit::MemStore`]. Every write method is one ADR-005 step with its kill points; a
+//! `testkit::MemStore` (feature `testkit`). Every write method is one ADR-005 step with its kill points; a
 //! method that returns `Ok` has published its generation (the commit returned).
 
 use alloy_primitives::{Address, Bytes, B256, U256};
@@ -89,10 +89,6 @@ pub enum Unwound {
 /// ADR-005 kill points (sections 5 and 8). The names are the IDs of `tests/fault/PLAN.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KillPoint {
-    K01,
-    K02,
-    K03,
-    K04,
     K05,
     K06,
     K07,
@@ -106,16 +102,10 @@ pub enum KillPoint {
     K15,
     K16,
     K17,
-    K18,
-    K19,
-    U1a,
-    U1b,
     U3a,
     U3b,
     U4a,
     U4b,
-    U5a,
-    U5b,
     /// Pruning (ADR-005 section 10): before the floor commit, after it, after the first unlink,
     /// after the last, directory synced.
     PR1,
@@ -128,16 +118,16 @@ pub enum KillPoint {
     RP1,
     RP2,
     RP3,
+    /// A catch-up batch: before the batch's MDBX commit (the blocks of the batch are
+    /// published in the process and not in MDBX), after it.
+    KB1,
+    KB2,
 }
 
 impl KillPoint {
     /// The ID of `tests/fault/PLAN.md`.
     pub fn name(self) -> &'static str {
         match self {
-            KillPoint::K01 => "K01",
-            KillPoint::K02 => "K02",
-            KillPoint::K03 => "K03",
-            KillPoint::K04 => "K04",
             KillPoint::K05 => "K05",
             KillPoint::K06 => "K06",
             KillPoint::K07 => "K07",
@@ -151,16 +141,10 @@ impl KillPoint {
             KillPoint::K15 => "K15",
             KillPoint::K16 => "K16",
             KillPoint::K17 => "K17",
-            KillPoint::K18 => "K18",
-            KillPoint::K19 => "K19",
-            KillPoint::U1a => "U1a",
-            KillPoint::U1b => "U1b",
             KillPoint::U3a => "U3a",
             KillPoint::U3b => "U3b",
             KillPoint::U4a => "U4a",
             KillPoint::U4b => "U4b",
-            KillPoint::U5a => "U5a",
-            KillPoint::U5b => "U5b",
             KillPoint::PR1 => "PR1",
             KillPoint::PR2 => "PR2",
             KillPoint::PR3 => "PR3",
@@ -169,6 +153,8 @@ impl KillPoint {
             KillPoint::RP1 => "RP1",
             KillPoint::RP2 => "RP2",
             KillPoint::RP3 => "RP3",
+            KillPoint::KB1 => "KB1",
+            KillPoint::KB2 => "KB2",
         }
     }
 
@@ -182,12 +168,14 @@ impl KillPoint {
     ];
     /// The repair points, reachable only when `repair` has something to cut.
     pub const REPAIR: [KillPoint; 3] = [KillPoint::RP1, KillPoint::RP2, KillPoint::RP3];
+    /// The batch points, reachable only on a store that batches catch-up blocks
+    /// (`MdbxStore::set_batch`).
+    pub const BATCH: [KillPoint; 2] = [KillPoint::KB1, KillPoint::KB2];
     /// The commit and unwind points of ADR-005 sections 5 and 8: every store has them.
-    pub const ALL: [KillPoint; 27] = {
+    pub const ALL: [KillPoint; 17] = {
         use KillPoint::*;
         [
-            K01, K02, K03, K04, K05, K06, K07, K08, K09, K10, K11, K12, K13, K14, K15, K16, K17,
-            K18, K19, U1a, U1b, U3a, U3b, U4a, U4b, U5a, U5b,
+            K05, K06, K07, K08, K09, K10, K11, K12, K13, K14, K15, K16, K17, U3a, U3b, U4a, U4b,
         ]
     };
 }
@@ -204,6 +192,10 @@ pub enum StoreError {
     State(#[from] CommitError),
     #[error("cannot unwind to {0}: above the head or outside the retained window")]
     Unwind(u64),
+    /// A read of the state of a block the store no longer holds: below its oldest retained block,
+    /// or too many changes below the head to undo. Not damage: the request is out of range.
+    #[error("state of block {number} is outside the retained state window: {why}")]
+    OutsideWindow { number: u64, why: String },
     /// A stored record failed its check (CRC, digest, root or decode). Nothing is served from it.
     #[error("damaged datadir: {0}")]
     Damaged(String),
@@ -345,7 +337,7 @@ pub trait Store {
     fn committed(&self) -> Option<Link>;
     fn stateless_children(&self, parent: B256) -> usize;
     /// Hashes of the side blocks held at `number`, executed (`true`) or stored without state
-    /// (`false`), in hash order (`debug_getChainLevel`). Default: none.
+    /// (`false`), in hash order. Default: none.
     fn side_hashes_at(&self, number: u64) -> Vec<(B256, bool)> {
         let _ = number;
         Vec::new()
@@ -476,6 +468,18 @@ pub trait Store {
     // ---- bootstrap
     /// The plain state after the canonical block `hash`, inside the retained state window.
     fn state_rows(&self, hash: B256) -> Result<StateRows, Missing>;
+    /// [`Self::state_rows`] that a request can cancel: `Ok(None)` once `cancel` is set. A store
+    /// that copies between rows overrides this to stop mid-copy; this default checks only before.
+    fn state_rows_cancel(
+        &self,
+        hash: B256,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<StateRows>, Missing> {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        self.state_rows(hash).map(Some)
+    }
     /// Accounts of the state after canonical `hash` at or above `start`, in hashed-key order,
     /// until `f` returns `false`. A store that can read a key range overrides this and does the
     /// work of the rows `f` takes; this default copies the whole state first.
@@ -493,6 +497,42 @@ pub trait Store {
             }
         }
         Ok(())
+    }
+    /// Up to `max` accounts at or above `start`, each followed by its non-zero slots, in
+    /// hashed-key order. `Ok(Some(k))`: the page is full, the next starts at `k`. A store that
+    /// can read a key range overrides this to build its view once per page; this default asks
+    /// per account.
+    fn walk_state_page(
+        &self,
+        hash: B256,
+        start: B256,
+        max: usize,
+        f: &mut dyn FnMut(xone_state::StateRow) -> bool,
+    ) -> Result<Option<B256>, Missing> {
+        let mut rows = Vec::new();
+        let mut next = None;
+        self.walk_accounts_from(hash, start, &mut |ha, a| {
+            if rows.len() == max {
+                next = Some(ha);
+                return false;
+            }
+            rows.push((ha, a));
+            true
+        })?;
+        for (ha, a) in rows {
+            if !f(xone_state::StateRow::Account(ha, a)) {
+                return Ok(None);
+            }
+            let mut go = true;
+            self.walk_slots_from(hash, ha, B256::ZERO, &mut |k, v| {
+                go = f(xone_state::StateRow::Slot(k, v));
+                go
+            })?;
+            if !go {
+                return Ok(None);
+            }
+        }
+        Ok(next)
     }
     /// Non-zero slots of account `ha` in the state after canonical `hash` at or above `start`,
     /// in hashed-key order, until `f` returns `false`. Same cost note as
@@ -700,4 +740,92 @@ pub struct SelectiveReceipt {
     pub log_offset: u64,
     /// Consensus encoding of the receipt.
     pub receipt: alloy_primitives::Bytes,
+}
+
+/// Logical size of the flat state after one block (`debug_stateSize`). Bytes count the hashed
+/// key plus the value: an account is 32 + its slim RLP, a slot is 32 + 32, a code is its length.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StateSize {
+    pub accounts: u64,
+    pub account_bytes: u64,
+    pub storages: u64,
+    pub storage_bytes: u64,
+    pub codes: u64,
+    pub code_bytes: u64,
+}
+
+/// Accounts per page of the `debug_stateSize` walk.
+pub const STATE_SIZE_PAGE: usize = 2048;
+
+/// [`state_size_paged`] over one store, in pages of [`STATE_SIZE_PAGE`] accounts.
+pub fn state_size(
+    s: &dyn Store,
+    hash: B256,
+    stop: &dyn Fn() -> bool,
+    code_len: &dyn Fn(B256) -> Option<usize>,
+) -> Result<Option<StateSize>, Missing> {
+    state_size_paged(
+        &|start, f| s.walk_state_page(hash, start, STATE_SIZE_PAGE, f),
+        stop,
+        code_len,
+    )
+}
+
+/// One page of a state walk: from a key, rows to the callback, where the next page starts.
+pub type StatePage<'a> = dyn Fn(B256, &mut dyn FnMut(xone_state::StateRow) -> bool) -> Result<Option<B256>, Missing>
+    + 'a;
+
+/// Counts the accounts, slots and distinct codes of one block's state. `page(start, f)` walks one
+/// page from account key `start` and says where the next begins; the caller takes the store
+/// lock inside it, so a commit can run between pages. A page that errors (the block left the
+/// retained window) ends the walk with that error rather than mixing states. `stop` is checked
+/// on every row and ends the walk with `None`. Across pages the walk keeps the running totals
+/// and the set of code hashes already counted. It does not keep account rows, slot rows or
+/// bytecode, so a large state is read a page at a time rather than loaded whole.
+pub fn state_size_paged(
+    page: &StatePage<'_>,
+    stop: &dyn Fn() -> bool,
+    code_len: &dyn Fn(B256) -> Option<usize>,
+) -> Result<Option<StateSize>, Missing> {
+    use xone_state::StateRow;
+    let mut out = StateSize::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut start = B256::ZERO;
+    loop {
+        let mut cancelled = false;
+        let next = page(start, &mut |row| {
+            if stop() {
+                cancelled = true;
+                return false;
+            }
+            match row {
+                StateRow::Account(_, acc) => {
+                    out.accounts += 1;
+                    out.account_bytes +=
+                        32 + u64::try_from(acc.slim_rlp().len()).unwrap_or(u64::MAX);
+                    if acc.code_hash != alloy_primitives::KECCAK256_EMPTY
+                        && seen.insert(acc.code_hash)
+                    {
+                        if let Some(n) = code_len(acc.code_hash) {
+                            out.codes += 1;
+                            out.code_bytes += u64::try_from(n).unwrap_or(u64::MAX);
+                        }
+                    }
+                }
+                // the flat row's storage_root is not reliable on in-memory state: always walk
+                StateRow::Slot(..) => {
+                    out.storages += 1;
+                    out.storage_bytes += 64;
+                }
+            }
+            true
+        })?;
+        if cancelled || stop() {
+            return Ok(None);
+        }
+        match next {
+            Some(k) => start = k,
+            None => return Ok(Some(out)),
+        }
+    }
 }

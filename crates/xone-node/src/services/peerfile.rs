@@ -174,7 +174,7 @@ impl PeerFile {
             return Ok(());
         }
         let mut peers: Vec<Entry> = self.entries.values().cloned().collect();
-        peers.sort_by(|a, b| b.last_handshake.cmp(&a.last_handshake));
+        peers.sort_by_key(|a| std::cmp::Reverse(a.last_handshake));
         let text = serde_json::to_vec_pretty(&FileJson { version: 1, peers })
             .map_err(std::io::Error::other)?;
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {

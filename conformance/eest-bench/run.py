@@ -2,7 +2,7 @@
 """Run the EEST benchmark fixtures with `xone evm blocktest --state.eth`.
 
 Usage: run.py <xone> [--dir D] [--jobs N] [--out results.json] [--update]
-              [--compare old.json] [--slowdown PCT]
+              [--compare old.json] [--slowdown PCT] [--backend revm|evm2]
 
 Each fixture file runs on its own; the time is the wall time of that run (decode, genesis and
 the blocks), and the gas is the sum of gasUsed of the file's blocks, so Mgas/s is a lower bound
@@ -29,10 +29,11 @@ def gas_of(path):
     return total
 
 
-def one(xone, path):
+def one(xone, path, backend="revm"):
     gas = gas_of(path)
     t0 = time.monotonic()
-    p = subprocess.run([xone, "evm", "blocktest", "--state.eth", path], capture_output=True, text=True)
+    p = subprocess.run([xone, "evm", "blocktest", "--state.eth", "--exec.backend", backend, path],
+                       capture_output=True, text=True)
     secs = time.monotonic() - t0
     try:
         rows = json.loads(p.stdout.strip().splitlines()[0]) if p.stdout.strip() else []
@@ -54,13 +55,15 @@ def main():
     ap.add_argument("--update", action="store_true")
     ap.add_argument("--compare", default="")
     ap.add_argument("--slowdown", type=float, default=25.0)
+    ap.add_argument("--backend", default="revm", choices=["revm", "evm2"],
+                    help="engine of the block executor's transactions (evm2 needs --features evm2-backend)")
     a = ap.parse_args()
     files = sorted(os.path.join(d, f) for d, _, fs in os.walk(a.dir) for f in fs if f.endswith(".json"))
     if not files:
         sys.exit(f"no fixture under {a.dir}; run conformance/eest-bench/fetch.sh")
     # --jobs 1 by default: parallel runs share cores and skew the times
     with ThreadPoolExecutor(max(1, a.jobs)) as ex:
-        res = dict(zip(files, ex.map(lambda p: one(a.xone, p), files)))
+        res = dict(zip(files, ex.map(lambda p: one(a.xone, p, a.backend), files)))
     results = {os.path.relpath(p, a.dir): r for p, r in res.items()}
     groups = {}
     for rel, r in results.items():

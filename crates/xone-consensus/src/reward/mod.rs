@@ -24,9 +24,9 @@ pub type RewardMap = BTreeMap<Address, U256>;
 
 /// geth `RewardMasterPercent`, `RewardVoterPercent`, `RewardFoundationPercent`
 /// (`consensus/XDPoS/constants.go:26-28`).
-const OWNER_PERCENT: u64 = 90;
-const VOTER_PERCENT: u64 = 0;
-const FOUNDATION_PERCENT: u64 = 10;
+pub const OWNER_PERCENT: u64 = 90;
+pub const VOTER_PERCENT: u64 = 0;
+pub const FOUNDATION_PERCENT: u64 = 10;
 /// The package variable `TIP2019Block` of `consensus/XDPoS` (`constants.go`), 1 on every network
 /// this crate knows: from block 1 a voter listed twice counts once (`reward.go:351`, `:511`).
 const VOTER_DEDUP_FROM: u64 = 1;
@@ -458,5 +458,33 @@ pub fn tier_reward(reward: f64) -> Result<U256, Error> {
     } else {
         let s = usize::try_from(-e).map_err(|_| Error::Amount)?;
         Ok(if s >= 256 { U256::ZERO } else { p >> s })
+    }
+}
+
+/// Bounded proofs (`ci/kani.sh xone-consensus`), rows 48 and 49 of `docs/assurance/invariants.tsv`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Row 48. `tier_reward` never panics: every f64 (all 2^64 bit patterns) returns. NaN, the
+    /// infinities and negative values are refused, and zero converts to zero.
+    #[kani::proof]
+    fn tier_reward_is_total() {
+        let x: f64 = f64::from_bits(kani::any());
+        let r = tier_reward(x);
+        if !x.is_finite() || x < 0.0 {
+            assert!(r.is_err());
+        }
+        if x == 0.0 {
+            assert!(r == Ok(U256::ZERO));
+        }
+    }
+
+    /// Row 49. Every finite tier reward from 0 to 2^40 XDC is converted, never refused.
+    #[kani::proof]
+    fn tier_reward_pays_every_real_reward() {
+        let x: f64 = f64::from_bits(kani::any());
+        kani::assume(x.is_finite() && x >= 0.0 && x <= 1_099_511_627_776.0);
+        assert!(tier_reward(x).is_ok());
     }
 }

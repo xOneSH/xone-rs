@@ -128,6 +128,24 @@ pub fn connect(
     allow_plaintext: bool,
     connect_timeout: Duration,
 ) -> io::Result<(Box<dyn Io>, TcpStream)> {
+    connect_with(
+        t,
+        allow_plaintext,
+        connect_timeout,
+        Duration::from_secs(10),
+        &|| false,
+    )
+}
+
+/// As [`connect`], with the socket read timeout `tick`. The TLS handshake retries on each timeout
+/// until 10 s have passed or `stopped()` is true, so a caller can end it within about `tick`.
+pub fn connect_with(
+    t: &Target,
+    allow_plaintext: bool,
+    connect_timeout: Duration,
+    tick: Duration,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<(Box<dyn Io>, TcpStream)> {
     if !t.tls && !allow_plaintext {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -147,7 +165,7 @@ pub fn connect(
     }
     let tcp = tcp.ok_or(last)?;
     tcp.set_nodelay(true)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+    tcp.set_read_timeout(Some(tick))?;
     tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
     let ctl = tcp.try_clone()?;
     if !t.tls {
@@ -156,16 +174,31 @@ pub fn connect(
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(io::Error::other)?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let policy = xone_tls::Policy::default();
+    let cfg = xone_tls::client_builder(policy)
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(t.host.clone())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad TLS server name"))?;
-    let conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(io::Error::other)?;
+    let mut conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(io::Error::other)?;
+    // handshake now (the socket has 10 s read and write timeouts) so the negotiated group is known
+    let mut tcp = tcp;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while conn.is_handshaking() {
+        match conn.complete_io(&mut tcp) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && !stopped()
+                    && std::time::Instant::now() < deadline => {}
+            Err(e) => return Err(e),
+        }
+    }
+    static CLASSICAL: xone_tls::WarnOnce = xone_tls::WarnOnce::new(false);
+    xone_tls::report("observability client", &CLASSICAL, &conn);
     Ok((Box::new(rustls::StreamOwned::new(conn, tcp)), ctl))
 }
 

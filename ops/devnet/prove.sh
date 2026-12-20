@@ -7,7 +7,8 @@ set -u
 W=$1; X=$2; G=$3; here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$W"; cd "$W"
 t() { echo "[$(date +%T)] $*"; }
-python3 "$here/gen.py" "$W/devnet" "$G" | sed 's/^/gen: /'
+# a 30-block epoch (opt-in, not mainnet-like) so V2 starts at block 31; the throwaway treasury holds the supply
+python3 "$here/gen.py" "$W/devnet" "$G" --short-epoch --treasury "${TREASURY:-0x7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e}" | sed 's/^/gen: /'
 D=$W/devnet; mkdir -p geth xone; "$G" --datadir geth init "$D/genesis.json" >/dev/null 2>&1
 xone() { nohup "$X" --datadir "$W/xone" --chainspec "$D/forks.json" --override.genesis "$D/genesis.json" --networkid 5551 --mine \
   --keystore "$D/keystore.json" --password "$D/password" --port 30311 --nodiscover --nat extip:127.0.0.1 --maxpeers 5 >> xone.log 2>&1 & echo $! > xone.pid; }

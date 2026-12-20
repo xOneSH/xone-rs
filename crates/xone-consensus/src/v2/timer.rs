@@ -162,6 +162,28 @@ mod tests {
         assert_eq!(t.reset(3, 9).1, Duration::from_secs(10));
     }
 
+    /// The schedule never shrinks as a round falls behind. Bounded testing, not a proof: 200,000
+    /// random `x >= 1` (uniform over the bit patterns and over `[1, 4)`), and every one of the 4,096 f64
+    /// values just above 1.0, each against n 0 to 254.
+    #[test]
+    fn invariant_hunt_timer() {
+        use proptest::prelude::*;
+        let one = 1.0_f64.to_bits();
+        for k in 1..=4096 {
+            let x = f64::from_bits(one + k);
+            for n in 0..255 {
+                assert!(pow(x, n) <= pow(x, n + 1), "x={x:e} n={n}");
+            }
+        }
+        let x = prop_oneof![
+            (one..=f64::MAX.to_bits()).prop_map(f64::from_bits),
+            1.0..4.0_f64,
+        ];
+        proptest!(ProptestConfig::with_cases(200_000), |(x in x, n in 0..255_u64)| {
+            prop_assert!(pow(x, n) <= pow(x, n + 1), "x={:e} n={}", x, n);
+        });
+    }
+
     #[test]
     fn an_old_token_is_stale() {
         let mut t = Timer::new(&row(10, 1.0, 0));

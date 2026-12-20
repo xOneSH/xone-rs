@@ -1,0 +1,93 @@
+# Paths the public snapshot leaves out, one per line. Read by ci/check-public-ids.py and the snapshot tooling.
+# Public docs must not link into these.
+docs/evm2/
+docs/plans/
+docs/prompts/
+# Private-only paths the snapshot tooling has always dropped (this file is its list; every up*.sh at any path and
+# the check-commits exceptions file are also dropped by the tooling itself, from the candidate's file list).
+.audit/
+.claude/
+.gap-audit/
+.rsi-run/
+ci/check-commits.exceptions
+conformance/hive/results/v0.2.10/
+conformance/eest/eest-v0210.txt
+# Internal assurance tooling and records: the revert test of the MDBX fault suite, two TLA+ inputs, the ledger
+# and agent-text inventory scripts, the inventory test and the rendered inventory page, and the devnet fix list
+# with its test (both name private commits).
+tests/fault/tests/revert_mdbx.rs
+verify/tla/models.tsv
+verify/tla/SnapRepivot.tla
+ci/agent-text-inventory.py
+ci/invariants-ledger-check.sh
+verify/inventory.py
+docs/assurance/INVENTORY.md
+ci/tests/test_agent_text_inventory.py
+ci/known-fixes.txt
+ci/test-devnet-manifest.sh
+# The agent-text inventory quotes claims of docs/plans, docs/assurance/*.tsv, spec/ and the skill pages word for word
+# (tracker ids, issue numbers, private commits); it is an internal audit, not public documentation.
+docs/audit/agent-text-inventory.md
+docs/audit/agent-text-inventory.csv
+# Internal tool directory, same rule as the other private-only dot directories.
+.cursor/
+# The invariant ledger and the upgrade drill records are internal evidence, not public documentation.
+docs/assurance/invariants.tsv
+ops/drills/
+# The revert-mutants tests name private tracker items and commits. A pattern with * is read by the snapshot
+# tooling only; ci/check-public-ids.py matches whole paths and directories.
+crates/*/tests/revert_mutants*.rs
+# Third-party devnet notes kept verbatim as a pinned copy (its sha256 is the manifest pin); not edited.
+conformance/hegota-devnet-0/notes/
+# NIST ACVP vectors: usnistgov/ACVP-Server publishes no licence file, so the filtered subsets and the tests that
+# read them stay in the private tree (docs/pq/kat-sources.md). digest_options.rs and reserved_id_vectors.rs read
+# these files too, so the public tree drops them with the data.
+labs/pq/testdata/acvp-fips203/
+labs/pq/testdata/acvp-fips204/
+labs/pq/testdata/acvp-fips205/
+labs/pq/tests/slh_dsa_acvp.rs
+labs/pq/tests/acvp_mldsa.rs
+labs/pq/tests/acvp_mlkem.rs
+labs/pq/tests/digest_options.rs
+labs/pq/tests/reserved_id_vectors.rs
+conformance/pq-sig/acvp/fips204-fips205/
+crates/xone-evm/tests/acvp_fips204_fips205.rs
+# No new lab code in the 0.2.21 public tree (Founder, 13 Dec 2026): the profile smoke harness and its results, the
+# EIP-8483 registry lab tool, the lab-only `xone pq profile-leaf-audit` module and the profile fuzz target.
+# COMPARISON.md is also listed by itself, so it stays out if the directory entry ever changes.
+# The snapshot tooling also cuts the [[bin]] block of the profile fuzz target from the public fuzz/Cargo.toml.
+# The profile fuzz target, its committed seeds and its seed script are listed by pattern or by a name without the
+# target's, so this public file does not name it; ci/fuzz-nightly.sh and fuzz/pq_seeds.py read these entries.
+labs/pq/profile-smoke/
+labs/pq/profile-smoke/COMPARISON.md
+labs/pq/eip8483-reg/
+bin/xone/src/cmd/pq_profile_audit.rs
+fuzz/fuzz_targets/pq_profile_*.rs
+fuzz/corpus/pq_profile_*/*
+fuzz/pq_profile_seeds.py
+# The lab signet guide and script (labs/pq/signet): operator tooling of a lab test network. No new lab code in the
+# 0.2.21 public tree (Founder, 13 Dec 2026).
+labs/pq/signet/
+# The leanXMSS 160-bit trial-count lab program: no new lab code in the 0.2.21 public tree.
+labs/pq/leanxmss160-grind/
+# The snapshot-time cut of the lab signature-profile crate and its self-test (Founder, 17 Dec 2026): snapshot
+# tooling that runs on the extracted tree after the fuzz [[bin]] cut, not public code.
+ci/snapshot-strip-pq-profile.py
+ci/tests/test_snapshot_strip_pq_profile.py
+# No new lab code in the 0.2.21 public tree (Founder, 13 Dec 2026): the PQ lab folders below are research tooling, test
+# networks and run records. They are read by nothing in the public build: no crate includes a file of them and no public
+# script or test runs them. labs/pq itself (its src, tests and testdata, the pq-lab workspace member and the qnet-verify
+# bin), labs/pq/b0 (read by the profile-crate tests) and labs/pq/ecrecover_census.py (run by a public test) stay.
+labs/pq/aa/
+labs/pq/delay_guardian/
+labs/pq/devnet/
+labs/pq/dormant_backup/
+labs/pq/e2e/
+labs/pq/leanvm/
+labs/pq/results/
+labs/pq/spamoor/
+labs/pq/tests_py/
+labs/pq/xcheck/
+# Commit ids taken out of the devnet receipt pages stay in this record. The pages keep a
+# placeholder. The public snapshot leaves the record out.
+conformance/hegota-devnet-0/receipts/commit-provenance.md

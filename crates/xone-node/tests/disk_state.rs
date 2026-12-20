@@ -123,7 +123,9 @@ fn disk_state_proves_every_block_of_the_window() {
         let b = &blocks[n];
         roots.insert(b.header.state_root);
         for a in addrs.iter().chain([&Address::with_last_byte(0x88)]) {
-            let p = rpc.get_proof(b.header.hash(), *a, &[slot]).unwrap();
+            let p = rpc
+                .get_proof(b.header.hash(), *a, &[slot], &Default::default())
+                .unwrap();
             assert_eq!(
                 keccak256(&p.account_proof[0]),
                 b.header.state_root,
@@ -150,7 +152,12 @@ fn disk_state_proves_every_block_of_the_window() {
     );
     // a block that is not canonical or not known has no state
     assert!(rpc
-        .get_proof(B256::repeat_byte(7), Address::ZERO, &[])
+        .get_proof(
+            B256::repeat_byte(7),
+            Address::ZERO,
+            &[],
+            &Default::default()
+        )
         .is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

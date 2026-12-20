@@ -107,3 +107,20 @@ fn a_set_code_tx_with_a_narrow_fee_still_decodes() {
     .unwrap();
     assert_eq!(U256::from(t.gas_price), U256::from(2));
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+    /// Any tip and fee cap, narrow or wider than 128 bits, decodes and is kept whole.
+    #[test]
+    fn a_set_code_tx_keeps_any_generated_tip_and_fee_cap(
+        tip in proptest::prelude::any::<[u8; 32]>(),
+        cap in proptest::prelude::any::<[u8; 32]>(),
+        wide_tip in proptest::prelude::any::<bool>(),
+    ) {
+        let cap = U256::from_be_bytes(cap) | (U256::from(1) << 128);
+        let tip = U256::from_be_bytes(tip) | if wide_tip { U256::from(1) << 128 } else { U256::ZERO };
+        let t = decode(&set_code(Address::repeat_byte(0x7e), tip, cap), CHAIN).unwrap();
+        proptest::prop_assert_eq!(U256::from(t.gas_price), cap);
+        proptest::prop_assert_eq!(t.priority_fee.map(U256::from), Some(tip));
+    }
+}

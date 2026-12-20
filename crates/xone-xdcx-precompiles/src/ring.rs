@@ -16,14 +16,10 @@ use super::curve::{k256_affine, k256_point, k256_scalar, pad_big, Curve};
 
 /// The precompile body: `Ok` exactly where XDPoSChain's `Run` returns no error.
 pub(crate) fn run(input: &[u8]) -> Result<(), &'static str> {
-    let c = Curve::new();
-    // Run deserializes (which verifies once) and verifies again; both are pure, one suffices.
-    let sig = deserialize(&c, input).ok_or("fail to deserialize proof")?;
-    if verify(&c, &sig) {
-        Ok(())
-    } else {
-        Err("fail to verify ring signature")
-    }
+    // `deserialize` already verifies the signature; it returns `None` when that fails.
+    deserialize(&Curve::new(), input)
+        .map(|_| ())
+        .ok_or("fail to deserialize proof")
 }
 
 struct RingSig {

@@ -98,11 +98,39 @@ pub fn seal<S: Sealer>(
     unit: &mut S,
     bind_bal: bool,
 ) -> Result<Header, Error> {
-    let sig = unit.sign(Intent::new(
-        Kind::Propose,
-        round,
-        h.v2_sig_hash_with(bind_bal),
-    ))?;
+    let digest = h.v2_sig_hash_with(bind_bal);
+    // a hybrid unit (devnet only) signs `SealV2` over the seal hash; any other signs as before
+    let sig = unit.sign_payload(
+        Intent::new(Kind::Propose, round, digest),
+        digest.as_slice(),
+        None,
+    )?;
+    h.validator = sig.bytes;
+    Ok(h)
+}
+
+/// Lab only (`pq-profiles-lab`): the proposal under a post-quantum signature profile. As [`seal`], with
+/// the gap of the header's epoch (`v2::profile::seal_gap`), so the unit signs the typed action the
+/// verifier rebuilds. A unit without a profile signs as [`seal`] does.
+#[cfg(feature = "pq-profiles-lab")]
+pub fn seal_profiled<S: Sealer>(
+    mut h: Header,
+    round: u64,
+    gap: u64,
+    unit: &mut S,
+    bind_bal: bool,
+) -> Result<Header, Error> {
+    let digest = h.v2_sig_hash_with(bind_bal);
+    let sig = unit.sign_typed(
+        Intent::new(Kind::Propose, round, digest),
+        &xone_consensus::v2::profile_sign::Typed::Seal {
+            round,
+            gap,
+            hash: digest,
+        },
+        digest.as_slice(),
+        None,
+    )?;
     h.validator = sig.bytes;
     Ok(h)
 }

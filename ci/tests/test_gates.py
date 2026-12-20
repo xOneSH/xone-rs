@@ -3,17 +3,29 @@
 The fixture runner test stubs successful compiler/layering dependencies and injects
 one failing globals check. It checks the runner's final result, not Rust lint behavior.
 """
+from datetime import date
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 RULE_CRATES = (
     "chainspec consensus evm xdcx-precompiles state primitives signer net executor sync snap builder rpc"
 ).split()
+
+
+def pinned_toolchain_env(env):
+    """These tests run cargo in a throwaway directory, which does not see the repository's rust-toolchain.toml;
+    on a host with rustup and no default toolchain cargo then fails there. Run it on the pinned one."""
+    if shutil.which("rustup") and "RUSTUP_TOOLCHAIN" not in env:
+        pin = tomllib.loads((Path(__file__).resolve().parents[2] / "rust-toolchain.toml").read_text())
+        env["RUSTUP_TOOLCHAIN"] = pin["toolchain"]["channel"]
+    return env
 
 
 def executable(path, text):
@@ -110,6 +122,47 @@ class FixtureRunnerGate(unittest.TestCase):
         self.assertIn("FAIL  check-globals", result.stdout)
 
 
+class DependencyPolicyGate(unittest.TestCase):
+    def test_premerge_runs_dependency_advisories(self):
+        result = subprocess.run(
+            ["make", "-n", "premerge", "PYTHON=python3"],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        )
+        self.assertIn(
+            "cargo deny --locked check advisories licenses sources bans",
+            result.stdout.splitlines(),
+        )
+        self.assertIn("python3 -I ci/check-advisory-review-dates.py", result.stdout.splitlines())
+
+    def review_errors(self, date_entries, today):
+        check = runpy.run_path(str(ROOT / "ci/check-advisory-review-dates.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "ci").mkdir()
+            (root / ".cargo").mkdir()
+            (root / "deny.toml").write_text(
+                '[advisories]\nignore = [{ id = "RUSTSEC-2000-0001", reason = "fixture" }]\n'
+            )
+            (root / ".cargo/audit.toml").write_text(
+                '[advisories]\nignore = ["RUSTSEC-2000-0001", "RUSTSEC-2000-0002"]\n'
+            )
+            (root / "ci/advisory-review-dates.toml").write_text(date_entries)
+            return check["review_errors"](root, today)
+
+    def test_expired_review_dates_fail_once_per_advisory(self):
+        entries = "RUSTSEC-2000-0001 = 2000-01-01\nRUSTSEC-2000-0002 = 2000-01-02\n"
+        self.assertEqual(self.review_errors(entries, date(2000, 1, 1)), [])
+        self.assertEqual(self.review_errors(entries, date(2000, 1, 2)), [
+            "RUSTSEC-2000-0001: review date 2000-01-01 has passed",
+        ])
+
+    def test_missing_review_date_fails_for_audit_only_ignore(self):
+        errors = self.review_errors("RUSTSEC-2000-0001 = 2000-01-01\n", date(2000, 1, 1))
+        self.assertEqual(errors, [
+            "RUSTSEC-2000-0002: missing or invalid review date in advisory-review-dates.toml",
+        ])
+
+
 class UnsafeAuditDrift(unittest.TestCase):
     def run_drift(self, fresh_extra=""):
         table = ("| crate | version | unsafe count | FFI | reason | owner review |\n"
@@ -131,12 +184,18 @@ class UnsafeAuditDrift(unittest.TestCase):
 
 
 class ReleaseTreeFeatureCheck(unittest.TestCase):
-    """Check (a) of ci/check-release-tree.sh with a stub `cargo`: a forbidden feature in the
-    release tree fails before any build; a clean tree passes (a) (the stub build then stops the run)."""
-    def run_check(self, tree):
+    """Exercise the tree checks before the stub build stops the run."""
+    def run_check(self, tree, target_tree=None):
         with tempfile.TemporaryDirectory() as d:
-            executable(Path(d) / "cargo", f'#!/bin/sh\n[ "$1" = tree ] && {{ printf "%s\\n" {tree!r}; exit 0; }}\nexit 1\n')
-            env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}")
+            executable(Path(d) / "cargo", """#!/bin/sh
+[ "$1" = tree ] || exit 1
+case " $* " in
+    *" --target x86_64-unknown-linux-musl "*) printf '%s\\n' "$TEST_RELEASE_TARGET_TREE" ;;
+    *) printf '%s\\n' "$TEST_RELEASE_TREE" ;;
+esac
+""")
+            env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}", TEST_RELEASE_TREE=tree,
+                       TEST_RELEASE_TARGET_TREE=tree if target_tree is None else target_tree)
             return subprocess.run(["bash", str(ROOT / "ci/check-release-tree.sh")], env=env,
                                   capture_output=True, text=True, check=False)
 
@@ -160,6 +219,72 @@ class ReleaseTreeFeatureCheck(unittest.TestCase):
         self.assertIn("ok   (a)", r.stdout)
         self.assertIn("ok   (e)", r.stdout)
 
+    def test_pq_devnet_feature_fails(self):
+        r = self.run_check('xone v0.1.0\nxone-evm feature "pq-devnet"')
+        self.assertIn("FAIL (a): forbidden feature or crate in the release tree:", r.stdout.splitlines())
+
+    def test_pq_libraries_fail(self):
+        for name in (
+            "ml-dsa", "ml-dsa-SIMD", "ml-kem", "slh-dsa", "fips203", "fips204",
+            "fips205", "pqcrypto", "oqs", "libcrux", "pqc_", "lean_xmss",
+            "lean_vm", "lean_sphincs", "leansig", "xmss",
+        ):
+            with self.subTest(name=name):
+                r = self.run_check(f"xone v0.1.0\n{name} v0.1.0")
+                self.assertIn(f"FAIL (g): PQ library in the host release tree: {name} v0.1.0",
+                              r.stdout.splitlines())
+                self.assertIn(f"FAIL (g): PQ library in the x86_64-unknown-linux-musl release tree: {name} v0.1.0",
+                              r.stdout.splitlines())
+
+    def test_pq_library_in_target_tree_only_fails(self):
+        host = "xone v0.1.0\ntikv-jemallocator v0.6.0"
+        r = self.run_check(host, f"{host}\nml-dsa v0.1.0")
+        self.assertIn("ok   (g) host release tree: no PQ libraries", r.stdout.splitlines())
+        self.assertIn("FAIL (g): PQ library in the x86_64-unknown-linux-musl release tree: ml-dsa v0.1.0",
+                      r.stdout.splitlines())
+
+    def test_empty_pq_tree_fails(self):
+        r = self.run_check("")
+        self.assertIn("FAIL (g): host release tree has no xone root", r.stdout.splitlines())
+
+    def test_clean_tree_passes_pq_gate(self):
+        r = self.run_check("xone v0.1.0\ntikv-jemallocator v0.6.0")
+        self.assertIn("ok   (g) host release tree: no PQ libraries", r.stdout.splitlines())
+        self.assertIn("ok   (g) x86_64-unknown-linux-musl release tree: no PQ libraries",
+                      r.stdout.splitlines())
+
+
+class ReleaseTreeMissingBinary(unittest.TestCase):
+    """Step (b) fails when the build leaves no binary, and reads the binary from CARGO_TARGET_DIR."""
+    def run_check(self, binary):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            executable(root / "bin" / "cargo", """#!/bin/sh
+case "$1" in
+    tree) printf 'xone v0.1.0\\ntikv-jemallocator v0.6.0\\n' ;;
+    build) exit 0 ;;
+    *) exit 1 ;;
+esac
+""")
+            target = root / "target"
+            (target / "release").mkdir(parents=True)
+            if binary:
+                executable(target / "release" / "xone", "#!/bin/sh\necho 'xone 0.1.0 (abc1234)'\n")
+            env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", CARGO_TARGET_DIR=str(target))
+            return subprocess.run(["bash", str(ROOT / "ci/check-release-tree.sh")], env=env,
+                                  capture_output=True, text=True, check=False)
+
+    def test_missing_binary_fails_step_b(self):
+        r = self.run_check(False)
+        self.assertIn("FAIL (b): release binary", r.stdout)
+        self.assertNotIn("ok   (b)", r.stdout)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_binary_in_cargo_target_dir_passes_step_b(self):
+        r = self.run_check(True)
+        self.assertIn("ok   (b)", r.stdout)
+        self.assertNotIn("FAIL (b)", r.stdout)
+
 
 class LocBudgetGate(unittest.TestCase):
     def run_loc(self, lines, ceiling):
@@ -175,12 +300,23 @@ class LocBudgetGate(unittest.TestCase):
             budget.write_text(f"[ceiling]\nxone-consensus = {ceiling}\n")
             return subprocess.run(
                 ["python3", "-I", str(ROOT / "ci/loc.py"), "--root", str(root), "--budget", str(budget)],
-                capture_output=True, text=True, check=False)
+                capture_output=True, text=True, check=False, env=pinned_toolchain_env(dict(os.environ)))
 
     def test_at_ceiling_passes(self):
         r = self.run_loc(10, 10)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("| xone-consensus | 10 |", r.stdout)
+
+    def test_feature_gated_test_support_is_not_prod(self):
+        gated = '#[cfg(any(test, feature = "testkit"))]\n/// doc\npub fn a(\n    x: u8,\n) -> u8 {\n    x\n}\n'
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "lib.rs"
+            f.write_text("pub fn p() {}\n" + gated + "pub fn q() {}\n")
+            r = subprocess.run(["python3", "-I", "-c",
+                                f"import sys; sys.argv=['x','--root','/nonexistent']; "
+                                f"src=open('{ROOT}/ci/loc.py').read().rsplit('main(sys.argv',1)[0]; exec(src); "
+                                f"print(count('{f}'))"], capture_output=True, text=True, check=False)
+        self.assertEqual(r.stdout.strip(), "(2, 5)", r.stdout + r.stderr)
 
     def test_over_ceiling_fails(self):
         r = self.run_loc(11, 10)
@@ -215,3 +351,117 @@ class OracleAccessGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PqProfileDepReceipts(unittest.TestCase):
+    """ci/pq-profile-dep-receipts.sh against a throwaway repository and a stub cargo (no Rust toolchain)."""
+    LAB = ("keccak256 v0.1.0 (https://github.com/leanEthereum/leanVM?rev=c61a17c4#c61a17c4)\n"
+           "lean_xmss v0.1.0 (https://github.com/leanEthereum/leanVM?rev=c61a17c4#c61a17c4)\n"
+           "xone-pq-profile v0.1.0 (@ROOT/crates/xone-pq-profile)")
+    LEAK = "lean_xmss v0.1.0 (https://github.com/leanEthereum/leanVM?rev=c61a17c4#c61a17c4)"
+    CARGO = """#!/bin/sh
+case "$1" in -V) echo "cargo 0.0.0 (stub)"; exit 0 ;; tree) ;; *) exit 1 ;; esac
+case " $* " in
+    *" --offline "*) echo "error: failed to get lean_xmss: unable to update leanVM" >&2; exit 101 ;;
+    *" -p xone-pq-profile "*|*" pq-profiles-lab "*) printf '%s\\n' "$TEST_LAB_TREE" | sed "s#@ROOT#$PWD#g" ;;
+    *) printf 'xone v0.1.0 (%s/bin/xone)\\nserde v1.0.0\\n' "$PWD"
+       if [ -n "$TEST_LEAK" ]; then case " $* " in *"$TEST_LEAK"*) printf '%s\\n' "$TEST_LEAK_LINE" ;; esac; fi ;;
+esac
+"""
+
+    def run_receipts(self, parent, lab_tree=LAB, leak="", dirty=False, allow_dirty=False, out=None, extra_tool=None):
+        root = Path(parent) / "repo"
+        (root / "ci").mkdir(parents=True)
+        shutil.copy2(ROOT / "ci/pq-profile-dep-receipts.sh", root / "ci/pq-profile-dep-receipts.sh")
+        (root / "Cargo.lock").write_text('[[package]]\nname = "lean_xmss"\nversion = "0.1.0"\n'
+                                         'source = "git+https://github.com/leanEthereum/leanVM?rev=c61a17c4#c61a17c4"\n')
+        (root / ".gitignore").write_text("target\n")
+        git = ["git", "-C", str(root), "-c", "user.name=fixture", "-c", "user.email=fixture@example.com"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        subprocess.run(git + ["add", "-A"], check=True)
+        subprocess.run(git + ["commit", "-qm", "fixture"], check=True)
+        if dirty:
+            (root / "untracked").write_text("x\n")
+        tools, tmp = Path(parent) / "tools", Path(parent) / "tmp"
+        tmp.mkdir()
+        executable(tools / "cargo", self.CARGO)
+        executable(tools / "rustc", "#!/bin/sh\necho 'rustc 0.0.0 (stub)'\n")
+        if extra_tool:
+            executable(tools / extra_tool[0], extra_tool[1])
+        env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", TMPDIR=str(tmp),
+                   CARGO_HOME=str(Path(parent) / "cargo-home"), TEST_LAB_TREE=lab_tree,
+                   TEST_LEAK=leak, TEST_LEAK_LINE=self.LEAK)
+        for name in ("PQ_RECEIPTS_ALLOW_DIRTY", "XONE_TARGETS", "BASE"):
+            env.pop(name, None)
+        if allow_dirty:
+            env["PQ_RECEIPTS_ALLOW_DIRTY"] = "1"
+        args = ["bash", str(root / "ci/pq-profile-dep-receipts.sh")] + ([out] if out else [])
+        r = subprocess.run(args, env=env, capture_output=True, text=True, check=False)
+        return r, list(tmp.iterdir())
+
+    def test_clean_tree_passes_with_every_release_variant(self):
+        with tempfile.TemporaryDirectory() as d:
+            r, left = self.run_receipts(d)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertIn("dirty\tno", lines)
+        self.assertIn("pq-profile-dep-receipts: PASS", lines)
+        for t in ("host", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
+            self.assertIn(f"## xone, -pq release, {t}: cargo tree --locked -p xone -e normal,build "
+                          f"--features pq-devnet,rlpx-pq{'' if t == 'host' else ' --target ' + t}", lines)
+        self.assertNotIn("no release profile", r.stdout)
+        self.assertIn("result\tfails: a locked release resolution needs a git checkout that is not cached", lines)
+        self.assertEqual(left, [], "temporary CARGO_HOME left behind")
+
+    def test_tree_digest_is_the_same_from_any_checkout(self):
+        digests = []
+        for _ in range(2):
+            with tempfile.TemporaryDirectory() as d:
+                r, _left = self.run_receipts(d)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn(d, r.stdout)
+                digests.append([l for l in r.stdout.splitlines() if l.startswith("tree sha256")])
+        self.assertEqual(len(digests[0]), 9)
+        self.assertEqual(digests[0], digests[1])
+
+    def test_lab_crate_in_a_release_tree_fails(self):
+        for leak in (" -p xone ", "pq-devnet,rlpx-pq", "--target aarch64-unknown-linux-musl"):
+            with self.subTest(leak=leak), tempfile.TemporaryDirectory() as d:
+                r, left = self.run_receipts(d, leak=leak)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("FAIL: lab crates in this tree:", r.stdout.splitlines())
+                self.assertIn("pq-profile-dep-receipts: FAIL", r.stdout.splitlines())
+                self.assertEqual(left, [])
+
+    def test_lab_feature_must_resolve_only_the_allowed_crates(self):
+        cases = {"FAIL: a lab crate other than lean_xmss and keccak256:":
+                 self.LAB + "\nlean_vm v0.1.0 (https://github.com/leanEthereum/leanVM?rev=c61a17c4#c61a17c4)",
+                 "FAIL: the lab feature resolves no lab crate": "xone-pq-profile v0.1.0 (@ROOT/crates/xone-pq-profile)"}
+        for message, lab in cases.items():
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as d:
+                r, _left = self.run_receipts(d, lab_tree=lab)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(message, r.stdout.splitlines())
+
+    def test_dirty_tree_fails_unless_allowed(self):
+        with tempfile.TemporaryDirectory() as d:
+            r, _left = self.run_receipts(d, dirty=True)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("dirty tree", r.stderr)
+            self.assertFalse((Path(d) / "repo/target/pq-receipts").exists())
+        with tempfile.TemporaryDirectory() as d:
+            r, _left = self.run_receipts(d, dirty=True, allow_dirty=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("dirty\tyes", r.stdout.splitlines())
+
+    def test_output_inside_the_repository_does_not_dirty_the_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            r, _left = self.run_receipts(d, out=str(Path(d) / "repo/receipts"))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("dirty\tno", r.stdout.splitlines())
+
+    def test_temporary_cargo_home_is_removed_on_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            r, left = self.run_receipts(d, extra_tool=("ln", "#!/bin/sh\nexit 1\n"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(left, [])

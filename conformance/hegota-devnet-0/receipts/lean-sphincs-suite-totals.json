@@ -1,0 +1,47 @@
+{
+ "state_tests/for_bogota": {
+  "cmd": "statetest",
+  "files": 211,
+  "run": 1794,
+  "passed": 1794,
+  "failed": 0,
+  "unreadable": 0,
+  "nonzero_rc": 0,
+  "no_summary": 0,
+  "files_81a3": 47,
+  "cases_81a3_run": 728,
+  "cases_81a3_passed": 728,
+  "skip_lines": 0,
+  "failed_cases": []
+ },
+ "blockchain_tests/for_bogota": {
+  "cmd": "blocktest",
+  "files": 228,
+  "run": 1847,
+  "passed": 1847,
+  "failed": 0,
+  "unreadable": 0,
+  "nonzero_rc": 0,
+  "no_summary": 0,
+  "files_81a3": 59,
+  "cases_81a3_run": 979,
+  "cases_81a3_passed": 979,
+  "skip_lines": 0,
+  "failed_cases": []
+ },
+ "blockchain_tests/for_amsterdamtobogotaattime15k": {
+  "cmd": "blocktest",
+  "files": 12,
+  "run": 83,
+  "passed": 83,
+  "failed": 0,
+  "unreadable": 0,
+  "nonzero_rc": 0,
+  "no_summary": 0,
+  "files_81a3": 2,
+  "cases_81a3_run": 54,
+  "cases_81a3_passed": 54,
+  "skip_lines": 0,
+  "failed_cases": []
+ }
+}

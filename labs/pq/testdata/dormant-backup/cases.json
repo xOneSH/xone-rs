@@ -1,0 +1,779 @@
+{
+  "_info": "lab fixture of labs/pq/tests/dormant_backup.rs; expectations of in-memory Bogota runs (no state roots); lab, not a performance claim",
+  "cases": [
+    {
+      "description": "owner writes one commitment per family; same value again is a no-op",
+      "name": "set_while_classical",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x0",
+          "0x02": "0x0",
+          "0x03": "0x3",
+          "0x04": "0x0",
+          "0x10": "0x8745c7d848ef2d02d57886d9e2759aa9285295ebcda1e6c4a06de360d49dca70",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register hash-family commitment"
+        },
+        {
+          "calldata_keccak": "0x0ae38bb176e0e298fa40df8ae9749fa25e17465c6b1acbd3c7d89c3acec8def5",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 150280,
+          "result": "ok",
+          "step": "register lattice-family commitment"
+        },
+        {
+          "calldata_keccak": "0x0ab6da19fce0794d2be960f99304d550c1b89c46e9dc9721f08caec4292cc2fa",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 42236,
+          "result": "ok",
+          "step": "register the same commitment again"
+        }
+      ]
+    },
+    {
+      "description": "a different second write only sets contested_at",
+      "name": "contested_write",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x0",
+          "0x02": "0x0",
+          "0x03": "0x2",
+          "0x04": "0x0",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x64"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "first write"
+        },
+        {
+          "calldata_keccak": "0x6b2c373f1ae855aa6a7f5574e3ba5cc60907538dd5caf8ac97fd11963ee9f7c4",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 152385,
+          "result": "ok",
+          "step": "later different write"
+        }
+      ]
+    },
+    {
+      "description": "an ECDSA-authorised payment works with a record present",
+      "name": "classical_tx_unaffected",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x0",
+          "0x02": "0x0",
+          "0x03": "0x2",
+          "0x04": "0x0",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x3e9"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register"
+        },
+        {
+          "calldata_keccak": "0xde27d372731d13ac7cdc7d696966029ed3e1c27088c3d7662338fdca56a74be7",
+          "calldata_len": 161,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 51593,
+          "result": "ok",
+          "step": "classical execute, record present"
+        },
+        {
+          "calldata_keccak": "0x02aa449479f36472d2482c8b8f64d37abd28a2c470f719709bdd7ae8dd3ab8e6",
+          "calldata_len": 161,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 29351,
+          "result": "revert BadSignature",
+          "step": "classical execute by a thief key"
+        }
+      ]
+    },
+    {
+      "description": "reveal of the committed key checked by the lab EVM verifier",
+      "name": "correct_reveal",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x1",
+          "0x02": "0x5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b16d725a1197a4c85c04fb1df9122c8dd",
+          "0x03": "0x1",
+          "0x04": "0x1",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register"
+        },
+        {
+          "calldata_keccak": "0xa1dc3939223a17d9df2f09be5658f794b887fb009a77f7e203aac58107252e53",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 614026,
+          "result": "ok",
+          "step": "reveal the committed key"
+        }
+      ]
+    },
+    {
+      "description": "a different key is refused: WrongKey",
+      "name": "wrong_pk",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x0",
+          "0x02": "0x0",
+          "0x03": "0x1",
+          "0x04": "0x0",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register key 1"
+        },
+        {
+          "calldata_keccak": "0x45f2d854481ae47bbac448e07ae7f436e7a456032a8e98de46bb033a94a217c7",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 514520,
+          "result": "revert WrongKey",
+          "step": "reveal key 2 with its own valid signature"
+        }
+      ]
+    },
+    {
+      "description": "wrong family: NoRecord; lattice family has no lab verifier: NoVerifier",
+      "name": "wrong_family",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x0",
+          "0x02": "0x0",
+          "0x03": "0x2",
+          "0x04": "0x0",
+          "0x10": "0x4b5466d0310235fd21ce7baf5499b68fbe5469db57da13a95c9f208f0940d2cd",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register hash family"
+        },
+        {
+          "calldata_keccak": "0xeeda0d4231ef493444bb189bcb41396d5c7f3090520561e80bc1de9021488968",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 514520,
+          "result": "revert NoRecord",
+          "step": "reveal under a lattice id"
+        },
+        {
+          "calldata_keccak": "0xfcdeb94dff00ccbd7193bfe82eee2f126e57ea1df4a1b9987dfee6989f1349ff",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 150280,
+          "result": "ok",
+          "step": "register lattice commitment"
+        },
+        {
+          "calldata_keccak": "0xeeda0d4231ef493444bb189bcb41396d5c7f3090520561e80bc1de9021488968",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 514520,
+          "result": "revert NoVerifier",
+          "step": "reveal under the lattice id, record present"
+        }
+      ]
+    },
+    {
+      "description": "a delegate cannot write: NotOwner",
+      "name": "delegate_write_refused",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x0",
+          "0x02": "0x0",
+          "0x03": "0x1",
+          "0x04": "0x0",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x60dc3b412d20ed7540165dec81595e726152034cb173ccd00b31ac15087a871d",
+          "calldata_len": 193,
+          "caller": "0x7564105e977516c53be337314c7e53838967bdac",
+          "gas_used": 27352,
+          "result": "revert NotOwner",
+          "step": "write signed by the delegate key, sent by the delegate"
+        },
+        {
+          "calldata_keccak": "0x4bb1b8b34f9250fe11fc8daae82dd94304825fd09848d5e2b8088e341e8e8a8f",
+          "calldata_len": 193,
+          "caller": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "gas_used": 27352,
+          "result": "revert NotOwner",
+          "step": "write sent by the owner address with no signature"
+        },
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "write signed by the owner, sent by a relayer"
+        }
+      ]
+    },
+    {
+      "description": "chain id in the digest: WrongChain, NotOwner, BadSignature",
+      "name": "wrong_chain_refused",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x0",
+          "0x02": "0x0",
+          "0x03": "0x1",
+          "0x04": "0x0",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x2a4689a0315574f7976391234a80a4ee61916c81582ae3b3cf1afd2ae311958f",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27352,
+          "result": "revert WrongChain",
+          "step": "call names chain 2"
+        },
+        {
+          "calldata_keccak": "0x554396a920181d5d9a14df1a170fe978ba59088366e0efec38d9873327423a0f",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27771,
+          "result": "revert NotOwner",
+          "step": "call names chain 1, signature is for chain 2"
+        },
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register"
+        },
+        {
+          "calldata_keccak": "0x443551928549a87cd33f74d851eba5347a899478299e507674550ba2831fa42d",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 514520,
+          "result": "revert BadSignature",
+          "step": "reveal signed for chain 2"
+        }
+      ]
+    },
+    {
+      "description": "ids outside the two lab labels are refused: UnknownAlg",
+      "name": "unknown_and_reserved_ids_refused",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x0",
+          "0x02": "0x0",
+          "0x03": "0x0",
+          "0x04": "0x0",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x0",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x22eeb9287bafe46968c0afe7ec69b3790a3d9d7374aa0c57d78bff6e113e7bba",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27352,
+          "result": "revert UnknownAlg",
+          "step": "register id 0x0"
+        },
+        {
+          "calldata_keccak": "0x26af5edaa56e497b8e9de62ce7affdc26c3fd73350e45b94a7828db1b5dda162",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27352,
+          "result": "revert UnknownAlg",
+          "step": "register id 0x1"
+        },
+        {
+          "calldata_keccak": "0x0e9e1bd29df0219ff00c288f617cc33c3b2b855e0d275561002532b4c363da2d",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27352,
+          "result": "revert UnknownAlg",
+          "step": "register id 0x2"
+        },
+        {
+          "calldata_keccak": "0xb34dab9961ab94788978a451859b785808fa50ced5ebba29713b78dc42bca4e0",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27352,
+          "result": "revert UnknownAlg",
+          "step": "register id 0x3"
+        },
+        {
+          "calldata_keccak": "0xb391d98311d930b680fa0035febd6719c30bba8dde2a5066e19c11661554fb8f",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27352,
+          "result": "revert UnknownAlg",
+          "step": "register id 0x4"
+        },
+        {
+          "calldata_keccak": "0x06478229ad8996b3c2a18f4b86d7e53537a142d5abc6ca4bb69784932c271c81",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27352,
+          "result": "revert UnknownAlg",
+          "step": "register id 0x6"
+        },
+        {
+          "calldata_keccak": "0xa4a13c893e858d61e81b9acfcd4cdacfb06b49e5ee5febed6e3f4e319c7d98bc",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27352,
+          "result": "revert UnknownAlg",
+          "step": "register id 0xfe03"
+        },
+        {
+          "calldata_keccak": "0xa6a4c23d70460ed373e85aa81d9fc345a378cf3ac56c343bc64661a1ebc5d70e",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27352,
+          "result": "revert ZeroCommitment",
+          "step": "zero commitment"
+        },
+        {
+          "calldata_keccak": "0xb2e7b7a21d986ae84d62a7de4a916f006c4e42a596358b93bad65492d174c4ff",
+          "calldata_len": 1,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 15127,
+          "result": "revert BadSelector",
+          "step": "unknown call"
+        }
+      ]
+    },
+    {
+      "description": "no commitment rotation: NotClassical, AlreadyPQ, BadSelector",
+      "name": "permanent_only",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x1",
+          "0x02": "0x5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b16d725a1197a4c85c04fb1df9122c8dd",
+          "0x03": "0x1",
+          "0x04": "0x1",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register"
+        },
+        {
+          "calldata_keccak": "0xa1dc3939223a17d9df2f09be5658f794b887fb009a77f7e203aac58107252e53",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 614026,
+          "result": "ok",
+          "step": "reveal"
+        },
+        {
+          "calldata_keccak": "0x6b2c373f1ae855aa6a7f5574e3ba5cc60907538dd5caf8ac97fd11963ee9f7c4",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 29899,
+          "result": "revert NotClassical",
+          "step": "write after the switch"
+        },
+        {
+          "calldata_keccak": "0xa1dc3939223a17d9df2f09be5658f794b887fb009a77f7e203aac58107252e53",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 514520,
+          "result": "revert AlreadyPQ",
+          "step": "second reveal"
+        },
+        {
+          "calldata_keccak": "0x44d9315d093fa3275e7433e125bc2ed227a25f94509c1ef5657a0dbb7d14b0c6",
+          "calldata_len": 33,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 17112,
+          "result": "revert BadSelector",
+          "step": "call 4: no rotate or remove entry point"
+        },
+        {
+          "calldata_keccak": "0xc8aef57b01824bc57660e96535447f0f2dff8d28c1a0a634f48b45a24fa68770",
+          "calldata_len": 33,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 17112,
+          "result": "revert BadSelector",
+          "step": "call 5: no rotate or remove entry point"
+        },
+        {
+          "calldata_keccak": "0x70c996a79aff3bc398acc7a839cd9519c03103779b141b1c733aa5134271fd33",
+          "calldata_len": 33,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 17112,
+          "result": "revert BadSelector",
+          "step": "call 6: no rotate or remove entry point"
+        }
+      ]
+    },
+    {
+      "description": "ECDSA payment, switch to the PQ key, PQ payment, old key refused",
+      "name": "rotation_flow",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x1",
+          "0x02": "0x5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b16d725a1197a4c85c04fb1df9122c8dd",
+          "0x03": "0x3",
+          "0x04": "0x1",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x7d1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register while classical"
+        },
+        {
+          "calldata_keccak": "0xde27d372731d13ac7cdc7d696966029ed3e1c27088c3d7662338fdca56a74be7",
+          "calldata_len": 161,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 51593,
+          "result": "ok",
+          "step": "classical payment"
+        },
+        {
+          "calldata_keccak": "0xa1dc3939223a17d9df2f09be5658f794b887fb009a77f7e203aac58107252e53",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 614026,
+          "result": "ok",
+          "step": "reveal: switch to the PQ key"
+        },
+        {
+          "calldata_keccak": "0x4b2288a9585b01ddb92fb1bb91dd929065e9f4150ddafde0addea0835ad9673b",
+          "calldata_len": 161,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27114,
+          "result": "revert BadSignature",
+          "step": "old ECDSA payment after the switch"
+        },
+        {
+          "calldata_keccak": "0x683b5c3043701cfdca1ea8d9d644eeb9068552608966897f77d04aa4c849f662",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 514520,
+          "result": "ok",
+          "step": "PQ-signed payment"
+        },
+        {
+          "calldata_keccak": "0xfac554bab78626881ea5b3e41205d46c34b447b1df1e97f7a21b37443e74f93b",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 514520,
+          "result": "revert BadSignature",
+          "step": "PQ payment signed by another key"
+        }
+      ]
+    },
+    {
+      "description": "ECDSA key lost: reveal and PQ payment work, the thief gets nothing",
+      "name": "recovery_flow",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x1",
+          "0x02": "0x5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b16d725a1197a4c85c04fb1df9122c8dd",
+          "0x03": "0x2",
+          "0x04": "0x1",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x3e9"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "record made earlier, while ECDSA was trusted"
+        },
+        {
+          "calldata_keccak": "0xbeb836c586850cc51a8dc78b9456af2e16ce5c4f296a3c9201688c62de7b0a47",
+          "calldata_len": 161,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 29351,
+          "result": "revert BadSignature",
+          "step": "thief key tries a payment"
+        },
+        {
+          "calldata_keccak": "0xa1dc3939223a17d9df2f09be5658f794b887fb009a77f7e203aac58107252e53",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 614026,
+          "result": "ok",
+          "step": "reveal with the PQ key only"
+        },
+        {
+          "calldata_keccak": "0xf974c24bd0fd4b3327f1c80da5500c0ff0e8f0b3e1d886e8ec324f1f060a8f17",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 514520,
+          "result": "ok",
+          "step": "PQ-signed payment"
+        },
+        {
+          "calldata_keccak": "0x02aa449479f36472d2482c8b8f64d37abd28a2c470f719709bdd7ae8dd3ab8e6",
+          "calldata_len": 161,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 27126,
+          "result": "revert BadSignature",
+          "step": "thief key after the switch"
+        }
+      ]
+    },
+    {
+      "description": "a reveal signed earlier survives classical activity",
+      "name": "pending_reveal_survives_classical_activity",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x1",
+          "0x02": "0x5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b16d725a1197a4c85c04fb1df9122c8dd",
+          "0x03": "0x3",
+          "0x04": "0x1",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x64"
+        },
+        "recipient_balance": "0x3e9"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register"
+        },
+        {
+          "calldata_keccak": "0xde27d372731d13ac7cdc7d696966029ed3e1c27088c3d7662338fdca56a74be7",
+          "calldata_len": 161,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 51593,
+          "result": "ok",
+          "step": "classical payment lands first"
+        },
+        {
+          "calldata_keccak": "0xf5d14eb4b9888f2bb071c34a9f598a031f957219d1f3acb67e35374f2f2a5db2",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 152373,
+          "result": "ok",
+          "step": "another classical write lands"
+        },
+        {
+          "calldata_keccak": "0xa1dc3939223a17d9df2f09be5658f794b887fb009a77f7e203aac58107252e53",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 614026,
+          "result": "ok",
+          "step": "the pending reveal still works"
+        }
+      ]
+    },
+    {
+      "description": "short calldata: BadSignature or WrongKey, never a halt",
+      "name": "truncated_pq_calls_refused",
+      "post": {
+        "account_storage": {
+          "0x00": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+          "0x01": "0x1",
+          "0x02": "0x5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b16d725a1197a4c85c04fb1df9122c8dd",
+          "0x03": "0x1",
+          "0x04": "0x1",
+          "0x10": "0x0",
+          "0x11": "0x0",
+          "0x12": "0x6546c714abb7908aee0ac18b1d0ccb22bc23fe53e89bf83b27c93a8cb3942e4a",
+          "0x13": "0x0"
+        },
+        "recipient_balance": "0x1"
+      },
+      "rules": "Bogota",
+      "steps": [
+        {
+          "calldata_keccak": "0x18c0bd599c5ed862ecc21086d08e7aec48e0cc5742e34c7b455fbdfde37cbdc8",
+          "calldata_len": 193,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 248165,
+          "result": "ok",
+          "step": "register"
+        },
+        {
+          "calldata_keccak": "0xe0f7259a5d30a08b64023410e996a5aaf2c4cbded4a9c349401266eb889e97cc",
+          "calldata_len": 65,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 26487,
+          "result": "revert BadSignature",
+          "step": "reveal with no signature bytes"
+        },
+        {
+          "calldata_keccak": "0xd5ca6387e36dc0e3370c26766b7377061594863fb74a674d0ea7123484641042",
+          "calldata_len": 40,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 17679,
+          "result": "revert WrongKey",
+          "step": "reveal cut inside the key"
+        },
+        {
+          "calldata_keccak": "0xa1dc3939223a17d9df2f09be5658f794b887fb009a77f7e203aac58107252e53",
+          "calldata_len": 7805,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 614026,
+          "result": "ok",
+          "step": "reveal"
+        },
+        {
+          "calldata_keccak": "0xa7bd3a1e07c567cd9d70c2cbc0047b05a2076dcad473269742f9862ed0cafc9a",
+          "calldata_len": 10,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 19512,
+          "result": "revert BadSignature",
+          "step": "PQ payment cut to 10 bytes"
+        },
+        {
+          "calldata_keccak": "0xca9ec49256cccb64965ade6f5b428da2a571d739d64cca1dda6dfd32d57a31d2",
+          "calldata_len": 7804,
+          "caller": "0xcacacacacacacacacacacacacacacacacacacaca",
+          "gas_used": 514456,
+          "result": "revert BadSignature",
+          "step": "PQ payment with one signature byte missing"
+        }
+      ]
+    }
+  ]
+}

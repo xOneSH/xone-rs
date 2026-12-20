@@ -11,13 +11,14 @@
 
 use crate::{
     eth::{header_by_hash, header_by_number, loc},
-    json::{addr, h256, log_json, q},
+    json::{addr, h256, log_json, q, wide_q},
     server::{Cost, Ctx, Registry},
     types::{BlockRef, Params, RpcError, R},
 };
 use alloy_primitives::keccak256;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use xone_chainspec::ForkBlock;
+use xone_primitives::WideBalance;
 use xone_sync::bootstrap::retention::Class;
 
 pub fn register(r: &mut Registry) {
@@ -38,11 +39,24 @@ pub fn register(r: &mut Registry) {
     r.add(
         "erigon_getBalanceChangesInBlock",
         Cost::C2,
-        crate::reth::balance_changes_in_block,
+        balance_changes_in_block,
     );
     r.add("erigon_nodeInfo", Cost::C0, |c, _| {
         Ok(json!([crate::admin::node_info_json(&c.be.net.node_info())]))
     });
+}
+
+/// The post-block balance of every account whose balance changed in the block (a deleted account
+/// has balance 0).
+fn balance_changes_in_block(c: &Ctx, p: &Params) -> R {
+    let (n, hash) = crate::eth::state_block(c, p, 0)?;
+    let (_, diff) = crate::xdc::balance_diff(c, n, hash)?;
+    let mut out = Map::new();
+    for (a, _, after) in diff {
+        let after = after.unwrap_or_else(WideBalance::default);
+        out.insert(key(a), wide_q(&after));
+    }
+    Ok(Value::Object(out))
 }
 
 /// A timestamp as a number or a hex quantity (Erigon `rpc.Timestamp`).
@@ -254,8 +268,17 @@ fn logs_by_hash(c: &Ctx, p: &Params) -> R {
         let logs: Vec<Value> = r
             .logs
             .iter()
-            .zip(first..)
-            .map(|(lg, n)| log_json(lg, &l, tx, l.index, n, false))
+            .enumerate()
+            .map(|(j, lg)| {
+                let n = first.saturating_add(u64::try_from(j).unwrap_or(u64::MAX));
+                let at = crate::json::log_index(
+                    c.be.chain.spec(),
+                    l.time,
+                    n,
+                    u64::try_from(j).unwrap_or(u64::MAX),
+                );
+                log_json(lg, &l, tx, l.index, at, false)
+            })
             .collect();
         first = first.saturating_add(u64::try_from(logs.len()).unwrap_or(u64::MAX));
         out.push(Value::Array(logs));

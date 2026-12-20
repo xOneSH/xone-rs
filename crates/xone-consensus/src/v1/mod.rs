@@ -20,6 +20,12 @@ pub mod turn;
 
 pub(crate) mod gosort;
 
+/// geth-XDC `utils.SortMasternodesByStakeDesc`: the frozen Go sort with a non-strict `>=`, which fixes
+/// the order of equal stakes. Every top-N derivation must use it.
+pub fn sort_by_stake_desc<K: PartialOrd, T>(v: &mut [(T, K)]) {
+    gosort::sort_slice(v, |a, b| a.1 >= b.1);
+}
+
 use crate::verify::HeaderError;
 
 /// The checkpoint block of the epoch that holds `number` (geth `getValidatorWithParents`,

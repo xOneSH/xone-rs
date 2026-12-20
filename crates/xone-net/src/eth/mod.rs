@@ -9,7 +9,9 @@ use alloy_rlp::{BufMut, Decodable, Encodable, RlpDecodable, RlpEncodable};
 use xone_primitives::{Header, SyncInfo, Timeout, Vote};
 
 pub mod codes;
+pub mod indexed;
 mod pooled;
+pub mod sender_announce;
 pub mod status62;
 mod status69;
 pub mod v100;
@@ -57,6 +59,46 @@ pub fn default_versions() -> Vec<u64> {
     let mut v = vec![v101::VERSION, v100::VERSION];
     v.extend_from_slice(PUBLIC_VERSIONS);
     v
+}
+
+/// `versions` with eth/73 (EIP-8408) offered just above eth/72, for `--net.eth73`. A list without
+/// eth/72 is returned unchanged; eth/73 is never added twice.
+pub fn with_eth73(mut versions: Vec<u64>) -> Vec<u64> {
+    if !versions.contains(&indexed::VERSION) {
+        if let Some(i) = versions.iter().position(|v| *v == 72) {
+            versions.insert(i, indexed::VERSION);
+        }
+    }
+    versions
+}
+
+/// `versions` with the EIP-8077 devnet version ([`sender_announce::VERSION`]) offered above
+/// eth/73 (when present) and eth/72, for `--net.eth-tx-sender-announce`. A list with neither eth/72
+/// nor eth/73 is returned unchanged; the version is never added twice.
+pub fn with_sender_announce(mut versions: Vec<u64>) -> Vec<u64> {
+    if !versions.contains(&sender_announce::VERSION) {
+        if let Some(i) = versions
+            .iter()
+            .position(|v| *v == indexed::VERSION || *v == 72)
+        {
+            versions.insert(i, sender_announce::VERSION);
+        }
+    }
+    versions
+}
+
+/// Whether a session at `version` carries the PQ consensus messages 0xe5..=0xe8.
+pub fn carries_pq_wire(version: u64) -> bool {
+    version == codes::PQ_WIRE_VERSION
+}
+
+/// `versions` with the PQ devnet version ([`codes::PQ_WIRE_VERSION`]) offered first, above the XDC
+/// versions, for a `pq-devnet` build on a `pq_devnet` chain spec. The version is never added twice.
+pub fn with_pq_wire(mut versions: Vec<u64>) -> Vec<u64> {
+    if !versions.contains(&codes::PQ_WIRE_VERSION) {
+        versions.insert(0, codes::PQ_WIRE_VERSION);
+    }
+    versions
 }
 
 /// Request-id framing for eth/101 and for public eth/66 and later; bare otherwise.
@@ -275,10 +317,29 @@ impl BftMessage {
 
     /// Strict decode of a message body of BFT `code`: one canonical RLP value, nothing after it.
     pub fn decode_body(code: u64, body: &[u8]) -> Result<Self, WireError> {
+        Self::decode_body_with(code, body, xone_primitives::pq_limits::active().as_ref())
+    }
+
+    /// [`Self::decode_body`] under `pq` limits (PQ devnet only): the QC and TC of a
+    /// SyncInfo must fit them, checked before any signature is.
+    pub fn decode_body_with(
+        code: u64,
+        body: &[u8],
+        pq: Option<&xone_primitives::pq_limits::Limits>,
+    ) -> Result<Self, WireError> {
         Ok(match code {
             codes::VOTE => BftMessage::Vote(exact(body)?),
             codes::TIMEOUT => BftMessage::Timeout(exact(body)?),
-            codes::SYNC_INFO => BftMessage::SyncInfo(exact(body)?),
+            codes::SYNC_INFO => {
+                let s: SyncInfo = exact(body)?;
+                if let Some(l) = pq {
+                    let (qc, tc) = (&s.highest_quorum_cert, &s.highest_timeout_cert);
+                    if !l.cert_fits(&qc.signatures) || !l.cert_fits(&tc.signatures) {
+                        return Err(WireError::TooManyItems { max: l.cert_items });
+                    }
+                }
+                BftMessage::SyncInfo(s)
+            }
             c => return Err(WireError::UnknownCode(c)),
         })
     }
@@ -356,6 +417,22 @@ pub enum Message {
         cells: Raw,
         mask: pooled::CustodyBitmap,
     },
+    /// eth/73 indexed `GetCells` (0x14, EIP-8408): `mask_ids[i]` picks the mask of `hashes[i]`
+    /// from `masks`. Decoded only on eth/73 and with a valid table ([`indexed::validate`]).
+    GetCellsIndexed {
+        id: Option<u64>,
+        hashes: Vec<B256>,
+        masks: Vec<pooled::CustodyBitmap>,
+        mask_ids: Vec<u8>,
+    },
+    /// eth/73 indexed `Cells` (0x15, EIP-8408), the answer to [`Message::GetCellsIndexed`].
+    CellsIndexed {
+        id: Option<u64>,
+        hashes: Vec<B256>,
+        cells: Raw,
+        masks: Vec<pooled::CustodyBitmap>,
+        mask_ids: Vec<u8>,
+    },
     Bft(BftMessage),
     /// GetNodeData, NodeData, BlockRangeUpdate: one canonical RLP item whose
     /// content belongs to a later work item.
@@ -397,6 +474,8 @@ impl Message {
             Message::NewPooledHashes(_) => codes::NEW_POOLED_TX_HASHES,
             Message::GetCells { .. } => codes::GET_CELLS,
             Message::Cells { .. } => codes::CELLS,
+            Message::GetCellsIndexed { .. } => codes::GET_CELLS,
+            Message::CellsIndexed { .. } => codes::CELLS,
             Message::Bft(m) => m.code(),
             Message::Opaque { code, .. }
             | Message::Drained { code }
@@ -809,10 +888,36 @@ pub fn decode_for_layout(
             code,
             item: exact(body)?,
         },
+        NEW_POOLED_TX_HASHES if sender_announce::carries_sources(version) => {
+            Message::NewPooledHashes(NewPooledHashes::decode_with_sources(body)?)
+        }
         NEW_POOLED_TX_HASHES if (68..100).contains(&version) => {
             Message::NewPooledHashes(NewPooledHashes::decode(body)?)
         }
         NEW_POOLED_TX_HASHES => Message::Drained { code },
+        GET_CELLS
+            if version == indexed::VERSION && indexed::item_count(unframe(f, body)?.1)? == 3 =>
+        {
+            let (id, rest) = unframe(f, body)?;
+            let (hashes, masks, mask_ids) = indexed::decode_get(rest)?;
+            Message::GetCellsIndexed {
+                id,
+                hashes,
+                masks,
+                mask_ids,
+            }
+        }
+        CELLS if version == indexed::VERSION && indexed::item_count(unframe(f, body)?.1)? == 4 => {
+            let (id, rest) = unframe(f, body)?;
+            let (hashes, cells, masks, mask_ids) = indexed::decode_cells(rest)?;
+            Message::CellsIndexed {
+                id,
+                hashes,
+                cells,
+                masks,
+                mask_ids,
+            }
+        }
         GET_CELLS => {
             let (id, rest) = unframe(f, body)?;
             let mut p = unnest_cells(rest)?;
@@ -839,8 +944,45 @@ pub fn decode_for_layout(
                 mask,
             }
         }
+        // PQ consensus messages: carried as one raw RLP item, decoded by the PQ gossip handler.
+        // Only the PQ devnet version has them; every other version refuses them as unknown.
+        c if carries_pq_wire(version) && PQ_WIRE_RESERVED.contains(&c) => {
+            let max = codes::max_size_for(version, c);
+            if body.len() > max {
+                return Err(WireError::TooLarge {
+                    code: c,
+                    len: body.len(),
+                    max,
+                });
+            }
+            Message::Opaque {
+                code: c,
+                item: exact(body)?,
+            }
+        }
         c => return Err(WireError::UnknownCode(c)),
     })
+}
+
+/// `[id, fields..]` of an eth/73 indexed message. Only an eth/73 session has the indexed
+/// forms; for any other version encoding fails, so the message is never sent.
+fn indexed_frame(
+    f: Framing,
+    version: u64,
+    id: Option<u64>,
+    fields: Vec<u8>,
+) -> Result<Vec<u8>, WireError> {
+    if version != indexed::VERSION {
+        return Err(WireError::RequestId("indexed cell messages need eth/73"));
+    }
+    match (f, id) {
+        (Framing::RequestId, Some(id)) => {
+            let mut p = alloy_rlp::encode(id);
+            p.extend(fields);
+            Ok(list(p))
+        }
+        _ => Err(WireError::RequestId("eth/73 needs a request id")),
+    }
 }
 
 /// `firstBlockReceiptIndex` / `lastBlockIncomplete` are eth/70 fields, carried by eth/70-72 and
@@ -869,7 +1011,7 @@ pub fn encode_for(f: Framing, version: u64, msg: &Message) -> Result<(u64, Vec<u
         Message::PooledTransactions { id, txs } => frame(f, *id, &[], txs)?,
         Message::GetBlockAccessLists { id, hashes } => frame(f, *id, &[], hashes)?,
         Message::BlockAccessLists { id, lists } => frame(f, *id, &[], lists)?,
-        Message::NewPooledHashes(a) => a.encode(),
+        Message::NewPooledHashes(a) => a.encode_for_version(version)?,
         Message::GetCells { id, hashes, mask } => {
             let mut mid = alloy_rlp::encode(hashes);
             Bytes::copy_from_slice(mask).encode(&mut mid);
@@ -933,6 +1075,29 @@ pub fn encode_for(f: Framing, version: u64, msg: &Message) -> Result<(u64, Vec<u
                 }
             }
         }
+        Message::GetCellsIndexed {
+            id,
+            hashes,
+            masks,
+            mask_ids,
+        } => indexed_frame(
+            f,
+            version,
+            *id,
+            indexed::encode_fields(hashes, None, masks, mask_ids),
+        )?,
+        Message::CellsIndexed {
+            id,
+            hashes,
+            cells,
+            masks,
+            mask_ids,
+        } => indexed_frame(
+            f,
+            version,
+            *id,
+            indexed::encode_fields(hashes, Some(cells), masks, mask_ids),
+        )?,
         Message::NewBlock(b) => alloy_rlp::encode(&**b),
         Message::GetReceipts {
             id,
@@ -959,13 +1124,19 @@ pub fn encode_for(f: Framing, version: u64, msg: &Message) -> Result<(u64, Vec<u
             frame(f, *id, &mid, per_block)?
         }
         Message::Bft(m) => m.encode_body(),
+        Message::Opaque { code, item } if codes::PQ_WIRE_RESERVED.contains(code) => {
+            if !carries_pq_wire(version) {
+                return Err(WireError::UnknownCode(*code));
+            }
+            item.0.to_vec()
+        }
         Message::Opaque { item, .. } => item.0.to_vec(),
         Message::Drained { code } | Message::Sub { code, .. } => {
             return Err(WireError::UnknownCode(*code))
         }
     };
     let code = msg.code();
-    let max = codes::max_size(code);
+    let max = codes::max_size_for(version, code);
     if body.len() > max {
         return Err(WireError::TooLarge {
             code,

@@ -2,6 +2,11 @@
 # Place a Linux (glibc) xone binary next to this Dockerfile before `hive --client xoners`.
 FROM debian:trixie-slim
 
+# Engine of the block executor (`--exec.backend`): empty keeps the node default (evm2 in a build
+# with the evm2-backend feature), `revm` or `evm2` pins it. evm2-diff.yaml builds one image of each.
+ARG exec_backend=
+ENV XONE_EXEC_BACKEND=${exec_backend}
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*

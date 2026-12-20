@@ -12,11 +12,57 @@ publish.workspace = true
 [dependencies]
 k256.workspace = true
 secp256k1.workspace = true # libsecp256k1, the shipping EVM ECRECOVER backend (the reference row of the PQ verify measurements)
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "getrandom"] }
-fips204 = { version = "=0.5.0", default-features = false, features = ["default-rng", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
-fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-shake-128s", "slh-dsa-shake-128f", "slh-dsa-shake-192f"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+fips204 = { version = "=0.5.1", default-features = false, features = ["default-rng", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] }
+fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s", "slh-dsa-sha2-128f", "slh-dsa-sha2-192s", "slh-dsa-sha2-192f", "slh-dsa-sha2-256s", "slh-dsa-sha2-256f", "slh-dsa-shake-128s", "slh-dsa-shake-128f", "slh-dsa-shake-192s", "slh-dsa-shake-192f", "slh-dsa-shake-256s", "slh-dsa-shake-256f"] }
 fips203 = { version = "=0.5.0", default-features = false, features = ["default-rng", "ml-kem-768"] }
 sha2.workspace = true
-sha3 = { version = "=0.10.9", default-features = false } # SHAKE256 for the Falcon lab precompile
+serde_json.workspace = true # tests/keys_json.rs: the keys.json lab format
+hmac = "=0.12.1" # HKDF-SHA256 for the BEP-708 RLPx v5 key schedule (rlpx_v5.rs)
+curve25519-dalek = { version = "=5.1.0", default-features = false } # X25519 for BEP-708 X25519MLKEM768
+alloy-rlp.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+sha3 = { version = "=0.10.9", default-features = false } # SHAKE256 for the Falcon lab precompile; cSHAKE256 for the pqkey KMAC256 derivation
 alloy-primitives.workspace = true
 xone-primitives.workspace = true
+xone-rpc-client.workspace = true # lab bin qnet-verify: read-only JSON-RPC (blocks, registry storage)
+xone-signer.workspace = true # lab bin pqkey: the xone-pq-2 keystore writer (not a shipping dependency of the lab)
+# tests/frame_account.rs: the EIP-8141 public pool and prefix simulator, in memory
+xone-builder.workspace = true
+xone-executor.workspace = true
+xone-consensus.workspace = true
+xone-state.workspace = true
+
+# PQSB lab (tests/pqsb.rs): run the W-OTS vault under XDC mainnet EVM rules, in memory only.
+[dev-dependencies]
+proptest.workspace = true
+xone-evm = { workspace = true, features = ["pq-devnet"] } # tests/pq_account.rs: the devnet-only ML-DSA-65 verify precompile 0x0113, set by the harness only
+xone-chainspec.workspace = true
+revm = { version = "=43.0.3", default-features = false, features = ["std"] }
+# ML-KEM-768 vector tests (tests/mlkem_vectors.rs): the ML-KEM the TLS path ships (rustls aws-lc-rs provider)
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+# tests/tls_groups.rs: the group list of each Policy against ci/crypto-assets.toml (dev-only: the lab ships nothing)
+xone-tls.workspace = true
+
+# tests/tls_mldsa_certs.rs (feature `tls-mldsa`): ML-DSA certificates on the custody listener and the
+# remote signer client. Same rustls build as xone-signer; dev-only, the lab ships nothing.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+
+tempfile = "3" # per-case 0600 copies of the fixtures
+# tests/verdict_freeze.rs: Falcon-512 and Falcon-1024 against this second verifier. Same exact pin as xone-pq-profile.
+fn-dsa = { version = "=0.4.0", default-features = false }
+
+[features]
+# Off by default: the test reads fixtures under testdata/tls-mldsa and opens local sockets.
+tls-mldsa = []
+
+# Lab tool: checks the ML-DSA-65 half of QNet seals and QC signatures over read-only RPC.
+[[bin]]
+name = "qnet-verify"
+path = "qnet-verify/main.rs"
+
+# Not a rule crate: it keeps the default rustc and clippy lints rather than the workspace set
+# (see the `[workspace.lints]` comment in the root Cargo.toml). Silences cargo's reminder.
+[lints.cargo]
+missing_lints_inheritance = "allow"

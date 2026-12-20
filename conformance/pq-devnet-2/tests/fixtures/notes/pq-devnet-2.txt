@@ -1,0 +1,3 @@
+# pq-devnet-2 spec
+
+scope: two

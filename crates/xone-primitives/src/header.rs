@@ -47,15 +47,12 @@ pub struct Header {
     pub validators: Bytes,
     pub validator: Bytes,
     pub penalties: Bytes,
-    /// When true, RLP encode/hash omit the three XDPoS fields so the bytes match
-    /// a public Ethereum header (Hive `chain.rlp`). Not itself an RLP field.
-    pub ethereum_layout: bool,
-    /// When true, encode and hash the official XDC-Subnet tail: `validator`
-    /// (bytes), then RLP address lists for `validators`, `next_validators` and
-    /// `penalties`, and no optional trailing fields. Mutually exclusive with
-    /// `ethereum_layout`. Default false, so mainnet and Apothem headers are unchanged.
-    pub subnet_layout: bool,
-    /// Packed 20-byte addresses; encoded as an RLP list only on `subnet_layout`.
+    /// The RLP tail: [`HeaderLayout::Ethereum`] omits the three XDPoS fields so the bytes
+    /// match a public Ethereum header (Hive `chain.rlp`); [`HeaderLayout::XdcSubnet`] is the
+    /// official XDC-Subnet tail. Not itself an RLP field. Default `Xdc`, so mainnet and
+    /// Apothem headers are unchanged.
+    pub layout: HeaderLayout,
+    /// Packed 20-byte addresses; encoded as an RLP list only on [`HeaderLayout::XdcSubnet`].
     pub next_validators: Bytes,
     // Optional trailing fields.
     pub base_fee: Option<U256>,
@@ -87,6 +84,14 @@ pub(crate) fn enc<T: Encodable>(v: &T) -> Vec<u8> {
 }
 
 impl Header {
+    pub fn is_ethereum_layout(&self) -> bool {
+        self.layout == HeaderLayout::Ethereum
+    }
+
+    pub fn is_subnet_layout(&self) -> bool {
+        self.layout == HeaderLayout::XdcSubnet
+    }
+
     /// The 15 standard fields, with `extra` standing in for `extra_data`.
     pub(crate) fn standard_payload(&self, extra: &[u8]) -> Vec<u8> {
         let mut p = Vec::new();
@@ -129,14 +134,12 @@ impl Header {
     }
 
     fn rlp_bytes(&self) -> Vec<u8> {
-        let mut p = if self.ethereum_layout {
-            self.standard_payload(&self.extra_data)
-        } else if self.subnet_layout {
-            self.subnet_payload(&self.validator, &self.next_validators)
-        } else {
-            self.core_payload(&self.validator)
+        let mut p = match self.layout {
+            HeaderLayout::Ethereum => self.standard_payload(&self.extra_data),
+            HeaderLayout::XdcSubnet => self.subnet_payload(&self.validator, &self.next_validators),
+            HeaderLayout::Xdc => self.core_payload(&self.validator),
         };
-        let slots: [Option<Vec<u8>>; 8] = if self.subnet_layout {
+        let slots: [Option<Vec<u8>>; 8] = if self.layout == HeaderLayout::XdcSubnet {
             [None, None, None, None, None, None, None, None]
         } else {
             [
@@ -159,18 +162,6 @@ impl Header {
             }
         }
         list(&p)
-    }
-
-    /// Decode a header with an explicit RLP layout rather than inferring it from `extraData`.
-    pub fn decode_with_layout(buf: &mut &[u8], ethereum_layout: bool) -> Result<Self, RlpError> {
-        Self::decode_as(
-            buf,
-            if ethereum_layout {
-                HeaderLayout::Ethereum
-            } else {
-                HeaderLayout::Xdc
-            },
-        )
     }
 
     /// Decode a header with an explicit layout, including the XDC-Subnet tail.
@@ -225,9 +216,10 @@ impl Header {
         Ok(out)
     }
 
-    /// The V2 fields in `extra_data`: version byte 2, then RLP.
+    /// The V2 fields in `extra_data`: version byte 2, then RLP. The size cap is the one in
+    /// force at this header's number.
     pub fn extra_fields_v2(&self) -> Result<crate::ExtraFieldsV2, crate::ExtraV2Error> {
-        crate::ExtraFieldsV2::decode_extra(&self.extra_data)
+        crate::ExtraFieldsV2::decode_extra_at(&self.extra_data, self.number)
     }
 
     /// keccak256 of the RLP encoding.
@@ -240,7 +232,7 @@ impl Header {
     /// XDC-Subnet `HashNoValidator`: the 15 standard fields, the validators
     /// list, an empty byte string in place of `nextValidators`, and penalties.
     pub fn hash_no_validator(&self) -> B256 {
-        if self.subnet_layout {
+        if self.layout == HeaderLayout::XdcSubnet {
             // Official HashNoValidator (block.go): 15 standard + validators list
             // + empty byte string + penalties list. Validator and nextValidators
             // are not in this hash.
@@ -339,8 +331,8 @@ pub enum HeaderLayout {
 /// Packed 20-byte addresses as an official `[]common.Address` RLP list (empty list `0xc0`).
 pub(crate) fn encode_addr_list(out: &mut Vec<u8>, packed: &[u8]) {
     let mut payload = Vec::new();
-    for chunk in packed.chunks_exact(Address::len_bytes()) {
-        Address::from_slice(chunk).encode(&mut payload);
+    for chunk in packed.as_chunks::<20>().0 {
+        Address::from(*chunk).encode(&mut payload);
     }
     out.extend_from_slice(&list(&payload));
 }
@@ -382,8 +374,7 @@ fn decode_payload(payload: &[u8], layout: HeaderLayout) -> Result<Header, RlpErr
         extra_data: Decodable::decode(p)?,
         mix_digest: Decodable::decode(p)?,
         nonce: BlockNonce(Decodable::decode(p)?),
-        ethereum_layout: layout == HeaderLayout::Ethereum,
-        subnet_layout: layout == HeaderLayout::XdcSubnet,
+        layout,
         ..Default::default()
     };
     match layout {
@@ -536,7 +527,7 @@ mod tests {
     #[test]
     fn ethereum_layout_omits_xdpos_fields_and_round_trips() {
         let mut h = sample();
-        h.ethereum_layout = true;
+        h.layout = HeaderLayout::Ethereum;
         h.validators = Bytes::new();
         h.validator = Bytes::new();
         h.penalties = Bytes::new();
@@ -545,7 +536,7 @@ mod tests {
         let mut enc = Vec::new();
         h.encode(&mut enc);
         let back = Header::decode(&mut enc.as_slice()).unwrap();
-        assert!(back.ethereum_layout);
+        assert!(back.is_ethereum_layout());
         assert_eq!(back.hash(), h.hash());
         assert_eq!(back.base_fee, Some(U256::from(7)));
     }
@@ -593,7 +584,7 @@ mod tests {
             0x00, 0x00,
         ];
         let back = Header::decode(&mut &RAW[..]).expect("decode hive header");
-        assert!(back.ethereum_layout);
+        assert!(back.is_ethereum_layout());
         let mut enc = Vec::new();
         back.encode(&mut enc);
         assert_eq!(enc, RAW);
@@ -614,12 +605,12 @@ mod tests {
             blob_gas_used: Some(0),
             excess_blob_gas: Some(0),
             parent_beacon_root: Some(B256::ZERO),
-            ethereum_layout: true,
+            layout: HeaderLayout::Ethereum,
             ..Default::default()
         };
         let raw = eth.rlp_bytes();
         let back = Header::decode(&mut &raw[..]).unwrap();
-        assert!(back.ethereum_layout);
+        assert!(back.is_ethereum_layout());
         assert_eq!(back.base_fee, eth.base_fee);
         assert_eq!(back.hash(), eth.hash());
 
@@ -633,7 +624,7 @@ mod tests {
         };
         let raw = xdc.rlp_bytes();
         let back = Header::decode(&mut &raw[..]).unwrap();
-        assert!(!back.ethereum_layout);
+        assert!(!back.is_ethereum_layout());
         assert_eq!(back.validator, xdc.validator);
     }
 
@@ -643,7 +634,7 @@ mod tests {
         // must pick the Ethereum layout so the body can carry withdrawals.
         const RAW: &[u8] = include_bytes!("fixtures/hive-cancun-header.rlp");
         let back = Header::decode(&mut &RAW[..]).expect("decode hive cancun header");
-        assert!(back.ethereum_layout);
+        assert!(back.is_ethereum_layout());
         assert_eq!(back.number, 42);
         assert!(back.blob_gas_used.is_some());
         assert!(back.parent_beacon_root.is_some());
@@ -669,7 +660,7 @@ mod tests {
             validators: addr(1),
             next_validators: addr(2),
             penalties: addr(3),
-            subnet_layout: true,
+            layout: HeaderLayout::XdcSubnet,
             ..Default::default()
         }
     }
@@ -718,7 +709,7 @@ mod tests {
     fn subnet_and_xdc_layouts_do_not_share_a_hash() {
         let s = subnet_sample();
         let mut x = s.clone();
-        x.subnet_layout = false;
+        x.layout = HeaderLayout::Xdc;
         x.next_validators = Bytes::new();
         assert_ne!(s.hash(), x.hash());
         let mut out = Vec::new();
@@ -729,7 +720,7 @@ mod tests {
     #[test]
     fn empty_subnet_address_lists_are_empty_rlp_lists() {
         let h = Header {
-            subnet_layout: true,
+            layout: HeaderLayout::XdcSubnet,
             number: 0,
             ..Default::default()
         };
@@ -750,7 +741,7 @@ mod tests {
         assert!(Header::decode_spec(&mut raw.as_slice(), false).is_err());
         let back = Header::decode_spec(&mut raw.as_slice(), true).unwrap();
         assert_eq!(back, h);
-        assert!(back.subnet_layout);
+        assert!(back.is_subnet_layout());
     }
 
     #[test]
@@ -782,90 +773,6 @@ mod tests {
         let b = Header::decode_spec(&mut raw.as_slice(), false).unwrap();
         assert_eq!(a, b);
         assert_eq!(a.hash(), h.hash());
-        assert!(!a.subnet_layout);
-    }
-}
-
-/// An immutable header with its hash and RLP length computed once. `Header::hash`
-/// and `Encodable::length` encode the whole header again on every call; code that asks for
-/// either more than once (import, peer header batches, RPC) seals the header first. There is no
-/// `&mut` access: changing a header means `into_inner`, edit, `seal` again, so a stale cached
-/// hash cannot exist.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SealedHeader {
-    header: Header,
-    hash: B256,
-    len: usize,
-}
-
-impl SealedHeader {
-    /// Encodes once; the hash and length come from that one encoding.
-    pub fn seal(header: Header) -> Self {
-        let rlp = header.rlp_bytes();
-        Self {
-            hash: keccak256(&rlp),
-            len: rlp.len(),
-            header,
-        }
-    }
-
-    /// The cached `keccak256` of the RLP encoding; equal to `Header::hash`.
-    pub fn hash(&self) -> B256 {
-        self.hash
-    }
-
-    pub fn header(&self) -> &Header {
-        &self.header
-    }
-
-    pub fn into_inner(self) -> Header {
-        self.header
-    }
-}
-
-impl From<Header> for SealedHeader {
-    fn from(h: Header) -> Self {
-        Self::seal(h)
-    }
-}
-
-impl std::ops::Deref for SealedHeader {
-    type Target = Header;
-    fn deref(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl Encodable for SealedHeader {
-    fn encode(&self, out: &mut dyn BufMut) {
-        self.header.encode(out);
-    }
-    fn length(&self) -> usize {
-        self.len
-    }
-}
-
-#[cfg(test)]
-mod sealed_tests {
-    use super::*;
-
-    #[test]
-    fn sealed_header_caches_the_same_hash_and_length() {
-        let mut h = Header {
-            number: 7,
-            extra_data: Bytes::from_static(&[1, 2, 3]),
-            ..Default::default()
-        };
-        h.base_fee = Some(alloy_primitives::U256::from(1));
-        let s = SealedHeader::seal(h.clone());
-        assert_eq!(s.hash(), h.hash());
-        assert_eq!(s.length(), h.length());
-        let mut out = vec![];
-        s.encode(&mut out);
-        assert_eq!(out.len(), s.length());
-        assert_eq!(s.number, 7);
-        let mut back = s.into_inner();
-        back.number = 8;
-        assert_ne!(SealedHeader::seal(back).hash(), h.hash());
+        assert!(!a.is_subnet_layout());
     }
 }

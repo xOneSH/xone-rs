@@ -13,8 +13,15 @@
 # xone-consensus 5880 -> 7300: pre-Merge difficulty and ommer rules, V2 equivocation evidence,
 # frame receipt decode, measured 6836. xone-primitives 1200 -> 1400: frame transaction types, measured 1311.
 # Each is measured plus about 5 percent, rounded up to 50. Larger crates have no ceiling by design.
+# 2026-12-05: three ceilings were over again on main (python3 ci/loc.py --budget exited 1), measured plus about 5 percent,
+# rounded up to 50, feature growth since 28 Nov, not drift. xone-evm 4550 -> 8550 (measured 8112),
+# xone-signer 1950 -> 4200 (measured 3991), xone-primitives 1400 -> 1600 (measured 1512).
+# 2026-12-07: xone-consensus was over again (python3 ci/loc.py --budget exited 1: 7396 lines against 7300), feature growth since
+# 5 Dec, not drift: pre-Merge difficulty arithmetic that saturates instead of overflowing, V2 epoch-switch and timer rules,
+# Ethereum header verification and the consensus review fixes of 6 Dec. xone-consensus 7300 -> 7800 (measured 7396 plus
+# about 5 percent, rounded up to 50). The other three ceilings are unchanged.
 [ceiling]
-xone-consensus = 7300
-xone-evm = 4550
-xone-signer = 1950
-xone-primitives = 1400
+xone-consensus = 7800
+xone-evm = 8550
+xone-signer = 4200
+xone-primitives = 1600

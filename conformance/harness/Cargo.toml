@@ -21,7 +21,22 @@ serde_json.workspace = true
 thiserror.workspace = true
 xone-chainspec.workspace = true
 xone-consensus.workspace = true
+xone-evm.workspace = true
 xone-executor.workspace = true
 xone-primitives.workspace = true
 xone-state.workspace = true
 xone-sweep = { path = "../sweep" }
+
+[features]
+# `xone-replay run --exec.diff`: every replayed transaction also runs on revm and on evm2 through
+# `xone_evm::api::run_tx`, and the two results are compared.
+evm2-backend = [
+    "xone-evm/evm2-backend",
+    "xone-executor/evm2-backend",
+    "xone-sweep/evm2-backend",
+]
+
+# Not a rule crate: it keeps the default rustc and clippy lints rather than the workspace set
+# (see the `[workspace.lints]` comment in the root Cargo.toml). Silences cargo's reminder.
+[lints.cargo]
+missing_lints_inheritance = "allow"

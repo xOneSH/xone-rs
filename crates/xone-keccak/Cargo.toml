@@ -1,0 +1,28 @@
+[package]
+name = "xone-keccak"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Four-lane Keccak-256 for independent inputs, with the one-lane hash as the fallback"
+
+# Not `workspace = true`: that forces `unsafe_code = forbid`, which a module cannot relax.
+# `deny` matches xone-db, so `avx2.rs` can `allow` the AVX2 intrinsics. The other lints match
+# the workspace table (ci/lints-ok.py). This crate is not one of the rule crates in
+# ci/check-fixtures.sh.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(xone_no_xdcx_privacy)", "cfg(kani)"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+unwrap_or_default = "deny"
+unused_result_ok = "deny"
+as_conversions = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
+[dependencies]
+alloy-primitives.workspace = true

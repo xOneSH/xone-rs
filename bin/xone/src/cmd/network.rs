@@ -37,6 +37,43 @@ fn network_init(s: &ArgMatches) -> ExitCode {
             period: num(s, "period")?,
             chain_id: num(s, "chain-id")?,
             base_port: num(s, "base-port")?,
+            switch_block: if s.get_flag("v2") {
+                Some(0)
+            } else {
+                s.get_one::<String>("switch-block")
+                    .map(|_| num(s, "switch-block"))
+                    .transpose()?
+            },
+            upgrades: s
+                .get_one::<String>("upgrades")
+                .map_or("private-latest", String::as_str)
+                .parse()?,
+            pq: s.get_flag("pq"),
+            pq_mldsa87: s.get_one::<String>("pq-pair").map(String::as_str) == Some("mldsa87"),
+            keys: s.get_one::<String>("keys").map(PathBuf::from),
+            faucet: s
+                .get_one::<String>("faucet")
+                .map(|f| xone_node::netgen::parse_faucet(f))
+                .transpose()?,
+            supply: xone_node::dev::Supply {
+                treasury: s
+                    .get_one::<String>("treasury")
+                    .map(|a| xone_node::netgen::parse_address("--treasury", a))
+                    .transpose()?,
+                foundation: s
+                    .get_one::<String>("foundation")
+                    .map(|a| xone_node::netgen::parse_address("--foundation", a))
+                    .transpose()?,
+                rewards: s
+                    .get_one::<String>("rewards")
+                    .map_or("mainnet", String::as_str)
+                    .parse()?,
+            },
+            pq_backup: s
+                .get_one::<String>("pq-backup")
+                .map(|_| num(s, "pq-backup"))
+                .transpose()?,
+            pq_v05: s.get_flag("pq-v05"),
         };
         let made = init(out, &plan)?;
         println!(
@@ -45,6 +82,15 @@ fn network_init(s: &ArgMatches) -> ExitCode {
             made.masternodes.len(),
             made.genesis_hash
         );
+        match plan.supply.rewards {
+            xone_node::dev::Rewards::Mainnet => println!(
+                "tokenomics: XDC mainnet's supply, stake minimums, epoch reward and reward split; the treasury holds the supply less the stakes and test funds"
+            ),
+            xone_node::dev::Rewards::Devnet => println!(
+                "tokenomics: NOT mainnet-like: {}",
+                xone_node::dev::REWARDS_DEVNET_NOTE
+            ),
+        }
         for (i, (a, e)) in made.masternodes.iter().zip(&made.enodes).enumerate() {
             println!("node{}: masternode {a}, {e}", i + 1);
         }
@@ -73,6 +119,15 @@ fn network_shadowfork(s: &ArgMatches) -> ExitCode {
             period: num(s, "period")?,
             chain_id: num(s, "chain-id")?,
             base_port: num(s, "base-port")?,
+            switch_block: None,
+            upgrades: xone_node::dev::Upgrades::Devnet,
+            pq: false,
+            pq_mldsa87: false,
+            keys: None,
+            faucet: None,
+            supply: xone_node::dev::Supply::default(),
+            pq_backup: None,
+            pq_v05: false,
         };
         if matches!(plan.chain_id, 50 | 51) {
             return Err(

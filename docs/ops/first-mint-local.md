@@ -1,11 +1,11 @@
 # First mint, local
 
-What this proves: an xone producer seals blocks that a geth-XDC follower imports, on a private two-node loopback devnet, from V1 into V2, with the sign transactions geth expects, and a `kill -9` of the producer neither double-signs nor skips its next turn. **No public network, no real key**: the validator key is a throwaway made by `ops/devnet/gen.py` (`cast wallet new`), and `--mine` is refused on chain id 50 (mainnet) in this build (typed refusal `ProducerError::PublicNetwork`); since Gate D it is allowed on Apothem (51), where a real seat still needs the owner's approval. Gate E (a borrowed seat on net2040, then Apothem) needs the owner's mint approval and is not run here.
+What this proves: an xone producer seals blocks that a geth-XDC follower imports, on a private two-node loopback devnet, from V1 into V2, with the sign transactions geth expects, and a `kill -9` of the producer neither double-signs nor skips its next turn. **No public network, no real key**: the validator key is a throwaway made by `ops/devnet/gen.py` (`cast wallet new`), and `--mine` on chain id 50 (mainnet) is refused without `--mine.mainnet` (typed refusal `ProducerError::PublicNetwork`); since Gate D it is allowed on Apothem (51), where a real seat still needs the owner's approval. Gate E (a borrowed seat on net2040, then Apothem) needs the owner's mint approval and is not run here.
 
 ## Setup
 
 - `xone` built from this branch; `geth-xdc` 1.17.10-xdc.21 built from the pin tree (`conformance/PIN`, `6fc8e8c2`).
-- `ops/devnet/gen.py` makes the chain: the pinned devnet genesis with `epoch 30, gap 10`, V2 switch block 30 (`SwitchEpoch 1`), **one masternode** (the throwaway key) in the V1 checkpoint list and as the only candidate of the 0x88 contract. It also writes `forks.json`, the fork table for `xone --chainspec` (the node had only built-in networks; `--chainspec` takes the table of a private chain, refused for ids 50 and 51). The genesis hash is the same on both clients.
+- `ops/devnet/gen.py --short-epoch` makes the chain (`prove.sh` passes the flag; without it the epoch is mainnet's 900, and the supply, stake and reward are XDC mainnet's either way, [devnet.md section 4a](devnet.md#4a-tokenomics-xdc-mainnets-by-default)): the pinned devnet genesis with `epoch 30, gap 10`, V2 switch block 30 (`SwitchEpoch 1`), **one masternode** (the throwaway key) in the V1 checkpoint list and as the only candidate of the 0x88 contract. It also writes `forks.json`, the fork table for `xone --chainspec` (the node had only built-in networks; `--chainspec` takes the table of a private chain, refused for ids 50 and 51). The genesis hash is the same on both clients.
 - Why the first epoch: the V1 double validation (M2) is assigned from checkpoint headers that are multiples of 900 (`double_validation.go`), so a short-epoch V1 chain cannot run past its first epoch; the devnet switches to V2 there.
 - xone: `xone --datadir D --chainspec forks.json --override.genesis genesis.json --networkid 5551 --mine --keystore keystore.json --password password --port 30311 --nodiscover --nat extip:127.0.0.1`. geth: `--syncmode full --nodiscover --netrestrict 127.0.0.0/8`, `admin.addPeer(xone enode)` over IPC.
 - `ops/devnet/prove.sh WORKDIR XONE GETH` runs it all and prints the transcript below.
@@ -56,7 +56,7 @@ Reading it:
 - The 72 h soak of Gate D, 4 to 14 validators, partitions: not run. The quiet window of ADR-010 section 8 applies here too (`ChainSpec::quiet_window`, 20 s on the devnets since the ADR-010 quiet window issue): the first signature comes that long after the node hears gossip; mainnet is refused.
 - The leader-side sibling proposal after a timeout, and a validator that joins mid-V2: not tested on a devnet. The producer tick with a cold state cache at an epoch switch is recorded below.
 - net2040 borrowed seat and Apothem: Gate E, owner approval needed.
-- V1 checkpoint M2 tokens for more than one masternode, and the V1 penalty list before TIPSigning: not built in the producer (`producer.rs` refuses that era). The verifier has the rule (`spec/consensus/v1-penalties.md`).
+- The V1 M2 co-signature after the first epoch, and the V1 penalty list before TIPSigning: not built in the producer (`producer.rs` refuses that era). The verifier has the rule (`spec/consensus/v1-penalties.md`). The checkpoint M2 list of more than one masternode is built, so a V2 switch at 900 (`network init --switch-block 900`) runs V1 to block 900 with any number of masternodes.
 
 
 ## Producer tick with a cold state cache

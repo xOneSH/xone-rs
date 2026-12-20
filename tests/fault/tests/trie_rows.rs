@@ -16,7 +16,11 @@ use xone_db::{
     mdbx::{Env, Wr, T},
 };
 use xone_fault::{anchored, cfg, Scratch};
-use xone_sync::{chain::Chain, mdbx::Config};
+use xone_sync::{
+    chain::{Chain, SetHeadError},
+    mdbx::Config,
+    store::StoreError,
+};
 
 const LABELS: [&str; 6] = ["m1", "m2", "m3", "m4", "m5", "m6"];
 
@@ -50,6 +54,27 @@ fn trie_rows(path: &std::path::Path) -> xone_sync::mdbx::TrieRows {
         rd.range(T::TrieNodes, &[], None).unwrap(),
         rd.get(T::Meta, b"trieroot").unwrap(),
     )
+}
+
+/// The rows of one table: (key, value) pairs in key order.
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Every row of the flat tables, the trie, `Meta` and the changeset tables.
+fn tables_dump(path: &std::path::Path) -> Vec<(&'static str, Rows)> {
+    let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+    let env = Env::open(path, &names).unwrap();
+    let rd = env.read().unwrap();
+    [
+        T::HashedAccounts,
+        T::HashedStorages,
+        T::TrieNodes,
+        T::Meta,
+        T::AccountChangeSets,
+        T::StorageChangeSets,
+    ]
+    .into_iter()
+    .map(|t| (t.name(), rd.range(t, &[], None).unwrap()))
+    .collect()
 }
 
 /// The disk of the store as it stands, for a restart (the store is dropped).
@@ -125,4 +150,64 @@ fn trie_rows_follow_blocks_and_unwinds_and_are_rebuilt_when_not_trusted() {
         (rows3, marker3),
         "the rows after an unwind are those a rebuild gives"
     );
+}
+
+/// With the disk state an unwind checks the rewound root against the target header
+/// before its transaction. A changeset the model loaded wrong (block 4's rows removed from the
+/// tables before a restart) fails the check: the store stops with `Damaged`, writes nothing, and a
+/// restart in the same boot (no `FSYNC_FAILED` marker) reopens at the old head.
+#[test]
+fn an_unwind_whose_root_is_not_the_headers_stops_and_writes_nothing() {
+    let p = Parts::new(true, 0, LABELS, 4);
+    let sc = Scratch::new("unwind-root");
+    let g = p.t.blocks["s0"].block.header.clone();
+    let store = anchored(&sc, MemDir::new(), g, Default::default(), dcfg(&p));
+    let chain = p.chain(store);
+    for l in LABELS {
+        chain.insert(p.t.block(l), 0).unwrap();
+    }
+    let root = p.t.blocks["m6"].block.header.state_root;
+    let root3 = p.t.blocks["m3"].block.header.state_root;
+    let root4 = p.t.blocks["m4"].block.header.state_root;
+    assert_ne!(root3, root4, "block 4 changes the state");
+    let (sc1, img) = stopped(chain);
+    let mdbx = sc1.path().join("chain.mdbx");
+    edit(&mdbx, |tx| {
+        for t in [T::AccountChangeSets, T::StorageChangeSets] {
+            for (k, _) in tx.prefix(t, &4u64.to_be_bytes()).unwrap() {
+                tx.del(t, &k).unwrap();
+            }
+        }
+    });
+
+    // an open settles whatever it writes itself; the snapshot is taken after it
+    let (sc1, img) = stopped(open(&p, &sc1, img));
+    let before = tables_dump(&sc1.path().join("chain.mdbx"));
+
+    let chain = open(&p, &sc1, img);
+    assert_eq!(chain.head().1, p.t.hash("m6"));
+    let e = chain.set_head(3).unwrap_err();
+    assert!(
+        matches!(&e, SetHeadError::Store(StoreError::Damaged(m)) if m.contains("unwind to block 3")),
+        "{e:?}"
+    );
+    let e = chain.set_head(3).unwrap_err();
+    assert!(
+        matches!(&e, SetHeadError::Store(StoreError::Damaged(_))),
+        "the store stopped, and says Damaged, not Degraded: {e:?}"
+    );
+    let (sc2, img) = stopped(chain);
+    assert_eq!(
+        tables_dump(&sc2.path().join("chain.mdbx")),
+        before,
+        "the refused unwind wrote nothing: flat tables, trie, Meta and changesets are as they were"
+    );
+    assert_eq!(
+        trie_rows(&sc2.path().join("chain.mdbx")).1.as_deref(),
+        Some(root.as_slice())
+    );
+
+    let chain = open(&p, &sc2, img);
+    assert_eq!(chain.head().1, p.t.hash("m6"));
+    assert_eq!(chain.with_store(|s| s.state_root()), root);
 }

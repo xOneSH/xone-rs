@@ -6,7 +6,7 @@ use crate::{
     json,
     server::{Cost, Ctx, Rpc},
     subscriptions::LogFilter,
-    types::RpcError,
+    types::{self, RpcError},
 };
 use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rlp::Decodable;
@@ -495,13 +495,18 @@ fn parse_long(v: &Value, line: usize, column: usize) -> GqlRes<Option<i64>> {
             .ok_or_else(|| GqlErr::new("invalid number", line, column)),
         Value::String(s) => {
             if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                return i64::from_str_radix(h, 16).map(Some).map_err(|_| {
-                    GqlErr::new(
-                        format!("strconv.ParseInt: parsing \"{s}\": invalid syntax"),
-                        line,
-                        column,
-                    )
-                });
+                let ok = !(h.len() > 1 && h.starts_with('0')) && crate::types::all_hex(h);
+                return ok
+                    .then(|| i64::from_str_radix(h, 16).ok())
+                    .flatten()
+                    .map(Some)
+                    .ok_or_else(|| {
+                        GqlErr::new(
+                            format!("strconv.ParseInt: parsing \"{s}\": invalid syntax"),
+                            line,
+                            column,
+                        )
+                    });
             }
             match s.parse::<i64>() {
                 Ok(n) => Ok(Some(n)),
@@ -516,20 +521,20 @@ fn parse_long(v: &Value, line: usize, column: usize) -> GqlRes<Option<i64>> {
     }
 }
 
-fn parse_addr(v: &Value, line: usize, column: usize) -> GqlRes<Address> {
+/// A GraphQL `Address` or `Bytes32` argument through the shared JSON-RPC parser
+/// ([`types::parse_address`], [`types::parse_hash`]), so GraphQL accepts and refuses the same
+/// strings as `eth_`/`debug_`; only the error type is GraphQL's.
+fn gql_hex<T>(
+    v: &Value,
+    kind: &str,
+    parse: fn(&str) -> Result<T, RpcError>,
+    line: usize,
+    column: usize,
+) -> GqlRes<T> {
     let s = v
         .as_str()
-        .ok_or_else(|| GqlErr::new("expected an Address", line, column))?;
-    s.parse()
-        .map_err(|_| GqlErr::new(format!("invalid address {s}"), line, column))
-}
-
-fn parse_hash(v: &Value, line: usize, column: usize) -> GqlRes<B256> {
-    let s = v
-        .as_str()
-        .ok_or_else(|| GqlErr::new("expected Bytes32", line, column))?;
-    s.parse()
-        .map_err(|_| GqlErr::new(format!("invalid hash {s}"), line, column))
+        .ok_or_else(|| GqlErr::new(format!("expected {kind}"), line, column))?;
+    parse(s).map_err(|e| GqlErr::new(e.message, line, column))
 }
 
 fn parse_bytes(v: &Value, line: usize, column: usize) -> GqlRes<Bytes> {
@@ -540,7 +545,10 @@ fn parse_bytes(v: &Value, line: usize, column: usize) -> GqlRes<Bytes> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
-    let b = alloy_primitives::hex::decode(h)
+    let b = Some(h)
+        .filter(|h| crate::types::all_hex(h))
+        .and_then(|h| alloy_primitives::hex::decode(h).ok())
+        .ok_or(())
         .map_err(|_| GqlErr::new(format!("invalid bytes {s}"), line, column))?;
     Ok(Bytes::from(b))
 }
@@ -553,14 +561,15 @@ fn parse_u256(v: &Value, line: usize, column: usize) -> GqlRes<U256> {
                 .ok_or_else(|| GqlErr::new("invalid BigInt", line, column))?;
             Ok(U256::from(u))
         }
-        Value::String(s) => U256::from_str_radix(s, 10)
-            .or_else(|_| {
-                let h = s
-                    .strip_prefix("0x")
-                    .or_else(|| s.strip_prefix("0X"))
-                    .unwrap_or(s);
-                U256::from_str_radix(h, 16)
+        // geth `hexutil.Big`: `0x`, digits only, no leading zero; a decimal string is refused
+        Value::String(s) => s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .filter(|h| {
+                !(h.is_empty() || h.len() > 1 && h.starts_with('0')) && crate::types::all_hex(h)
             })
+            .and_then(|h| U256::from_str_radix(h, 16).ok())
+            .ok_or(())
             .map_err(|_| GqlErr::new(format!("invalid BigInt {s}"), line, column)),
         _ => Err(GqlErr::new("invalid BigInt", line, column)),
     }
@@ -689,7 +698,7 @@ impl Run<'_> {
         }
         if let Some(h) = arg(f, self.vars, "hash") {
             if !h.is_null() {
-                let hash = parse_hash(&h, f.line, f.column)?;
+                let hash = gql_hex(&h, "Bytes32", types::parse_hash, f.line, f.column)?;
                 // a missing hash is HTTP 400 (Hive 15_eth_getBlock_byHashInvalid).
                 return match self.c.be.chain.block(hash) {
                     Some(b) => Ok(Some(b)),
@@ -802,7 +811,7 @@ impl Run<'_> {
     fn q_tx(&self, f: &Field) -> GqlRes<Value> {
         let h = arg(f, self.vars, "hash")
             .ok_or_else(|| GqlErr::new("hash is required", f.line, f.column))?;
-        let hash = parse_hash(&h, f.line, f.column)?;
+        let hash = gql_hex(&h, "Bytes32", types::parse_hash, f.line, f.column)?;
         match self.c.be.chain.tx_location(hash) {
             Some((bh, i)) => {
                 let b = self
@@ -820,8 +829,14 @@ impl Run<'_> {
         }
     }
 
+    /// Under `--rpc.pending-block empty` and `none` the pending block holds no pool transaction:
+    /// `transactionCount` is 0 and `transactions` is empty. The state fields answer at the head
+    /// in every mode.
     fn pending(&self, f: &Field) -> GqlRes<Value> {
+        let pool = self.c.be.pool.pending_shows_pool();
         self.fields("Pending", &f.sel, |sf| match sf.name.as_str() {
+            "transactionCount" if !pool => Ok(json::q(0)),
+            "transactions" if !pool => Ok(Value::Array(Vec::new())),
             "transactionCount" => {
                 let (p, _) = self.c.be.pool.status();
                 Ok(json::q(u64::try_from(p).unwrap_or(u64::MAX)))
@@ -874,7 +889,7 @@ impl Run<'_> {
             "transactionCount" => Ok(json::q(u64::try_from(b.txs.len()).unwrap_or(u64::MAX))),
             "stateRoot" => Ok(json::h256(h.state_root)),
             "receiptsRoot" => Ok(json::h256(h.receipt_root)),
-            "miner" => self.account(b.hash, h.coinbase, &f.sel),
+            "miner" => self.account(self.account_block(f)?, h.coinbase, &f.sel),
             "extraData" => Ok(json::hex(&h.extra_data)),
             "gasLimit" => Ok(json::q(h.gas_limit)),
             "gasUsed" => Ok(json::q(h.gas_used)),
@@ -954,7 +969,7 @@ impl Run<'_> {
     fn account_at(&self, block: B256, f: &Field) -> GqlRes<Value> {
         let a = arg(f, self.vars, "address")
             .ok_or_else(|| GqlErr::new("address is required", f.line, f.column))?;
-        let addr = parse_addr(&a, f.line, f.column)?;
+        let addr = gql_hex(&a, "an Address", types::parse_address, f.line, f.column)?;
         self.account(block, addr, &f.sel)
     }
 
@@ -976,13 +991,23 @@ impl Run<'_> {
             "balance" => Ok(json::wide_q(&acc(f)?.balance)),
             "transactionCount" => Ok(json::q(acc(f)?.nonce)),
             "code" => {
-                let code = self.c.be.state.code(acc(f)?.code_hash).or_default_value();
+                let hash = acc(f)?.code_hash;
+                if hash == alloy_primitives::keccak256([]) {
+                    return Ok(json::hex(&[]));
+                }
+                // a missing row is an error, never empty code: `eth_getCode` answers the same
+                let code = self
+                    .c
+                    .be
+                    .state
+                    .code(hash)
+                    .ok_or_else(|| GqlErr::new("code not found", f.line, f.column))?;
                 Ok(json::hex(&code))
             }
             "storage" => {
                 let slot = arg(f, self.vars, "slot")
                     .ok_or_else(|| GqlErr::new("slot is required", f.line, f.column))?;
-                let slot = parse_hash(&slot, f.line, f.column)?;
+                let slot = gql_hex(&slot, "Bytes32", types::parse_hash, f.line, f.column)?;
                 let v = self
                     .c
                     .be
@@ -1000,13 +1025,14 @@ impl Run<'_> {
         let o = v.as_object().cloned().or_default_value();
         let get = |k| o.get(k);
         Ok(CallRequest {
+            pq: None,
             from: get("from")
                 .filter(|x| !x.is_null())
-                .map(|x| parse_addr(x, f.line, f.column))
+                .map(|x| gql_hex(x, "an Address", types::parse_address, f.line, f.column))
                 .transpose()?,
             to: get("to")
                 .filter(|x| !x.is_null())
-                .map(|x| parse_addr(x, f.line, f.column))
+                .map(|x| gql_hex(x, "an Address", types::parse_address, f.line, f.column))
                 .transpose()?,
             gas: get("gas")
                 .filter(|x| !x.is_null())
@@ -1105,26 +1131,30 @@ impl Run<'_> {
         sel: &[Field],
     ) -> GqlRes<Value> {
         let id = self.c.be.chain.spec().chain_id;
-        let tx = tx::decode(raw, id).ok();
-        let hash = alloy_primitives::keccak256(raw);
+        let tx = tx::decode_stored(raw, id, None).ok();
+        let hash = xone_executor::tx::tx_hash(raw);
         self.fields("Transaction", sel, |f| match f.name.as_str() {
             "hash" => Ok(json::h256(hash)),
             "nonce" => Ok(json::q(tx.as_ref().map(|t| t.nonce).unwrap_or(0))),
             "index" => Ok(index.map(|i| json::q(u64::try_from(i).unwrap_or(u64::MAX))).unwrap_or(Value::Null)),
             "from" => {
                 let from = tx.as_ref().map(|t| t.from).or_default_value();
-                let block = self.account_block(f, b)?;
+                let block = self.account_block(f)?;
                 self.account(block, from, &f.sel)
             }
             "to" => match tx.as_ref().and_then(|t| t.to) {
                 Some(to) => {
-                    let block = self.account_block(f, b)?;
+                    let block = self.account_block(f)?;
                     self.account(block, to, &f.sel)
                 }
                 None => Ok(Value::Null),
             },
             "value" => Ok(json::qu(tx.as_ref().map(|t| t.value).unwrap_or(U256::ZERO))),
-            "gasPrice" => Ok(json::qu(tx.as_ref().map(|t| t.gas_price).unwrap_or(U256::ZERO))),
+            "gasPrice" => Ok(json::qu(
+                tx.as_ref()
+                    .map(|t| tx_gas_price(t, b, self.c.be.chain.spec()))
+                    .unwrap_or(U256::ZERO),
+            )),
             "maxFeePerGas" => Ok(tx
                 .as_ref()
                 .filter(|t| t.ty >= 2)
@@ -1144,7 +1174,7 @@ impl Run<'_> {
             // geth: a mined transaction's tip, the gas price on a block without a base fee
             "effectiveTip" => Ok(match (tx.as_ref(), b) {
                 (Some(t), Some(blk)) => {
-                    effective_tip(t.gas_price, t.priority_fee, blk.header.base_fee)
+                    tx_effective_tip(t, blk, self.c.be.chain.spec())
                         .map_or(Value::Null, json::qu)
                 }
                 _ => Value::Null,
@@ -1199,16 +1229,16 @@ impl Run<'_> {
         })
     }
 
-    /// The block of `Transaction.from/to(block:)` and `Log.account(block:)`: the named block, or
-    /// the enclosing one (the head) without the argument. A block the node does not have is an
-    /// error (geth `header not found`), never answered from another block.
-    fn account_block(&self, f: &Field, b: Option<&BlockView>) -> GqlRes<B256> {
+    /// The block of `Transaction.from/to/createdContract(block:)` and `Log.account(block:)`: the
+    /// named block, or the head without the argument (geth `args.NumberOrLatest()`). A block the
+    /// node does not have is an error (geth `header not found`), never answered from another block.
+    fn account_block(&self, f: &Field) -> GqlRes<B256> {
         match self.long_arg(f, "block")? {
             Some(n) => u64::try_from(n)
                 .ok()
                 .and_then(|n| self.c.be.chain.hash_by_number(n))
                 .ok_or_else(|| GqlErr::new("header not found", f.line, f.column)),
-            None => Ok(b.map_or_else(|| self.c.be.chain.head().1, |b| b.hash)),
+            None => Ok(self.c.be.chain.head().1),
         }
     }
 
@@ -1238,19 +1268,36 @@ impl Run<'_> {
             } else {
                 json::q(u64::from(ps == [1]))
             }),
-            "gasUsed" => Ok(json::q(r.cumulative_gas_used.saturating_sub(before))),
-            "cumulativeGasUsed" => Ok(json::q(r.cumulative_gas_used)),
+            "gasUsed" => json::tx_gas_of_receipt(
+                self.c.be.chain.spec(),
+                b.header.number,
+                b.header.timestamp,
+                r.cumulative_gas_used,
+                before,
+            )
+            .map(json::q)
+            .map_err(|e| GqlErr::new(e.message, f.line, f.column)),
+            "cumulativeGasUsed" => {
+                let spec = self.c.be.chain.spec();
+                let sum_before = json::gas_sum_before(spec, b.header.timestamp, &rc, i);
+                Ok(json::q(json::cumulative_gas_json(
+                    spec,
+                    b.header.timestamp,
+                    r.cumulative_gas_used,
+                    sum_before,
+                )))
+            }
             // geth: the gas price on a block without a base fee, else min(fee cap, base fee + tip)
             "effectiveGasPrice" => {
                 let id = self.c.be.chain.spec().chain_id;
-                let Some(t) = b.txs.get(i).and_then(|raw| tx::decode(raw, id).ok()) else {
+                let Some(t) = b
+                    .txs
+                    .get(i)
+                    .and_then(|raw| tx::decode_stored(raw, id, None).ok())
+                else {
                     return Ok(Value::Null);
                 };
-                Ok(json::qu(effective_price(
-                    t.gas_price,
-                    t.priority_fee,
-                    b.header.base_fee,
-                )))
+                Ok(json::qu(tx_effective_price(&t, b, self.c.be.chain.spec())))
             }
             "createdContract" => {
                 let id = self.c.be.chain.spec().chain_id;
@@ -1258,9 +1305,9 @@ impl Run<'_> {
                     Some(r) => r,
                     None => return Ok(Value::Null),
                 };
-                match tx::decode(raw, id).ok() {
+                match tx::decode_stored(raw, id, None).ok() {
                     Some(t) if t.to.is_none() => {
-                        self.account(b.hash, t.from.create(t.nonce), &f.sel)
+                        self.account(self.account_block(f)?, t.from.create(t.nonce), &f.sel)
                     }
                     _ => Ok(Value::Null),
                 }
@@ -1276,7 +1323,14 @@ impl Run<'_> {
             "logs" => {
                 let mut out = Vec::new();
                 for (j, log) in r.logs.iter().enumerate() {
-                    out.push(self.log(b, i, first_log + j, log, &f.sel)?);
+                    let at = json::log_index(
+                        self.c.be.chain.spec(),
+                        b.header.timestamp,
+                        u64::try_from(first_log + j).unwrap_or(u64::MAX),
+                        u64::try_from(j).unwrap_or(u64::MAX),
+                    );
+                    let idx = usize::try_from(at).unwrap_or(usize::MAX);
+                    out.push(self.log(b, i, idx, log, &f.sel)?);
                 }
                 Ok(Value::Array(out))
             }
@@ -1295,7 +1349,7 @@ impl Run<'_> {
         // Receipt log type: address, topics, data — match fields used in crate
         self.fields("Log", sel, |f| match f.name.as_str() {
             "index" => Ok(json::q(u64::try_from(index).unwrap_or(u64::MAX))),
-            "account" => self.account(self.account_block(f, Some(b))?, log.address, &f.sel),
+            "account" => self.account(self.account_block(f)?, log.address, &f.sel),
             "topics" => Ok(Value::Array(
                 log.data.topics().iter().map(|t| json::h256(*t)).collect(),
             )),
@@ -1348,7 +1402,8 @@ impl Run<'_> {
     fn q_logs(&self, f: &Field) -> GqlRes<Value> {
         let filter = arg(f, self.vars, "filter")
             .ok_or_else(|| GqlErr::new("filter is required", f.line, f.column))?;
-        let (head, _) = self.c.be.chain.head();
+        let tip = self.c.be.chain.chain_view(None);
+        let head = tip.head.0;
         let from = match filter.get("fromBlock") {
             None | Some(Value::Null) => head,
             Some(v) => parse_long(v, f.line, f.column)?
@@ -1384,21 +1439,28 @@ impl Run<'_> {
                 f.column,
             )
         };
+        // one pinned view of the range, as eth_getLogs: a reorg or prune between number reads
+        // is the retry error, never logs of two branches
+        let changed = || GqlErr::new(crate::eth::chain_changed().message, f.line, f.column);
+        let view = self.c.be.chain.chain_view(Some((from, to)));
+        let mut hashes = view.hashes.into_iter();
         for n in from..=to {
             self.check_cancel(f)?;
-            let h = self
-                .c
-                .be
-                .chain
-                .hash_by_number(n)
-                .ok_or_else(|| missing(n, "canonical hash"))?;
+            let h = match hashes.next() {
+                Some((m, h)) if m == n => h,
+                _ => return Err(missing(n, "canonical hash")),
+            };
             let b = self
                 .c
                 .be
                 .chain
                 .block(h)
                 .ok_or_else(|| missing(n, "block"))?;
-            if let Value::Array(mut logs) = self.block_logs_filtered(&b, &lf, f)? {
+            let logs = self.block_logs_filtered(&b, &lf, f)?;
+            if self.c.be.chain.hash_by_number(n) != Some(h) {
+                return Err(changed());
+            }
+            if let Value::Array(mut logs) = logs {
                 out.append(&mut logs);
             }
             let cap = self.c.limits.logs_results;
@@ -1436,13 +1498,57 @@ impl Run<'_> {
     }
 
     fn block_logs_filtered(&self, b: &BlockView, lf: &LogFilter, f: &Field) -> GqlRes<Value> {
+        let chain = &self.c.be.chain;
+        let n = b.header.number;
+        // below the receipt floor, a filter limited to `--history.retain-logs` addresses is
+        // answered from the kept receipts, as eth_getLogs
+        if chain.history(Class::Receipt, n).is_err()
+            && chain.history_logs_filtered(n, n, &lf.addresses).is_ok()
+        {
+            let rows = chain.selective_receipts(b.hash).ok_or_else(|| {
+                GqlErr::new(
+                    format!("receipts of canonical block {n} are not available; the log query is incomplete"),
+                    f.line,
+                    f.column,
+                )
+            })?;
+            let mut out = Vec::new();
+            for r in &rows {
+                let rc = xone_consensus::verify::Receipt::decode(&r.receipt)
+                    .map_err(|e| GqlErr::new(e.to_string(), f.line, f.column))?;
+                let i = usize::try_from(r.tx_index).unwrap_or(usize::MAX);
+                for (j, log) in rc.logs.iter().enumerate() {
+                    if lf.matches(log.address, log.data.topics()) {
+                        let block_index = r
+                            .log_offset
+                            .saturating_add(u64::try_from(j).unwrap_or(u64::MAX));
+                        let at = json::log_index(
+                            self.c.be.chain.spec(),
+                            b.header.timestamp,
+                            block_index,
+                            u64::try_from(j).unwrap_or(u64::MAX),
+                        );
+                        let idx = usize::try_from(at).unwrap_or(usize::MAX);
+                        out.push(self.log(b, i, idx, log, &f.sel)?);
+                    }
+                }
+            }
+            return Ok(Value::Array(out));
+        }
         let rc = self.receipts(b, f)?;
         let mut out = Vec::new();
-        let mut idx = 0usize;
+        let mut idx = 0u64;
         for (i, r) in rc.iter().enumerate() {
-            for log in &r.logs {
+            for (j, log) in r.logs.iter().enumerate() {
                 if lf.matches(log.address, log.data.topics()) {
-                    out.push(self.log(b, i, idx, log, &f.sel)?);
+                    let at = json::log_index(
+                        self.c.be.chain.spec(),
+                        b.header.timestamp,
+                        idx,
+                        u64::try_from(j).unwrap_or(u64::MAX),
+                    );
+                    let n = usize::try_from(at).unwrap_or(usize::MAX);
+                    out.push(self.log(b, i, n, log, &f.sel)?);
                 }
                 idx += 1;
             }
@@ -1812,6 +1918,7 @@ pub fn serve_classed(
         return Reply {
             body: Some(b"request body too large".to_vec()),
             retry_after: Some(1),
+            after: Default::default(),
         };
     }
     let (query, vars, mutation) = match parse_body(&body) {
@@ -1820,6 +1927,7 @@ pub fn serve_classed(
             return Reply {
                 body: serde_json::to_vec(&json!({"errors":[{"message": e}]})).ok(),
                 retry_after: None,
+                after: Default::default(),
             };
         }
     };
@@ -1837,6 +1945,7 @@ pub fn serve_classed(
             )}]}))
             .ok(),
             retry_after: None,
+            after: Default::default(),
         };
     }
     let ticket = match rpc.charge_ticket(conn, units) {
@@ -1848,6 +1957,7 @@ pub fn serve_classed(
             }))
             .ok(),
             retry_after: Some(secs),
+            after: Default::default(),
             };
         }
     };
@@ -1856,6 +1966,7 @@ pub fn serve_classed(
         return Reply {
             body: serde_json::to_vec(&json!({"errors":[{"message":"node busy"}]})).ok(),
             retry_after: Some(1),
+            after: Default::default(),
         };
     }
     let raw = Mutex::new(None);
@@ -1870,6 +1981,7 @@ pub fn serve_classed(
         fee_cache: &rpc.fee_cache,
         raw_result: &raw,
         transport: rpc.transport,
+        methods: &rpc.methods,
     };
     let who = conn
         .principal
@@ -1885,6 +1997,7 @@ pub fn serve_classed(
         return Reply {
             body: serde_json::to_vec(&json!({"errors":[{"message":"method not allowed"}]})).ok(),
             retry_after: None,
+            after: Default::default(),
         };
     }
     // a class permit as `Rpc::serve` takes for a JSON-RPC call of the same cost
@@ -1895,6 +2008,7 @@ pub fn serve_classed(
             return Reply {
                 body: serde_json::to_vec(&json!({"errors":[{"message":"limit exceeded"}]})).ok(),
                 retry_after: Some(1),
+                after: Default::default(),
             };
         }
     };
@@ -1906,6 +2020,48 @@ pub fn serve_classed(
     Reply {
         body,
         retry_after: None,
+        after: Default::default(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod eip8116_tests {
+    use super::json;
+    use alloy_primitives::{Address, Bytes, Log, LogData};
+    use xone_consensus::verify::Receipt;
+
+    #[test]
+    fn the_row_sums_stored_gas_and_counts_logs_inside_the_receipt() {
+        let spec = xone_chainspec::ChainSpec::from_genesis_json(
+            r#"{"config":{"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+            "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+            "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+            "terminalTotalDifficulty":0,"shanghaiTime":0,"cancunTime":0,"pragueTime":0,
+            "osakaTime":0,"amsterdamTime":0,"eip8116Time":0},
+            "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+            "difficulty":"0x0","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000",
+            "coinbase":"0x0000000000000000000000000000000000000000","alloc":{}}"#,
+        )
+        .unwrap();
+        let log = Log {
+            address: Address::repeat_byte(3),
+            data: LogData::new_unchecked(vec![], Bytes::new()),
+        };
+        let rc = |g| Receipt {
+            tx_type: 2,
+            post_state_or_status: Bytes::from_static(&[1]),
+            cumulative_gas_used: g,
+            logs: vec![log.clone()],
+            frame: None,
+        };
+        let rows = vec![rc(21_000), rc(10_000)];
+        let sum_before = json::gas_sum_before(&spec, 0, &rows, 1);
+        assert_eq!(
+            json::cumulative_gas_json(&spec, 0, rows[1].cumulative_gas_used, sum_before),
+            31_000
+        );
+        assert_eq!(json::log_index(&spec, 0, 1, 0), 0);
     }
 }
 
@@ -1961,6 +2117,48 @@ fn effective_tip(cap: U256, tip: Option<U256>, base: Option<U256>) -> Option<U25
     };
     let room = cap.checked_sub(base)?;
     Some(tip.map_or(room, |t| t.min(room)))
+}
+
+fn frame_fees_price(f: &xone_evm::frame::FrameTx, base: U256, blob_price: U256) -> Option<U256> {
+    f.fees(f.max_gas(), base, blob_price)
+        .ok()
+        .map(|fees| fees.price)
+}
+
+fn tx_gas_price(t: &tx::Tx, blk: Option<&BlockView>, spec: &xone_chainspec::ChainSpec) -> U256 {
+    if let Some(f) = &t.frame {
+        if let Some(b) = blk {
+            let base = b.header.base_fee.unwrap_or(U256::ZERO);
+            let blob_price = U256::from(
+                json::loc_blob_fee(spec, b.header.timestamp, b.header.excess_blob_gas).unwrap_or(0),
+            );
+            return frame_fees_price(f, base, blob_price).unwrap_or(base);
+        }
+        return f.max_fee() / U256::from(f.max_gas().max(1));
+    }
+    t.gas_price
+}
+
+fn tx_effective_price(t: &tx::Tx, blk: &BlockView, spec: &xone_chainspec::ChainSpec) -> U256 {
+    if let Some(f) = &t.frame {
+        let base = blk.header.base_fee.unwrap_or(U256::ZERO);
+        let blob_price = U256::from(
+            json::loc_blob_fee(spec, blk.header.timestamp, blk.header.excess_blob_gas).unwrap_or(0),
+        );
+        return frame_fees_price(f, base, blob_price).unwrap_or(base);
+    }
+    effective_price(t.gas_price, t.priority_fee, blk.header.base_fee)
+}
+
+fn tx_effective_tip(t: &tx::Tx, blk: &BlockView, spec: &xone_chainspec::ChainSpec) -> Option<U256> {
+    if let Some(f) = &t.frame {
+        let base = blk.header.base_fee.unwrap_or(U256::ZERO);
+        let blob_price = U256::from(
+            json::loc_blob_fee(spec, blk.header.timestamp, blk.header.excess_blob_gas).unwrap_or(0),
+        );
+        return frame_fees_price(f, base, blob_price).map(|price| price.saturating_sub(base));
+    }
+    effective_tip(t.gas_price, t.priority_fee, blk.header.base_fee)
 }
 
 #[cfg(test)]

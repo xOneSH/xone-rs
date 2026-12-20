@@ -13,27 +13,23 @@
 //! them; see the "Notes" column of the inventory for the geth lines.
 //!
 //! A recoverable signature is an ECDSA property. A PQ scheme such as ML-DSA does
-//! not recover a public key, so [`Verifier::recover`] fits only schemes that do.
-//! [`Verifier::verify`] is the registry path for those: it checks a signature
-//! against a key that is already registered. Reserved PQ ids
+//! not recover a public key, so [`Verifier`] fits only schemes that do. The single
+//! interface for a non-recoverable scheme is `PqVerifier(ctx, msg, key, sig)` in
+//! `crypto_hybrid`, which checks against a key that is already registered. Reserved PQ ids
 //! ([`AlgorithmId::RESERVED_PQ`]) are named but refused until a hard fork activates
 //! them; no PQ algorithm ships in this crate.
 
 use alloy_primitives::{Address, Bytes, B256};
 use thiserror::Error;
 
+use crate::pq_scheme::SCHEMES;
 use crate::seal::{ecrecover, SealError};
-
-/// Version of this interface, not of any algorithm.
-pub const API_VERSION: u8 = 1;
 
 /// Signature algorithm and hash binding, as a stable `u16` for later wire use.
 ///
 /// Proposed numbering, not a protocol decision: `0` is invalid, `1` is the
 /// secp256k1 ECDSA recoverable signature over a 32-byte Keccak-256 digest used by
-/// XDC today, `2..=0xEFFF` is unassigned and rejected, and `0xF000..=0xFFFF`
-/// ([`AlgorithmId::EXPERIMENTAL`]) is reserved for lab implementations that never
-/// ship in a production build.
+/// XDC today. Every id except `1` is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum AlgorithmId {
@@ -41,23 +37,27 @@ pub enum AlgorithmId {
 }
 
 impl AlgorithmId {
-    /// Reserved for test-only lab implementations.
-    pub const EXPERIMENTAL: std::ops::RangeInclusive<u16> = 0xF000..=0xFFFF;
-
     /// Ids reserved for the post-quantum schemes of the roadmap, so that no other
     /// use takes them. Reserved is not active: [`Self::from_id`] refuses every one of them with
     /// [`CryptoError::Reserved`] until a hard fork activates it. Sources: FIPS 203
-    /// (ML-KEM), FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA), NIST IR 8547 Tables 3 and 5; see
-    /// `docs/pq/algorithm-ids.md`.
-    pub const RESERVED_PQ: [(u16, &'static str); 4] = [
-        (0x0002, "ML-DSA-65 (FIPS 204, category 3)"),
-        (0x0003, "ML-DSA-87 (FIPS 204, category 5)"),
-        (0x0004, "SLH-DSA-SHA2-128s (FIPS 205, category 1)"),
-        (
+    /// (ML-KEM), FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA), NIST IR 8547 Tables 3 and 5,
+    /// and the leanXMSS pins in `docs/pq/algorithm-ids.md`. The ML-DSA categories are
+    /// those of the scheme; the PQ part signs the whole preimage (`docs/pq/hybrid.md`).
+    /// Id `0x0006` names the older leanXMSS profile (32-byte key, 2,404-byte signature). The
+    /// 144-bit one-tree profile (36-byte key, 1,894-byte signature) has no id in this list.
+    /// The signature rows are [`crate::pq_scheme::SCHEMES`] in id order, then ML-KEM-768.
+    pub const RESERVED_PQ: [(u16, &'static str); SCHEMES.len() + 1] = {
+        let mut out = [(
             0x0005,
             "ML-KEM-768 (FIPS 203, category 3; key establishment, not a signature)",
-        ),
-    ];
+        ); SCHEMES.len() + 1];
+        let mut i = 0;
+        while i < SCHEMES.len() {
+            out[i] = (SCHEMES[i].id, SCHEMES[i].name);
+            i += 1;
+        }
+        out
+    };
 
     pub fn id(self) -> u16 {
         #[allow(clippy::as_conversions)]
@@ -66,12 +66,11 @@ impl AlgorithmId {
         id
     }
 
-    /// Only an active value converts; unassigned and experimental ids are errors.
+    /// Only id `1` converts. Reserved and unassigned ids return errors.
     pub fn from_id(id: u16) -> Result<Self, CryptoError> {
         match id {
             1 => Ok(Self::Secp256k1Keccak),
             id if Self::RESERVED_PQ.iter().any(|(r, _)| *r == id) => Err(CryptoError::Reserved(id)),
-            id if Self::EXPERIMENTAL.contains(&id) => Err(CryptoError::Experimental(id)),
             id => Err(CryptoError::UnknownAlgorithm(id)),
         }
     }
@@ -80,61 +79,66 @@ impl AlgorithmId {
 /// What a signature is for. Each variant is one row group of `docs/pq/inventory.md`.
 /// secp256k1 ignores the domain; a later algorithm can bind it (for example as the
 /// FIPS 204 context string, at most 255 bytes) without a caller change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Domain {
+// One list drives the enum, `tag` and `ALL`, so a variant cannot be added to one and forgotten in
+// another. `Variant = "tag"`.
+macro_rules! domains {
+    ($($(#[$doc:meta])* $v:ident = $tag:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Domain {
+            $($(#[$doc])* $v,)*
+        }
+
+        impl Domain {
+            /// Every domain, in declaration order.
+            pub const ALL: &'static [Domain] = &[$(Domain::$v),*];
+
+            /// Stable ASCII tag for algorithms that bind a context. Not used by secp256k1.
+            pub fn tag(self) -> &'static str {
+                match self {
+                    $(Self::$v => $tag,)*
+                }
+            }
+        }
+    };
+}
+
+domains! {
     /// Pre-EIP-155 legacy transaction (Frontier and Homestead signers).
-    TxLegacy,
+    TxLegacy = "xone/tx-legacy",
     /// EIP-155 legacy transaction. The 0x89 and 0x90 special transactions are signed
     /// as these at the pin, so [`Domain::SignTx`] has the same digest bytes today.
-    TxEip155,
+    TxEip155 = "xone/tx-eip155",
     /// Typed transactions: EIP-2930, EIP-1559, EIP-4844 and EIP-7702 (type byte prefix).
-    TxTyped,
+    TxTyped = "xone/tx-typed",
     /// EIP-7702 authorization tuple (`0x05` prefix).
-    Eip7702Auth,
+    Eip7702Auth = "xone/eip7702-auth",
     /// V1 block creator seal (M1), signature in the last 65 bytes of `extra_data`.
-    SealV1,
+    SealV1 = "xone/seal-v1",
     /// V1 double-validation signature (M2) in `validator`. Same digest as `SealV1`.
-    ValidatorV1,
+    ValidatorV1 = "xone/validator-v1",
     /// V2 block proposer signature in `validator`.
-    SealV2,
+    SealV2 = "xone/seal-v2",
     /// V2 vote.
-    VoteV2,
+    VoteV2 = "xone/vote-v2",
     /// V2 timeout.
-    TimeoutV2,
+    TimeoutV2 = "xone/timeout-v2",
     /// V2 SyncInfo. It has no signature of its own at the pin (it carries a QC and
     /// a TC whose signatures use `VoteV2` and `TimeoutV2`); reserved so that a
     /// future SyncInfo signature cannot reuse another domain.
-    SyncInfoV2,
+    SyncInfoV2 = "xone/syncinfo-v2",
     /// Masternode sign and randomize transactions to 0x89 and 0x90 (see `TxEip155`).
-    SignTx,
+    SignTx = "xone/sign-tx",
     /// RLPx handshake signature (ephemeral key over the static shared secret and nonce).
-    Rlpx,
+    Rlpx = "xone/rlpx",
     /// discv4 packet signature.
-    Discv4,
+    Discv4 = "xone/discv4",
     /// ENR "v4" identity scheme record signature.
-    EnrV4,
-}
-
-impl Domain {
-    /// Stable ASCII tag for algorithms that bind a context. Not used by secp256k1.
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::TxLegacy => "xone/tx-legacy",
-            Self::TxEip155 => "xone/tx-eip155",
-            Self::TxTyped => "xone/tx-typed",
-            Self::Eip7702Auth => "xone/eip7702-auth",
-            Self::SealV1 => "xone/seal-v1",
-            Self::ValidatorV1 => "xone/validator-v1",
-            Self::SealV2 => "xone/seal-v2",
-            Self::VoteV2 => "xone/vote-v2",
-            Self::TimeoutV2 => "xone/timeout-v2",
-            Self::SyncInfoV2 => "xone/syncinfo-v2",
-            Self::SignTx => "xone/sign-tx",
-            Self::Rlpx => "xone/rlpx",
-            Self::Discv4 => "xone/discv4",
-            Self::EnrV4 => "xone/enr-v4",
-        }
-    }
+    EnrV4 = "xone/enr-v4",
+    /// Off-chain EIP-191 personal message (`personal_sign`, version byte `0x45`). A wallet
+    /// concern: no node path signs it, and the custody listener refuses it.
+    PersonalMessage = "xone/personal-message",
+    /// Off-chain EIP-712 typed data (version byte `0x01`). Same remarks as `PersonalMessage`.
+    TypedData = "xone/typed-data",
 }
 
 /// A signature tagged with its algorithm, so a verifier never guesses by length.
@@ -153,12 +157,8 @@ pub enum CryptoError {
     },
     #[error("algorithm id {0} is unassigned")]
     UnknownAlgorithm(u16),
-    #[error("algorithm id {0} is in the experimental range and not valid here")]
-    Experimental(u16),
     #[error("algorithm id {0} is reserved for a post-quantum scheme that is not active")]
     Reserved(u16),
-    #[error("public key of {got} bytes is not a valid {algorithm:?} key")]
-    PublicKey { algorithm: AlgorithmId, got: usize },
     #[error("the signature does not verify against the public key")]
     Mismatch,
     #[error(transparent)]
@@ -167,6 +167,8 @@ pub enum CryptoError {
     Sign,
     #[error("hybrid signature: {0}")]
     HybridEncoding(&'static str),
+    #[error("secp256k1 signature is not low-S (s in 1..=N/2, v in 0 or 1)")]
+    NotLowS,
 }
 
 pub trait Signer {
@@ -186,23 +188,13 @@ pub struct PublicKey {
 pub trait Verifier {
     fn algorithm(&self) -> AlgorithmId;
     /// Recoverable schemes only (secp256k1). A PQ scheme cannot recover a key; it uses
-    /// [`Verifier::verify`].
+    /// `PqVerifier`.
     fn recover(
         &self,
         domain: Domain,
         digest: &B256,
         sig: &Signature,
     ) -> Result<Address, CryptoError>;
-    /// The registry path: check `sig` over `digest` in `domain` against a key that is
-    /// already known (registered), as non-recoverable schemes (ML-DSA, SLH-DSA) require. The
-    /// algorithm comes from the tags, never from a length.
-    fn verify(
-        &self,
-        domain: Domain,
-        digest: &B256,
-        key: &PublicKey,
-        sig: &Signature,
-    ) -> Result<(), CryptoError>;
 }
 
 /// The only active verifier: the existing [`ecrecover`], unchanged.
@@ -227,35 +219,6 @@ impl Verifier for Secp256k1Verifier {
             });
         }
         Ok(ecrecover(digest, &sig.bytes)?)
-    }
-
-    /// `ecrecover` plus an address check against the supplied key: no byte of the secp256k1 path
-    /// changes.
-    fn verify(
-        &self,
-        domain: Domain,
-        digest: &B256,
-        key: &PublicKey,
-        sig: &Signature,
-    ) -> Result<(), CryptoError> {
-        if key.algorithm != self.algorithm() {
-            return Err(CryptoError::WrongAlgorithm {
-                expected: self.algorithm(),
-                got: key.algorithm,
-            });
-        }
-        if key.bytes.len() != 20 {
-            return Err(CryptoError::PublicKey {
-                algorithm: key.algorithm,
-                got: key.bytes.len(),
-            });
-        }
-        let got = self.recover(domain, digest, sig)?;
-        if got.as_slice() == key.bytes.as_ref() {
-            Ok(())
-        } else {
-            Err(CryptoError::Mismatch)
-        }
     }
 }
 
@@ -286,23 +249,6 @@ mod tests {
         }
     }
 
-    const ALL: [Domain; 14] = [
-        Domain::TxLegacy,
-        Domain::TxEip155,
-        Domain::TxTyped,
-        Domain::Eip7702Auth,
-        Domain::SealV1,
-        Domain::ValidatorV1,
-        Domain::SealV2,
-        Domain::VoteV2,
-        Domain::TimeoutV2,
-        Domain::SyncInfoV2,
-        Domain::SignTx,
-        Domain::Rlpx,
-        Domain::Discv4,
-        Domain::EnrV4,
-    ];
-
     #[test]
     #[cfg_attr(miri, ignore = "libsecp256k1 is C, which miri cannot run")]
     fn sign_then_recover_is_domain_independent_and_matches_ecrecover() {
@@ -313,7 +259,7 @@ mod tests {
         let digest = keccak256(b"digest");
         let signer = TestSigner(key);
         let first = signer.sign(Domain::SealV1, &digest).unwrap();
-        for d in ALL {
+        for d in Domain::ALL.iter().copied() {
             // ECDSA with RFC 6979 is deterministic: the domain changes no byte.
             assert_eq!(signer.sign(d, &digest).unwrap(), first, "{d:?}");
             let got = Secp256k1Verifier.recover(d, &digest, &first).unwrap();
@@ -322,17 +268,51 @@ mod tests {
         }
     }
 
+    /// The tags are the FIPS 204 context strings of signed artifacts: a change of any of them
+    /// invalidates every signature made under it, so each is pinned here.
     #[test]
-    fn tags_are_unique_and_ascii() {
-        let mut tags: Vec<_> = ALL.iter().map(|d| d.tag()).collect();
-        assert!(tags.iter().all(|t| t.is_ascii() && t.len() <= 255));
-        tags.sort_unstable();
-        tags.dedup();
-        assert_eq!(tags.len(), ALL.len());
+    fn domain_tags_are_stable() {
+        let got: Vec<_> = Domain::ALL.iter().map(|d| d.tag()).collect();
+        assert_eq!(
+            got,
+            [
+                "xone/tx-legacy",
+                "xone/tx-eip155",
+                "xone/tx-typed",
+                "xone/eip7702-auth",
+                "xone/seal-v1",
+                "xone/validator-v1",
+                "xone/seal-v2",
+                "xone/vote-v2",
+                "xone/timeout-v2",
+                "xone/syncinfo-v2",
+                "xone/sign-tx",
+                "xone/rlpx",
+                "xone/discv4",
+                "xone/enr-v4",
+                "xone/personal-message",
+                "xone/typed-data",
+            ]
+        );
+    }
+
+    /// A tag is framed as `u8(len) || tag` in the fork digest, so it must fit a byte; and no tag
+    /// may be a prefix of another, so a bare `tag || payload` reading stays unambiguous.
+    #[test]
+    fn tags_are_nonempty_ascii_unique_and_prefix_free() {
+        let tags: Vec<_> = Domain::ALL.iter().map(|d| d.tag()).collect();
+        assert!(tags
+            .iter()
+            .all(|t| !t.is_empty() && t.is_ascii() && t.len() <= 255));
+        for (i, a) in tags.iter().enumerate() {
+            for (j, b) in tags.iter().enumerate() {
+                assert!(i == j || !b.starts_with(a), "{a} is a prefix of {b}");
+            }
+        }
     }
 
     #[test]
-    fn algorithm_ids_reject_unassigned_and_experimental() {
+    fn algorithm_ids_reject_unassigned() {
         assert_eq!(AlgorithmId::from_id(1), Ok(AlgorithmId::Secp256k1Keccak));
         assert_eq!(AlgorithmId::Secp256k1Keccak.id(), 1);
         assert_eq!(
@@ -340,30 +320,10 @@ mod tests {
             Err(CryptoError::UnknownAlgorithm(0))
         );
         assert_eq!(
-            AlgorithmId::from_id(6),
-            Err(CryptoError::UnknownAlgorithm(6))
+            AlgorithmId::from_id(7),
+            Err(CryptoError::UnknownAlgorithm(7))
         );
-        for id in [0xF000, 0xFFFF] {
-            assert_eq!(AlgorithmId::from_id(id), Err(CryptoError::Experimental(id)));
-        }
-    }
-
-    /// the reserved PQ ids are named but not active; nothing between them and the
-    /// experimental range is accepted either.
-    #[test]
-    fn reserved_pq_ids_are_refused_until_activation() {
-        let mut seen = std::collections::BTreeSet::new();
-        for (id, name) in AlgorithmId::RESERVED_PQ {
-            assert!(seen.insert(id), "{name}: id {id} reserved twice");
-            assert_ne!(id, AlgorithmId::Secp256k1Keccak.id());
-            assert!(!AlgorithmId::EXPERIMENTAL.contains(&id));
-            assert_eq!(
-                AlgorithmId::from_id(id),
-                Err(CryptoError::Reserved(id)),
-                "{name}"
-            );
-        }
-        for id in [0u16, 6, 0x0100, 0xEFFF] {
+        for id in [0xf000, u16::MAX] {
             assert_eq!(
                 AlgorithmId::from_id(id),
                 Err(CryptoError::UnknownAlgorithm(id))
@@ -371,44 +331,69 @@ mod tests {
         }
     }
 
-    /// `verify` against a registered secp256k1 key is `ecrecover` plus an address check,
-    /// for every domain; a wrong key, a wrong tag or a key of the wrong length is refused.
+    /// Reserved PQ ids and unassigned ids are refused.
     #[test]
-    #[cfg_attr(miri, ignore = "libsecp256k1 is C, which miri cannot run")]
-    fn verify_against_a_registered_key_matches_ecrecover() {
-        let key = SigningKey::from_slice(&[9u8; 32]).unwrap();
-        let digest = keccak256(b"vote");
-        let sig = TestSigner(key).sign(Domain::VoteV2, &digest).unwrap();
-        let addr = ecrecover(&digest, &sig.bytes).unwrap();
-        let pk = |b: &[u8]| PublicKey {
-            algorithm: AlgorithmId::Secp256k1Keccak,
-            bytes: Bytes::copy_from_slice(b),
-        };
-        for d in ALL {
+    fn reserved_pq_ids_are_refused_until_activation() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, name) in AlgorithmId::RESERVED_PQ {
+            assert!(seen.insert(id), "{name}: id {id} reserved twice");
+            assert_ne!(id, AlgorithmId::Secp256k1Keccak.id());
             assert_eq!(
-                Secp256k1Verifier.verify(d, &digest, &pk(addr.as_slice()), &sig),
-                Ok(())
+                AlgorithmId::from_id(id),
+                Err(CryptoError::Reserved(id)),
+                "{name}"
             );
         }
+        for id in [0u16, 7, 0x0017, 0x0100, 0xEFFF] {
+            assert_eq!(
+                AlgorithmId::from_id(id),
+                Err(CryptoError::UnknownAlgorithm(id))
+            );
+        }
+    }
+
+    /// The reserved names are part of the interface: a rename is a deliberate change.
+    #[test]
+    fn reserved_pq_registry_is_pinned() {
         assert_eq!(
-            Secp256k1Verifier.verify(Domain::VoteV2, &digest, &pk(&[0u8; 20]), &sig),
-            Err(CryptoError::Mismatch)
-        );
-        assert_eq!(
-            Secp256k1Verifier.verify(Domain::VoteV2, &digest, &pk(&[0u8; 1952]), &sig),
-            Err(CryptoError::PublicKey {
-                algorithm: AlgorithmId::Secp256k1Keccak,
-                got: 1952
-            })
-        );
-        assert_eq!(
-            Secp256k1Verifier.verify(
-                Domain::VoteV2,
-                &keccak256(b"other"),
-                &pk(addr.as_slice()),
-                &sig
-            ),
-            Err(CryptoError::Mismatch)
+            AlgorithmId::RESERVED_PQ,
+            [
+                (0x0002, "ML-DSA-65 (FIPS 204, category 3; pure ML-DSA over the preimage)"),
+                (0x0003, "ML-DSA-87 (FIPS 204, category 5; pure ML-DSA over the preimage)"),
+                (0x0004, "SLH-DSA-SHA2-128s (FIPS 205 section 11 SHA2 set, category 1)"),
+                (
+                    0x0006,
+                    "leanXMSS-Keccak256-2L16 (stateful; EthLib c4474ed4, spec note 4af2cddd, leanVM 351f7ae4)",
+                ),
+                (0x0008, "ML-DSA-44 (FIPS 204, category 2; pure ML-DSA over the preimage)"),
+                (
+                    0x0009,
+                    "Falcon-512 (NIST round 3, category 1; SHAKE256 hash-to-point, 666-byte padded signature)",
+                ),
+                (
+                    0x000a,
+                    "Falcon-1024 (NIST round 3, category 5; SHAKE256 hash-to-point, 1,280-byte padded signature)",
+                ),
+                (0x000b, "SLH-DSA-SHA2-128f (FIPS 205 section 11 SHA2 set, category 1)"),
+                (0x000c, "SLH-DSA-SHA2-192s (FIPS 205 section 11 SHA2 set, category 3)"),
+                (0x000d, "SLH-DSA-SHA2-192f (FIPS 205 section 11 SHA2 set, category 3)"),
+                (0x000e, "SLH-DSA-SHA2-256s (FIPS 205 section 11 SHA2 set, category 5)"),
+                (0x000f, "SLH-DSA-SHA2-256f (FIPS 205 section 11 SHA2 set, category 5)"),
+                (0x0010, "SLH-DSA-SHAKE-128s (FIPS 205 section 11.1 SHAKE set, category 1)"),
+                (0x0011, "SLH-DSA-SHAKE-128f (FIPS 205 section 11.1 SHAKE set, category 1)"),
+                (0x0012, "SLH-DSA-SHAKE-192s (FIPS 205 section 11.1 SHAKE set, category 3)"),
+                (0x0013, "SLH-DSA-SHAKE-192f (FIPS 205 section 11.1 SHAKE set, category 3)"),
+                (0x0014, "SLH-DSA-SHAKE-256s (FIPS 205 section 11.1 SHAKE set, category 5)"),
+                (0x0015, "SLH-DSA-SHAKE-256f (FIPS 205 section 11.1 SHAKE set, category 5)"),
+                (
+                    0x0016,
+                    "leanXMSS-Keccak256-160 (stateful; h=32, w=4, T=160, 40-byte key, 2,264-byte signature)",
+                ),
+                (
+                    0x0005,
+                    "ML-KEM-768 (FIPS 203, category 3; key establishment, not a signature)",
+                ),
+            ]
         );
     }
 

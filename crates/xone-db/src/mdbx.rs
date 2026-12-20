@@ -1,5 +1,4 @@
-//! The MDBX environment of ADR-005 (section 4) and the safety store of ADR-010 on its own
-//! environment. `libmdbx` holds the FFI `unsafe` for this (the audit row is in `docs/assurance/`).
+//! The MDBX environment of ADR-005 (section 4). `libmdbx` holds the FFI `unsafe` for this (the audit row is in `docs/assurance/`).
 //! This module additionally reconstructs a `Table` from a cached DBI so point reads do not
 //! call `mdbx_dbi_open` on every access. A DBI is valid for the life of the environment
 //! and may be shared across transactions (libmdbx `open_table`).
@@ -24,11 +23,9 @@ use libmdbx::{
     TransactionKind, WriteFlags, WriteMap, RO, RW,
 };
 
-use crate::{
-    safety::{Ack, Loaded, SafetyStore, StoreError},
-    Cause,
-};
+use crate::Cause;
 
+mod batch;
 mod hsdup;
 
 /// The tables of `chain.mdbx`. Block-keyed tables put the block number first (big endian), so an
@@ -107,8 +104,8 @@ pub enum T {
     /// Receipts kept below the receipt floor for selected contracts:
     /// `block u64 BE || index u32 BE` to the receipt's `MarshalBinary` bytes.
     SelectiveReceipts,
-    /// Derived jumpdest analysis keyed by code hash. Raw `Bytecodes` stay authoritative;
-    /// a stale or damaged row is ignored and the code is analysed again.
+    /// Old derived jumpdest analysis keyed by code hash. No longer read or written:
+    /// the node analyses code when it loads it. Kept so old datadirs open.
     CodeAnalysis,
     /// Optional per-transaction state diffs of a canonical block. Key: block u64 BE.
     /// Value: versioned list of incremental `StateDiff`s, one per transaction. Absent when
@@ -310,12 +307,12 @@ impl Drop for ReaderGuard {
 /// MDBX kernel readahead policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadAhead {
-    /// Random-read default: disable kernel readahead. An explicit [`Env::hint_range`] still prefetches.
+    /// Random-read default: disable kernel readahead.
     #[default]
     Auto,
     /// Enable kernel readahead (bulk / sequential scans).
     On,
-    /// Disable kernel readahead; [`Env::hint_range`] is a no-op.
+    /// Disable kernel readahead (the same as `Auto`).
     Off,
 }
 
@@ -351,7 +348,7 @@ pub struct Geometry {
     pub max_size: usize,
     pub growth_step: usize,
     /// `--db.page-size`: the MDBX page size of a database created by this open; `None` is
-    /// MDBX's default (4 KiB). It is fixed at creation: an existing database keeps its own, and a
+    /// MDBX's default, the OS page size (4 KiB on most hosts, 16 KiB on Apple Silicon). It is fixed at creation: an existing database keeps its own, and a
     /// request for another one is refused by [`Geometry::check_existing`].
     pub page_size: Option<usize>,
 }
@@ -563,6 +560,10 @@ pub struct Env {
     hs_dup: std::sync::atomic::AtomicBool,
     /// The layout of `TrieNodes`: true for DUP_SORT ([`TN_LAYOUT_TABLE`]).
     tn_dup: std::sync::atomic::AtomicBool,
+    /// The open batch ([`Env::begin_batch`]); `None`: every write transaction commits to MDBX.
+    batch: RwLock<Option<Arc<batch::Overlay>>>,
+    /// Held by a write transaction of a batch and by a flush ([`batch::Gate`]).
+    gate: batch::Gate,
 }
 
 /// A transaction. [`Rd`] reads, [`Wr`] also writes; dropping a `Wr` without `commit` aborts it.
@@ -577,6 +578,8 @@ pub struct Tx<'e, K: TransactionKind> {
     hs_dup: &'e std::sync::atomic::AtomicBool,
     /// [`Env::tn_dup`].
     tn_dup: &'e std::sync::atomic::AtomicBool,
+    /// The batch this transaction reads (and, for a write transaction, writes) through.
+    ov: batch::Ov<'e>,
 }
 pub type Rd<'e> = Tx<'e, RO>;
 pub type Wr<'e> = Tx<'e, RW>;
@@ -645,6 +648,8 @@ impl Env {
             readahead,
             hs_dup: std::sync::atomic::AtomicBool::new(false),
             tn_dup: std::sync::atomic::AtomicBool::new(false),
+            batch: RwLock::default(),
+            gate: batch::Gate::default(),
         };
         let tx = env.db.begin_rw_txn()?;
         {
@@ -822,6 +827,8 @@ impl Env {
             readahead: ReadAhead::Auto,
             hs_dup: std::sync::atomic::AtomicBool::new(true),
             tn_dup: std::sync::atomic::AtomicBool::new(tn),
+            batch: RwLock::default(),
+            gate: batch::Gate::default(),
         })
     }
 
@@ -855,6 +862,18 @@ impl Env {
     }
 
     pub fn read(&self) -> R<Rd<'_>> {
+        // the overlay and the snapshot under one read lock: a flush commits and installs the next
+        // overlay under its write side, so this reader sees a flushed row in one of the two
+        let b = self.batch.read().unwrap_or_else(PoisonError::into_inner);
+        let ov = match b.clone() {
+            Some(o) => {
+                let seq = o.seq();
+                batch::Ov::Read(o, seq)
+            }
+            None => batch::Ov::None,
+        };
+        #[cfg(test)]
+        batch::READ_HOOK.with_borrow_mut(|h| h.as_mut().map(|f| f()));
         let tx = self.db.begin_ro_txn().inspect_err(|e| {
             if matches!(e, libmdbx::Error::ReadersFull) {
                 let s = self.readers();
@@ -864,6 +883,7 @@ impl Env {
                 );
             }
         })?;
+        drop(b);
         let mut g = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
         g.next += 1;
         let id = g.next;
@@ -882,41 +902,113 @@ impl Env {
             dbis: &self.dbis,
             hs_dup: &self.hs_dup,
             tn_dup: &self.tn_dup,
+            ov,
         })
     }
 
-    /// The one write transaction. A second caller blocks until the first commits or aborts.
+    /// The one write transaction. A second caller blocks until the first commits or aborts. While a
+    /// batch is open ([`Env::begin_batch`]) its commit puts its rows in the batch, not in MDBX.
     pub fn write(&self) -> R<Wr<'_>> {
+        // every write transaction holds the gate: a batch opens and flushes between them
+        let gate = self.gate.lock();
+        let ov = self
+            .batch
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let ov = match ov {
+            Some(o) => batch::Ov::Write(o, batch::Own::default(), gate),
+            None => batch::Ov::Direct { _gate: gate },
+        };
         Ok(Tx {
             tx: self.db.begin_rw_txn()?,
             _reader: None,
             dbis: &self.dbis,
             hs_dup: &self.hs_dup,
             tn_dup: &self.tn_dup,
+            ov,
         })
     }
 
-    /// Prefetch up to `limit` rows of `table` starting at `from` so those pages are in cache.
-    /// A no-op when the policy is [`ReadAhead::Off`]. Returns the number of rows touched.
-    pub fn hint_range(&self, table: &str, from: &[u8], limit: usize) -> R<usize> {
-        if matches!(self.readahead, ReadAhead::Off) || limit == 0 {
-            return Ok(0);
+    /// A write transaction that commits to MDBX, batch or not (the flush).
+    fn write_direct(&self) -> R<Wr<'_>> {
+        Ok(Tx {
+            tx: self.db.begin_rw_txn()?,
+            _reader: None,
+            dbis: &self.dbis,
+            hs_dup: &self.hs_dup,
+            tn_dup: &self.tn_dup,
+            ov: batch::Ov::None,
+        })
+    }
+
+    /// Opens a batch: from now on a write transaction's commit puts its rows in an
+    /// in-memory overlay that every later transaction reads, until [`Env::flush_batch`] writes them
+    /// to MDBX in one transaction. A crash of the process loses the rows not flushed. No-op when a
+    /// batch is open.
+    pub fn begin_batch(&self) {
+        let _g = self.gate.lock();
+        let mut b = self.batch.write().unwrap_or_else(PoisonError::into_inner);
+        if b.is_none() {
+            *b = Some(Arc::default());
         }
-        let rd = self.read()?;
-        let tb = rd.table(table)?;
-        let mut cur = rd.tx.cursor(&tb)?;
-        let mut n = 0;
-        for kv in cur.iter_from::<std::borrow::Cow<'_, [u8]>, std::borrow::Cow<'_, [u8]>>(from) {
-            let (k, _) = kv?;
-            if &*k < from {
-                continue;
+    }
+
+    /// Whether a batch is open.
+    pub fn batch_open(&self) -> bool {
+        self.batch
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Bytes the open batch holds (an estimate); 0 without one.
+    pub fn batch_bytes(&self) -> u64 {
+        self.batch
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |o| o.bytes())
+    }
+
+    /// Writes the open batch to MDBX in one transaction, each table's rows in key order, and keeps
+    /// the batch open, empty. On an error nothing is written and the batch keeps its rows.
+    pub fn flush_batch(&self) -> R<()> {
+        self.flush(true)
+    }
+
+    /// [`Env::flush_batch`], then closes the batch: write transactions commit to MDBX again.
+    pub fn end_batch(&self) -> R<()> {
+        self.flush(false)
+    }
+
+    fn flush(&self, keep: bool) -> R<()> {
+        let _g = self.gate.lock();
+        let Some(ov) = self
+            .batch
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(());
+        };
+        if ov.seq() > 0 {
+            let tx = self.write_direct()?;
+            {
+                let tables = ov.tables.read().unwrap_or_else(PoisonError::into_inner);
+                let mut names: Vec<&String> = tables.keys().collect();
+                names.sort();
+                for name in names {
+                    tx.write_batch_table(name, &tables[name])?;
+                }
             }
-            n += 1;
-            if n >= limit {
-                break;
-            }
+            let mut b = self.batch.write().unwrap_or_else(PoisonError::into_inner);
+            tx.commit()?;
+            *b = keep.then(Arc::default);
+            return Ok(());
         }
-        Ok(n)
+        *self.batch.write().unwrap_or_else(PoisonError::into_inner) = keep.then(Arc::default);
+        Ok(())
     }
 
     /// The read transactions this process holds.
@@ -965,7 +1057,7 @@ impl Env {
                 out.push((age, name.clone()));
             }
         }
-        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out.sort_by_key(|e| std::cmp::Reverse(e.0));
         out
     }
 }
@@ -984,8 +1076,98 @@ pub fn recover(path: &Path, g: Geometry) -> R<()> {
     Ok(())
 }
 
+/// The newest `Meta` schema marker this build reads (`SCHEMA` in `xone-sync`'s `mdbx` module;
+/// a test there keeps the two equal). Every opener of `chain.mdbx` in this build refuses a
+/// datadir above it: a table layout this build does not know would be read through the wrong
+/// shape, and a compact or recover could then rewrite or delete it.
+pub const KNOWN_SCHEMA: u64 = 6;
+
+/// The `Meta` schema marker row, as `parse_schema` in `xone-sync` reads it: no row, a version, or
+/// a row that is not exactly 8 bytes or is 0 (`parse_schema` refuses both at open).
+#[derive(Debug, PartialEq, Eq)]
+enum Marker {
+    /// No row: a version-1 datadir, or one that holds nothing yet.
+    Absent,
+    Version(u64),
+    /// Present but not accepted by the node open; the text says why.
+    Malformed(String),
+}
+
+/// The schema marker of an open database.
+fn schema_marker(rd: &Rd<'_>) -> R<Marker> {
+    Ok(match rd.get(T::Meta, b"schema")? {
+        None => Marker::Absent,
+        Some(v) => match <[u8; 8]>::try_from(v.as_slice()).map(u64::from_le_bytes) {
+            Ok(0) => Marker::Malformed("value 0".into()),
+            Ok(n) => Marker::Version(n),
+            Err(_) => Marker::Malformed(format!("{} bytes, expected 8", v.len())),
+        },
+    })
+}
+
+/// The refusal text for a datadir whose marker is `found`, above [`KNOWN_SCHEMA`].
+fn newer_schema_message(found: u64) -> String {
+    format!(
+        "chain.mdbx has schema {found}, newer than the schema {KNOWN_SCHEMA} this build reads: \
+         this build refused to open it and left chain.mdbx as it is (it could lose or misread \
+         data); use the build that wrote it (or one that reads schema {found})"
+    )
+}
+
+/// The refusal text for a marker the node open does not accept either (`parse_schema`).
+fn malformed_schema_message(what: &str) -> String {
+    format!(
+        "chain.mdbx has a schema marker this build does not accept ({what}): this build refused \
+         to touch it and left chain.mdbx as it is (the node refuses it at open as well)"
+    )
+}
+
+/// The schema marker of the database at `db`, if it can be opened and read. `Err` when the
+/// environment cannot be opened (a damaged file, a missing path).
+fn read_schema(db: &Path) -> Result<Marker, String> {
+    let env = Env::open_read_only(db).map_err(|e| e.to_string())?;
+    let rd = env.read().map_err(|e| e.to_string())?;
+    schema_marker(&rd).map_err(|e| e.to_string())
+}
+
+/// `strict`: also refuse a marker that is present but not 8 bytes or is 0, as `parse_schema` does.
+fn check_marker(m: Marker, strict: bool) -> Result<(), String> {
+    match m {
+        Marker::Version(n) if n > KNOWN_SCHEMA => Err(newer_schema_message(n)),
+        Marker::Malformed(what) if strict => Err(malformed_schema_message(&what)),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses (`Err` with the reason) a database at `db` whose schema marker is newer than this
+/// build reads, or is present but not accepted by the node open (not 8 bytes, or 0), the same
+/// way `parse_schema` refuses it. Read-only. For every opener that writes or copies through
+/// this build's table shapes (compact, copy, autocompact, compact-code, analyze-code,
+/// preimages import, stage-run).
+pub fn refuse_newer_schema(db: &Path) -> Result<(), String> {
+    check_marker(read_schema(db)?, true)
+}
+
+/// Like [`refuse_newer_schema`] for the read-only tools (`stats`, `get`, `inspect`, `orphans`,
+/// ...): a newer schema is refused, but a present-and-malformed marker is not, so the tools
+/// that could show the bad row (`db get Meta schema`) still work on a datadir the node refuses.
+pub fn refuse_newer_schema_read_only(db: &Path) -> Result<(), String> {
+    check_marker(read_schema(db)?, false)
+}
+
+/// Like [`refuse_newer_schema_read_only`], but an unreadable database is allowed too: `db
+/// recover` still has to run when the file is damaged. A readable newer schema is refused.
+pub fn refuse_newer_schema_if_readable(db: &Path) -> Result<(), String> {
+    match read_schema(db) {
+        Ok(m) => check_marker(m, false),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Copies every table of the environment at `src` into a new environment at `dst`, omitting
-/// free pages (`xone db compact`). The node must not be using `dst`.
+/// free pages (`xone db compact`). The node must not be using `dst`. Refuses a source whose
+/// schema marker is above [`KNOWN_SCHEMA`] or malformed (`Incompatible`; the callers that report to an
+/// operator call [`refuse_newer_schema`] first for the full text).
 pub fn compact(src: &Path, dst: &Path) -> R<u64> {
     compact_with(src, dst, COMPACT_BATCH, COMPACT_COMMIT_ROWS).map(|(written, _)| written)
 }
@@ -1011,6 +1193,10 @@ pub fn compact_from(rd: &Rd<'_>, dst: &Path) -> R<u64> {
 }
 
 fn compact_rd(rd: &Rd<'_>, dst: &Path, batch_rows: usize, commit_rows: u64) -> R<(u64, u64)> {
+    // before the destination is created: a newer layout is not copied through this build's shapes
+    if check_marker(schema_marker(rd)?, true).is_err() {
+        return Err(MdbxError(libmdbx::Error::Incompatible));
+    }
     let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
     // the copy keeps the page size of the source (`--db.page-size` refuses another one at the
     // next start) and may grow at least as large as the source's map, so a database above the
@@ -1157,6 +1343,14 @@ impl<K: TransactionKind> Tx<'_, K> {
     /// }
     /// ```
     pub fn get_with<X>(&self, t: T, key: &[u8], f: impl FnOnce(&[u8]) -> X) -> R<Option<X>> {
+        self.with_ov(t.name(), |v| match v.and_then(|v| v.hit(key)) {
+            Some(Some(b)) => Ok(Some(f(b))),
+            Some(None) => Ok(None),
+            None => self.base_get_with(t, key, f),
+        })
+    }
+
+    fn base_get_with<X>(&self, t: T, key: &[u8], f: impl FnOnce(&[u8]) -> X) -> R<Option<X>> {
         let tb = self.table(t.name())?;
         if let Some(sh) = self.dup_of(t, &tb)? {
             return hsdup::get_with(sh, &self.tx, &tb, key, f);
@@ -1165,6 +1359,13 @@ impl<K: TransactionKind> Tx<'_, K> {
     }
 
     pub fn get_in(&self, table: &str, key: &[u8]) -> R<Option<Vec<u8>>> {
+        self.with_ov(table, |v| match v.and_then(|v| v.hit(key)) {
+            Some(b) => Ok(b.map(<[u8]>::to_vec)),
+            None => self.base_get_in(table, key),
+        })
+    }
+
+    fn base_get_in(&self, table: &str, key: &[u8]) -> R<Option<Vec<u8>>> {
         let tb = self.table(table)?;
         if let Some(sh) = self.dup_of_name(table, &tb)? {
             return hsdup::get_val(sh, &self.tx, &tb, key);
@@ -1180,6 +1381,21 @@ impl<K: TransactionKind> Tx<'_, K> {
     /// [`Self::range`], at most `limit` rows: one page of a scan that must not hold a transaction
     /// (and a copy of the table) for its whole length.
     pub fn range_limit(
+        &self,
+        t: T,
+        from: &[u8],
+        to: Option<&[u8]>,
+        limit: usize,
+    ) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.with_ov(t.name(), |v| match v {
+            None => self.base_range_limit(t, from, to, limit),
+            Some(v) => v.merged(from, to, limit, false, &mut |lo, hi, n| {
+                self.base_range_limit(t, lo, hi, n)
+            }),
+        })
+    }
+
+    fn base_range_limit(
         &self,
         t: T,
         from: &[u8],
@@ -1253,6 +1469,9 @@ impl<K: TransactionKind> Tx<'_, K> {
     }
 
     pub fn first(&self, t: T) -> R<Option<(Vec<u8>, Vec<u8>)>> {
+        if self.ov_holds(t.name()) {
+            return Ok(self.range_limit(t, &[], None, 1)?.into_iter().next());
+        }
         let tb = self.table(t.name())?;
         if let Some(sh) = self.dup_of(t, &tb)? {
             return hsdup::first(sh, &self.tx, &tb);
@@ -1265,7 +1484,15 @@ impl<K: TransactionKind> Tx<'_, K> {
 
     pub fn last(&self, t: T) -> R<Option<(Vec<u8>, Vec<u8>)>> {
         let tb = self.table(t.name())?;
-        if let Some(sh) = self.dup_of(t, &tb)? {
+        let dup = self.dup_of(t, &tb)?;
+        if self.ov_holds(t.name()) {
+            if dup.is_some() {
+                // no reverse walk over the duplicates: the last row of a forward one
+                return Ok(self.range(t, &[], None)?.pop());
+            }
+            return Ok(self.rev_merged(t.name(), &[], None, 1)?.pop());
+        }
+        if let Some(sh) = dup {
             return hsdup::last(sh, &self.tx, &tb);
         }
         let mut cur = self.tx.cursor(&tb)?;
@@ -1277,6 +1504,21 @@ impl<K: TransactionKind> Tx<'_, K> {
     /// At most `limit` rows of the named table with `from <= key < to`, lowest key first; the
     /// cursor stops after `limit` rows (paging of a hot address in the `--ots.index`).
     pub fn range_limit_in(
+        &self,
+        table: &str,
+        from: &[u8],
+        to: Option<&[u8]>,
+        limit: usize,
+    ) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.with_ov(table, |v| match v {
+            None => self.base_range_limit_in(table, from, to, limit),
+            Some(v) => v.merged(from, to, limit, false, &mut |lo, hi, n| {
+                self.base_range_limit_in(table, lo, hi, n)
+            }),
+        })
+    }
+
+    fn base_range_limit_in(
         &self,
         table: &str,
         from: &[u8],
@@ -1308,19 +1550,35 @@ impl<K: TransactionKind> Tx<'_, K> {
         to: &[u8],
         limit: usize,
     ) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+        if self.ov_holds(table) {
+            return self.rev_merged(table, from, Some(to), limit);
+        }
+        self.base_rev(table, from, Some(to), limit)
+    }
+
+    /// At most `limit` rows of a table that is not DUP_SORT with `from <= key < to` (no upper
+    /// bound for `None`), highest key first, as MDBX holds them.
+    fn base_rev(
+        &self,
+        table: &str,
+        from: &[u8],
+        to: Option<&[u8]>,
+        limit: usize,
+    ) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
         let tb = self.table(table)?;
         let mut cur = self.tx.cursor(&tb)?;
         let mut out = Vec::new();
-        let mut kv = if cur.set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(to)?.is_some() {
-            cur.prev::<Cow<'_, [u8]>, Cow<'_, [u8]>>()?
-        } else {
-            cur.last::<Cow<'_, [u8]>, Cow<'_, [u8]>>()?
+        let mut kv = match to {
+            Some(to) if cur.set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(to)?.is_some() => {
+                cur.prev::<Cow<'_, [u8]>, Cow<'_, [u8]>>()?
+            }
+            _ => cur.last::<Cow<'_, [u8]>, Cow<'_, [u8]>>()?,
         };
         while let Some((k, v)) = kv {
             if out.len() >= limit || &*k < from {
                 break;
             }
-            if &*k < to {
+            if to.is_none_or(|to| &*k < to) {
                 out.push((k.into_owned(), v.into_owned()));
             }
             kv = cur.prev::<Cow<'_, [u8]>, Cow<'_, [u8]>>()?;
@@ -1328,8 +1586,55 @@ impl<K: TransactionKind> Tx<'_, K> {
         Ok(out)
     }
 
+    /// [`Self::base_rev`] with the batch over it.
+    fn rev_merged(
+        &self,
+        table: &str,
+        from: &[u8],
+        to: Option<&[u8]>,
+        limit: usize,
+    ) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.with_ov(table, |v| match v {
+            None => self.base_rev(table, from, to, limit),
+            Some(v) => v.merged(from, to, limit, true, &mut |lo, hi, n| {
+                self.base_rev(table, lo, hi, n)
+            }),
+        })
+    }
+
+    /// Whether the batch this transaction reads holds rows (or deletes) of `table`.
+    fn ov_holds(&self, table: &str) -> bool {
+        self.with_ov(table, |v| v.is_some())
+    }
+
+    /// Runs `f` on the batch layers of `table` this transaction reads, newest first: its own rows,
+    /// then the overlay. `None`: no batch, or it holds nothing of `table`.
+    fn with_ov<X>(&self, table: &str, f: impl FnOnce(Option<&batch::View<'_>>) -> X) -> X {
+        match &self.ov {
+            batch::Ov::None | batch::Ov::Direct { .. } => f(None),
+            batch::Ov::Read(o, seq) => {
+                let g = o.tables.read().unwrap_or_else(PoisonError::into_inner);
+                let v = g.get(table).and_then(|t| batch::View::new(vec![(t, *seq)]));
+                f(v.as_ref())
+            }
+            batch::Ov::Write(o, own, _) => {
+                let mine = own.tables.lock().unwrap_or_else(PoisonError::into_inner);
+                let g = o.tables.read().unwrap_or_else(PoisonError::into_inner);
+                let layers = [mine.get(table), g.get(table)]
+                    .into_iter()
+                    .flatten()
+                    .map(|t| (t, u64::MAX))
+                    .collect();
+                f(batch::View::new(layers).as_ref())
+            }
+        }
+    }
+
     /// The last row with key `< to`, if any (history shard appends).
     pub fn last_below(&self, t: T, to: &[u8]) -> R<Option<(Vec<u8>, Vec<u8>)>> {
+        if self.ov_holds(t.name()) {
+            return Ok(self.rev_merged(t.name(), &[], Some(to), 1)?.pop());
+        }
         let tb = self.table(t.name())?;
         let mut cur = self.tx.cursor(&tb)?;
         Ok(
@@ -1363,6 +1668,9 @@ impl<K: TransactionKind> Tx<'_, K> {
     }
 
     pub fn is_empty(&self, t: T) -> R<bool> {
+        if self.ov_holds(t.name()) {
+            return Ok(self.first(t)?.is_none());
+        }
         let tb = self.table(t.name())?;
         let mut cur = self.tx.cursor(&tb)?;
         Ok(cur.first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()?.is_none())
@@ -1376,6 +1684,16 @@ impl Tx<'_, RW> {
 
     pub fn put_in(&self, table: &str, key: &[u8], val: &[u8]) -> R<()> {
         let tb = self.table(table)?;
+        if let batch::Ov::Write(_, own, _) = &self.ov {
+            // a key the DUP_SORT layout cannot hold is refused here, as MDBX would at the flush
+            if let Some(sh) = self.dup_of_name(table, &tb)? {
+                if !hsdup::holds(sh, key) {
+                    return Err(libmdbx::Error::Corrupted.into());
+                }
+            }
+            own.put(table, key, val);
+            return Ok(());
+        }
         if let Some(sh) = self.dup_of_name(table, &tb)? {
             return hsdup::put(sh, &self.tx, &tb, key, val);
         }
@@ -1385,6 +1703,11 @@ impl Tx<'_, RW> {
     /// Deletes `key` from a named table (a side environment; the chain tables use [`Self::del`]).
     pub fn del_in(&self, table: &str, key: &[u8]) -> R<()> {
         let tb = self.table(table)?;
+        if let batch::Ov::Write(_, own, _) = &self.ov {
+            let sh = self.dup_of_name(table, &tb)?;
+            self.own_del(own, table, sh, key);
+            return Ok(());
+        }
         if let Some(sh) = self.dup_of_name(table, &tb)? {
             return hsdup::del(sh, &self.tx, &tb, key);
         }
@@ -1399,6 +1722,9 @@ impl Tx<'_, RW> {
         from: &[u8],
         to: Option<&[u8]>,
     ) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+        if self.ov_holds(table) {
+            return self.range_limit_in(table, from, to, usize::MAX);
+        }
         let tb = self.table(table)?;
         let mut cur = self.tx.cursor(&tb)?;
         let mut out = Vec::new();
@@ -1427,6 +1753,20 @@ impl Tx<'_, RW> {
         rows: impl IntoIterator<Item = (K, V)>,
     ) -> R<(usize, bool)> {
         let tb = self.table(t.name())?;
+        if let batch::Ov::Write(..) = &self.ov {
+            let mut prev: Option<Vec<u8>> = None;
+            let mut n = 0;
+            for (k, v) in rows {
+                let k = k.as_ref();
+                if prev.as_deref().is_some_and(|p| k <= p) {
+                    return Err(libmdbx::Error::KeyMismatch.into());
+                }
+                self.put(t, k, v.as_ref())?;
+                prev = Some(k.to_vec());
+                n += 1;
+            }
+            return Ok((n, false));
+        }
         if let Some(sh) = self.dup_of(t, &tb)? {
             return hsdup::put_ordered(sh, &self.tx, &tb, rows);
         }
@@ -1464,6 +1804,11 @@ impl Tx<'_, RW> {
 
     pub fn del(&self, t: T, key: &[u8]) -> R<()> {
         let tb = self.table(t.name())?;
+        if let batch::Ov::Write(_, own, _) = &self.ov {
+            let sh = self.dup_of(t, &tb)?;
+            self.own_del(own, t.name(), sh, key);
+            return Ok(());
+        }
         if let Some(sh) = self.dup_of(t, &tb)? {
             return hsdup::del(sh, &self.tx, &tb, key);
         }
@@ -1473,6 +1818,10 @@ impl Tx<'_, RW> {
 
     /// Empties a named table of a side environment (see [`Self::clear`]).
     pub fn clear_in(&self, table: &str) -> R<()> {
+        if let batch::Ov::Write(_, own, _) = &self.ov {
+            own.del_range(table, &[], None);
+            return Ok(());
+        }
         let tb = self.table(table)?;
         self.tx.clear_table(&tb)?;
         Ok(())
@@ -1480,6 +1829,10 @@ impl Tx<'_, RW> {
 
     /// Empties a table (fast: its pages are freed, no row is visited).
     pub fn clear(&self, t: T) -> R<()> {
+        if let batch::Ov::Write(_, own, _) = &self.ov {
+            own.del_range(t.name(), &[], None);
+            return Ok(());
+        }
         let tb = self.table(t.name())?;
         self.tx.clear_table(&tb)?;
         Ok(())
@@ -1490,8 +1843,16 @@ impl Tx<'_, RW> {
     /// again from the deleted key (`set_range`), which does not depend on where MDBX leaves a
     /// cursor after `mdbx_cursor_del` at the end of a page or of the table.
     pub fn del_range(&self, t: T, from: &[u8], to: Option<&[u8]>) -> R<()> {
-        let tb = self.table(t.name())?;
-        if let Some(sh) = self.dup_of(t, &tb)? {
+        if let batch::Ov::Write(_, own, _) = &self.ov {
+            own.del_range(t.name(), from, to);
+            return Ok(());
+        }
+        self.del_range_in(t.name(), from, to)
+    }
+
+    fn del_range_in(&self, table: &str, from: &[u8], to: Option<&[u8]>) -> R<()> {
+        let tb = self.table(table)?;
+        if let Some(sh) = self.dup_of_name(table, &tb)? {
             return hsdup::del_range(sh, &self.tx, &tb, from, to);
         }
         let mut cur = self.tx.cursor(&tb)?;
@@ -1506,10 +1867,52 @@ impl Tx<'_, RW> {
         Ok(())
     }
 
-    /// The commit. When it returns `Ok` the transaction is on the device (`Durable`).
+    /// A delete in a batch. `HashedStorages` keeps its MDBX meaning: an account key alone deletes
+    /// every slot of the account.
+    fn own_del(&self, own: &batch::Own, table: &str, sh: Option<hsdup::Shape>, key: &[u8]) {
+        match sh {
+            Some(hsdup::Shape::Hs) if key.len() == hsdup::SLOT => {
+                own.del_range(table, key, prefix_end(key).as_deref());
+            }
+            _ => own.del(table, key),
+        }
+    }
+
+    /// Writes the rows of one table of a batch: its range deletes, then each key's last version in
+    /// key order (appended when the table has no row above the first, [`Self::put_ordered`]).
+    fn write_batch_table(&self, table: &str, rows: &batch::Table) -> R<()> {
+        for (from, to) in rows.cuts() {
+            self.del_range_in(table, from, to)?;
+        }
+        match T::from_name(table) {
+            Some(t) if !rows.has_deletes() => {
+                let puts = rows.latest().filter_map(|(k, v)| v.map(|v| (k, v)));
+                self.put_ordered(t, puts)?;
+            }
+            _ => {
+                for (k, v) in rows.latest() {
+                    match v {
+                        Some(v) => self.put_in(table, k, v)?,
+                        None => self.del_in(table, k)?,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The commit. When it returns `Ok` the transaction is on the device (`Durable`). In a batch
+    /// ([`Env::begin_batch`]) its rows go to the batch instead, and MDBX is not written.
     pub fn commit(self) -> R<()> {
+        let Tx { tx, ov, .. } = self;
+        if let batch::Ov::Write(o, own, gate) = ov {
+            drop(tx);
+            o.merge(own.take());
+            drop(gate);
+            return Ok(());
+        }
         let t = std::time::Instant::now();
-        self.tx.commit()?;
+        tx.commit()?;
         commit_stats::record(t.elapsed());
         Ok(())
     }
@@ -1540,80 +1943,6 @@ pub mod commit_stats {
             NANOS.load(Ordering::Relaxed),
             MAX_NANOS.load(Ordering::Relaxed),
         )
-    }
-}
-
-// ---- the safety store (ADR-010): its own environment, so that nothing that unwinds or restores
-// chain data can touch it.
-
-const SAFETY_TABLE: &str = "Safety";
-const SAFETY_KEY: &[u8] = b"pair";
-
-/// `SafetyStore` over `safety.mdbx`: one row, replaced in one transaction. `persist_intent`
-/// returns after a durable commit.
-pub struct MdbxSafety {
-    env: Env,
-    seq: u64,
-}
-
-fn encode_pair(seq: u64, intent: &[u8], record: &[u8]) -> Vec<u8> {
-    let mut v = seq.to_le_bytes().to_vec();
-    v.extend_from_slice(
-        &u32::try_from(intent.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    v.extend_from_slice(intent);
-    v.extend_from_slice(record);
-    v
-}
-
-fn decode_pair(b: &[u8]) -> Option<(u64, Loaded)> {
-    let seq = u64::from_le_bytes(b.get(..8)?.try_into().ok()?);
-    let n = usize::try_from(u32::from_le_bytes(b.get(8..12)?.try_into().ok()?)).ok()?;
-    let intent = b.get(12..12 + n)?.to_vec();
-    Some((
-        seq,
-        Loaded {
-            intent,
-            record: b.get(12 + n..)?.to_vec(),
-        },
-    ))
-}
-
-impl MdbxSafety {
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let env = Env::open(path, &[SAFETY_TABLE]).map_err(|_| StoreError::Io)?;
-        let seq = match env.read().and_then(|r| r.get_in(SAFETY_TABLE, SAFETY_KEY)) {
-            Ok(Some(b)) => decode_pair(&b).ok_or(StoreError::Corrupt)?.0,
-            Ok(None) => 0,
-            Err(_) => return Err(StoreError::Io),
-        };
-        Ok(Self { env, seq })
-    }
-}
-
-impl SafetyStore for MdbxSafety {
-    fn load(&mut self) -> Result<Option<Loaded>, StoreError> {
-        let row = self
-            .env
-            .read()
-            .and_then(|r| r.get_in(SAFETY_TABLE, SAFETY_KEY))
-            .map_err(|_| StoreError::Io)?;
-        match row {
-            None => Ok(None),
-            Some(b) => Ok(Some(decode_pair(&b).ok_or(StoreError::Corrupt)?.1)),
-        }
-    }
-
-    fn persist_intent(&mut self, intent: &[u8], record: &[u8]) -> Result<Ack, StoreError> {
-        let seq = self.seq + 1;
-        let tx = self.env.write().map_err(|_| StoreError::Io)?;
-        tx.put_in(SAFETY_TABLE, SAFETY_KEY, &encode_pair(seq, intent, record))
-            .map_err(|_| StoreError::Io)?;
-        tx.commit().map_err(|_| StoreError::Io)?;
-        self.seq = seq;
-        Ok(Ack { seq })
     }
 }
 
@@ -1700,31 +2029,12 @@ mod tests {
         }
     }
 
-    /// `get_with` hands the stored bytes to the closure inside the transaction; the answer equals `get`
-    /// for present, empty and absent rows, and only what the closure returns leaves.
-    /// A `TrieNodes` key in the variable-length packed layout (`xone_state::pathpack`): the
-    /// owner, the version byte, 2-byte chunks of 3 nibbles, then a last chunk of 0 to 2.
-    fn tn_key(owner: &[u8], nibs: &[u8]) -> Vec<u8> {
-        const S: [u16; 3] = [1, 17, 273];
-        let v = |c: &[u8]| -> [u8; 2] {
-            let mut v = 0u16;
-            for (i, &a) in c.iter().enumerate() {
-                v += 1 + u16::from(a) * S[2 - i];
-            }
-            v.to_be_bytes()
-        };
-        let mut k = owner.to_vec();
-        k.push(0x81);
-        let mut ch = nibs.chunks_exact(3);
-        for c in ch.by_ref() {
-            k.extend_from_slice(&v(c));
-        }
-        k.extend_from_slice(&v(ch.remainder()));
-        k
-    }
+    use xone_state::pathpack::pack_key_nibs as tn_key;
 
     /// branches of hashes are stored packed, and the same rows in fewer value bytes and
-    /// leaf pages than rows of the same length the packing does not take.
+    /// leaf pages than rows of the same length the packing does not take. The page size is fixed
+    /// at 4 KiB: MDBX's default is the OS page, 16 KiB on Apple Silicon, where each owner's
+    /// ~20 KB of duplicates rounds up to the same two leaf pages in both layouts.
     #[test]
     fn packed_branches_take_fewer_bytes_and_pages() {
         let names: Vec<&str> = T::ALL.iter().map(|t| t.name()).collect();
@@ -1766,9 +2076,13 @@ mod tests {
                 rows.push((k, v));
             }
         }
+        let g = Geometry {
+            page_size: Some(4096),
+            ..Geometry::default()
+        };
         let run = |tag: &str, spoil: bool| {
             let d = tmp(tag);
-            let env = Env::open(&d, &names).unwrap();
+            let env = Env::open_geometry(&d, &names, true, g).unwrap();
             let w = env.write().unwrap();
             let vals: Vec<(Vec<u8>, Vec<u8>)> = rows
                 .iter()
@@ -1787,6 +2101,7 @@ mod tests {
             w.commit().unwrap();
             let rd = env.read().unwrap();
             let st = rd.stat_in("TrieNodes").unwrap();
+            assert_eq!(st.page_size, 4096);
             let (n, packed, bytes) = rd.trie_nodes_stored().unwrap();
             drop(rd);
             drop(env);
@@ -1829,6 +2144,43 @@ mod tests {
         fixed.extend_from_slice(&[0; 32]);
         fixed.push(2);
         assert_eq!(hsdup::path_len(&fixed), None);
+    }
+
+    /// `hsdup` keeps its own copy of the packed-path layout of `xone_state::pathpack` (xone-db does
+    /// not depend on xone-state outside tests): both read the same length, and refuse the same bytes.
+    #[test]
+    fn hsdup_and_pathpack_read_the_same_path_lengths() {
+        use xone_state::pathpack as pp;
+        for n in 0..=64usize {
+            let nibs: Vec<u8> = (0..n)
+                .map(|i| u8::try_from((i * 11 + 5) % 16).unwrap())
+                .collect();
+            let mut b = pp::pack_path(&nibs);
+            assert_eq!(b.len(), pp::packed_len(n));
+            let len = b.len();
+            let want = Some(len);
+            assert_eq!(hsdup::path_len(&b), want, "depth {n}");
+            assert_eq!(pp::path_len(&b), want, "depth {n}");
+            b.extend_from_slice(&[0xf8, 0x44, 0x01]);
+            assert_eq!(hsdup::path_len(&b), want, "depth {n} with a node");
+            assert_eq!(pp::path_len(&b), want, "depth {n} with a node");
+            b.truncate(len - 1);
+            assert_eq!(hsdup::path_len(&b), None, "cut path, depth {n}");
+            assert_eq!(pp::path_len(&b), None, "cut path, depth {n}");
+        }
+        // the fixed-width layout of schema 4, a chunk above the largest value, a path of 65 nibbles
+        let mut fixed = vec![pp::PACK_VER_FIXED];
+        fixed.extend_from_slice(&[0; 32]);
+        fixed.push(2);
+        let mut bad_chunk = vec![pp::PACK_VER];
+        bad_chunk.extend_from_slice(&4369u16.to_be_bytes());
+        let mut long = vec![pp::PACK_VER];
+        long.extend_from_slice(&[0x11, 0x10].repeat(22)); // 22 full chunks, 66 nibbles
+        long.extend_from_slice(&[0, 0]);
+        for b in [fixed, bad_chunk, long] {
+            assert_eq!(hsdup::path_len(&b), None, "{b:02x?}");
+            assert_eq!(pp::path_len(&b), None, "{b:02x?}");
+        }
     }
 
     /// every `Tx` operation on `TrieNodes` gives the same answers in the DUP_SORT layout
@@ -2264,6 +2616,64 @@ mod tests {
         let _ = fs::remove_dir_all(&ref_dir);
     }
 
+    /// `put_ordered` is a `BTreeMap` insert of its rows. For any run of batches (sorted or
+    /// not, overlapping the table's last key or not) a batch that rises is written whole with the
+    /// append path exactly when its first key lies above the table's last key; the first key that
+    /// does not rise gives `KeyMismatch` and no row after it is written.
+    mod ordered_model {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+            #[test]
+            fn put_ordered_equals_a_btreemap(
+                batches in prop::collection::vec(
+                    (prop::collection::vec((0u8..24, 0u8..4, any::<u8>()), 0..12), any::<bool>(), any::<bool>()),
+                    1..5,
+                ),
+            ) {
+                let d = tmp("ordered-model");
+                let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+                let env = Env::open(&d, &names).unwrap();
+                let w = env.write().unwrap();
+                let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+                for (rows, sorted, on_last) in batches {
+                    let mut rows: Vec<(Vec<u8>, Vec<u8>)> = rows
+                        .into_iter()
+                        .map(|(a, b, v)| (vec![a, b], vec![v; 3]))
+                        .collect();
+                    // a batch that starts on the table's last key: the edge of append against upsert
+                    if let (true, Some((l, _))) = (on_last, model.last_key_value()) {
+                        rows.insert(0, (l.clone(), vec![9; 3]));
+                    }
+                    if sorted {
+                        rows.sort();
+                        rows.dedup_by(|a, b| a.0 == b.0);
+                    }
+                    let append = rows.first().is_none_or(|(k, _)| model.last_key_value().is_none_or(|(l, _)| k > l));
+                    let bad = rows.windows(2).any(|p| p[1].0 <= p[0].0);
+                    let r = w.put_ordered(T::Aux, rows.iter().map(|(k, v)| (k, v)));
+                    if bad {
+                        let e = r.unwrap_err();
+                        prop_assert!(matches!(e.0, libmdbx::Error::KeyMismatch));
+                        // the rows before the first key that does not rise are written, none after
+                        let cut = 1 + rows.windows(2).position(|p| p[1].0 <= p[0].0).unwrap();
+                        model.extend(rows.into_iter().take(cut));
+                        prop_assert_eq!(w.range(T::Aux, &[], None).unwrap(), model.into_iter().collect::<Vec<_>>());
+                        let _ = fs::remove_dir_all(&d);
+                        return Ok(());
+                    }
+                    prop_assert_eq!(r.unwrap(), (rows.len(), append));
+                    model.extend(rows);
+                    prop_assert_eq!(w.range(T::Aux, &[], None).unwrap(), model.clone().into_iter().collect::<Vec<_>>());
+                }
+                let _ = fs::remove_dir_all(&d);
+            }
+        }
+    }
+
     /// readers are counted and aged while open and gone when dropped; past the slot bound a
     /// read fails with ReadersFull and an actionable message, and the slots come back once the
     /// holders drop their transactions.
@@ -2567,24 +2977,6 @@ mod tests {
         assert!(Env::open_read_only(&d.join("absent")).is_err());
         let _ = fs::remove_dir_all(&d);
     }
-
-    #[test]
-    fn safety_pair_survives_reopen() {
-        let d = tmp("safety");
-        let mut s = MdbxSafety::open(&d).unwrap();
-        assert_eq!(s.load().unwrap(), None);
-        assert_eq!(s.persist_intent(b"i1", b"r1").unwrap().seq, 1);
-        assert_eq!(s.persist_intent(b"i2", b"rec2").unwrap().seq, 2);
-        drop(s);
-        let mut s = MdbxSafety::open(&d).unwrap();
-        let l = s.load().unwrap().unwrap();
-        assert_eq!(
-            (l.intent.as_slice(), l.record.as_slice()),
-            (&b"i2"[..], &b"rec2"[..])
-        );
-        assert_eq!(s.persist_intent(b"i3", b"").unwrap().seq, 3);
-        let _ = fs::remove_dir_all(&d);
-    }
 }
 
 #[cfg(test)]
@@ -2665,6 +3057,108 @@ mod page_size_tests {
         .unwrap_err();
         assert!(e.contains("16384") && e.contains("4096"), "{e}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Compaction and copy refuse a schema newer than this build reads, before the
+    /// destination exists; a known or absent marker compacts as before.
+    #[test]
+    fn compact_and_copy_refuse_a_newer_schema() {
+        let d = tmp("newer-schema");
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        let mk = |name: &str, schema: Option<u64>| {
+            let src = d.join(name);
+            let env = Env::open_geometry(&src, &names, true, Geometry::default()).unwrap();
+            let w = env.write().unwrap();
+            w.put(T::Meta, b"gen", &[1]).unwrap();
+            if let Some(n) = schema {
+                w.put(T::Meta, b"schema", &n.to_le_bytes()).unwrap();
+            }
+            w.commit().unwrap();
+            src
+        };
+        let new = mk("new", Some(KNOWN_SCHEMA + 1));
+        let dst = d.join("new-dst");
+        let e = refuse_newer_schema(&new).unwrap_err();
+        assert!(
+            e.contains(&format!("schema {}", KNOWN_SCHEMA + 1))
+                && e.contains("left chain.mdbx as it is"),
+            "{e}"
+        );
+        assert_eq!(refuse_newer_schema_if_readable(&new), Err(e.clone()));
+        // a missing or unreadable path is allowed: recover still has to run
+        assert_eq!(refuse_newer_schema_if_readable(&d.join("absent")), Ok(()));
+        assert!(refuse_newer_schema(&d.join("absent")).is_err());
+        assert!(compact(&new, &dst).is_err());
+        let dst2 = d.join("new-dst2");
+        {
+            let env = Env::open_read_only(&new).unwrap();
+            assert!(compact_from(&env.read().unwrap(), &dst2).is_err());
+        }
+        assert!(
+            !dst.exists() && !dst2.exists(),
+            "no destination was created"
+        );
+        // the known schema and a missing marker compact
+        for (name, schema) in [("known", Some(KNOWN_SCHEMA)), ("none", None)] {
+            let src = mk(name, schema);
+            assert_eq!(refuse_newer_schema(&src), Ok(()));
+            assert_eq!(refuse_newer_schema_if_readable(&src), Ok(()));
+            assert!(compact(&src, &d.join(format!("{name}-dst"))).unwrap() >= 1);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A marker that is present but not 8 bytes, or is 0, is refused the way
+    /// `parse_schema` refuses it at open, by the destructive guard and by `compact`/`compact_from`;
+    /// the read-only and recover variants refuse only a newer schema. An 8-byte marker of 1..=6
+    /// is accepted by all of them, and an absent marker too.
+    #[test]
+    fn a_malformed_marker_is_refused_like_parse_schema() {
+        let d = tmp("bad-marker");
+        let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
+        let mk = |name: &str, row: &[u8]| {
+            let src = d.join(name);
+            let env = Env::open_geometry(&src, &names, true, Geometry::default()).unwrap();
+            let w = env.write().unwrap();
+            w.put(T::Meta, b"gen", &[1]).unwrap();
+            w.put(T::Meta, b"schema", row).unwrap();
+            w.commit().unwrap();
+            src
+        };
+        let zero = 0u64.to_le_bytes();
+        let nine = [6, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (name, row, what) in [
+            ("short", &[6u8, 0, 0][..], "3 bytes, expected 8"),
+            ("long", &nine[..], "9 bytes, expected 8"),
+            ("empty", &[][..], "0 bytes, expected 8"),
+            ("zero", &zero[..], "value 0"),
+        ] {
+            let src = mk(name, row);
+            let e = refuse_newer_schema(&src).unwrap_err();
+            assert!(
+                e.contains(what) && e.contains("schema marker"),
+                "{name}: {e}"
+            );
+            let dst = d.join(format!("{name}-dst"));
+            assert!(compact(&src, &dst).is_err(), "{name}");
+            assert!(!dst.exists(), "{name}: no destination was created");
+            // the read-only tools and recover are not blocked by it
+            assert_eq!(refuse_newer_schema_read_only(&src), Ok(()), "{name}");
+            assert_eq!(refuse_newer_schema_if_readable(&src), Ok(()), "{name}");
+        }
+        // a newer schema is refused by all three; 1 and KNOWN_SCHEMA by none
+        let new = mk("newer", &(KNOWN_SCHEMA + 1).to_le_bytes());
+        assert!(refuse_newer_schema_read_only(&new).is_err());
+        assert!(refuse_newer_schema_if_readable(&new).is_err());
+        for (name, n) in [("one", 1u64), ("known", KNOWN_SCHEMA)] {
+            let src = mk(name, &n.to_le_bytes());
+            assert_eq!(refuse_newer_schema(&src), Ok(()), "{name}");
+            assert!(
+                compact(&src, &d.join(format!("{name}-dst"))).is_ok(),
+                "{name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// The copy keeps the source's page size, so a start with the same `--db.page-size` opens
@@ -2780,35 +3274,18 @@ mod readahead_tests {
     }
 
     #[test]
-    fn hint_range_touches_rows_unless_off() {
+    fn readahead_policy_reaches_the_env() {
         let names: Vec<_> = T::ALL.iter().map(|t| t.name()).collect();
         let d = tmp();
-        let env = Env::open_geometry_with(&d, &names, true, Geometry::default(), ReadAhead::Auto)
-            .unwrap();
-        {
-            let w = env.write().unwrap();
-            for i in 0..8u8 {
-                w.put(T::Meta, &[i], &[i]).unwrap();
-            }
-            w.commit().unwrap();
+        for (p, no_rdahead) in [
+            (ReadAhead::Auto, true),
+            (ReadAhead::Off, true),
+            (ReadAhead::On, false),
+        ] {
+            let env = Env::open_geometry_with(&d, &names, true, Geometry::default(), p).unwrap();
+            assert_eq!(env.readahead, p);
+            assert_eq!(env.readahead.no_rdahead(), no_rdahead);
         }
-        assert_eq!(env.readahead, ReadAhead::Auto);
-        assert_eq!(env.hint_range("Meta", &[], 10).unwrap(), 8);
-        assert_eq!(env.hint_range("Meta", &[3], 2).unwrap(), 2);
-        drop(env);
-
-        let off =
-            Env::open_geometry_with(&d, &names, true, Geometry::default(), ReadAhead::Off).unwrap();
-        assert_eq!(off.readahead, ReadAhead::Off);
-        assert_eq!(off.hint_range("Meta", &[], 10).unwrap(), 0);
-        drop(off);
-
-        let on =
-            Env::open_geometry_with(&d, &names, true, Geometry::default(), ReadAhead::On).unwrap();
-        assert_eq!(on.readahead, ReadAhead::On);
-        assert!(!on.readahead.no_rdahead());
-        assert_eq!(on.hint_range("Meta", &[], 10).unwrap(), 8);
-        drop(on);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

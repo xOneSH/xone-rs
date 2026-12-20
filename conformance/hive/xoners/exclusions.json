@@ -17,7 +17,7 @@
     },
     {
       "suite": "graphql",
-      "note": "Hive GraphQL (ethereum/graphql) imports the Besu test chain (34/34). Official run on main, 16 Nov 2026, 01:25 Asia/Calcutta: 45/52 (51 cases plus client launch). Remaining 7: Frontier estimateGas 04/05, Besu-vs-geth missing-block HTTP 400 (12/15/17), and racy pending/send tests 35/38. --graphql is enabled when HIVE_GRAPHQL_ENABLED is set. Tracked with the Hive GraphQL failures."
+      "note": "Hive GraphQL (ethereum/graphql) imports the Besu test chain (34/34). Official run on main, 16 Nov 2026, 01:25 Asia/Calcutta: 45/52 (51 cases plus client launch). Remaining 7: Frontier estimateGas 04/05, Besu-vs-geth missing-block HTTP 400 (12/15/17), and fixture defects 35/38 (not races; see README, ethereum/hive#1683). --graphql is enabled when HIVE_GRAPHQL_ENABLED is set. Tracked with the Hive GraphQL failures."
     },
     {
       "suite": "ethereum/engine, ethereum/sync, ethereum/rpc-compat",

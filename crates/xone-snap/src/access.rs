@@ -466,6 +466,22 @@ mod tests {
     const EXECUTOR_VECTOR: &str = "f881e3940101010101010101010101010101010101010101c0c0c6c20132c20328c3c20207c0e0940202020202020202020202020202020202020202c6c501c3c20109c0c0c0c0df940303030303030303030303030303030303030303c0c0c0c0c5c401826000db940404040404040404040404040404040404040404c0c105c0c0c0";
 
     #[test]
+    fn an_access_lists_reply_with_a_storage_write_decodes() {
+        use crate::codec::ACCESS_LISTS;
+        // EXECUTOR_VECTOR: the bytes xone_executor::bal writes, incl. slot 1 = 9 of 0x02..
+        let raw = alloy_primitives::hex::decode(EXECUTOR_VECTOR).unwrap();
+        let msg = Message::AccessLists(AccessLists {
+            id: 5,
+            lists: vec![raw.into()],
+        });
+        assert_eq!(
+            Message::decode(ACCESS_LISTS, &msg.encode()),
+            Ok(msg),
+            "a BAL with a storage write is refused by the snap/2 codec"
+        );
+    }
+
+    #[test]
     fn reads_what_the_executor_writes() {
         let raw = alloy_primitives::hex::decode(EXECUTOR_VECTOR).unwrap();
         let d = decode(&raw).unwrap();

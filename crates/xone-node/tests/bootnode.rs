@@ -37,7 +37,7 @@ impl Client {
         let local = sock.local_addr().unwrap();
         Self {
             d: Discv4::new(
-                SecretKey::from_slice(&[k; 32]).unwrap(),
+                SecretKey::from_secret_bytes([k; 32]).unwrap(),
                 local,
                 local.port(),
             ),

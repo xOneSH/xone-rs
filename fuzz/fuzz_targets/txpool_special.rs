@@ -4,6 +4,7 @@
 //! - a stranger's zero-price transaction is never admitted (the tip check holds for every calldata),
 //! - the executable and queued counts stay within the configured caps,
 //! - the counts of `stats` are those of `content`.
+//!
 //! Nothing may panic.
 #![no_main]
 use std::sync::Arc;
@@ -101,8 +102,10 @@ fuzz_target!(|data: &[u8]| {
                 blob_fee_cap: None,
                 blob_hashes: vec![],
                 authorizations: vec![],
+                authorities: vec![],
                 frame: None,
             },
+            pq: None,
         });
         batch.push((tx, zero_price && !signers.contains(&from)));
         if batch.len() == 8 {
@@ -118,7 +121,10 @@ fn run(pool: &mut Pool, batch: &mut Vec<(Arc<PoolTx>, bool)>) {
     let txs: Vec<Arc<PoolTx>> = batch.iter().map(|(t, _)| t.clone()).collect();
     let results = pool.add_batch(&Rich, NOW, &txs);
     for ((_, stranger_zero), r) in batch.iter().zip(&results) {
-        assert!(!(*stranger_zero && r.is_ok()), "a stranger's zero-price transaction was admitted");
+        assert!(
+            !(*stranger_zero && r.is_ok()),
+            "a stranger's zero-price transaction was admitted"
+        );
     }
     batch.clear();
     check(pool);
@@ -126,7 +132,10 @@ fn run(pool: &mut Pool, batch: &mut Vec<(Arc<PoolTx>, bool)>) {
 
 fn check(pool: &Pool) {
     let (pending, queued) = pool.stats();
-    assert!(pending <= 8 && queued <= 8, "caps exceeded: {pending} executable, {queued} queued");
+    assert!(
+        pending <= 8 && queued <= 8,
+        "caps exceeded: {pending} executable, {queued} queued"
+    );
     let (p, q) = pool.content();
     assert_eq!(pending, p.values().map(Vec::len).sum::<usize>());
     assert_eq!(queued, q.values().map(Vec::len).sum::<usize>());

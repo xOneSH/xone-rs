@@ -2,7 +2,7 @@
 //! `RPCMarshalHeader` 996, `RPCMarshalBlock` 1048, `newRPCTransaction` 1110, `MarshalReceipt` 1612).
 
 use crate::{api::BlockView, types::RpcError};
-use alloy_primitives::{keccak256, logs_bloom, Address, Bytes, Log, B256, U256};
+use alloy_primitives::{logs_bloom, Address, Bytes, Log, B256, U256};
 use alloy_rlp::{Decodable, Encodable};
 use serde_json::{json, Map, Value};
 use xone_consensus::verify::Receipt;
@@ -61,7 +61,7 @@ pub fn header_json(h: &Header, hash: B256) -> Map<String, Value> {
     put("transactionsRoot", h256(h.tx_root));
     put("receiptsRoot", h256(h.receipt_root));
     // Hive / Ethereum fixtures have no XDPoS fields.
-    if !h.ethereum_layout {
+    if !h.is_ethereum_layout() {
         put("validators", hex(&h.validators));
         put("validator", hex(&h.validator));
         put("penalties", hex(&h.penalties));
@@ -151,7 +151,7 @@ pub fn block_json(
             };
             tx_json(raw, spec.chain_id, Some(&loc))?
         } else {
-            h256(keccak256(raw))
+            h256(xone_executor::tx::tx_hash(raw))
         });
     }
     m.insert("transactions".into(), Value::Array(txs));
@@ -348,8 +348,17 @@ pub fn tx_json_from(
     from: Option<alloy_primitives::Address>,
 ) -> Result<Value, RpcError> {
     let enc = consensus_raw(raw);
-    let t = tx::decode_from(raw, chain_id, from).map_err(|e| RpcError::internal(e.to_string()))?;
-    let [v, r, s] = signature(&enc).ok_or_else(|| RpcError::internal("transaction signature"))?;
+    let t =
+        tx::decode_stored(raw, chain_id, from).map_err(|e| RpcError::internal(e.to_string()))?;
+    if let Some(f) = &t.frame {
+        return Ok(frame_tx_json(f, xone_executor::tx::tx_hash(&enc), loc));
+    }
+    // a type 0x50 has no v/r/s: its signature is `auth` (`pq_json`)
+    let vrs = if crate::pq_json::has_vrs(t.ty) {
+        Some(signature(&enc).ok_or_else(|| RpcError::internal("transaction signature"))?)
+    } else {
+        None
+    };
     let mut m = Map::new();
     let mut put = |k: &str, x: Value| {
         m.insert(k.to_owned(), x);
@@ -357,7 +366,7 @@ pub fn tx_json_from(
     let fee_cap = t.gas_price;
     let price = match (t.ty, loc.and_then(|l| l.base_fee)) {
         // `effectiveGasPrice`: min(tip + baseFee, feeCap) once mined with a base fee.
-        (2..=4, Some(base)) => {
+        (ty, Some(base)) if crate::pq_json::dynamic_fee(ty) => {
             let tip = t.priority_fee.unwrap_or(t.gas_price);
             tip.saturating_add(base).min(fee_cap)
         }
@@ -367,14 +376,16 @@ pub fn tx_json_from(
     put("from", addr(t.from));
     put("gas", q(t.gas));
     put("gasPrice", qu(price));
-    put("hash", h256(keccak256(&enc)));
+    put("hash", h256(xone_executor::tx::tx_hash(&enc)));
     put("input", hex(&t.data));
     put("nonce", q(t.nonce));
     put("to", t.to.map_or(Value::Null, addr));
     put("value", qu(t.value));
-    put("v", qu(v));
-    put("r", qu(r));
-    put("s", qu(s));
+    if let Some([v, r, s]) = vrs {
+        put("v", qu(v));
+        put("r", qu(r));
+        put("s", qu(s));
+    }
     match loc {
         Some(l) => {
             put("blockHash", h256(l.block));
@@ -395,7 +406,9 @@ pub fn tx_json_from(
         }
     } else {
         put("chainId", q(t.chain_id.unwrap_or(chain_id)));
-        put("yParity", q(u64::from(!v.is_zero())));
+        if let Some([v, ..]) = vrs {
+            put("yParity", q(u64::from(!v.is_zero())));
+        }
         put(
             "accessList",
             Value::Array(
@@ -443,7 +456,64 @@ pub fn tx_json_from(
             ),
         );
     }
+    if t.ty == crate::pq_json::PQ_TX_TYPE {
+        for (k, x) in crate::pq_json::tx_fields(&enc, t.from)? {
+            put(k, x);
+        }
+    }
     Ok(Value::Object(m))
+}
+
+/// An EIP-8141 frame transaction (type 6) as the execution-apis `Transaction8141` schema writes it
+/// (ethereum/execution-apis#907, open): no `gas`, `gasPrice`, `to`, `value`, `input` or `v`/`r`/`s`;
+/// the frames instead. `nonceKeys` only when the transaction selects some.
+pub fn frame_tx_json(f: &xone_evm::frame::FrameTx, hash: B256, loc: Option<&Loc>) -> Value {
+    let mut m = Map::new();
+    m.insert("type".into(), q(6));
+    m.insert("chainId".into(), q(f.chain_id));
+    m.insert("nonce".into(), q(f.nonce_seq));
+    if !f.nonce_keys.is_empty() {
+        m.insert(
+            "nonceKeys".into(),
+            Value::Array(f.nonce_keys.iter().map(|k| qu(*k)).collect()),
+        );
+    }
+    m.insert("from".into(), addr(f.sender));
+    m.insert(
+        "frames".into(),
+        Value::Array(
+            f.frames
+                .iter()
+                .map(|fr| {
+                    json!({
+                        "mode": q(u64::from(fr.mode.byte())),
+                        "flags": q(u64::from(fr.flags)),
+                        "target": fr.to.map_or(Value::Null, addr),
+                        "executionGas": q(fr.execution_gas),
+                        "stateGas": q(fr.state_gas),
+                        "value": qu(fr.value),
+                        "data": hex(&fr.data),
+                    })
+                })
+                .collect(),
+        ),
+    );
+    m.insert("maxPriorityFeePerGas".into(), qu(f.max_priority_fee()));
+    m.insert("maxFee".into(), qu(f.max_fee()));
+    m.insert(
+        "blobVersionedHashes".into(),
+        Value::Array(f.blob_hashes.iter().map(|h| h256(*h)).collect()),
+    );
+    m.insert("hash".into(), h256(hash));
+    let (block, number, time, index) = match loc {
+        Some(l) => (h256(l.block), q(l.number), q(l.time), q(l.index)),
+        None => (Value::Null, Value::Null, Value::Null, Value::Null),
+    };
+    m.insert("blockHash".into(), block);
+    m.insert("blockNumber".into(), number);
+    m.insert("blockTimestamp".into(), time);
+    m.insert("transactionIndex".into(), index);
+    Value::Object(m)
 }
 
 /// One log as `types.Log.MarshalJSON` writes it.
@@ -469,6 +539,55 @@ pub fn log_json(
     })
 }
 
+/// `log_json` written straight to `out`: the same bytes `serde_json::to_writer` gives for it
+/// (keys sorted, lower-case hex, quantities without leading zeros), with no value tree.
+pub fn write_log_json(
+    out: &mut Vec<u8>,
+    l: &Log,
+    block: &Loc,
+    tx_hash: B256,
+    tx_index: u64,
+    log_index: u64,
+    removed: bool,
+) {
+    use std::io::Write;
+    fn hex_into(out: &mut Vec<u8>, b: &[u8]) {
+        const D: &[u8; 16] = b"0123456789abcdef";
+        out.reserve(2 + 2 * b.len());
+        out.extend_from_slice(b"0x");
+        for x in b {
+            out.push(D[usize::from(x >> 4)]);
+            out.push(D[usize::from(x & 15)]);
+        }
+    }
+    // Writing to a `Vec` cannot fail.
+    out.extend_from_slice(b"{\"address\":\"");
+    hex_into(out, l.address.as_slice());
+    out.extend_from_slice(b"\",\"blockHash\":\"");
+    hex_into(out, block.block.as_slice());
+    let _ = write!(out, "\",\"blockNumber\":\"{:#x}\"", block.number);
+    let _ = write!(out, ",\"blockTimestamp\":\"{:#x}\"", block.time);
+    out.extend_from_slice(b",\"data\":\"");
+    hex_into(out, &l.data.data);
+    let _ = write!(out, "\",\"logIndex\":\"{log_index:#x}\"");
+    out.extend_from_slice(if removed {
+        b",\"removed\":true,\"topics\":["
+    } else {
+        b",\"removed\":false,\"topics\":["
+    });
+    for (i, t) in l.data.topics().iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        hex_into(out, t.as_slice());
+        out.push(b'"');
+    }
+    out.extend_from_slice(b"],\"transactionHash\":\"");
+    hex_into(out, tx_hash.as_slice());
+    let _ = write!(out, "\",\"transactionIndex\":\"{tx_index:#x}\"}}");
+}
+
 pub fn decode_receipts(raw: &[Bytes]) -> Result<Vec<Receipt>, RpcError> {
     raw.iter()
         .map(|r: &Bytes| Receipt::decode(r).map_err(|e| RpcError::internal(e.to_string())))
@@ -483,12 +602,92 @@ pub fn receipt_json(
     receipts: &[Receipt],
     i: usize,
     loc: &Loc,
-    chain_id: u64,
+    spec: &xone_chainspec::ChainSpec,
 ) -> Result<Value, RpcError> {
     let first_log = receipts
         .get(..i)
         .map_or(0, |r| r.iter().map(|r| r.logs.len()).sum());
-    receipt_json_at(raw_tx, receipts, i, first_log, loc, chain_id)
+    let sum_before = gas_sum_before(spec, loc.time, receipts, i);
+    receipt_json_at(raw_tx, receipts, i, first_log, sum_before, loc, spec)
+}
+
+/// The gas one receipt used. Under EIP-8116 the stored field is already that gas. Otherwise it
+/// is `cumulativeGasUsed` less the one `before` it ([`receipt_gas_used`]).
+pub fn tx_gas_of_receipt(
+    spec: &xone_chainspec::ChainSpec,
+    number: u64,
+    time: u64,
+    cumulative: u64,
+    before: u64,
+) -> Result<u64, RpcError> {
+    if spec.is_eip8116_at(time) {
+        return Ok(cumulative);
+    }
+    receipt_gas_used(spec, number, cumulative, before)
+}
+
+/// The JSON `cumulativeGasUsed`. Under EIP-8116 `stored` is this transaction's gas and
+/// `sum_before` is the sum of the stored fields before it, so the result is one addition.
+/// Otherwise `stored` is already the running sum and `sum_before` is ignored.
+pub fn cumulative_gas_json(
+    spec: &xone_chainspec::ChainSpec,
+    time: u64,
+    stored: u64,
+    sum_before: u64,
+) -> u64 {
+    if spec.is_eip8116_at(time) {
+        sum_before.saturating_add(stored)
+    } else {
+        stored
+    }
+}
+
+/// The `sum_before` argument of [`cumulative_gas_json`] for receipt `i`.
+pub fn gas_sum_before(
+    spec: &xone_chainspec::ChainSpec,
+    time: u64,
+    receipts: &[Receipt],
+    i: usize,
+) -> u64 {
+    if i == 0 || !spec.is_eip8116_at(time) {
+        return 0;
+    }
+    receipts[..i]
+        .iter()
+        .fold(0, |sum, r| sum.saturating_add(r.cumulative_gas_used))
+}
+
+/// A log index. EIP-8116 counts inside the receipt. Otherwise the index counts across the block.
+pub fn log_index(
+    spec: &xone_chainspec::ChainSpec,
+    time: u64,
+    block_index: u64,
+    in_receipt: u64,
+) -> u64 {
+    if spec.is_eip8116_at(time) {
+        in_receipt
+    } else {
+        block_index
+    }
+}
+
+/// The gas one receipt used: its `cumulativeGasUsed` less the one `before` it, in block `number`.
+/// Below `receiptGasFixBlock` the special receipt after a state-gas transaction of an Amsterdam
+/// block carries less than the one before it (QNet 5051 history); that step reads as 0. From
+/// the row the counter never goes down, so a step down is an error, never a wrapped value.
+pub fn receipt_gas_used(
+    spec: &xone_chainspec::ChainSpec,
+    number: u64,
+    cumulative: u64,
+    before: u64,
+) -> Result<u64, RpcError> {
+    match cumulative.checked_sub(before) {
+        Some(gas) => Ok(gas),
+        None if spec.receipt_gas_fix.is_active(number) => Err(RpcError::internal(format!(
+            "cumulative gas of a receipt in block {number} goes down from {before} to {cumulative}"
+        ))),
+        None => Ok(0),
+    }
 }
 
 /// [`receipt_json`] with `first_log`, the block log index of the first log of receipt `i`, given.
@@ -497,10 +696,12 @@ pub fn receipt_json_at(
     receipts: &[Receipt],
     i: usize,
     first_log: usize,
+    sum_before: u64,
     loc: &Loc,
-    chain_id: u64,
+    spec: &xone_chainspec::ChainSpec,
 ) -> Result<Value, RpcError> {
-    let t = tx::decode(raw_tx, chain_id).map_err(|e| RpcError::internal(e.to_string()))?;
+    let t = tx::decode_stored(raw_tx, spec.chain_id, None)
+        .map_err(|e| RpcError::internal(e.to_string()))?;
     let rc = receipts
         .get(i)
         .ok_or_else(|| RpcError::internal("receipt missing"))?;
@@ -509,10 +710,28 @@ pub fn receipt_json_at(
     } else {
         receipts[i - 1].cumulative_gas_used
     };
-    let tx_hash = keccak256(raw_tx);
+    let tx_hash = xone_executor::tx::tx_hash(raw_tx);
+    let gas_used = tx_gas_of_receipt(spec, loc.number, loc.time, rc.cumulative_gas_used, before)?;
+    let cumulative_json = cumulative_gas_json(spec, loc.time, rc.cumulative_gas_used, sum_before);
+    let log_start = if spec.is_eip8116_at(loc.time) {
+        0
+    } else {
+        first_log
+    };
+    if let (Some(f), Some(fr)) = (&t.frame, &rc.frame) {
+        return Ok(frame_receipt_json(
+            f,
+            fr,
+            gas_used,
+            cumulative_json,
+            tx_hash,
+            log_start,
+            loc,
+        ));
+    }
     let fee_cap = t.gas_price;
     let eff = match (t.ty, loc.base_fee) {
-        (2..=4, Some(base)) => t
+        (ty, Some(base)) if crate::pq_json::dynamic_fee(ty) => t
             .priority_fee
             .unwrap_or(t.gas_price)
             .saturating_add(base)
@@ -529,7 +748,12 @@ pub fn receipt_json_at(
                 loc,
                 tx_hash,
                 loc.index,
-                u64::try_from(first_log + j).unwrap_or(u64::MAX),
+                log_index(
+                    spec,
+                    loc.time,
+                    u64::try_from(first_log + j).unwrap_or(u64::MAX),
+                    u64::try_from(j).unwrap_or(u64::MAX),
+                ),
                 false,
             )
         })
@@ -541,11 +765,8 @@ pub fn receipt_json_at(
     m.insert("transactionIndex".into(), q(loc.index));
     m.insert("from".into(), addr(t.from));
     m.insert("to".into(), t.to.map_or(Value::Null, addr));
-    m.insert(
-        "gasUsed".into(),
-        q(rc.cumulative_gas_used.saturating_sub(before)),
-    );
-    m.insert("cumulativeGasUsed".into(), q(rc.cumulative_gas_used));
+    m.insert("gasUsed".into(), q(gas_used));
+    m.insert("cumulativeGasUsed".into(), q(cumulative_json));
     m.insert("logs".into(), Value::Array(logs));
     m.insert(
         "logsBloom".into(),
@@ -553,6 +774,11 @@ pub fn receipt_json_at(
     );
     m.insert("type".into(), q(u64::from(t.ty)));
     m.insert("effectiveGasPrice".into(), qu(eff));
+    if t.ty == crate::pq_json::PQ_TX_TYPE {
+        for (k, x) in crate::pq_json::receipt_fields(raw_tx, t.from)? {
+            m.insert(k.into(), x);
+        }
+    }
     if t.ty == 3 {
         if let Some(price) = loc.blob_base_fee {
             m.insert("blobGasPrice".into(), q(price));
@@ -579,32 +805,97 @@ pub fn receipt_json_at(
     Ok(Value::Object(m))
 }
 
+/// The receipt of an EIP-8141 frame transaction as the execution-apis `ReceiptInfo` schema writes it
+/// (ethereum/execution-apis#907, open): `to` and `contractAddress` null, `payer`, and `frameReceipts`
+/// with each frame's status, gas per dimension and logs. The top-level `logs` are every frame's logs in
+/// frame order, with block-wide log indexes that the frame logs repeat. There is no transaction status
+/// in the receipt encoding: `status` is 1 when every frame's status is 1, else 0. `effectiveGasPrice` is
+/// the `GASPRICE` the frames saw.
+fn frame_receipt_json(
+    f: &xone_evm::frame::FrameTx,
+    fr: &xone_evm::special::FrameTxReceipt,
+    gas_used: u64,
+    cumulative_json: u64,
+    tx_hash: B256,
+    log_start: usize,
+    loc: &Loc,
+) -> Value {
+    let mut next = log_start;
+    let mut all = Vec::new();
+    let mut log_list = |logs: &[Log]| -> Value {
+        Value::Array(
+            logs.iter()
+                .map(|l| {
+                    let v = log_json(
+                        l,
+                        loc,
+                        tx_hash,
+                        loc.index,
+                        u64::try_from(next).unwrap_or(u64::MAX),
+                        false,
+                    );
+                    next += 1;
+                    all.push(v.clone());
+                    v
+                })
+                .collect(),
+        )
+    };
+    let frames: Vec<Value> = fr
+        .frames
+        .iter()
+        .map(|r| {
+            json!({
+                "status": q(u64::from(r.status)),
+                "gasUsed": q(r.gas_used.execution.saturating_add(r.gas_used.state)),
+                "executionGasUsed": q(r.gas_used.execution),
+                "stateGasUsed": q(r.gas_used.state),
+                "logs": log_list(&r.logs),
+            })
+        })
+        .collect();
+    let blob_price = U256::from(loc.blob_base_fee.unwrap_or(0));
+    // a frame transaction only exists after London, so the block has a base fee
+    let price = loc
+        .base_fee
+        .and_then(|base| f.fees(f.max_gas(), base, blob_price).ok())
+        .map_or(Value::Null, |fees| qu(fees.price));
+    let mut m = Map::new();
+    m.insert("blockHash".into(), h256(loc.block));
+    m.insert("blockNumber".into(), q(loc.number));
+    m.insert("transactionHash".into(), h256(tx_hash));
+    m.insert("transactionIndex".into(), q(loc.index));
+    m.insert("from".into(), addr(f.sender));
+    m.insert("to".into(), Value::Null);
+    m.insert("gasUsed".into(), q(gas_used));
+    m.insert("cumulativeGasUsed".into(), q(cumulative_json));
+    m.insert(
+        "logsBloom".into(),
+        hex(logs_bloom(fr.frames.iter().flat_map(|r| r.logs.iter())).as_slice()),
+    );
+    m.insert("logs".into(), Value::Array(all));
+    m.insert("type".into(), q(6));
+    m.insert("effectiveGasPrice".into(), price);
+    if !f.blob_hashes.is_empty() {
+        if let Some(p) = loc.blob_base_fee {
+            m.insert("blobGasPrice".into(), q(p));
+        }
+        m.insert("blobGasUsed".into(), q(f.blob_gas()));
+    }
+    m.insert(
+        "status".into(),
+        q(u64::from(fr.frames.iter().all(|r| r.status == 1))),
+    );
+    m.insert("contractAddress".into(), Value::Null);
+    m.insert("payer".into(), addr(fr.payer));
+    m.insert("frameReceipts".into(), Value::Array(frames));
+    Value::Object(m)
+}
+
 /// The RLP of a header (`debug_getRawHeader`).
 pub fn header_rlp(h: &Header) -> Vec<u8> {
     let mut out = Vec::new();
     h.encode(&mut out);
-    out
-}
-
-/// Standard base64 with padding (`encoding/base64.StdEncoding`).
-pub fn base64(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
-    for c in b.chunks(3) {
-        let n = c
-            .iter()
-            .enumerate()
-            .fold(0u32, |a, (i, x)| a | u32::from(*x) << (16 - 8 * i));
-        for k in 0..4 {
-            if k <= c.len() {
-                out.push(char::from(
-                    T[usize::try_from(n >> (18 - 6 * k) & 63).unwrap_or(0)],
-                ));
-            } else {
-                out.push('=');
-            }
-        }
-    }
     out
 }
 
@@ -629,14 +920,9 @@ fn nonce() -> &'static str {
 
 /// A `*big.Int` as geth writes it: a JSON number, however large. `serde_json::Value` cannot hold a
 /// number above `u64` (its `arbitrary_precision` feature would change every crate that shares the
-/// build), so a large value is a marked string that [`render`] rewrites to the bare digits.
+/// build), so a large value is a marked string that [`unmark`] rewrites to the bare digits.
 pub fn bigint(v: U256) -> Value {
     u64::try_from(v).map_or_else(|_| Value::String(format!("{}{v}", nonce())), Value::from)
-}
-
-/// `serde_json::to_vec` plus the [`bigint`] rewrite.
-pub fn render(v: &Value) -> Vec<u8> {
-    unmark(serde_json::to_vec(v).unwrap_or_else(|_| b"null".to_vec()))
 }
 
 /// Rewrites each `"<nonce><digits>"` of encoded JSON (a [`bigint`] mark) to the bare digits. The
@@ -692,6 +978,8 @@ const ADDRESS_KEYS: &[&str] = &[
     "miner",
     "address",
     "contractAddress",
+    // an EIP-8141 frame receipt's payer
+    "payer",
     "coinbase",
     "author",
     "feeRecipient",
@@ -782,13 +1070,14 @@ fn xdc_prefix(v: &mut Value, key: &str, keys: Keys) {
         Value::String(s) => {
             if ADDRESS_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key)) && is_hex_address(s) {
                 s.replace_range(..2, "xdc");
-            } else if keys == Keys::Checksum
-                && s.len() > 42
-                && is_hex_address(&s[..42])
-                && s[42..].starts_with(':')
-            {
+            } else if keys == Keys::Checksum {
                 // `txpool_inspect` lines start with the `to` address, `%s` of a `*common.Address`
-                *s = format!("{}{}", xdc_form(&s[..42], keys), &s[42..]);
+                if let Some((address, suffix)) = s
+                    .split_at_checked(42)
+                    .filter(|(address, suffix)| is_hex_address(address) && suffix.starts_with(':'))
+                {
+                    *s = format!("{}{suffix}", xdc_form(address, keys));
+                }
             }
         }
         // a list keeps the key of the field that holds it
@@ -844,6 +1133,32 @@ mod xdc_prefix_tests {
             assert_eq!(v["votes"][0]["address"], x, "{m}");
             assert_eq!(v["tally"][&x]["votes"], 1, "{m}");
             assert_eq!(v["hash"], H, "{m}");
+        }
+    }
+
+    /// a `txpool_inspect` line whose multibyte `\u{d7}` straddles byte 42 is not an address
+    /// line: it is left unchanged and must not panic the handler.
+    #[test]
+    fn xdc_prefix_txpool_inspect_survives_a_multibyte_char_at_byte_42() {
+        for line in [
+            "contract creation: 1000 wei + 100000 gas \u{d7} 1 wei",
+            "1 frames: 1000000000000 wei + 100000 gas \u{d7} 1 wei",
+        ] {
+            assert!(!line.is_char_boundary(42), "{line}");
+            let mut v = json!({
+                "pending": { "0x1111111111111111111111111111111111111111": { "0": line } },
+                "queued": {}
+            });
+            let r = std::panic::catch_unwind(move || {
+                xdc_prefix_result("txpool_inspect", &mut v);
+                v
+            });
+            let v =
+                r.unwrap_or_else(|_| panic!("xdc_prefix panics on txpool_inspect line {line:?}"));
+            assert_eq!(
+                v["pending"]["xdc1111111111111111111111111111111111111111"]["0"],
+                line
+            );
         }
     }
 
@@ -943,6 +1258,95 @@ mod xdc_prefix_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn write_log_json_is_log_json() {
+        use alloy_primitives::LogData;
+        use proptest::prelude::*;
+        let check = |l: &Log, loc: &Loc, tx: B256, ti: u64, li: u64, rm: bool| {
+            let mut got = Vec::new();
+            write_log_json(&mut got, l, loc, tx, ti, li, rm);
+            let want = serde_json::to_vec(&log_json(l, loc, tx, ti, li, rm)).unwrap();
+            assert_eq!(
+                String::from_utf8(got).unwrap(),
+                String::from_utf8(want).unwrap()
+            );
+        };
+        let mk = |a: [u8; 20], tops: Vec<[u8; 32]>, d: Vec<u8>| Log {
+            address: Address::from(a),
+            data: LogData::new_unchecked(tops.into_iter().map(B256::from).collect(), d.into()),
+        };
+        let loc = |b: [u8; 32], n, t| Loc {
+            block: B256::from(b),
+            number: n,
+            time: t,
+            index: 0,
+            base_fee: None,
+            blob_base_fee: None,
+        };
+        for k in [0usize, 1, 4] {
+            for rm in [false, true] {
+                let l = mk([1; 20], vec![[0xab; 32]; k], vec![]);
+                check(&l, &loc([2; 32], 0, 0), B256::repeat_byte(3), 0, 0, rm);
+                let l = mk([0xff; 20], vec![[0; 32]; k], vec![0, 1, 0xfe]);
+                check(
+                    &l,
+                    &loc([9; 32], u64::MAX, u64::MAX),
+                    B256::ZERO,
+                    u64::MAX,
+                    255,
+                    rm,
+                );
+            }
+        }
+        proptest!(ProptestConfig::with_cases(2_000), |(
+            a in any::<[u8; 20]>(),
+            tops in proptest::collection::vec(any::<[u8; 32]>(), 0..=4),
+            d in proptest::collection::vec(any::<u8>(), 0..300),
+            b in any::<[u8; 32]>(), tx in any::<[u8; 32]>(),
+            n in any::<u64>(), t in any::<u64>(), ti in any::<u64>(), li in any::<u64>(),
+            rm in any::<bool>(),
+        )| {
+            check(&mk(a, tops, d), &loc(b, n, t), B256::from(tx), ti, li, rm);
+        });
+    }
+
+    /// `cargo test -p xone-rpc --release log_json_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn log_json_speed() {
+        use alloy_primitives::LogData;
+        let l = Log {
+            address: Address::repeat_byte(1),
+            data: LogData::new_unchecked(vec![B256::repeat_byte(2); 3], vec![7u8; 64].into()),
+        };
+        let loc = Loc {
+            block: B256::repeat_byte(4),
+            number: 401,
+            time: 99,
+            index: 0,
+            base_fee: None,
+            blob_base_fee: None,
+        };
+        let (mut old, mut new) = (u128::MAX, u128::MAX);
+        for _ in 0..9 {
+            let t = std::time::Instant::now();
+            let mut buf = Vec::new();
+            for i in 0..100_000 {
+                buf.clear();
+                serde_json::to_writer(&mut buf, &log_json(&l, &loc, B256::ZERO, 1, i, false))
+                    .unwrap();
+            }
+            old = old.min(t.elapsed().as_nanos());
+            let t = std::time::Instant::now();
+            for i in 0..100_000 {
+                buf.clear();
+                write_log_json(&mut buf, &l, &loc, B256::ZERO, 1, i, false);
+            }
+            new = new.min(t.elapsed().as_nanos());
+        }
+        println!("ns/log old {} new {}", old / 100_000, new / 100_000);
+    }
+
     /// A signed type-2 transaction for chain 51 with the given tip and fee cap, at full width.
     #[allow(clippy::unwrap_used)] // test code
     fn signed_dynamic(tip: U256, cap: U256) -> Vec<u8> {
@@ -973,7 +1377,7 @@ mod tests {
         let mut pre = vec![2u8];
         pre.extend(list(unsigned));
         let (sig, id) = key
-            .sign_prehash_recoverable(keccak256(&pre).as_slice())
+            .sign_prehash_recoverable(alloy_primitives::keccak256(&pre).as_slice())
             .unwrap();
         let b = sig.to_bytes();
         let mut signed = Vec::new();
@@ -1021,9 +1425,49 @@ mod tests {
                 logs: vec![],
                 frame: None,
             };
-            let r = receipt_json(&raw, &[rc], 0, &loc, 51).unwrap();
+            let r = receipt_json(&raw, &[rc], 0, &loc, &xone_chainspec::apothem()).unwrap();
             assert_eq!(r["effectiveGasPrice"], qu(eff), "{r}");
         }
+    }
+
+    /// A receipt's `gasUsed` is the step of `cumulativeGasUsed`. QNet 5051 block 65,656 steps
+    /// down from 125,977 to 97,920 at a sign receipt: below `receiptGasFixBlock` that reads as 0,
+    /// from the row it is an error, never the wrapped 2^64 - 28,057.
+    #[test]
+    #[allow(clippy::unwrap_used)] // test code
+    fn a_step_down_in_cumulative_gas_is_0_below_the_row_and_an_error_from_it() {
+        let mut spec = xone_chainspec::apothem();
+        spec.receipt_gas_fix = xone_chainspec::ForkBlock::At(100);
+        assert_eq!(receipt_gas_used(&spec, 99, 97_920, 125_977).unwrap(), 0);
+        assert!(receipt_gas_used(&spec, 100, 97_920, 125_977).is_err());
+        assert!(receipt_gas_used(&spec, 101, 125_976, 125_977).is_err());
+        for n in [99, 100] {
+            assert_eq!(receipt_gas_used(&spec, n, 125_977, 0).unwrap(), 125_977);
+            assert_eq!(receipt_gas_used(&spec, n, 125_977, 125_977).unwrap(), 0);
+        }
+        let raw = signed_dynamic(U256::ZERO, U256::from(1u64) << 40);
+        let rc = |cumulative_gas_used| Receipt {
+            tx_type: 2,
+            post_state_or_status: Bytes::from_static(&[1]),
+            cumulative_gas_used,
+            logs: vec![],
+            frame: None,
+        };
+        let receipts = [rc(125_977), rc(97_920)];
+        let at = |number| Loc {
+            block: B256::repeat_byte(1),
+            number,
+            time: 0,
+            index: 1,
+            base_fee: None,
+            blob_base_fee: None,
+        };
+        let r = receipt_json(&raw, &receipts, 1, &at(99), &spec).unwrap();
+        assert_eq!(r["gasUsed"], q(0), "{r}");
+        assert_eq!(r["cumulativeGasUsed"], q(97_920), "{r}");
+        assert!(receipt_json(&raw, &receipts, 1, &at(100), &spec).is_err());
+        let r = receipt_json(&raw, &receipts, 0, &at(100), &spec).unwrap();
+        assert_eq!(r["gasUsed"], q(125_977), "{r}");
     }
 
     /// geth-XDC leaves `totalDifficulty` out of block objects, whatever the node stores.
@@ -1092,14 +1536,6 @@ mod tests {
     }
 
     #[test]
-    fn base64_vectors() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-    }
-
-    #[test]
     fn quantities() {
         assert_eq!(q(0), "0x0");
         assert_eq!(q(255), "0xff");
@@ -1122,6 +1558,69 @@ mod tests {
         let fat = WideBalance::from_be_bytes(&[1u8; 40]);
         let want = format!("0x{}", "01".repeat(40).trim_start_matches('0'));
         assert_eq!(wide_q(&fat), want);
+    }
+
+    /// EIP-8116 stores each transaction's gas. The JSON cumulative value is the sum, and a log
+    /// index counts inside the receipt. Off the row, the stored field stays the running sum.
+    #[test]
+    fn eip8116_sums_per_tx_gas_and_counts_logs_in_the_receipt() {
+        let genesis = |extra: &str| {
+            format!(
+                r#"{{"config":{{"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+                "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+                "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+                "terminalTotalDifficulty":0,"shanghaiTime":0,"cancunTime":0,"pragueTime":0,
+                "osakaTime":0,"amsterdamTime":0{extra}}},
+                "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+                "difficulty":"0x0","mixHash":"0x{z}","coinbase":"0x{a}","alloc":{{}},
+                "baseFeePerGas":"0x7"}}"#,
+                z = "0".repeat(64),
+                a = "0".repeat(40),
+            )
+        };
+        let spec =
+            xone_chainspec::ChainSpec::from_genesis_json(&genesis(r#","eip8116Time":0"#)).unwrap();
+        assert_eq!(
+            tx_gas_of_receipt(&spec, 1, 0, 10_000, 21_000).unwrap(),
+            10_000
+        );
+        assert_eq!(cumulative_gas_json(&spec, 0, 10_000, 21_000), 31_000);
+        assert_eq!(log_index(&spec, 0, 5, 1), 1);
+        let raw = signed_dynamic(U256::ZERO, U256::from(1u64) << 40);
+        let log = Log {
+            address: Address::repeat_byte(2),
+            data: alloy_primitives::LogData::new_unchecked(vec![], Bytes::new()),
+        };
+        let with_log = |g| Receipt {
+            tx_type: 2,
+            post_state_or_status: Bytes::from_static(&[1]),
+            cumulative_gas_used: g,
+            logs: vec![log.clone()],
+            frame: None,
+        };
+        let logged = vec![with_log(21_000), with_log(10_000)];
+        let mut chain51 = spec.clone();
+        chain51.chain_id = 51;
+        let loc = Loc {
+            block: B256::repeat_byte(1),
+            number: 1,
+            time: 0,
+            index: 1,
+            base_fee: None,
+            blob_base_fee: None,
+        };
+        let body = receipt_json(&raw, &logged, 1, &loc, &chain51).unwrap();
+        assert_eq!(body["cumulativeGasUsed"], q(31_000), "{body}");
+        assert_eq!(body["gasUsed"], q(10_000), "{body}");
+        assert_eq!(body["logs"][0]["logIndex"], q(0), "{body}");
+        let off = xone_chainspec::apothem();
+        assert_eq!(
+            tx_gas_of_receipt(&off, 1, 0, 31_000, 21_000).unwrap(),
+            10_000
+        );
+        assert_eq!(cumulative_gas_json(&off, 0, 10_000, 21_000), 10_000);
+        assert_eq!(log_index(&off, 0, 5, 1), 5);
+        assert!(!xone_chainspec::mainnet().is_eip8116_at(u64::MAX));
     }
 
     #[test]

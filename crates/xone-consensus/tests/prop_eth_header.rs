@@ -21,7 +21,7 @@ use alloy_primitives::{B256, U256, U512};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use xone_chainspec::{ChainSpec, EthereumNetwork, ForkBlock};
-use xone_consensus::verify::{validate_header, EMPTY_OMMERS};
+use xone_consensus::verify::{next_excess_blob_gas, validate_header, EMPTY_OMMERS};
 use xone_primitives::Header;
 
 const GAS_PER_BLOB: u64 = 1 << 17;
@@ -199,7 +199,7 @@ fn case() -> impl Strategy<Value = Case> {
                     timestamp: 1_000 + number * 12,
                     base_fee,
                     uncle_hash: EMPTY_OMMERS,
-                    ethereum_layout: true,
+                    layout: xone_primitives::HeaderLayout::Ethereum,
                     blob_gas_used: cancun.then_some(blobs * GAS_PER_BLOB),
                     excess_blob_gas: cancun.then_some(excess_mul * (pick % 5_007_716)),
                     ..Default::default()
@@ -237,7 +237,7 @@ fn child(f: Forks, p: &Header, m: u8, pick: u64) -> Header {
         base_fee: (base_fee <= u512(U256::MAX))
             .then(|| U256::from_limbs_slice(&base_fee.as_limbs()[..4])),
         uncle_hash: EMPTY_OMMERS,
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         withdrawals_hash: f.shanghai.then_some(B256::with_last_byte(1)),
         parent_beacon_root: f.cancun.then_some(B256::ZERO),
         requests_hash: f.prague.then_some(B256::with_last_byte(2)),
@@ -286,6 +286,15 @@ fn check(base: &ChainSpec, c: &Case) -> Result<(), TestCaseError> {
     let want = model_valid(f, &h, &c.parent);
     let have = validate_header(&spec, &h, &c.parent);
     prop_assert_eq!(have.is_ok(), want, "production {:?}, model {}", have, want);
+    // a payload builder takes `excessBlobGas` from `next_excess_blob_gas`: it must be the value
+    // the importer requires
+    if f.cancun {
+        prop_assert_eq!(
+            next_excess_blob_gas(&spec, &c.parent, h.number, h.timestamp),
+            model_excess_blob_gas(f, &c.parent),
+            "builder excessBlobGas"
+        );
+    }
     Ok(())
 }
 
@@ -311,13 +320,55 @@ fn eth_header_verdict_equals_reference() {
     run(true);
 }
 
-/// Known divergence found by this property, not fixed here (a consensus change): past
-/// `u64::MAX` the production base fee saturates. A parent at `u64::MAX` whose child's
-/// reference fee is above it is refused with the true fee and accepted with `u64::MAX`;
-/// a parent fee above 64 bits is refused outright. execution-specs and geth use unbounded
-/// integers. Run with `--ignored`.
+/// Decided rule: base fees stay in 64 bits. A parent base fee above `u64::MAX` is
+/// refused, whatever the child carries, and the child's base fee saturates at `u64::MAX`.
+/// This differs from execution-specs (unbounded integers) only from 18 ETH/gas on Ethereum
+/// rules; XDC is unaffected (fixed tiered price), and alloy and reth also carry the base fee
+/// as `u64`. See `spec/evm/eip1559-bundle.md`.
 #[test]
-#[ignore = "base fee above u64::MAX diverges from execution-specs; see the doc comment"]
-fn eth_header_verdict_equals_reference_beyond_u64() {
-    run(false);
+fn eth_header_refuses_a_parent_fee_above_u64_and_saturates_the_child() {
+    let base = EthereumNetwork::Hoodi.spec().expect("hoodi spec");
+    let rows = [ForkBlock::At(0); 5];
+    let spec = spec_with(&base, rows);
+    let f = forks_at(rows, 6);
+    let parent = |fee: U256| Header {
+        number: 5,
+        gas_limit: 30_000_000,
+        gas_used: 30_000_000, // a full block: the true child fee is 12.5% above the parent's
+        timestamp: 1_000,
+        base_fee: Some(fee),
+        uncle_hash: EMPTY_OMMERS,
+        layout: xone_primitives::HeaderLayout::Ethereum,
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        ..Default::default()
+    };
+    let max = U256::from(u64::MAX);
+    // a parent above 64 bits is refused, even for the child the reference accepts
+    for fee in [
+        max + U256::from(1),
+        U256::from(1u8) << 128,
+        U256::MAX - U256::from(1),
+    ] {
+        let p = parent(fee);
+        let h = child(f, &p, 0, 0);
+        assert!(validate_header(&spec, &h, &p).is_err(), "parent fee {fee}");
+        let mut h = h;
+        h.base_fee = Some(max);
+        assert!(
+            validate_header(&spec, &h, &p).is_err(),
+            "parent fee {fee}, child u64::MAX"
+        );
+    }
+    // a parent at u64::MAX: the reference fee is above 64 bits; the child at u64::MAX is
+    // accepted and the child at the true fee is refused
+    let p = parent(max);
+    assert!(model_base_fee(&p) > wide(u64::MAX));
+    let mut h = child(f, &p, 0, 0);
+    assert!(
+        validate_header(&spec, &h, &p).is_err(),
+        "true fee above u64::MAX"
+    );
+    h.base_fee = Some(max);
+    assert!(validate_header(&spec, &h, &p).is_ok(), "saturated child");
 }

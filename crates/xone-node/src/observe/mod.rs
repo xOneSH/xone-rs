@@ -1,12 +1,12 @@
-//! Operator surfaces: ethstats, SkyNet heartbeat, Prometheus metrics and logs.
+//! Operator surfaces: ethstats, Prometheus metrics and logs.
 //!
 //! Everything reads the node through the two traits below and owns its own thread, so a slow
 //! or dead telemetry server never blocks import or consensus (the traits are plain reads,
-//! the node implements them over its own snapshots). No module here keeps global state; the
-//! tracing subscriber installed by [`logs`] is the single exception.
+//! the node implements them over its own snapshots). Process-wide counters, switches and the
+//! installed tracing/OTLP layers are statics (`metrics`, `logs`, `otlp*`, `pprof`: 19 `static`
+//! items); one node per process is assumed.
 
 pub mod ethstats;
-pub mod heartbeat;
 pub mod logs;
 pub mod metrics;
 pub mod otlp;
@@ -32,6 +32,9 @@ pub struct BlockInfo {
     pub tx_hashes: Vec<[u8; 32]>,
     pub tx_root: [u8; 32],
     pub state_root: [u8; 32],
+    /// RLP-encoded block size in bytes, the length `eth_getBlockByNumber` reports as `size`
+    /// (geth `Block.Size`). 0 when the source has only the header (snap sync before a body).
+    pub size: u64,
 }
 
 /// Chain and pool view. Implementations must answer from memory, never wait on a lock held
@@ -49,6 +52,12 @@ pub trait ChainStats: Send + Sync {
 
 pub trait PeerStats: Send + Sync {
     fn peer_count(&self) -> usize;
+    /// Connected peers by negotiated RLPx transport, `(pq, legacy)`, for the `pq-transport` frame
+    /// (`pq-devnet` builds). A source with no transport table counts every peer as legacy.
+    #[cfg(feature = "pq-devnet")]
+    fn transport_counts(&self) -> (u64, u64) {
+        (0, self.peer_count() as u64) // ponytail: usize is u64 here
+    }
 }
 
 /// Lowercase 0x-prefixed hex, as geth's `common.Hash` and `common.Address` marshal.
@@ -65,6 +74,12 @@ pub fn hex0x(b: &[u8]) -> String {
 pub(crate) mod testutil {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+
+    /// `--rlpx.pq` is a process-wide setting: a test that reads or sets it holds this.
+    static PQ_MODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub fn pq_mode_lock() -> std::sync::MutexGuard<'static, ()> {
+        PQ_MODE.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     pub struct Fake {
         pub head: AtomicU64,
@@ -121,6 +136,7 @@ pub(crate) mod testutil {
                 .collect(),
             tx_root: t,
             state_root: r,
+            size: 500 + n,
         }
     }
     impl ChainStats for Fake {

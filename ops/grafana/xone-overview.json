@@ -706,6 +706,151 @@
           "legendFormat": "{{reason}} {{instance}}"
         }
       ]
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Hegota: frame transactions executed (/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 96
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance, status) (rate(xone_txs_executed_total{type=\"frame\",instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{status}} {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Hegota: proof frames on protocol verifiers, per outcome (/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 96
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance, verifier, outcome) (rate(xone_evm_frame_verify_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{verifier}} {{outcome}} {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Hegota: frame transactions refused by the pool, per reason (/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 104
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance, reason) (rate(xone_txpool_frame_refused_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{reason}} {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Hegota: EIP-8483 requests in imported blocks (/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 104
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance, type) (rate(xone_requests_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{type}} {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "Hegota: SETSELFDELEGATE writes and access-list payload halvings (/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 112
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (rate(xone_evm_setselfdelegate_writes_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "indicator writes {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (instance) (rate(xone_bal_payload_halvings_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "payload halvings {{instance}}"
+        }
+      ]
     }
   ]
 }

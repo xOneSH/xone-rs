@@ -32,7 +32,10 @@ use xone_sync::{
         format::{Kind, Reader, Trailer, Writer, HEAD_LEN},
         import::{import, verify, Config, ImportError},
         manifest::{parse_pins, Side, SignRow},
-        minimal::{check_start, keep_from, prune, Held, MinimalError},
+        minimal::{
+            check_start, keep_from, keep_history, prune_history, Held, HistoryWindows, Keep,
+            MinimalError,
+        },
         pivot_plan, Anchor, AnchorError, Class, Context, Missing, Retention,
     },
     store::{Block, Install, Record, Store},
@@ -928,6 +931,26 @@ fn start_refuses_a_datadir_that_holds_less_than_the_rules_need() {
     assert_eq!(check_start(spec, &f.store), Err(MinimalError::NoAnchor));
 }
 
+/// The pruning pass the node runs (`prune_history`, minimal mode: floors lowered to what a snap
+/// client reads from this node).
+fn prune<S: Store>(
+    spec: &ChainSpec,
+    store: &mut S,
+    committed: Option<u64>,
+    slack: u64,
+) -> Result<Option<Keep>, MinimalError> {
+    prune_history(
+        spec,
+        store,
+        committed,
+        None,
+        slack,
+        HistoryWindows::default(),
+        true,
+        None,
+    )
+}
+
 /// Pruning follows the head and the derived floor: nothing at or above the floor goes, nothing goes
 /// until the floor has passed it, and the committed block is a ceiling.
 #[test]
@@ -935,37 +958,19 @@ fn pruning_deletes_only_what_the_floor_has_passed_and_the_rest_is_a_typed_error(
     let f = good();
     let mut store = f.store;
     let spec = &f.spec;
-    // the head is three above the pivot: the floors are 4,500 and 1,799 below it
-    let k = keep_from(spec, S + 4, None).unwrap();
-    assert_eq!(k.headers_from, S + 5 - 4500);
-    assert_eq!(k.records_from, S + 5 - 1799);
-    // the store starts at the first block of the window of the pivot, three below this floor: a
-    // slack larger than the move keeps everything
-    assert_eq!(f.headers[0].number, k.headers_from - 3);
-    // (the fixture holds 4,500 records; the receipt floor is the head, `spec/retention.md` row "receipts 0", so
-    // the largest move is the receipts' 4,502 blocks: slack 5,000 covers it)
+    // the head is three above the pivot; the node's floors are the consensus floors lowered to what
+    // a snap client reads from it, so the headers floor is the first held block
+    let k = keep_history(spec, S + 4, None, HistoryWindows::default(), true).unwrap();
+    assert!(k.records_from > k.headers_from && k.headers_from <= f.headers[0].number);
+    // a slack larger than the move keeps everything
     assert_eq!(prune(spec, &mut store, None, 5000).unwrap(), None);
-    // slack 0: the floor has passed the first block by 4, they go
+    // slack 0: the record floor has passed the first block, they go
     let kept = prune(spec, &mut store, None, 0).unwrap().unwrap();
-    assert_eq!(kept, k);
+    assert_eq!(kept.records_from, k.records_from);
     let held = Held::of_store(spec, &store, 64).unwrap();
-    assert_eq!(
-        (held.headers_from, held.records_from),
-        (k.headers_from, k.records_from)
-    );
-    assert!(store.canonical_hash(k.headers_from - 1).is_none());
-    assert!(store.canonical_hash(k.headers_from).is_some());
-    assert!(held.is_within(Class::Header, k.headers_from).is_ok());
-    assert_eq!(
-        held.is_within(Class::Header, k.headers_from - 1),
-        Err(Missing::UnsupportedHistory {
-            class: Class::Header,
-            block: k.headers_from - 1,
-            floor: k.headers_from,
-            // the fixture store was not installed from an anchor: its history starts at genesis
-            pivot: 0
-        })
-    );
+    assert_eq!(held.records_from, k.records_from);
+    assert!(store.canonical_hash(f.headers[0].number).is_some());
+    assert!(held.is_within(Class::Header, f.headers[0].number).is_ok());
     assert!(matches!(
         held.is_within(Class::Body, k.records_from - 1),
         Err(Missing::UnsupportedHistory {
@@ -981,7 +986,7 @@ fn pruning_deletes_only_what_the_floor_has_passed_and_the_rest_is_a_typed_error(
     let low = S - 3000;
     let kept = prune(spec, &mut s2, Some(low), 0).unwrap().unwrap();
     assert_eq!(kept.records_from, low);
-    assert_eq!(kept.headers_from, low.min(k.headers_from));
+    assert_eq!(kept.headers_from, f.headers[0].number);
 }
 
 mod property {
@@ -1020,6 +1025,41 @@ mod property {
             let k2 = keep_from(&spec, later, committed.map(|c| c + step + lag)).unwrap();
             prop_assert!(k2.headers_from >= k.headers_from || stalled.is_some());
         }
+    }
+
+    /// A manifest whose trailer holds any `headers_first` and `records_first` (the pivot is
+    /// fixed by the anchor) is refused with an error: no panic, no wrap. Only the true pair imports.
+    #[test]
+    fn a_manifest_with_any_window_start_is_an_error_not_a_panic() {
+        use proptest::test_runner::{Config, TestRunner};
+        let f = good();
+        let file = exported(&f);
+        let (_, t) = parse(&file);
+        let (h0, r0) = (t.headers_first, t.records_first);
+        let near = |base: u64| (0u64..6).prop_map(move |d| base.wrapping_add(d).wrapping_sub(3));
+        let value = move |base: u64| {
+            prop_oneof![
+                any::<u64>(),
+                Just(0),
+                Just(u64::MAX),
+                Just(base),
+                near(base),
+                near(u64::MAX)
+            ]
+        };
+        let mut runner = TestRunner::new(Config::with_cases(128));
+        runner
+            .run(&(value(h0), value(r0)), |(h, r)| {
+                let bad = rewrite(&file, |_, firsts| *firsts = (h, r));
+                let res = run(&f, &bad);
+                if (h, r) == (h0, r0) {
+                    prop_assert!(res.is_ok(), "{res:?}");
+                } else {
+                    prop_assert!(res.is_err(), "({h}, {r}) was imported");
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn small_spec() -> ChainSpec {

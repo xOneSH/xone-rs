@@ -59,15 +59,61 @@
       "expected": [
         {
           "match": "35_graphql_pending (xoners)",
-          "issue": "GraphQL estimateGas returns the lowest working gas limit",
+          "issue": "fixture defect, upstream ethereum/hive#1683",
           "why": "expects the queued, nonce-gapped transaction of case 34 as pending and estimateGas 0x5208 for an empty create after London (53000); geth fails it too"
         },
         {
           "match": "38_eth_sendRawTransaction_transferEther (xoners)",
-          "issue": "GraphQL estimateGas returns the lowest working gas limit",
+          "issue": "fixture defect, upstream ethereum/hive#1683",
           "why": "same sender and nonce as test 36 at +1 wei; the 10% replacement bump refuses it when 36 runs first, as geth"
         }
       ]
+    },
+    "eels/consume-reorg": {
+      "passed": 416,
+      "expected": []
+    },
+    "eels/consume-sync": {
+      "passed": 18,
+      "expected": []
+    },
+    "eels/execute, hive mode": {
+      "passed": 174,
+      "expected": []
+    }
+  },
+  "profiles": {
+    "hegota-devnet-v0.1.0": {
+      "release": "tests-hegota-devnet@v0.1.0",
+      "note": "Hegota devnet-0 consume runs (conformance/hive/run-hegota.sh, conformance/eest/consume_engine.py --forks Bogota,AmsterdamToBogotaAtTime15k --tag tests-hegota-devnet@v0.1.0). gate.py reads only \"suites\", so the nightly Amsterdam gate never needs these. No Hive run is recorded yet: passed is 0 until the first run sets it, and cases_in_release is the case count of the fixture archive for the forks run (Bogota and AmsterdamToBogotaAtTime15k), not a result. images: index digests of the hegota-devnet-v0.1.0 tag read from ghcr.io on 14 Dec 2026. Each expected failure is one exact case name and its open issue.",
+      "images": {
+        "consume-engine": "sha256:7e62eb185498b03e031c5c249ed3de6e23d2ef2711ca07a08d8b759d00ece258",
+        "consume-enginex": "sha256:c70d6c29ba8b67dda995d8af2b7215844cab85bada031e9890cbf96d3df99cab",
+        "consume-reorg": "sha256:cdc29a5b0ffb5f43ec6424c97208213eb99ca30ce81bff4d9d53bc031a9f6dc9",
+        "consume-sync": "sha256:ebe18f528a1590f31503d8826a1725b287fb1216ac41c29778aac127886bae5c"
+      },
+      "suites": {
+        "eels/consume-engine": {
+          "passed": 0,
+          "cases_in_release": 38304,
+          "expected": []
+        },
+        "eels/consume-enginex": {
+          "passed": 0,
+          "cases_in_release": 38304,
+          "expected": []
+        },
+        "eels/consume-reorg": {
+          "passed": 0,
+          "cases_in_release": 88,
+          "expected": []
+        },
+        "eels/consume-sync": {
+          "passed": 0,
+          "cases_in_release": 9,
+          "expected": []
+        }
+      }
     }
   }
 }

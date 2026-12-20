@@ -38,6 +38,8 @@ pub fn register(r: &mut Registry) {
         ))
     });
     r.add("eth_getCandidateStatus", Cost::C1, candidate_status);
+    #[cfg(feature = "pq-devnet")]
+    r.add("eth_getPqRoleKey", Cost::C1, pq_role_key);
     r.add("eth_getCandidates", Cost::C1, candidates);
     r.add("eth_getAccountInfo", Cost::C1, account_info);
     r.add("eth_getStorageValues", Cost::C1, storage_values);
@@ -183,9 +185,6 @@ fn tx_receipt_proof(c: &Ctx, p: &Params) -> R {
 fn storage_values(c: &Ctx, p: &Params) -> R {
     const MAX_SLOTS: usize = 1024;
     let req = p.obj(0)?;
-    if req.is_empty() {
-        return Err(RpcError::invalid_params("empty request"));
-    }
     let mut asks: Vec<(Address, Vec<B256>)> = Vec::with_capacity(req.len());
     let mut total = 0usize;
     for (a, slots) in req {
@@ -195,7 +194,7 @@ fn storage_values(c: &Ctx, p: &Params) -> R {
             .ok_or_else(|| RpcError::invalid_params("invalid slot list"))?;
         total += slots.len();
         if total > MAX_SLOTS {
-            return Err(RpcError::invalid_params("too many slots (max 1024)"));
+            return Err(RpcError::new(-38026, "too many slots (max 1024)"));
         }
         let keys = slots
             .iter()
@@ -206,6 +205,9 @@ fn storage_values(c: &Ctx, p: &Params) -> R {
             })
             .collect::<Result<Vec<_>, _>>()?;
         asks.push((addr, keys));
+    }
+    if total == 0 {
+        return Err(RpcError::invalid_params("empty request"));
     }
     let (_, h) = crate::eth::state_block(c, p, 1)?;
     let out = c.be.state.query(h, |s| {
@@ -228,15 +230,19 @@ fn account_info(c: &Ctx, p: &Params) -> R {
     let a = p.address(0)?;
     let (_, h) = crate::eth::state_block(c, p, 1)?;
     let acc = c.be.state.query(h, |s| s.account(a))?;
-    let code_size = acc.as_ref().map_or(0, |x| {
-        if x.code_hash == alloy_primitives::KECCAK256_EMPTY {
-            0
-        } else {
-            c.be.state
-                .code(x.code_hash)
-                .map_or(0, |b| u64::try_from(b.len()).unwrap_or(u64::MAX))
+    let code_size = match acc
+        .as_ref()
+        .filter(|x| x.code_hash != alloy_primitives::KECCAK256_EMPTY)
+    {
+        None => 0,
+        Some(x) => {
+            let b =
+                c.be.state
+                    .code(x.code_hash)
+                    .ok_or_else(|| RpcError::server("code not found"))?;
+            u64::try_from(b.len()).unwrap_or(u64::MAX)
         }
-    });
+    };
     Ok(json!({
         "address": addr(a),
         "balance": acc.as_ref().map_or_else(|| crate::json::q(0), |x| crate::json::wide_q(&x.balance)),
@@ -354,12 +360,7 @@ fn block_signers(spec: &xone_chainspec::ChainSpec, h: &Header, v2: bool) -> Vec<
 }
 
 fn is_v2(c: &Ctx, number: u64) -> bool {
-    c.be.chain
-        .spec()
-        .xdpos
-        .v2
-        .as_ref()
-        .is_some_and(|v| number > v.switch_block)
+    c.be.chain.spec().xdpos.is_v2(number)
 }
 
 /// A missing block, or a block with no masternodes, is the empty answer with no error.
@@ -408,6 +409,63 @@ fn finality(c: &Ctx, r: BlockRef) -> R {
     Ok(json!(n * 100 / mn.len()))
 }
 
+/// Devnet only (feature `pq-devnet`, chain spec `pq_devnet`): `eth_getPqRoleKey(validator,
+/// role, epoch, block?)`, the role key the registry predeploy gives `validator` in registry epoch
+/// `epoch` (`pq_registry::epoch_index`), read from the state of `block` (default `latest`).
+#[cfg(feature = "pq-devnet")]
+fn pq_role_key(c: &Ctx, p: &Params) -> R {
+    use xone_primitives::pq_registry::{read, KeyState, Role, PQ_ROLE_REGISTRY_ADDRESS};
+    if !c.be.chain.spec().pq_devnet() {
+        return Err(RpcError::invalid_params(
+            "the PQ role-key registry exists only on a pq_devnet chain",
+        ));
+    }
+    let who = p.address(0)?;
+    let role = match p.opt(1).and_then(Value::as_u64) {
+        Some(0) => Role::Seal,
+        Some(1) => Role::Vote,
+        Some(2) => Role::Timeout,
+        Some(3) => Role::SignTx,
+        _ => {
+            return Err(RpcError::invalid_params(
+                "invalid argument 1: role is 0 to 3",
+            ))
+        }
+    };
+    let epoch = p
+        .opt(2)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| RpcError::invalid_params("invalid argument 2: epoch is a number"))?;
+    let spec = c.be.chain.spec();
+    // v0.5 chains (pqV05Stage1Block scheduled) read PQRegistry 0x...009b only
+    let st = if xone_consensus::v2::pq_registry_a1::v05_registry_scheduled(spec) {
+        use xone_consensus::v2::pq_registry_a1::{candidate_role_state, PQ_REGISTRY_A1_ADDRESS};
+        let scheme = xone_consensus::v2::hybrid::pq_id(spec);
+        crate::eth::query_at(c, p, 3, |s| {
+            candidate_role_state(who, role, epoch, scheme, |slot| {
+                s.storage(PQ_REGISTRY_A1_ADDRESS, slot)
+            })
+        })?
+    } else {
+        crate::eth::query_at(c, p, 3, |s| {
+            read(who, role, epoch, |slot| {
+                s.storage(PQ_ROLE_REGISTRY_ADDRESS, slot)
+            })
+        })?
+    };
+    Ok(match st {
+        KeyState::Unregistered => json!({"state": "unregistered"}),
+        KeyState::Revoked => json!({"state": "revoked"}),
+        KeyState::Active(k) => json!({
+            "state": "active",
+            "algId": q(u64::from(k.alg_id)),
+            "publicKey": crate::json::hex(&k.public_key),
+            "validFromEpoch": q(k.valid_from_epoch),
+            "validToEpoch": q(k.valid_to_epoch),
+        }),
+    })
+}
+
 fn candidate_status(c: &Ctx, p: &Params) -> R {
     let who = p.address(0)?;
     let (cp, epoch, _) = checkpoint_of_epoch(c, p, 1)?;
@@ -417,7 +475,13 @@ fn candidate_status(c: &Ctx, p: &Params) -> R {
         return Ok(m);
     };
     c.be.chain.history(Class::State, cp)?;
-    let (list, cap) = c.be.state.query(h, |st| {
+    // geth: `latest` reads the candidates from the head state, a numbered epoch from its checkpoint
+    let sh = if matches!(p.opt(1), Some(Value::String(s)) if s == "latest") {
+        c.be.chain.head().1
+    } else {
+        h
+    };
+    let (list, cap) = c.be.state.query(sh, |st| {
         let st = Dyn(st);
         let list = vc::candidates(&st);
         let cap = list.contains(&who).then(|| vc::candidate_cap(&st, who));
@@ -442,8 +506,96 @@ fn candidate_status(c: &Ctx, p: &Params) -> R {
         if !is_candidate {
             m["capacity"] = json!(-1);
         }
+        return Ok(m);
+    }
+    // geth: a full set, or a non-candidate, stays as it is
+    let max = max_masternodes_at(c, cp, h)?;
+    let mn_len = u64::try_from(mn.len()).unwrap_or(u64::MAX);
+    if !is_candidate || mn_len >= max {
+        return Ok(m);
+    }
+    let header =
+        c.be.chain
+            .header(h)
+            .ok_or_else(|| RpcError::server("header not found"))?;
+    // the checkpoint header's penalties and those of the previous `LimitPenaltyEpoch` (4) checkpoints
+    let epoch_len = c.be.chain.spec().xdpos.epoch;
+    let mut raw = header.penalties.to_vec();
+    for i in 1..=4u64 {
+        let Some(back) = epoch_len.checked_mul(i).and_then(|d| cp.checked_sub(d)) else {
+            break;
+        };
+        if let Some(ph) =
+            c.be.chain
+                .hash_by_number(back)
+                .and_then(|x| c.be.chain.header(x))
+        {
+            raw.extend_from_slice(&ph.penalties);
+        }
+    }
+    let penalties: Vec<Address> = raw
+        .as_chunks::<20>()
+        .0
+        .iter()
+        .copied()
+        .map(Address::from)
+        .collect();
+    let mut cands: Vec<(Address, U256)> = c.be.state.query(sh, |st| {
+        let st = Dyn(st);
+        vc::candidates(&st)
+            .into_iter()
+            .map(|a| (a, vc::candidate_cap(&st, a)))
+            .collect()
+    })?;
+    if u64::try_from(cands.len()).unwrap_or(u64::MAX) > max {
+        xone_consensus::v1::sort_by_stake_desc(&mut cands);
+    }
+    if is_slashed(who, &cands, mn_len, max, &penalties) {
+        m["status"] = json!("SLASHED");
     }
     Ok(m)
+}
+
+/// `GetCandidateStatus` tail: SLASHED only if the address is penalised and every earlier penalised candidate
+/// plus the masternodes still leave it a slot below `max`. Like geth, a repeated penalty counts twice.
+fn is_slashed(
+    who: Address,
+    cands: &[(Address, U256)],
+    masternodes: u64,
+    max: u64,
+    penalties: &[Address],
+) -> bool {
+    let mut total = masternodes;
+    for (cand, _) in cands {
+        for pen in penalties {
+            if cand == pen {
+                if who == *pen {
+                    return true;
+                }
+                total += 1;
+                if total >= max {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The masternode cap of the checkpoint block, as geth `GetCandidateStatus` picks it.
+fn max_masternodes_at(c: &Ctx, number: u64, hash: B256) -> Result<u64, RpcError> {
+    let spec = c.be.chain.spec();
+    if let Some(v2) = spec.xdpos.v2.as_ref().filter(|v| number > v.switch_block) {
+        let round = c.be.consensus.round(hash)?;
+        return Ok(v2
+            .config_at_round(round)
+            .map_or(0, |cfg| cfg.max_masternodes));
+    }
+    Ok(if spec.tip_increase_masternodes.is_active(number) {
+        spec.xdpos.max_masternodes_v2
+    } else {
+        18
+    })
 }
 
 fn candidates(c: &Ctx, p: &Params) -> R {
@@ -462,7 +614,7 @@ fn candidates(c: &Ctx, p: &Params) -> R {
             .collect()
     })?;
     // `sort.Slice` by capacity descending; Go's sort is not stable, ties follow its pdqsort.
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
     m["candidates"] = Value::Array(
         rows.into_iter()
             .map(|(cap, a, owner)| json!({"address": addr(a), "capacity": bigint(cap), "owner": owner.map_or_else(|| addr(Address::ZERO), addr)}))
@@ -518,8 +670,11 @@ fn checkpoint_of_epoch(c: &Ctx, p: &Params, i: usize) -> Result<(u64, u64, bool)
             )));
         }
     };
-    let latest = !matches!(given, Some(s) if s.starts_with("0x") || s == "earliest");
-    if latest {
+    // geth `rpc.BlockNumber`: a tag, else a strict hexutil Uint64 (at most MaxInt64)
+    if matches!(
+        given,
+        Some("latest" | "pending" | "finalized" | "committed" | "safe")
+    ) {
         return Ok(head_checkpoint(c));
     }
     let spec = c.be.chain.spec();
@@ -528,11 +683,12 @@ fn checkpoint_of_epoch(c: &Ctx, p: &Params, i: usize) -> Result<(u64, u64, bool)
     let out = |checkpoint: u64, epoch: u64| Ok((checkpoint, epoch, false));
     let epoch = match given {
         Some("earliest") => 0,
-        Some(s) => u64::from_str_radix(&s[2..], 16).map_err(|_| {
-            RpcError::invalid_params(format!(
-                "invalid argument {i}: hex string has invalid digits"
-            ))
-        })?,
+        Some(s) => crate::types::parse_quantity(s)
+            .ok()
+            .filter(|n| i64::try_from(*n).is_ok())
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!("invalid argument {i}: invalid epoch"))
+            })?,
         None => 0,
     };
     let mut checkpoint = if epoch < 2 {
@@ -548,6 +704,44 @@ fn checkpoint_of_epoch(c: &Ctx, p: &Params, i: usize) -> Result<(u64, u64, bool)
         }
     }
     out(checkpoint, epoch)
+}
+
+#[cfg(test)]
+mod candidate_status_tests {
+    use super::is_slashed;
+    use alloy_primitives::{Address, U256};
+
+    fn a(n: u8) -> Address {
+        Address::repeat_byte(n)
+    }
+    fn cands(n: u8) -> Vec<(Address, U256)> {
+        (1..=n).map(|i| (a(i), U256::from(100 - i))).collect()
+    }
+
+    #[test]
+    fn candidate_status_marks_a_penalised_candidate_slashed_below_the_masternode_cap() {
+        assert!(is_slashed(a(3), &cands(5), 1, 4, &[a(3)]));
+        assert!(!is_slashed(a(3), &cands(5), 1, 4, &[a(2)]));
+    }
+
+    #[test]
+    fn candidate_status_equal_stakes_follow_the_go_sort_order() {
+        // 1 masternode, cap 3, four equal stakes, a(1) a(2) a(3) penalised. The Go sort gives
+        // [a(4), a(3), a(2), a(1)] (measured with the gosort port), so a(3) is first among the penalised
+        // a(3) sees no earlier penalised candidate and is SLASHED; a stable sort would
+        // count a(1) and a(2) first and answer PROPOSED.
+        let mut c: Vec<(Address, U256)> = (1..=4).map(|i| (a(i), U256::from(10))).collect();
+        xone_consensus::v1::sort_by_stake_desc(&mut c);
+        let order: Vec<Address> = c.iter().map(|x| x.0).collect();
+        assert_eq!(order, vec![a(4), a(3), a(2), a(1)]);
+        assert!(is_slashed(a(3), &c, 1, 3, &[a(1), a(2), a(3)]));
+    }
+
+    #[test]
+    fn candidate_status_penalised_candidate_beyond_the_cap_stays_proposed() {
+        // 1 masternode, cap 3: two earlier penalised candidates fill the set before a(3)
+        assert!(!is_slashed(a(3), &cands(5), 1, 3, &[a(1), a(2), a(3)]));
+    }
 }
 
 #[cfg(test)]

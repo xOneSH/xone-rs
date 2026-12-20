@@ -10,6 +10,8 @@ import sys
 # Dependencies point to a strictly lower rank only ("upward in this list only").
 RANK = {
     "xone-primitives": 0,
+    "xone-keccak": 0,  # four-lane Keccak; alloy-primitives only, under xone-state
+    "xone-tls": 0,  # the TLS policy of every rustls endpoint: rustls and tracing only, depends on no workspace crate
     "xone-chainspec": 1,
     "xone-state": 2,
     "xone-xdcx-precompiles": 1,  # XDCx privacy verifiers (0x1e, 0x28): external crates only, under xone-evm
@@ -23,7 +25,7 @@ RANK = {
     "xone-sync": 6,
     "xone-builder": 7,
     "xone-rpc": 7,
-    "xone-rpc-client": 7,  # a client of the JSON-RPC wire: depends on xone-primitives only, nothing depends on it
+    "xone-rpc-client": 7,  # a client of the JSON-RPC wire: depends on no workspace crate but xone-tls, nothing depends on it
     "xone-node": 8,
     "xone": 9,  # bin/xone
 }
@@ -33,7 +35,7 @@ RANK = {
 # signer to a third crate needs its own dependency edge, which this rule rejects.
 RESTRICTED = {"xone-signer": {"xone-consensus", "xone-node"}}
 # Test-only trees: may depend on anything, nothing may depend on them.
-TEST_ONLY_DIRS = ("sim", "spikes", "labs", "conformance", "tests")
+TEST_ONLY_DIRS = ("sim", "labs", "conformance", "tests", "fuzz")
 
 # Wrong-direction edges that exist today, each with the reason and the way out.
 # An edge listed here is allowed only as a normal dependency and is printed on every run.

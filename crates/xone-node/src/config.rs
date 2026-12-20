@@ -29,7 +29,8 @@ pub enum ConfigError {
     Other(String),
 }
 
-/// Built-in network selected by `--xdcmainnet`, `--apothem`, `--xdcdevnet`, `--net2040` or `--network`.
+/// Built-in network selected by `--xdcmainnet`, `--apothem`, `--xdcdevnet`, `--net2040` or `--network`
+/// (`--network qnet` only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
@@ -37,6 +38,7 @@ pub enum Profile {
     Apothem,
     Devnet,
     Net2040,
+    Qnet,
 }
 
 impl Profile {
@@ -46,7 +48,8 @@ impl Profile {
             Network::Apothem => Some(Self::Apothem),
             Network::Devnet => Some(Self::Devnet),
             Network::Net2040 => Some(Self::Net2040),
-            _ => None,
+            Network::Qnet => Some(Self::Qnet),
+            Network::Devnet551 => None,
         }
     }
 
@@ -56,9 +59,17 @@ impl Profile {
             Self::Apothem => Network::Apothem,
             Self::Devnet => Network::Devnet,
             Self::Net2040 => Network::Net2040,
+            Self::Qnet => Network::Qnet,
         }
     }
 }
+
+/// Whether this build can run QNet (chain 5051): it needs the hybrid consensus and the hybrid RLPx
+/// handshake.
+pub const QNET_BUILD: bool = cfg!(all(feature = "pq-devnet", feature = "rlpx-pq"));
+
+/// Why a build without [`QNET_BUILD`] refuses QNet.
+pub const QNET_FEATURES: &str = "QNet (chain 5051) needs a binary built with the pq-devnet and rlpx-pq features (the release binary xone-rs-v<version>-linux-<arch>-pq)";
 
 /// The `$id` of [`Config::json_schema`]; the trailing number changes with an incompatible change.
 pub const CONFIG_SCHEMA_ID: &str = "https://github.com/xOneSH/xone-rs/schema/config/v1.json";
@@ -83,13 +94,18 @@ pub struct Config {
     /// The frozen history segment tree kept outside the datadir (`--datadir.ancient`).
     /// None: the tree recorded in the datadir, else `<datadir>/xone/static`.
     pub datadir_ancient: Option<PathBuf>,
-    /// Bulk-download and snapshot-import staging volume (`--datadir.staging`).
+    /// Deprecated and ignored: nothing reads it. Kept so a config file that sets it still loads;
+    /// the node warns at start (`--datadir.staging` is the same, an ignored flag).
     pub datadir_staging: Option<PathBuf>,
     pub identity: Option<String>,
     /// `--pidfile`: write this process id here at start and remove the file on a clean stop.
     #[serde(alias = "pidfile")]
     pub pid_file: Option<PathBuf>,
     pub override_genesis: Option<PathBuf>,
+    /// Time forks of an Ethereum chain set from the command line (`--override.osaka`,
+    /// `--override.bpo1` .. `--override.bpo5`, `--override.amsterdam`): fork name to unix seconds.
+    /// Refused on an XDC chain.
+    pub fork_overrides: std::collections::BTreeMap<String, u64>,
     /// Fork table of a private chain (`--chainspec`); the table format of `generated/forks.json` with one network.
     pub chainspec: Option<PathBuf>,
     /// Live shadow replay (`--shadow-replay`): a candidate fork table or genesis; each new
@@ -100,6 +116,9 @@ pub struct Config {
     /// Record a changed consensus schedule whose changes all lie ahead of the head
     /// (`--chainspec.update`); a change at an active rule is refused regardless.
     pub chainspec_update: bool,
+    /// Refuse a chain whose reward schedule has a gap (`--chainspec.strict`,
+    /// [`xone_chainspec::reward_schedule_gaps`]); without it each gap is a warning.
+    pub chainspec_strict: bool,
     /// `name:secret@host:port`, as geth.
     pub ethstats: Option<String>,
     /// `--ethstats.allow-plaintext`: accept a `ws://` stats URL (private devnets only).
@@ -111,9 +130,29 @@ pub struct Config {
     pub graphql: bool,
     /// `--exec.parallel`: opt-in parallel transaction execution with serial fallback.
     pub exec_parallel: bool,
+    /// `--exec.backend`: engine of the block executor's transactions, `revm` or `evm2` (needs a
+    /// build with `--features evm2-backend`). `None` takes the network's default,
+    /// [`Config::exec_engine`].
+    pub exec_backend: Option<String>,
     /// `--debug.rpc-consensus-url`: follow the head of this trusted RPC endpoint through the
     /// node's own Engine API (Ethereum rules only; tests and debugging).
     pub debug_rpc_consensus_url: Option<String>,
+    /// `--debug.engine-record`: write each Engine API call and response to
+    /// `<datadir>/engine-record/engine-record.jsonl` (bounded, rotated). Off by default.
+    pub debug_engine_record: bool,
+    /// `--engine.vops-profiles`: `engine_getInclusionListV1` offers only what the EIP-8369 VOPS
+    /// Profile 1 covers (decision record 5953). Devnet only: refused on Ethereum mainnet, Sepolia,
+    /// Hoodi and XDC networks. Default off: the offered list does not change.
+    pub engine_vops_profiles: bool,
+    /// `--debug.engine.skip-fcu <n>`: answer the first n forkchoiceUpdated calls SYNCING without
+    /// running them. Devnet and test chains only; refused on XDC mainnet, Apothem and Ethereum mainnet.
+    pub debug_engine_skip_fcu: u64,
+    /// `--debug.engine.skip-new-payload <n>`: the same for newPayload.
+    pub debug_engine_skip_new_payload: u64,
+    /// `--debug.engine.reorg-every <n>` with `--debug.engine.reorg-depth <d>`: every n-th
+    /// forkchoiceUpdated is preceded by one that rewinds the head d blocks. Same refusals as the skips.
+    pub debug_engine_reorg_every: u64,
+    pub debug_engine_reorg_depth: u64,
     /// `--vmtrace <name>`: a built-in live tracer (`supply`); None: off.
     pub vmtrace: Option<String>,
     /// `--vmtrace.jsonconfig`: the tracer's JSON config (`{"path","maxSize"}` for supply).
@@ -167,13 +206,13 @@ pub struct Config {
     pub snapshot_serve_anchor_hash: Option<String>,
     pub snapshot_serve_state_root: Option<String>,
     pub snapshot_serve_pins: Option<PathBuf>,
-    /// `--snapshot.fallback-providers`: allowlisted HTTPS checkpoint providers.
+    /// `--snapshot.fallback-providers`: deprecated, refused at startup; use `xone snapshot checkpoint --fallback-providers`.
     pub snapshot_fallback_providers: Vec<String>,
-    /// `--snapshot.checkpoint`: pinned checkpoint hash.
+    /// `--snapshot.checkpoint`: deprecated, refused at startup (the node never read it); use `xone snapshot checkpoint --checkpoint`.
     pub snapshot_checkpoint: Option<String>,
-    /// `--snapshot.checkpoint-quorum`: 0 means a majority of the allowlist.
+    /// `--snapshot.checkpoint-quorum`: deprecated, refused at startup; use `xone snapshot checkpoint --quorum`.
     pub snapshot_checkpoint_quorum: u32,
-    /// `--snapshot.discover`: follow extra provider URLs (off by default).
+    /// `--snapshot.discover`: deprecated, refused at startup; use `xone snapshot checkpoint --discover`.
     pub snapshot_discover: bool,
     /// `--rpc.state-service`: listen address or Unix socket for the read-only pinned state service.
     pub rpc_state_service: Option<String>,
@@ -183,6 +222,11 @@ pub struct Config {
     pub authrpc: AuthRpc,
     pub ipc: Ipc,
     pub mining: Mining,
+    /// `--pq.epoch-prover*`: the off-critical-path epoch prover daemon of a non-masternode full
+    /// node. Off by default. Never read from a config file and not in its schema: only the flags set it.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pq_epoch_prover: crate::services::pq_epoch_prover::EpochProverConfig,
     pub txpool: TxPool,
     pub logging: Logging,
     pub metrics: Listen,
@@ -197,8 +241,12 @@ pub struct Config {
     pub permissions_accounts: Option<PathBuf>,
     /// `--builder.disallow <file>`: Reth's builder-submission disallow list (JSON address array).
     pub builder_disallow: Option<PathBuf>,
-    /// Chain-data export to Kafka. Off unless `brokers` is set.
-    pub kafka: KafkaCfg,
+    /// `--rpc.send-policy <file>`: send rules for guarded senders of `eth_sendRawTransaction`. Off when None.
+    pub rpc_send_policy: Option<PathBuf>,
+    /// `--rpc.send-policy.journal <file>`: rolling-cap journal. None: `<rule-file>.journal` beside the rule file.
+    pub rpc_send_policy_journal: Option<PathBuf>,
+    /// `--rpc.send-policy.warn-only`: log a broken rule and still submit. An unusable rule file still refuses guarded senders.
+    pub rpc_send_policy_warn_only: bool,
     /// `--rpc.record <dir>`: record dispatched RPC requests as JSONL. Off when None.
     pub rpc_record: Option<PathBuf>,
     /// Further RPC listeners beside `http` and `ws`, each with its own namespaces, host and
@@ -206,6 +254,9 @@ pub struct Config {
     pub rpc_endpoints: Vec<Endpoint>,
     /// `--rpc.acl`: JSON map of JWT `sub` to allowed method patterns (`*`, `eth_*`, or exact).
     pub rpc_acl: Option<PathBuf>,
+    /// `--rpc.tls.policy`: TLS policy for the HTTP and WebSocket listeners.
+    #[schemars(extend("enum" = ["compatible", "tls13", "pq-only", "mlkem1024"]))]
+    pub rpc_tls_policy: String,
     /// `--rpc.historical`: an archive JSON-RPC URL (https, or http on a loopback host) that
     /// answers the reads below this node's history or state floor.
     pub rpc_historical: Option<String>,
@@ -214,11 +265,15 @@ pub struct Config {
     pub rpc_txforward: Option<String>,
     /// `--rpc.txforward.local`: false is forward-only (validate, forward, keep nothing).
     pub rpc_txforward_local: bool,
+    /// `--rpc.validator`: the validator role; no transaction submission on any RPC listener.
+    pub rpc_validator: bool,
+    /// `--rpc.trace-workers`: deprecated, ignored (the JS tracer was removed); accepted with a WARN for one release.
+    pub rpc_trace_workers: Option<usize>,
+    /// `--rpc.trace-parallel-min-txs`: deprecated, ignored (the JS tracer was removed); accepted with a WARN for one release.
+    pub rpc_trace_parallel_min_txs: usize,
     pub pprof: Listen,
     /// `--pprof.push.url` / `--pprof.push.interval`: continuous profiling push.
     pub pprof_push: PprofPush,
-    /// `--mcp`: disabled-by-default read-only MCP diagnosis interface.
-    pub mcp: Listen,
     /// `--ui`: disabled-by-default read-only node web page (head, peers, tx pool, gas).
     pub ui: Listen,
     /// `--ui.allow-remote`: permit a non-loopback `--ui.addr`.
@@ -241,7 +296,8 @@ pub struct Dev {
     pub accounts: u32,
     /// BIP-39 mnemonic of the funded accounts; unset: the public Hardhat test mnemonic.
     pub mnemonic: Option<String>,
-    /// Wei per funded account, decimal or 0x hex; unset: 1,000,000,000 XDC.
+    /// Wei per funded account, decimal or 0x hex; unset: 1,000,000 XDC, the most one test account gets
+    /// (10,000,000 XDC for all of them together; more is refused).
     pub balance: Option<String>,
     /// Seed of the dev validator key: the same seed (with the same accounts, mnemonic,
     /// balance and period) gives the same validator and genesis; unset: a random key.
@@ -257,12 +313,6 @@ pub struct Dev {
     pub order: String,
     /// EVM rules of the dev chain from block 0: a name of `dev::HARDFORKS`.
     pub hardfork: String,
-    /// `--dev.explorer`: serve a loopback block explorer UI.
-    pub explorer: bool,
-    /// `--dev.explorer.addr`.
-    pub explorer_addr: String,
-    /// `--dev.explorer.port`.
-    pub explorer_port: u16,
     /// `--dev.fork`: JSON-RPC URL of a node whose state is pinned for this isolated --dev chain.
     pub fork: Option<String>,
     /// `--dev.fork-block`: `latest` (default) or a quantity; resolved once and stored in `dev/fork.json`.
@@ -274,18 +324,6 @@ pub struct Dev {
     pub fork_tx: Option<String>,
     /// `--dev.fork-tx-after`: also replay the `--dev.fork-tx` transaction itself.
     pub fork_tx_after: bool,
-}
-
-/// Chain-data export to a Kafka broker. Off unless `brokers` is set.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct KafkaCfg {
-    /// Comma-separated `host:port` list. Credentials and URL userinfo are refused.
-    pub brokers: Option<String>,
-    /// Topic the producer writes records to.
-    pub topic: String,
-    /// Checkpoint of the last acknowledged record key. Unset: `<datadir>/xone/kafka-checkpoint`.
-    pub checkpoint: Option<PathBuf>,
 }
 
 /// Metrics push to a Prometheus Pushgateway. Off unless `url` is set.
@@ -310,6 +348,34 @@ pub struct MetricsPush {
     pub influx_token_file: Option<PathBuf>,
     pub influx_organization: String,
     pub influx_bucket: String,
+    /// `--metrics.influxdb.allow-plaintext`: send the Influx password or token over `http://`
+    /// to a non-loopback host (with a WARN). Off by default: such a start is refused;
+    /// `https://` and loopback are never refused.
+    pub influx_allow_plaintext: bool,
+}
+
+/// `--rpc.pending-block`: what the `pending` tag returns. `full` builds and runs the pool's block
+/// (the default), `empty` is a header on the head with no transactions and no run, `none` answers
+/// `pending` as `latest` (a null block).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingBlock {
+    #[default]
+    Full,
+    Empty,
+    None,
+}
+
+impl std::str::FromStr for PendingBlock {
+    type Err = ();
+    fn from_str(v: &str) -> Result<Self, ()> {
+        match v {
+            "full" => Ok(Self::Full),
+            "empty" => Ok(Self::Empty),
+            "none" => Ok(Self::None),
+            _ => Err(()),
+        }
+    }
 }
 
 /// The sync mode, parsed once from `--syncmode` or `[sync] mode`.
@@ -356,9 +422,23 @@ pub struct SyncCfg {
     /// form) that pins the pivot's epoch-switch header. Required on XDC mainnet; on the
     /// other XDC networks the header is taken from the peers, with a warning (`spec/snap/pivot.md`).
     pub snap_pins: Option<PathBuf>,
-    /// `--snap.gap-rpc`: URL of any archive RPC that serves `eth_getProof`. A snap sync from geth-XDC
-    /// peers reads the 0x88 state of the gap blocks below the pivot from it; every proof is verified
-    /// against the header, so the RPC is not trusted (`spec/snap/pivot.md`).
+    /// `--snap.pin-chain` (not on XDC mainnet): a pin of an older epoch-switch header also covers a
+    /// newer one when the headers between them link, each switch on the way is certified by the list
+    /// before it, and its list is the one the proven 0x88 pool of its gap block seats.
+    pub snap_pin_chain: bool,
+    /// `--snap.builtin-root` (default off, XDC mainnet only): with no `--snap.pins` entry, the
+    /// release's built-in epoch-switch root is the pin, and the `--snap.pin-chain` walk (QC and
+    /// gap-pool checks) carries it to each pivot. `--snap.pins` overrides the built-in root.
+    pub snap_builtin_root: bool,
+    /// `--snap.fallback-full-after` (default 0, off): a snap sync on an empty datadir goes on in
+    /// full sync after this many waits in a row (counted across restarts) end without a usable
+    /// snap/1 pivot, while no state was downloaded on the datadir.
+    pub snap_fallback_full_after: u32,
+    /// `--snap.gap-rpc`: optional when a snap/1 peer from an xOne node serves the gap-block state
+    /// from its window. Otherwise (geth-XDC peers, or xOne peers whose window no longer holds that
+    /// state) the URL of any archive RPC that serves `eth_getProof`, from which the snap sync reads
+    /// the 0x88 state of the gap blocks below the pivot; every proof is verified against the
+    /// header, so the RPC is not trusted (`spec/snap/pivot.md`).
     pub snap_gap_rpc: Option<String>,
     /// `--snap.beacon`: the beacon API URL of the node's own consensus client. Under Ethereum rules
     /// `--syncmode snap` takes its pivot from the finalized block there (`eth/v2/beacon/blocks/finalized`).
@@ -392,8 +472,9 @@ pub struct SyncCfg {
     /// `--state.disk`: read the head state from the MDBX tables behind bounded caches instead of
     /// holding every row in memory (`docs/ops/disk-state.md`). Unset: on for the official
     /// Ethereum networks (`--chain mainnet|sepolia|hoodi`), whose state does not fit in memory
-    /// (a Hoodi full sync reached 6.8 GB RSS by block 31,000); off otherwise, so XDC and custom
-    /// genesis chains keep the memory state. Read it with [`Config::state_disk`].
+    /// (a Hoodi full sync reached 6.8 GB RSS by block 31,000), and for a new XDC mainnet or
+    /// Apothem datadir ([`Config::resolve_state_disk`]); off for `--dev`, devnet and custom
+    /// genesis chains. Read it with [`Config::state_disk`].
     pub state_disk: Option<bool>,
     /// full, or archive: the state of every block from genesis (`gc_mode`, [`Config::check`]).
     #[schemars(extend("enum" = ["full", "archive"]))]
@@ -408,7 +489,24 @@ pub struct SyncCfg {
     pub minimal: bool,
     /// `--sync.overlap`: a block executes over the head plus the block whose commit is in flight.
     pub overlap: bool,
+    /// `--sync.batch-blocks`: during catch-up, up to this many blocks share one MDBX write
+    /// transaction on a node that does not sign; 0 or 1 is one transaction per block.
+    pub batch_blocks: u64,
+    /// Deprecated and ignored: the commit journal is gone. Kept so a config file that sets
+    /// `sync.commit-per-run` still loads; the node warns at start (`--sync.commit-per-run` is the
+    /// same, an ignored flag).
+    pub commit_per_run: bool,
     pub cache_mb: u32,
+    /// `--state.trie-cache`: megabytes of storage tries kept across flushes on disk state; 0 is off.
+    pub trie_cache_mb: u32,
+    /// `--state.warm-start`: keep the keys (never the values) of the disk-state caches, the revm
+    /// code cache and the kept-trie cache across a clean restart and fill them at start. The
+    /// default engine's code cache is not written or warmed. Default off.
+    pub warm_start: bool,
+    /// `--state.keccak-lanes`: hash the children of one trie branch together during the state-root
+    /// commit, with four-lane Keccak when the CPU has AVX2 and the one-lane hash otherwise. The
+    /// root is the same either way. Default off.
+    pub keccak_lanes: bool,
     /// `--cache.nocap`: keep an explicit `--cache` above a third of the memory limit.
     pub cache_nocap: bool,
     /// `--cache.prewarm-pool`: between payloads, read the state that the best pool
@@ -472,6 +570,9 @@ pub struct P2p {
     /// None: same as `port`.
     pub discovery_port: Option<u16>,
     pub max_peers: u32,
+    /// `--maxpendpeers`: inbound handshakes in progress at once; a further inbound connection is
+    /// refused before the handshake. Our own dials keep a separate pool. 0 is the default, 64.
+    pub max_pending_peers: usize,
     /// `--p2p.inbound-per-prefix`: ordinary inbound sessions one public IPv4 /24 or IPv6 /48 may
     /// hold; 0 is no cap.
     pub inbound_per_prefix: usize,
@@ -480,17 +581,30 @@ pub struct P2p {
     pub outbound_per_group: usize,
     /// `--p2p.maxupload`: GiB per day of bodies, receipts and snap answers; 0: no budget.
     pub max_upload_gib: u64,
-    /// the same budget in bytes, which the flag sets ([`parse_upload`]: GiB, or a size with
+    /// the same budget in bytes, which the flag sets ([`parse_size`]: GiB, or a size with
     /// a K, M, G or T suffix); when not 0 it wins over `max_upload_gib`.
     pub max_upload_bytes: u64,
     pub no_discover: bool,
     /// `--p2p.nodrop`: never drop a random peer at full slots. Without it, Ethereum rules
     /// networks drop one every 3 to 7 minutes (geth); XDC networks never do (masternode peers).
     pub no_drop: bool,
+    /// `--p2p.client-enr`: put the EIP-7636 `client` entry (client name and version, no build
+    /// or commit) in the discv4 and discv5 node records of an Ethereum-rules network. Default off
+    /// because the EIP is Withdrawn (ethereum/EIPs 637db1d1). XDC records are the same either way.
+    /// Reading peers' entries is always on.
+    pub client_enr: bool,
     /// Node allowlist file (a JSON array of enode URLs): when set, only these nodes
     /// connect, in or out.
     pub permissions_nodes: Option<PathBuf>,
+    /// `--peers-denylist`: a file of node ids/enodes (one per line) or a comma list, banned at start.
+    pub denylist: Option<String>,
+    /// `--peers-denylist.persist`: write `admin_banPeer` and `admin_unbanPeer` back to that file.
+    pub denylist_persist: bool,
     pub nat: Option<String>,
+    /// `--nodekey`: a node key file (64 hex digits, mode 0600) used instead of `<datadir>/nodekey`.
+    pub nodekey: Option<PathBuf>,
+    /// `--nodekeyhex`: the node key as 64 hex digits. A secret: redacted in dumps, never logged.
+    pub nodekeyhex: Option<String>,
     /// `--p2p.addr`: the IP (v4 or v6) the TCP listener and the discovery socket bind to. None: all
     /// IPv4 interfaces, or 127.0.0.1 for a node that only peers with loopback nodes.
     pub addr: Option<String>,
@@ -502,9 +616,12 @@ pub struct P2p {
     pub proxy: Option<String>,
     /// `--p2p.onlynet`: `ipv4`, `ipv6` or `proxy`; empty: any.
     pub onlynet: String,
-    /// Empty: mainnet, Apothem, devnet and net2040 seed from the built-in list, `seed.xdc.dev`
-    /// first (`crate::bootnodes`) unless `--nodiscover` or `--maxpeers 0`; other
-    /// chains get none.
+    /// `--rlpx.pq`: `off` (the default, also empty), `compat`, `on` or `strict`. BEP-708 RLPx v5,
+    /// devnet-only, needs a build with the `rlpx-pq` feature, refused on chains 50 and 51.
+    pub rlpx_pq: String,
+    /// Empty: mainnet, Apothem, devnet, net2040 and QNet seed from the built-in list, `seed.xdc.dev`
+    /// first (`crate::bootnodes`) unless `--nodiscover` (QNet dials its list even then) or
+    /// `--maxpeers 0`; other chains get none.
     pub bootnodes: Vec<String>,
     /// `--discovery.dns`: EIP-1459 enrtree URLs; `none` turns DNS discovery off. Empty:
     /// the geth ethdisco tree of a built-in Ethereum network, off on XDC networks.
@@ -529,6 +646,18 @@ pub struct P2p {
     /// `--snap.offer2`: advertise snap/2 (EIP-8189) in the hello. Default is snap/1 only,
     /// so two xOne nodes keep the trie-node healing path.
     pub offer_snap2: bool,
+    /// `--net.eth73`: offer eth/73 (EIP-8408 indexed cell requests, Draft) above eth/72. Implies
+    /// `serve_cells`. Default off: the offered eth versions do not change.
+    pub eth73: bool,
+    /// `--net.eth-tx-sender-announce`: offer the EIP-8077 local-devnet eth version
+    /// (`xone_net::eth::sender_announce::VERSION`, an unassigned number) above eth/72, whose
+    /// `NewPooledTransactionHashes` carry each transaction's source and nonce. Default off: the
+    /// offered eth versions do not change.
+    pub eth_tx_sender_announce: bool,
+    /// `--net.serve-cells`: answer inbound `GetCells` from the verified custody cells this node
+    /// holds. Default off: inbound `GetCells` get no answer, and eth/72 announcements offer no
+    /// column (an all-zero cell mask). The default and its reason: `docs/decisions/net-serve-cells-default-off.md`.
+    pub serve_cells: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -666,6 +795,13 @@ pub const IPC_DEFAULT_API: &[&str] = &[
     "eth", "net", "web3", "txpool", "admin", "debug", "XDPoS", "perm", "miner",
 ];
 
+/// The IPC namespaces of a `--rpc.validator` node, both the default and the only names `--ipc.api` may
+/// list there: the operator controls of [`IPC_DEFAULT_API`] without `debug`, plus `health`. Any
+/// other namespace (`debug`, `trace`, `personal`, history and relay namespaces) is a startup error.
+pub const VALIDATOR_IPC_API: &[&str] = &[
+    "eth", "net", "web3", "txpool", "admin", "XDPoS", "perm", "miner", "health",
+];
+
 /// `[txpool]`: geth-XDC `--txpool.*` (`cmd/utils/flags.go:487-528`); a zero value means the
 /// default, as geth `legacypool.Config.sanitize`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -678,6 +814,12 @@ pub struct TxPool {
     pub account_queue: u64,
     pub global_queue: u64,
     pub lifetime_secs: u64,
+    /// `--txpool.max-tx-gas`: refuse a pool transaction above this gas; 0 keeps the protocol cap only.
+    pub max_tx_gas: u64,
+    /// `--txpool.max-tx-size`: refuse a pool transaction above this many bytes; at most 131072
+    /// (the default).
+    #[schemars(range(min = 1, max = 131072))]
+    pub max_tx_size: u64,
     /// Remote transaction ingress (`--txpool.ingress`): `all` (the default), `trusted`
     /// (only from trusted and static peers) or `none`. Blocks, consensus messages, local RPC
     /// submissions and the validators' sign transactions (to 0x89 or 0x90) are never limited.
@@ -722,9 +864,6 @@ pub struct TxPool {
     pub rejournal_secs: u64,
 }
 
-/// The values of [`TxPool::ingress`].
-pub const TX_INGRESS: [&str; 3] = ["all", "trusted", "none"];
-
 /// Who remote transactions are taken from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TxIngress {
@@ -745,15 +884,19 @@ impl TxIngress {
     }
 }
 
+fn parse_who(key: &str, v: &str) -> Result<TxIngress, ConfigError> {
+    match v {
+        "all" => Ok(TxIngress::All),
+        "trusted" => Ok(TxIngress::Trusted),
+        "none" => Ok(TxIngress::None),
+        v => Err(invalid(key, v, "all, trusted or none")),
+    }
+}
+
 impl TxPool {
     /// The parsed [`TxPool::gossip`], as the same type as [`TxIngress`] (who, not from whom).
     pub fn tx_gossip(&self) -> Result<TxIngress, ConfigError> {
-        match self.gossip.as_str() {
-            "all" => Ok(TxIngress::All),
-            "trusted" => Ok(TxIngress::Trusted),
-            "none" => Ok(TxIngress::None),
-            v => Err(invalid("txpool.gossip", v, "all, trusted or none")),
-        }
+        parse_who("txpool.gossip", &self.gossip)
     }
 
     /// The parsed [`TxPool::gossip_mode`].
@@ -772,15 +915,9 @@ impl TxPool {
 
     /// The parsed [`TxPool::ingress`].
     pub fn tx_ingress(&self) -> Result<TxIngress, ConfigError> {
-        match self.ingress.as_str() {
-            "all" => Ok(TxIngress::All),
-            "trusted" => Ok(TxIngress::Trusted),
-            "none" => Ok(TxIngress::None),
-            v => Err(invalid("txpool.ingress", v, "all, trusted or none")),
-        }
+        parse_who("txpool.ingress", &self.ingress)
     }
 
-    /// The parsed [`TxPool::locals`]; none with `nolocals`.
     /// The parsed `--txpool.priority-senders`.
     pub fn priority_addrs(&self) -> Result<Vec<alloy_primitives::Address>, ConfigError> {
         self.priority_senders
@@ -827,6 +964,8 @@ impl TxPool {
             account_queue: self.account_queue,
             global_queue: self.global_queue,
             lifetime_secs: self.lifetime_secs,
+            max_tx_gas: self.max_tx_gas,
+            max_tx_size: self.max_tx_size,
         }
         .sanitized()
     }
@@ -843,6 +982,8 @@ impl Default for TxPool {
             account_queue: d.account_queue,
             global_queue: d.global_queue,
             lifetime_secs: d.lifetime_secs,
+            max_tx_gas: d.max_tx_gas,
+            max_tx_size: d.max_tx_size,
             ingress: "all".into(),
             gossip: "all".into(),
             gossip_mode: "sqrt".into(),
@@ -868,11 +1009,32 @@ pub struct Mining {
     pub mine: bool,
     /// `--mine.shadow`: build and sign every turn, never broadcast or import (any network).
     pub shadow: bool,
+    /// `--mine.mainnet`: acknowledge real block production on XDC mainnet (chain id 50). `--mine` there
+    /// is refused without it; every other producer check still applies.
+    pub mainnet: bool,
     pub etherbase: Option<String>,
     /// File with the account password. The password itself is never a flag or a key.
     pub password_file: Option<PathBuf>,
     /// Keystore file of the validator key (`--keystore`). Block production needs it and the password file.
     pub keystore: Option<PathBuf>,
+    /// `--mine.pq-key`: devnet only, the ML-DSA-65 seal keystore `<prefix>-seal.json`; its
+    /// `-vote.json` and `-timeout.json` siblings are read too. Refused on chain ids 50 and 51, without the
+    /// `pq-devnet` build feature and on a chain spec without `pqDevnet`.
+    pub pq_key: Option<PathBuf>,
+    /// `--mine.pq-profile-key`: lab only (a `pq-profiles-lab` build), the keystore file of the key that signs
+    /// under a post-quantum signature profile row of a custom genesis; the `--password` password opens it.
+    /// Never read from a config file and not in its schema: only the flag sets it.
+    #[cfg(feature = "pq-profiles-lab")]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pq_profile_key: Option<PathBuf>,
+    /// `--mine.pq-leaf-log-strict`: lab only (a `pq-profiles-lab` build), refuse to start the profile signer
+    /// on a leaf log that is behind the safety record instead of warning. On by default. Set false to warn
+    /// and start. Never read from a config file and not in its schema: only the flag sets it.
+    #[cfg(feature = "pq-profiles-lab")]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pq_leaf_log_strict: bool,
     pub unlock: Vec<String>,
     /// The signer's quiet window in seconds (`--miner.quietwindow`, ADR-010 section 8). Only a value
     /// at or above the network's (`ChainSpec::quiet_window`) is accepted.
@@ -880,6 +1042,10 @@ pub struct Mining {
     /// A shorter first wait for a planned key handover (`--miner.handover`, ADR-010 section 8).
     /// Below the quiet window it is allowed down to 0; a sighting of our key still restarts the full window.
     pub handover: Option<u64>,
+    /// `--miner.coldstart` (ADR-010 section 16): private networks only. Until a valid vote or timeout is heard,
+    /// connected time with enough peers counts toward the quiet window, so a network whose signers were all
+    /// stopped at once can start again. Ignored and refused on chain ids 50 and 51. `xone network init` sets it.
+    pub cold_start: bool,
     /// The producer's gas ceiling (`--miner.gaslimit`, geth `Config.GasCeil`). On a chain with the
     /// `DynamicGasLimitBlock` row: the limit itself below the row, a target stepped toward by at most
     /// `parent / 1024 - 1` per block from it. Not read on a chain without the row. Unset is geth's
@@ -895,6 +1061,11 @@ pub struct Mining {
     /// `--builder.extradata`: the `extraData` of the Engine API payloads this node builds,
     /// at most 32 bytes (the Ethereum header limit). Unset is empty.
     pub builder_extradata: Option<String>,
+    /// `--builder.max-blobs` (alias `--miner.maxblobs`): the most blobs an Engine API payload this
+    /// node builds may carry. Unset is the active fork's maximum (the blob schedule, BPO forks
+    /// included). A value above that maximum is clamped to it; 0 builds payloads without blobs.
+    /// Ethereum rules only.
+    pub builder_max_blobs: Option<u64>,
     /// `--signer.remote`: URL of an external signer.
     pub signer_remote: Option<String>,
     /// `--signer.address`: validator address the remote signer must hold.
@@ -912,6 +1083,9 @@ pub struct Mining {
     pub signer_tls_key: Option<PathBuf>,
     /// `--signer.tls-key-password`: file holding the key password (never the password itself).
     pub signer_tls_key_password: Option<PathBuf>,
+    /// `--signer.tls.policy`: TLS policy for the remote-signer client.
+    #[schemars(extend("enum" = ["compatible", "tls13", "pq-only", "mlkem1024"]))]
+    pub signer_tls_policy: String,
     /// `--signer.allow-http`: development-only plaintext HTTP to a non-loopback host.
     /// Refused on public mainnets (XDC chain id 50 and Ethereum chain id 1).
     pub signer_allow_http: bool,
@@ -932,6 +1106,9 @@ pub struct Logging {
     /// `--debug.logslowblock` as a Go duration: log each imported block slower than this; 0 logs
     /// every block, a negative value is off (geth-XDC semantics and default).
     pub slow_block: String,
+    /// `--debug.logslowblock.tx` as a Go duration: a logged block lists each transaction that took
+    /// at least this long (`slow_txs`, at most 16); a negative value is off (the default).
+    pub slow_tx: String,
     /// `--tracing.otlp`: OTLP/HTTP collector (`http://` or `https://`). Off when unset.
     pub otlp: Option<String>,
     /// `--tracing.otlp.queue`: bounded export queue. A full queue drops the span.
@@ -1020,6 +1197,17 @@ impl Logging {
         })
     }
 
+    /// The per-transaction slow threshold; `None` is off.
+    pub fn slow_tx_threshold(&self) -> Result<Option<std::time::Duration>, ConfigError> {
+        crate::observe::slow::parse_duration(&self.slow_tx).map_err(|_| {
+            invalid(
+                "debug.logslowblock.tx",
+                &self.slow_tx,
+                "a Go duration: 10ms, 0 (every transaction) or -1ns (off)",
+            )
+        })
+    }
+
     /// The slow-block threshold; `None` is off.
     pub fn slow_block_threshold(&self) -> Result<Option<std::time::Duration>, ConfigError> {
         crate::observe::slow::parse_duration(&self.slow_block).map_err(|_| {
@@ -1040,6 +1228,9 @@ impl Logging {
 pub struct PprofPush {
     pub url: Option<String>,
     pub interval_secs: u64,
+    /// `--pprof.push.allow-plaintext`: send `XONE_PPROF_PUSH_AUTH` over `http://` to a
+    /// non-loopback host (with a WARN). Off by default: such a start is refused.
+    pub allow_plaintext: bool,
 }
 
 impl Default for PprofPush {
@@ -1047,6 +1238,7 @@ impl Default for PprofPush {
         Self {
             url: None,
             interval_secs: 60,
+            allow_plaintext: false,
         }
     }
 }
@@ -1091,6 +1283,8 @@ pub struct Limits {
     pub rpc_response_bytes: u64,
     /// Gas cap of `eth_call` and `eth_estimateGas`; 0 is no cap.
     pub rpc_gas_cap: u64,
+    /// What the `pending` tag returns (`--rpc.pending-block`): `full`, `empty` or `none`.
+    pub rpc_pending_block: PendingBlock,
     /// Fee cap in ether of a transaction sent over RPC; 0 is no cap.
     pub rpc_tx_fee_cap: f64,
     /// Admit legacy transactions without EIP-155 replay protection over RPC.
@@ -1103,8 +1297,32 @@ pub struct Limits {
     pub rpc_slow_ms: u64,
     /// `--rpc.rangelimit`: max `eth_getLogs` / `trace_filter` / `debug_getModifiedAccountsByNumber` / `debug_getModifiedAccountsByHash` block range; 0 is no limit.
     pub rpc_range_limit: u64,
+    /// `--rpc.proof-views-mb`: memory the state views of `eth_getProof` and snap serving may use
+    /// together, so proofs at several blocks each keep their view; 0 keeps one view.
+    pub rpc_proof_views_mb: u64,
     /// `--rpc.logs.maxresults`: max logs a query may return; 0 is no limit.
     pub rpc_logs_max_results: u64,
+    /// `--rpc.logquerylimit`: most addresses, and alternatives per topic position, of one log filter; 0 is no cap.
+    #[schemars(range(min = 0))]
+    pub rpc_log_query_limit: u64,
+    /// `--rpc.max-filters`: most polling filters (`eth_newFilter` and kin) per transport.
+    #[schemars(range(min = 1, max = 1_000_000))]
+    pub rpc_filters_max: u64,
+    /// `--rpc.max-subscriptions-per-connection`: most `eth_subscribe` subscriptions on one connection.
+    #[schemars(range(min = 1, max = 1_000_000))]
+    pub rpc_subs_per_conn: u64,
+    /// `--rpc.evm-memory-limit`: most bytes of EVM memory one `eth_call`, `eth_estimateGas` or trace
+    /// may use; 0 adds no cap.
+    pub rpc_call_memory_bytes: u64,
+    /// `--http.readtimeout`: time to receive the whole body of an HTTP request.
+    #[schemars(range(min = 1))]
+    pub rpc_http_read_timeout_ms: u64,
+    /// `--http.readheadertimeout`: time to receive the head of an HTTP request.
+    #[schemars(range(min = 1))]
+    pub rpc_http_read_header_timeout_ms: u64,
+    /// `--http.writetimeout`: longest time an RPC write (HTTP, WebSocket or IPC) may make no progress.
+    #[schemars(range(min = 1))]
+    pub rpc_http_write_timeout_ms: u64,
     /// `--rpc.trace.maxitems`: most items in one `debug_traceCallMany` or `debug_traceSequence` request; 0 is no limit.
     pub rpc_trace_max_items: u64,
     /// `--rpc.bucket.burst`: per-client token-bucket burst in cost units.
@@ -1151,9 +1369,9 @@ pub struct Limits {
 }
 
 macro_rules! defaults {
-    ($t:ty { $($f:ident : $v:expr),* $(,)? }) => {
+    ($t:ty { $($(#[$m:meta])* $f:ident : $v:expr),* $(,)? }) => {
         impl Default for $t {
-            fn default() -> Self { Self { $($f: $v),* } }
+            fn default() -> Self { Self { $($(#[$m])* $f: $v),* } }
         }
     };
 }
@@ -1173,10 +1391,12 @@ defaults!(Config {
     identity: None,
     pid_file: None,
     override_genesis: None,
+    fork_overrides: Default::default(),
     chainspec: None,
     shadow_replay: None,
     shadow_replay_expect: None,
     chainspec_update: false,
+    chainspec_strict: false,
     ethstats: None,
     ethstats_allow_plaintext: false,
     sync: SyncCfg::default(),
@@ -1184,7 +1404,14 @@ defaults!(Config {
     http: Http::default(),
     graphql: false,
     exec_parallel: false,
+    exec_backend: None,
     debug_rpc_consensus_url: None,
+    debug_engine_record: false,
+    engine_vops_profiles: false,
+    debug_engine_skip_fcu: 0,
+    debug_engine_skip_new_payload: 0,
+    debug_engine_reorg_every: 0,
+    debug_engine_reorg_depth: 0,
     vmtrace: None,
     vmtrace_jsonconfig: None,
     history_tx_state: false,
@@ -1223,6 +1450,11 @@ defaults!(Config {
     authrpc: AuthRpc::default(),
     ipc: Ipc::default(),
     mining: Mining::default(),
+    pq_epoch_prover: crate::services::pq_epoch_prover::EpochProverConfig {
+        enabled: false,
+        threads: 1,
+        backend: crate::services::pq_epoch_prover::EpochProverBackendKind::None,
+    },
     txpool: TxPool::default(),
     logging: Logging::default(),
     metrics: Listen::default(),
@@ -1232,20 +1464,21 @@ defaults!(Config {
     metrics_categories: 0x7f,
     permissions_accounts: None,
     builder_disallow: None,
-    kafka: KafkaCfg::default(),
+    rpc_send_policy: None,
+    rpc_send_policy_journal: None,
+    rpc_send_policy_warn_only: false,
     rpc_record: None,
     rpc_endpoints: vec![],
     rpc_acl: None,
+    rpc_tls_policy: "compatible".into(),
     rpc_historical: None,
     rpc_txforward: None,
     rpc_txforward_local: true,
+    rpc_validator: false,
+    rpc_trace_workers: None,
+    rpc_trace_parallel_min_txs: 8,
     pprof: Listen::default(),
     pprof_push: PprofPush::default(),
-    mcp: Listen {
-        enabled: false,
-        addr: "127.0.0.1".into(),
-        port: 8755
-    },
     ui: Listen {
         enabled: false,
         addr: "127.0.0.1".into(),
@@ -1283,19 +1516,11 @@ defaults!(Dev {
     alloc: None,
     order: "fees".to_owned(),
     hardfork: "mainnet".to_owned(),
-    explorer: false,
-    explorer_addr: "127.0.0.1".into(),
-    explorer_port: 3000,
     fork: None,
     fork_block: None,
     fork_cache: None,
     fork_tx: None,
     fork_tx_after: false
-});
-defaults!(KafkaCfg {
-    brokers: None,
-    topic: "xone.chain".into(),
-    checkpoint: None,
 });
 defaults!(MetricsPush {
     url: None,
@@ -1310,6 +1535,7 @@ defaults!(MetricsPush {
     influx_token_file: None,
     influx_organization: String::new(),
     influx_bucket: String::new(),
+    influx_allow_plaintext: false,
 });
 defaults!(SyncCfg {
     mode: SyncMode::Full,
@@ -1318,6 +1544,9 @@ defaults!(SyncCfg {
     halt_block: None,
     halt_time: None,
     snap_pins: None,
+    snap_pin_chain: false,
+    snap_builtin_root: false,
+    snap_fallback_full_after: 0,
     snap_gap_rpc: None,
     snap_beacon: None,
     era_path: None,
@@ -1334,7 +1563,12 @@ defaults!(SyncCfg {
     prune: None,
     minimal: false,
     overlap: false,
+    batch_blocks: 0,
+    commit_per_run: false,
     cache_mb: 4096,
+    trie_cache_mb: 0,
+    warm_start: false,
+    keccak_lanes: false,
     cache_nocap: false,
     cache_prewarm_pool: false,
     witness_precompute: 0,
@@ -1359,6 +1593,14 @@ defaults!(SyncCfg {
     retain_logs: "".into(),
 });
 impl P2p {
+    /// Copy the peer and handshake limits into the peer manager's config (node and snap sync).
+    pub fn apply_peer_limits(&self, pc: &mut xone_net::peers::Config) {
+        pc.max_peers = self.max_peers as usize;
+        pc.max_handshakes = self.max_pending_peers;
+        pc.max_inbound_per_prefix = self.inbound_per_prefix;
+        pc.max_outbound_per_group = self.outbound_per_group;
+    }
+
     /// UDP discovery (and the built-in boot nodes and DNS tree) off: `--nodiscover`, or
     /// `--p2p.onlynet proxy`, where every peer is reached through the proxy.
     pub fn discovery_off(&self) -> bool {
@@ -1370,19 +1612,26 @@ defaults!(P2p {
     port: 30303,
     discovery_port: None,
     max_peers: 50,
+    max_pending_peers: xone_net::peers::MAX_HANDSHAKES,
     inbound_per_prefix: xone_net::peers::MAX_INBOUND_PER_PREFIX,
     outbound_per_group: 0,
     max_upload_gib: 0,
     max_upload_bytes: 0,
     no_discover: false,
     no_drop: false,
+    client_enr: false,
     permissions_nodes: None,
+    denylist: None,
+    denylist_persist: false,
     nat: None,
+    nodekey: None,
+    nodekeyhex: None,
     addr: None,
     netrestrict: None,
     asmap: None,
     proxy: None,
     onlynet: String::new(),
+    rlpx_pq: String::new(),
     bootnodes: vec![],
     discovery_dns: vec![],
     required_blocks: vec![],
@@ -1391,7 +1640,10 @@ defaults!(P2p {
     standard_ping: false,
     discv5: false,
     discv4: true,
-    offer_snap2: false
+    offer_snap2: false,
+    eth73: false,
+    eth_tx_sender_announce: false,
+    serve_cells: false
 });
 defaults!(Http {
     enabled: false,
@@ -1440,15 +1692,23 @@ defaults!(Ipc {
 defaults!(Mining {
     mine: false,
     shadow: false,
+    mainnet: false,
     etherbase: None,
     password_file: None,
     keystore: None,
+    pq_key: None,
+    #[cfg(feature = "pq-profiles-lab")]
+    pq_profile_key: None,
+    #[cfg(feature = "pq-profiles-lab")]
+    pq_leaf_log_strict: true,
     unlock: vec![],
     quiet_window: None,
     handover: None,
+    cold_start: false,
     gas_limit: None,
     gas_floor: None,
     builder_extradata: None,
+    builder_max_blobs: None,
     signer_remote: None,
     signer_address: None,
     signer_timeout_ms: None,
@@ -1457,6 +1717,7 @@ defaults!(Mining {
     signer_tls_cert: None,
     signer_tls_key: None,
     signer_tls_key_password: None,
+    signer_tls_policy: "compatible".into(),
     signer_allow_http: false,
     signer_token_file: None
 });
@@ -1465,6 +1726,7 @@ defaults!(Logging {
     format: "text".into(),
     vmodule: String::new(),
     slow_block: "-1ns".into(),
+    slow_tx: "-1ns".into(),
     otlp: None,
     otlp_queue: 1024,
     logs_otlp: None,
@@ -1490,14 +1752,23 @@ defaults!(Limits {
     rpc_batch_items: 100,
     rpc_response_bytes: 20 << 20,
     rpc_gas_cap: 50_000_000,
+    rpc_pending_block: PendingBlock::Full,
     rpc_tx_fee_cap: 1.0,
     rpc_allow_unprotected_txs: false,
     rpc_xdc_prefix: false,
     rpc_evm_timeout_ms: 5_000,
     rpc_slow_ms: 0,
     rpc_range_limit: 10_000,
+    rpc_proof_views_mb: 0,
     rpc_logs_max_results: 10_000,
     rpc_trace_max_items: 1_000,
+    rpc_log_query_limit: 1_000,
+    rpc_filters_max: 1_024,
+    rpc_subs_per_conn: 128,
+    rpc_call_memory_bytes: 0,
+    rpc_http_read_timeout_ms: 30_000,
+    rpc_http_read_header_timeout_ms: 30_000,
+    rpc_http_write_timeout_ms: 30_000,
     rpc_bucket_burst: 400,
     rpc_bucket_rate: 200,
     rpc_bucket_scope: "client".into(),
@@ -1576,26 +1847,8 @@ fn invalid(key: &str, value: &str, why: &'static str) -> ConfigError {
     }
 }
 
-/// A byte count: plain bytes or a number with a binary suffix, `KB`/`KiB`, `MB`/`MiB`,
-/// `GB`/`GiB`, `TB`/`TiB` (all powers of 1024, as MDBX sizes are).
-pub fn parse_byte_size(v: &str) -> Option<u64> {
-    let t = v.trim();
-    let split = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
-    let (n, unit) = t.split_at(split);
-    let n: u64 = n.parse().ok()?;
-    let shift = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 0,
-        "k" | "kb" | "kib" => 10,
-        "m" | "mb" | "mib" => 20,
-        "g" | "gb" | "gib" => 30,
-        "t" | "tb" | "tib" => 40,
-        _ => return None,
-    };
-    n.checked_mul(1u64.checked_shl(shift)?)
-}
-
 fn byte_size(key: &str, v: &str) -> Result<u64, ConfigError> {
-    parse_byte_size(v).ok_or_else(|| invalid(key, v, "bytes, or a number with KB, MB, GB or TB"))
+    parse_size(v, 0).ok_or_else(|| invalid(key, v, "bytes, or a number with KB, MB, GB or TB"))
 }
 
 fn num<T: std::str::FromStr>(key: &str, v: &str) -> Result<T, ConfigError> {
@@ -1615,43 +1868,29 @@ fn bucket_num(key: &str, v: &str) -> Result<u64, ConfigError> {
     }
 }
 
-/// A Go `time.ParseDuration` value (`5s`, `1m30s`, `250ms`, `0`) in whole milliseconds.
+/// A count of at least 1.
+fn pos_num(key: &str, v: &str) -> Result<u64, ConfigError> {
+    match num::<u64>(key, v)? {
+        0 => Err(invalid(key, v, "must be at least 1")),
+        n => Ok(n),
+    }
+}
+
+/// A duration of at least 1 ms, in milliseconds.
+fn pos_dur(key: &str, v: &str) -> Result<u64, ConfigError> {
+    match go_duration_ms(v).ok_or_else(|| invalid(key, v, "a duration such as 30s"))? {
+        0 => Err(invalid(key, v, "must be at least 1ms")),
+        n => Ok(n),
+    }
+}
+
+/// A Go `time.ParseDuration` value (`5s`, `1m30s`, `250ms`, `0`) in whole milliseconds; `None` when
+/// malformed, negative or beyond `u64`.
 fn go_duration_ms(v: &str) -> Option<u64> {
-    if v == "0" {
-        return Some(0);
-    }
-    let mut rest = v;
-    let mut ns: u128 = 0;
-    if rest.is_empty() {
-        return None;
-    }
-    while !rest.is_empty() {
-        let digits = rest
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .unwrap_or(rest.len());
-        let (n, tail) = rest.split_at(digits);
-        let unit_len = tail
-            .find(|c: char| c.is_ascii_digit() || c == '.')
-            .unwrap_or(tail.len());
-        let (unit, next) = tail.split_at(unit_len);
-        let scale: f64 = match unit {
-            "ns" => 1.0,
-            "us" | "µs" => 1e3,
-            "ms" => 1e6,
-            "s" => 1e9,
-            "m" => 60e9,
-            "h" => 3600e9,
-            _ => return None,
-        };
-        let n: f64 = n.parse().ok()?;
-        let part = n * scale;
-        if !part.is_finite() || part > 1e30 {
-            return None;
-        }
-        ns += format!("{part:.0}").parse::<u128>().ok()?;
-        rest = next;
-    }
-    u64::try_from(ns / 1_000_000).ok()
+    crate::observe::slow::parse_duration(v)
+        .ok()
+        .flatten()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
 /// A `--synctarget` value: `0x` and 64 hex digits.
@@ -1662,6 +1901,24 @@ pub fn target_hash(v: &str) -> Option<alloy_primitives::B256> {
 }
 
 impl Config {
+    /// True when `--rpc.trace-workers` or `--rpc.trace-parallel-min-txs` is set (the default of the
+    /// second is 8). Both are deprecated no-ops since the JS tracer was removed.
+    pub fn trace_flags_ignored(&self) -> bool {
+        self.rpc_trace_workers.is_some() || self.rpc_trace_parallel_min_txs != 8
+    }
+
+    /// The engine of the block executor's plain EVM transactions: `--exec.backend` when given
+    /// (refused when this build does not carry it), otherwise evm2 on every chain, the XDC
+    /// networks included, in a build that carries it, and revm in a build without it.
+    pub fn exec_engine(&self) -> Result<xone_evm::api::Engine, String> {
+        use xone_evm::api::Engine;
+        match self.exec_backend.as_deref() {
+            Some(s) => Engine::select(s),
+            None if Engine::Evm2.built() => Ok(Engine::Evm2),
+            None => Ok(Engine::Revm),
+        }
+    }
+
     /// The sync stop settings, checked: a target is a hash, needs full sync, and neither stop
     /// setting goes with `--mine`.
     pub fn sync_stop(&self) -> Result<(Option<alloy_primitives::B256>, bool), ConfigError> {
@@ -1777,6 +2034,14 @@ fn sync_mode(key: &str, v: &str) -> Result<SyncMode, ConfigError> {
 /// `full` and `minimal` presets keep. Above the 3213-block state floor.
 pub const ETH_PRUNE_DISTANCE: u64 = 10_064;
 
+/// File in the datadir that records `disk` when a new datadir took the disk state by default.
+pub const STATE_MODE_FILE: &str = "state-mode";
+
+/// Whether `datadir` records the disk state ([`STATE_MODE_FILE`]).
+pub fn recorded_state_disk(datadir: &std::path::Path) -> bool {
+    std::fs::read_to_string(datadir.join(STATE_MODE_FILE)).is_ok_and(|t| t.trim() == "disk")
+}
+
 impl Config {
     /// Expand a `--prune` preset into the history settings that are still at their
     /// defaults, so an explicit `--history.*`, `--gcmode` or file value is kept.
@@ -1887,6 +2152,87 @@ impl Config {
             .unwrap_or(self.ethereum_chain.is_some())
     }
 
+    /// An XDC mainnet (50) or Apothem (51) config with no custom genesis, chain spec or `--dev`.
+    fn xdc_public_chain(&self) -> bool {
+        !self.dev.enabled
+            && self.ethereum_chain.is_none()
+            && !self.ephemery
+            && self.override_genesis.is_none()
+            && self.chainspec.is_none()
+            && match self.profile {
+                Some(p) => matches!(p, Profile::Mainnet | Profile::Apothem),
+                None => matches!(self.network_id, None | Some(50)),
+            }
+    }
+
+    /// Whether the head state is on disk for a tool that opens an existing datadir with no
+    /// `--state.disk` flag: the flag when given, an Ethereum chain, else the mode the datadir
+    /// records ([`STATE_MODE_FILE`]), honoured only on an XDC public chain like
+    /// [`Self::resolve_state_disk`].
+    pub fn offline_state_disk(&self) -> bool {
+        self.sync.state_disk.unwrap_or_else(|| {
+            self.ethereum_chain.is_some()
+                || (self.xdc_public_chain() && recorded_state_disk(&self.datadir))
+        })
+    }
+
+    /// Fix `--state.disk` when it is unset, before anything opens the datadir. A new XDC mainnet
+    /// or Apothem datadir takes the disk state; an existing one keeps the mode it was made with
+    /// (`state-mode` in the datadir, else the memory state of every build before the flip).
+    /// Returns whether the datadir is new and its mode should be recorded: the caller does that
+    /// with [`Self::record_state_mode`] once the start is accepted, so a restart with no flag
+    /// finds it and a refused start writes nothing. `--state.disk=false` and `=true` are
+    /// never overridden.
+    pub fn resolve_state_disk(&mut self) -> bool {
+        if self.sync.state_disk.is_some() || self.ethereum_chain.is_some() || self.dev.enabled {
+            return false;
+        }
+        let file = self.datadir.join(STATE_MODE_FILE);
+        // the file is only ever written for an XDC public chain, so it says nothing for another
+        // one (a datadir copied from another chain can carry it)
+        let (on, record) = match std::fs::read_to_string(&file) {
+            Ok(t) if self.xdc_public_chain() => (t.trim() == "disk", false),
+            _ if self.datadir.join("xone").exists() => (false, false),
+            _ => {
+                let on = self.xdc_public_chain();
+                (on, on)
+            }
+        };
+        self.sync.state_disk = Some(on);
+        record
+    }
+
+    /// Record the disk state of a new datadir (`state-mode`), after [`Self::resolve_state_disk`]
+    /// asked for it and the start passed its checks.
+    pub fn record_state_mode(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.datadir)?;
+        std::fs::write(self.datadir.join(STATE_MODE_FILE), "disk\n")
+    }
+
+    /// Whether import overlaps a block with its parent's commit: `--sync.overlap`, except on the
+    /// disk state. There each flush undoes the held diff, prunes the trie and applies the diff
+    /// again, which reads the pruned nodes back: the commit takes 2.2x as long and the import
+    /// 1.2x as long as without overlap (Hoodi 1..1000).
+    pub fn overlap_enabled(&self) -> bool {
+        self.sync.overlap && !self.state_disk()
+    }
+
+    /// The start-up warning for `--sync.overlap` on the disk state, where it is ignored.
+    pub fn overlap_warning(&self) -> Option<&'static str> {
+        (self.sync.overlap && self.state_disk()).then_some(
+            "--sync.overlap is ignored with --state.disk: overlap makes the disk-state import slower and its commit 2x longer; the block waits for its parent's commit",
+        )
+    }
+
+    /// The start-up warning for the retired net2040 profile (`--net2040`, `--network net2040`):
+    /// its nodes stopped on 2026-12-01, so a node on it finds no peers and does not sync. A custom
+    /// genesis with chain id 2040 is not warned.
+    pub fn sunset_warning(&self) -> Option<&'static str> {
+        (self.profile == Some(Profile::Net2040)).then_some(
+            "net2040 was retired on 2026-12-01 and has no public peers, so this node will not sync; use --apothem for a public test network",
+        )
+    }
+
     /// The public mainnet this config would run, if any.
     ///
     /// Identified the same way the node picks a built-in chain: `--chain mainnet` is
@@ -1917,14 +2263,56 @@ impl Config {
         }
     }
 
+    /// The public or XDC network `--engine.vops-profiles` is refused on, if this is one: Ethereum
+    /// mainnet, Sepolia, Hoodi, and any XDC network (a built-in XDC profile, chain id 50 or 51, or
+    /// the XDC mainnet default). A custom genesis with its own chain id and `--dev` pass.
+    fn vops_refused_on(&self) -> Option<&'static str> {
+        if self.dev.enabled {
+            return None;
+        }
+        if let Some(eth) = self.ethereum_chain {
+            return Some(match eth {
+                EthereumNetwork::Mainnet => "Ethereum mainnet (chain id 1)",
+                EthereumNetwork::Sepolia => "Sepolia (chain id 11155111)",
+                EthereumNetwork::Hoodi => "Hoodi (chain id 560048)",
+            });
+        }
+        if self.profile.is_some() {
+            return Some("an XDC network");
+        }
+        match self.network_id {
+            Some(1) => return Some("Ethereum mainnet (chain id 1)"),
+            Some(11_155_111) => return Some("Sepolia (chain id 11155111)"),
+            Some(560_048) => return Some("Hoodi (chain id 560048)"),
+            Some(50 | 51) => return Some("an XDC network (chain id 50 or 51)"),
+            _ => {}
+        }
+        (self.override_genesis.is_none() && self.network_id.is_none())
+            .then_some("XDC mainnet (the default network)")
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.limits.check_gpo()?;
+        self.rpc_tls_policy().map_err(ConfigError::Other)?;
+        self.signer_tls_policy().map_err(ConfigError::Other)?;
         if let Some(path) = &self.builder_disallow {
             xone_rpc::flashbots::load_disallow(path).map_err(|e| ConfigError::Invalid {
                 key: "builder.disallow".to_owned(),
                 value: format!("{}: {e}", path.display()),
                 why: "a JSON array of 0x addresses",
             })?;
+        }
+        if let Some(path) = &self.rpc_send_policy {
+            let journal = self
+                .rpc_send_policy_journal
+                .clone()
+                .unwrap_or_else(|| xone_rpc::send_policy::SendPolicy::default_journal(path));
+            xone_rpc::send_policy::SendPolicy::open(path, &journal, self.rpc_send_policy_warn_only)
+                .map_err(|e| ConfigError::Invalid {
+                    key: "rpc.send-policy".to_owned(),
+                    value: format!("{}: {e}", path.display()),
+                    why: "a send-policy rule file",
+                })?;
         }
         if self.ephemery {
             let Some(path) = self.override_genesis.as_ref() else {
@@ -1951,6 +2339,23 @@ impl Config {
                     why: "not the current Ephemery genesis: download the new release and wipe the datadir",
                 }
             })?;
+        }
+        if !self.fork_overrides.is_empty() && self.chainspec.is_some() {
+            return Err(invalid(
+                "override",
+                &self.fork_overrides.keys().cloned().collect::<Vec<_>>().join(","),
+                "fork time overrides do not apply with --chainspec: set the times in the fork table",
+            ));
+        }
+        if !self.fork_overrides.is_empty()
+            && (self.profile.is_some()
+                || (self.ethereum_chain.is_none() && self.override_genesis.is_none()))
+        {
+            return Err(invalid(
+                "override",
+                &self.fork_overrides.keys().cloned().collect::<Vec<_>>().join(","),
+                "fork time overrides need --chain or --override.genesis of an Ethereum chain, not an XDC network",
+            ));
         }
         if let (Some(eth), Some(_)) = (self.ethereum_chain, self.profile) {
             return Err(invalid(
@@ -1990,7 +2395,7 @@ impl Config {
                 "client or transport",
             ));
         }
-        let positive: [(&str, u64); 12] = [
+        let positive: [(&str, u64); 17] = [
             ("limits.rpc_http_connections", l.rpc_http_connections.into()),
             ("limits.rpc_http_in_flight", l.rpc_http_in_flight.into()),
             ("limits.rpc_ws_connections", l.rpc_ws_connections.into()),
@@ -2003,6 +2408,20 @@ impl Config {
             ("limits.rpc_bucket_burst", l.rpc_bucket_burst),
             ("limits.rpc_bucket_global_rate", l.rpc_bucket_global_rate),
             ("limits.rpc_bucket_global_burst", l.rpc_bucket_global_burst),
+            ("limits.rpc_filters_max", l.rpc_filters_max),
+            ("limits.rpc_subs_per_conn", l.rpc_subs_per_conn),
+            (
+                "limits.rpc_http_read_timeout_ms",
+                l.rpc_http_read_timeout_ms,
+            ),
+            (
+                "limits.rpc_http_read_header_timeout_ms",
+                l.rpc_http_read_header_timeout_ms,
+            ),
+            (
+                "limits.rpc_http_write_timeout_ms",
+                l.rpc_http_write_timeout_ms,
+            ),
         ];
         for (k, v) in [
             ("limits.rpc_bucket_rate", l.rpc_bucket_rate),
@@ -2056,6 +2475,47 @@ impl Config {
         ] {
             if v > 100 {
                 return Err(invalid(k, &v.to_string(), "a percent: 0 to 100"));
+            }
+        }
+        // the range checks `set` makes for these flags, also for a value from the config file
+        let push = self.pprof_push.interval_secs;
+        if !(10..=3600).contains(&push) {
+            return Err(invalid(
+                "pprof_push.interval_secs",
+                &push.to_string(),
+                "10 to 3600 seconds",
+            ));
+        }
+        for (k, v) in [
+            ("db_autocompact_interval", self.db_autocompact_interval),
+            ("prune_trigger_cooldown", self.prune_trigger_cooldown),
+            ("snapshot_keep", u64::from(self.snapshot_keep)),
+        ] {
+            if v == 0 {
+                return Err(invalid(k, "0", "at least 1"));
+            }
+        }
+        if self.sync.db_segment_readers > 4096 {
+            return Err(invalid(
+                "sync.db_segment_readers",
+                &self.sync.db_segment_readers.to_string(),
+                "at most 4096 (each is an open file)",
+            ));
+        }
+        if self.p2p.nodekey.is_some() && self.p2p.nodekeyhex.is_some() {
+            return Err(invalid(
+                "nodekeyhex",
+                "<set>",
+                "give --nodekey or --nodekeyhex, not both",
+            ));
+        }
+        if let Some(h) = &self.p2p.nodekeyhex {
+            if crate::p2p::parse_key_hex(h).is_err() {
+                return Err(invalid(
+                    "nodekeyhex",
+                    "<set>",
+                    "64 hex digits of a valid secp256k1 key",
+                ));
             }
         }
         // funding options make sense on a --dev chain only, never on a real network
@@ -2130,13 +2590,6 @@ impl Config {
                     "list each host name; a wildcard would let any DNS name reach the page",
                 ));
             }
-        }
-        if !d.enabled && d.explorer {
-            return Err(invalid(
-                "dev.explorer",
-                "true",
-                "the local explorer is a --dev option; set --dev or remove it",
-            ));
         }
         if !d.enabled && d.fork.is_some() {
             return Err(invalid(
@@ -2264,6 +2717,31 @@ impl Config {
                 "must be at least 1 and at most limits.stop_timeout_ms",
             ));
         }
+        if (self.debug_engine_reorg_every > 0) != (self.debug_engine_reorg_depth > 0) {
+            return Err(ConfigError::Other(
+                "--debug.engine.reorg-every and --debug.engine.reorg-depth go together".into(),
+            ));
+        }
+        if self.debug_engine_skip_fcu > 0
+            || self.debug_engine_skip_new_payload > 0
+            || self.debug_engine_reorg_every > 0
+        {
+            let apothem = (self.profile == Some(Profile::Apothem)
+                || (self.profile.is_none() && self.network_id == Some(51)))
+            .then_some("Apothem (chain id 51)");
+            if let Some(net) = self.public_mainnet().or(apothem) {
+                return Err(ConfigError::Other(format!(
+                    "--debug.engine.skip-fcu and --debug.engine.skip-new-payload are refused on {net}: they drop consensus messages and are for devnets and tests only"
+                )));
+            }
+        }
+        if self.engine_vops_profiles {
+            if let Some(net) = self.vops_refused_on() {
+                return Err(ConfigError::Other(format!(
+                    "--engine.vops-profiles is refused on {net}: it is for devnets only"
+                )));
+            }
+        }
         // plaintext to a non-loopback remote signer is a development override.
         if self.mining.signer_allow_http {
             if let Some(net) = self.public_mainnet() {
@@ -2278,6 +2756,14 @@ impl Config {
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
         let mut v: toml::Table =
             toml::from_str(text).map_err(|e| ConfigError::Toml(e.to_string()))?;
+        // a secret key does not belong in a file that may be world-readable
+        if v.get("p2p").and_then(|t| t.get("nodekeyhex")).is_some() {
+            return Err(invalid(
+                "p2p.nodekeyhex",
+                "<set>",
+                "pass --nodekeyhex, or use --nodekey with a 0600 key file",
+            ));
+        }
         // check the `[sync]` strings here, as `set` does for the flags, so a bad value is a
         // `ConfigError::Invalid` naming the key; the mode aliases (fast, beam) reach the typed
         // field as the mode they run. A non-string fails below as a TOML type error.
@@ -2306,6 +2792,7 @@ impl Config {
             .map_err(|e: toml::de::Error| ConfigError::Toml(e.to_string()))?;
         c.logging.levels()?;
         c.logging.slow_block_threshold()?;
+        c.logging.slow_tx_threshold()?;
         c.required_blocks(None)?;
         Ok(c)
     }
@@ -2315,8 +2802,7 @@ impl Config {
     /// past them. The start path uses the same parsers.
     pub fn check_values(&self) -> Result<(), String> {
         for b in &self.p2p.bootnodes {
-            b.parse::<crate::enode::Enode>()
-                .map_err(|e| format!("--bootnodes: {e}"))?;
+            crate::services::net::parse_boot(b)?;
         }
         if let Some(url) = &self.ethstats {
             crate::observe::ethstats::check_url(url, self.ethstats_allow_plaintext)
@@ -2332,7 +2818,7 @@ impl Config {
             crate::services::rpc::load_authrpc_jwt_secret(p)?;
         }
         // the other listeners a start binds; an rpc_endpoints entry on one of them fails the bind
-        let (m, pp, mcp, ui) = (&self.metrics, &self.pprof, &self.mcp, &self.ui);
+        let (m, pp, ui) = (&self.metrics, &self.pprof, &self.ui);
         let authrpc = crate::services::rpc::authrpc_jwt_path(self, self.ethereum_chain.is_some());
         let others: Vec<_> = [
             (
@@ -2350,7 +2836,6 @@ impl Config {
             ),
             (m.enabled, "--metrics", &m.addr, m.port),
             (pp.enabled, "--pprof", &pp.addr, pp.port),
-            (mcp.enabled, "--mcp", &mcp.addr, mcp.port),
             (ui.enabled, "--ui", &ui.addr, ui.port),
         ]
         .into_iter()
@@ -2409,14 +2894,61 @@ impl Config {
         Ok(())
     }
 
+    /// The namespaces the IPC listener serves: `--ipc.api`, else the validator list under
+    /// `--rpc.validator`, else [`IPC_DEFAULT_API`].
+    pub fn ipc_api(&self) -> Vec<String> {
+        let default = if self.rpc_validator {
+            VALIDATOR_IPC_API
+        } else {
+            IPC_DEFAULT_API
+        };
+        if self.ipc.api.is_empty() {
+            default.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            self.ipc.api.clone()
+        }
+    }
+
     /// The flags that cannot run together, checked once they are all set. An archive holds the state
     /// of every block from genesis: it syncs in full, never from a snap pivot or a snapshot anchor.
     pub fn check(&self) -> Result<(), ConfigError> {
+        if self.rpc_validator {
+            if let Some(ns) = self.ipc.api.iter().find(|n| {
+                !VALIDATOR_IPC_API
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(n.as_str()))
+            }) {
+                return Err(ConfigError::Other(format!(
+                    "--rpc.validator serves only {} over IPC, not `{ns}`",
+                    VALIDATOR_IPC_API.join(", ")
+                )));
+            }
+        }
         if self.mining.shadow && self.mining.mine {
             return Err(ConfigError::Other(
                 "--mine.shadow cannot be used with --mine: one signer per key, never a shadow and a real run of the same key"
                     .into(),
             ));
+        }
+        if self.rpc_validator {
+            let why = if !self.mining.mine {
+                Some("needs --mine")
+            } else if self.http.enabled || self.graphql {
+                Some("cannot be used with --http or --graphql: a validator serves no public HTTP")
+            } else if self.ws.enabled {
+                Some("cannot be used with --ws: a validator serves no public WebSocket")
+            } else if !self.rpc_endpoints.is_empty() {
+                Some("cannot be used with rpc_endpoints: a validator serves no extra RPC listener")
+            } else if self.dev.enabled {
+                Some("cannot be used with --dev: the dev node serves submission")
+            } else if self.rpc_txforward.is_some() {
+                Some("cannot be used with --rpc.txforward: a validator accepts no submission to forward")
+            } else {
+                None
+            };
+            if let Some(w) = why {
+                return Err(ConfigError::Other(format!("--rpc.validator {w}")));
+            }
         }
         if !self.rpc_txforward_local && self.rpc_txforward.is_none() {
             return Err(ConfigError::Other(
@@ -2431,16 +2963,8 @@ impl Config {
         }
         if let Some(n) = &self.vmtrace {
             crate::supply::check_name(n).map_err(ConfigError::Other)?;
-            if n == "firehose" {
-                crate::firehose::parse_config(self.vmtrace_jsonconfig.as_deref())
-                    .map_err(|e| ConfigError::Other(format!("--vmtrace.jsonconfig: {e}")))?;
-            } else {
-                crate::supply::SupplyConfig::parse(
-                    self.vmtrace_jsonconfig.as_deref(),
-                    &self.datadir,
-                )
+            crate::supply::SupplyConfig::parse(self.vmtrace_jsonconfig.as_deref(), &self.datadir)
                 .map_err(|e| ConfigError::Other(format!("--vmtrace.jsonconfig: {e}")))?;
-            }
         } else if self.vmtrace_jsonconfig.is_some() {
             return Err(ConfigError::Other(
                 "--vmtrace.jsonconfig needs --vmtrace".into(),
@@ -2516,41 +3040,21 @@ impl Config {
                 "--chain mainnet --syncmode snap needs the disk state (its state does not fit in memory): drop --state.disk=false",
             ));
         }
+        // nothing installs the light anchor or feeds it headers, so the mode would sit at block 0
+        // forever: refused until a header source exists
         if self.sync.mode == SyncMode::Light {
-            if self.mining.mine {
-                return Err(invalid("mine", "true", "light mode cannot produce blocks"));
-            }
-            let ckpt = self.sync.light_checkpoint.as_deref().ok_or_else(|| {
-                invalid(
-                    "light.checkpoint",
-                    "",
-                    "--syncmode light needs --light.checkpoint (a 0x block hash)",
-                )
-            })?;
-            if target_hash(ckpt).is_none() {
-                return Err(invalid("light.checkpoint", ckpt, "a 0x block hash"));
-            }
-        } else if self.sync.light_upstream.is_some() {
+            return Err(invalid(
+                "syncmode",
+                "light",
+                "light-follow is not implemented in this release: no header source feeds it; use --syncmode snap or full",
+            ));
+        }
+        if self.sync.light_upstream.is_some() {
             return Err(invalid(
                 "light.upstream",
                 self.sync.light_upstream.as_deref().unwrap_or(""),
                 "requires --syncmode light",
             ));
-        }
-        if self.sync.mode == SyncMode::Light {
-            if let Some(u) = &self.sync.light_upstream {
-                let u = u.trim();
-                let loopback = u.starts_with("http://127.0.0.1")
-                    || u.starts_with("http://localhost")
-                    || u.starts_with("http://[::1]");
-                if !(u.starts_with("https://") || loopback) {
-                    return Err(invalid(
-                        "light.upstream",
-                        u,
-                        "https://, or http:// only on a loopback host",
-                    ));
-                }
-            }
         }
         // the preset only sets retentions, so a custom genesis takes it too
         if let Some(p) = &self.sync.prune {
@@ -2635,18 +3139,27 @@ impl Config {
             if crate::checkpoint::parse_hash(h).is_err() {
                 return Err(invalid("snapshot.checkpoint", h, "need a 32-byte hex hash"));
             }
-        }
-        if (self.snapshot_checkpoint_quorum > 0 || self.snapshot_discover)
-            && self.snapshot_fallback_providers.is_empty()
-        {
+            // the node never read the pin, so a set value is refused instead of ignored
             return Err(invalid(
-                if self.snapshot_checkpoint_quorum > 0 {
-                    "snapshot.checkpoint-quorum"
-                } else {
-                    "snapshot.discover"
-                },
-                "set",
-                "requires --snapshot.fallback-providers",
+                "snapshot.checkpoint",
+                h,
+                "deprecated: the node does not pin a checkpoint at startup; use `xone snapshot checkpoint --checkpoint`",
+            ));
+        }
+        // the four node-level checkpoint flags were never read at startup: each is refused
+        // with the `xone snapshot checkpoint` flag that does the work
+        if self.snapshot_checkpoint_quorum > 0 {
+            return Err(invalid(
+                "snapshot.checkpoint-quorum",
+                &self.snapshot_checkpoint_quorum.to_string(),
+                "deprecated: the node does not select a checkpoint at startup; use `xone snapshot checkpoint --quorum`",
+            ));
+        }
+        if self.snapshot_discover {
+            return Err(invalid(
+                "snapshot.discover",
+                "true",
+                "deprecated: the node does not select a checkpoint at startup; use `xone snapshot checkpoint --discover`",
             ));
         }
         if self.shadow_replay_expect.is_some() && self.shadow_replay.is_none() {
@@ -2660,10 +3173,25 @@ impl Config {
             return Err(invalid(
                 "snapshot.fallback-providers",
                 &self.snapshot_fallback_providers.join(","),
-                "provider checkpoint selection runs via `xone snapshot checkpoint`, not node daemon startup",
+                "deprecated: the node does not select a checkpoint at startup; use `xone snapshot checkpoint --fallback-providers`",
             ));
         }
         Ok(())
+    }
+
+    /// TLS version and key exchange policy of both RPC listeners.
+    pub fn rpc_tls_policy(&self) -> Result<xone_rpc::tls::Policy, String> {
+        self.rpc_tls_policy
+            .parse()
+            .map_err(|why| format!("rpc.tls.policy {:?}: {why}", self.rpc_tls_policy))
+    }
+
+    /// TLS version and key exchange policy of the remote-signer client.
+    pub fn signer_tls_policy(&self) -> Result<xone_rpc::tls::Policy, String> {
+        let value = &self.mining.signer_tls_policy;
+        value
+            .parse()
+            .map_err(|why| format!("signer.tls.policy {value:?}: {why}"))
     }
 
     /// HTTP TLS acceptor, if `--http.tls.cert` is set.
@@ -2672,6 +3200,7 @@ impl Config {
             self.http.tls_cert.as_deref(),
             self.http.tls_key.as_deref(),
             self.http.tls_client_ca.as_deref(),
+            self.rpc_tls_policy()?,
         )
     }
 
@@ -2681,6 +3210,7 @@ impl Config {
             self.ws.tls_cert.as_deref(),
             self.ws.tls_key.as_deref(),
             self.ws.tls_client_ca.as_deref(),
+            self.rpc_tls_policy()?,
         )
     }
 
@@ -2706,6 +3236,36 @@ impl Config {
             return Err("--p2p.onlynet proxy needs --p2p.proxy".into());
         }
         Ok((proxy, only))
+    }
+
+    /// `--rlpx.pq` checked against the chain this node runs on (50 and 51 refuse anything but off)
+    /// and this build (the `rlpx-pq` feature), then returned for [`xone_net::rlpx::set_pq_mode`].
+    /// QNet (5051) defaults to `strict` and refuses any other mode: its nodes all run strict.
+    pub fn rlpx_pq(&self, chain_id: u64) -> Result<xone_net::rlpx::PqMode, String> {
+        let qnet = chain_id == xone_chainspec::QNET_CHAIN_ID;
+        let mode = xone_net::rlpx::PqMode::parse(if self.p2p.rlpx_pq.is_empty() {
+            if qnet {
+                "strict"
+            } else {
+                "off"
+            }
+        } else {
+            &self.p2p.rlpx_pq
+        })
+        .ok_or_else(|| {
+            format!(
+                "--rlpx.pq {}: use off, compat, on or strict",
+                self.p2p.rlpx_pq
+            )
+        })?;
+        if qnet && mode != xone_net::rlpx::PqMode::Strict {
+            return Err(format!(
+                "--rlpx.pq {} is refused on QNet (chain 5051): every QNet node runs strict and closes any other handshake; use --rlpx.pq strict (the default there)",
+                mode.as_str()
+            ));
+        }
+        xone_net::rlpx::validate_pq(mode, chain_id)?;
+        Ok(mode)
     }
 
     /// `--netrestrict` parsed; `None` without it.
@@ -2805,6 +3365,9 @@ impl Config {
         if c.dev.seed.is_some() {
             c.dev.seed = Some(R.into());
         }
+        if c.p2p.nodekeyhex.is_some() {
+            c.p2p.nodekeyhex = Some(R.into());
+        }
         for h in &mut c.sync.beacon_api_headers {
             let name = h.split_once(':').map_or("", |(n, _)| n).to_owned();
             *h = format!("{name}: {R}");
@@ -2812,7 +3375,6 @@ impl Config {
         // a provider key also rides in the query or the path (`/v3/<key>`): of a URL path only
         // a short first segment is kept
         for u in [
-            c.sync.snap_gap_rpc.as_mut(),
             c.sync.snap_beacon.as_mut(),
             c.sync.era_url.as_mut(),
             c.sync.beacon_light.as_mut(),
@@ -2830,30 +3392,11 @@ impl Config {
         .into_iter()
         .flatten()
         {
-            let (scheme, rest) = u.split_once("://").unwrap_or(("", u.as_str()));
-            let sep = if scheme.is_empty() { "" } else { "://" };
-            let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let (auth, tail) = rest.split_at(auth_end);
-            let auth = match auth.rfind('@') {
-                Some(at) => format!("{R}{}", &auth[at..]),
-                None => auth.to_owned(),
-            };
-            let (path, query) = tail.split_once(['?', '#']).unwrap_or((tail, ""));
-            let path = path
-                .split('/')
-                .enumerate()
-                .map(|(i, seg)| {
-                    let later = i > 1 && !scheme.is_empty() && !seg.is_empty();
-                    if later || seg.len() >= 16 {
-                        R
-                    } else {
-                        seg
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            let query = if query.is_empty() { "" } else { "?<redacted>" };
-            *u = format!("{scheme}{sep}{auth}{path}{query}");
+            *u = redact_url(u);
+        }
+        // several --snap.gap-rpc sources: each URL on its own
+        if let Some(v) = c.sync.snap_gap_rpc.as_mut() {
+            *v = v.split(',').map(redact_url).collect::<Vec<_>>().join(",");
         }
         c
     }
@@ -2867,14 +3410,21 @@ impl Config {
         match key {
             "datadir" => self.datadir = v.into(),
             "datadir.ancient" | "datadir.segments" => self.datadir_ancient = Some(v.into()),
-            "datadir.staging" => self.datadir_staging = Some(v.into()),
             "networkid" => self.network_id = Some(num(key, v)?),
             "identity" => self.identity = Some(v.to_owned()),
             "override.genesis" => self.override_genesis = Some(v.into()),
+            k if k
+                .strip_prefix("override.")
+                .is_some_and(|f| xone_chainspec::OVERRIDE_FORKS.contains(&f)) =>
+            {
+                let fork = k["override.".len()..].to_owned();
+                self.fork_overrides.insert(fork, num(key, v)?);
+            }
             "chainspec" => self.chainspec = Some(v.into()),
             "shadow-replay" => self.shadow_replay = Some(v.into()),
             "shadow-replay.expect" => self.shadow_replay_expect = Some(v.into()),
             "chainspec.update" => self.chainspec_update = flag(key, v)?,
+            "chainspec.strict" => self.chainspec_strict = flag(key, v)?,
             "ethstats" => self.ethstats = Some(v.to_owned()),
             "ethstats.allow-plaintext" => self.ethstats_allow_plaintext = flag(key, v)?,
             "xdcmainnet" | "apothem" | "xdcdevnet" | "net2040" => {
@@ -2887,7 +3437,6 @@ impl Config {
                     });
                 }
             }
-            "chain" if v == "ephemery" => self.ephemery = true,
             "chain" if v == "ephemery" => self.ephemery = true,
             "chain" => {
                 self.ethereum_chain = Some(v.parse().map_err(|_| ConfigError::Invalid {
@@ -2902,11 +3451,23 @@ impl Config {
                     "apothem" => Profile::Apothem,
                     "devnet" => Profile::Devnet,
                     "net2040" => Profile::Net2040,
+                    "qnet" | "5051" if !QNET_BUILD => {
+                        return Err(ConfigError::Invalid {
+                            key: key.to_owned(),
+                            value: v.to_owned(),
+                            why: QNET_FEATURES,
+                        });
+                    }
+                    "qnet" | "5051" => {
+                        // as its live nodes: no discovery, the built-in bootnodes are dialled
+                        self.p2p.no_discover = true;
+                        Profile::Qnet
+                    }
                     _ => {
                         return Err(ConfigError::Invalid {
                             key: key.to_owned(),
                             value: v.to_owned(),
-                            why: "one of mainnet, apothem, devnet, net2040",
+                            why: "one of mainnet, apothem, devnet, net2040, qnet",
                         });
                     }
                 });
@@ -2924,6 +3485,9 @@ impl Config {
             "gcmode" => self.sync.gcmode = gc_mode(key, v)?,
             "prune" => self.apply_prune(key, v)?,
             "snap.pins" => self.sync.snap_pins = Some(v.into()),
+            "snap.pin-chain" => self.sync.snap_pin_chain = flag(key, v)?,
+            "snap.builtin-root" => self.sync.snap_builtin_root = flag(key, v)?,
+            "snap.fallback-full-after" => self.sync.snap_fallback_full_after = num(key, v)?,
             "snap.gap-rpc" => self.sync.snap_gap_rpc = Some(v.to_owned()),
             "snap.beacon" => self.sync.snap_beacon = Some(v.to_owned()),
             "era.path" => self.sync.era_path = Some(v.into()),
@@ -2943,7 +3507,12 @@ impl Config {
             "state.disk" => self.sync.state_disk = Some(flag(key, v)?),
             "minimal" => self.sync.minimal = flag(key, v)?,
             "sync.overlap" => self.sync.overlap = flag(key, v)?,
+            "sync.batch-blocks" => self.sync.batch_blocks = num(key, v)?,
+            "sync.commit-per-run" => self.sync.commit_per_run = flag(key, v)?,
             "cache" => self.sync.cache_mb = num(key, v)?,
+            "state.trie-cache" => self.sync.trie_cache_mb = num(key, v)?,
+            "state.warm-start" => self.sync.warm_start = flag(key, v)?,
+            "state.keccak-lanes" => self.sync.keccak_lanes = flag(key, v)?,
             "cache.nocap" => self.sync.cache_nocap = flag(key, v)?,
             "cache.prewarm-pool" => self.sync.cache_prewarm_pool = flag(key, v)?,
             "witness.precompute" => self.sync.witness_precompute = num(key, v)?,
@@ -2989,6 +3558,16 @@ impl Config {
                     ));
                 }
             }
+            // geth `--engine.maxreorgdepth`: 0 = no limit, the only behaviour here
+            "engine.maxreorgdepth" => {
+                if num::<u64>(key, v)? != 0 {
+                    return Err(invalid(
+                        key,
+                        v,
+                        "0 (no limit; this node does not cap Engine API rewinds)",
+                    ));
+                }
+            }
             "history.receipts" => self.sync.receipt_history = num(key, v)?,
             "history.logs" => self.sync.log_history = num(key, v)?,
             "history.bodies-from" => self.sync.bodies_from = Some(num(key, v)?),
@@ -3012,6 +3591,7 @@ impl Config {
             "port" => self.p2p.port = num(key, v)?,
             "discovery.port" => self.p2p.discovery_port = Some(num(key, v)?),
             "maxpeers" => self.p2p.max_peers = num(key, v)?,
+            "maxpendpeers" => self.p2p.max_pending_peers = num(key, v)?,
             "p2p.inbound-per-prefix" => self.p2p.inbound_per_prefix = num(key, v)?,
             "p2p.outbound-per-group" => self.p2p.outbound_per_group = num(key, v)?,
             "p2p.asmap" => self.p2p.asmap = (!v.is_empty()).then(|| v.into()),
@@ -3022,13 +3602,18 @@ impl Config {
                 }
                 self.p2p.proxy = (!v.is_empty()).then(|| v.to_owned());
             }
+            "rlpx.pq" => {
+                xone_net::rlpx::PqMode::parse(v)
+                    .ok_or_else(|| invalid(key, v, "off, compat, on or strict"))?;
+                self.p2p.rlpx_pq = v.to_owned();
+            }
             "p2p.onlynet" => {
                 v.parse::<xone_net::socks5::OnlyNet>()
                     .map_err(|_| invalid(key, v, "ipv4, ipv6 or proxy"))?;
                 self.p2p.onlynet = v.to_owned();
             }
             "p2p.maxupload" => {
-                self.p2p.max_upload_bytes = parse_upload(v).ok_or_else(|| {
+                self.p2p.max_upload_bytes = parse_size(v, 30).ok_or_else(|| {
                     invalid(
                         key,
                         v,
@@ -3039,14 +3624,22 @@ impl Config {
             }
             "nodiscover" => self.p2p.no_discover = flag(key, v)?,
             "p2p.nodrop" => self.p2p.no_drop = flag(key, v)?,
+            "p2p.client-enr" => self.p2p.client_enr = flag(key, v)?,
             "peers.file" => self.p2p.peers_file = Some(v.into()),
             "peers.nopersist" => self.p2p.peers_nopersist = flag(key, v)?,
             "discovery.v4.standard" => self.p2p.standard_ping = flag(key, v)?,
             "discovery.v5" => self.p2p.discv5 = flag(key, v)?,
             "discovery.v4" => self.p2p.discv4 = flag(key, v)?,
             "snap.offer2" => self.p2p.offer_snap2 = flag(key, v)?,
+            "net.eth73" => self.p2p.eth73 = flag(key, v)?,
+            "net.eth-tx-sender-announce" => self.p2p.eth_tx_sender_announce = flag(key, v)?,
+            "net.serve-cells" => self.p2p.serve_cells = flag(key, v)?,
+            "peers-denylist" | "banned-node-ids" => self.p2p.denylist = Some(v.to_owned()),
+            "peers-denylist.persist" => self.p2p.denylist_persist = flag(key, v)?,
             "permissions.nodes" => self.p2p.permissions_nodes = Some(v.into()),
             "nat" => self.p2p.nat = Some(v.to_owned()),
+            "nodekey" => self.p2p.nodekey = (!v.is_empty()).then(|| v.into()),
+            "nodekeyhex" => self.p2p.nodekeyhex = (!v.is_empty()).then(|| v.to_owned()),
             "p2p.addr" => {
                 let ip: std::net::IpAddr = v
                     .trim_start_matches('[')
@@ -3075,11 +3668,21 @@ impl Config {
             "http" => self.http.enabled = flag(key, v)?,
             "graphql" => self.graphql = flag(key, v)?,
             "exec.parallel" => self.exec_parallel = flag(key, v)?,
+            "exec.backend" => {
+                let e: xone_evm::api::Engine =
+                    v.parse().map_err(|_| invalid(key, v, "revm or evm2"))?;
+                self.exec_backend = Some(e.name().to_owned());
+            }
+            "debug.engine-record" => self.debug_engine_record = flag(key, v)?,
+            "engine.vops-profiles" => self.engine_vops_profiles = flag(key, v)?,
+            "debug.engine.skip-fcu" => self.debug_engine_skip_fcu = num(key, v)?,
+            "debug.engine.skip-new-payload" => self.debug_engine_skip_new_payload = num(key, v)?,
+            "debug.engine.reorg-every" => self.debug_engine_reorg_every = num(key, v)?,
+            "debug.engine.reorg-depth" => self.debug_engine_reorg_depth = num(key, v)?,
             "vmtrace" => {
                 self.vmtrace = (!v.is_empty()).then(|| v.to_string());
                 if let Some(n) = &self.vmtrace {
-                    crate::supply::check_name(n)
-                        .map_err(|_| invalid(key, v, "supply or firehose"))?;
+                    crate::supply::check_name(n).map_err(|_| invalid(key, v, "supply"))?;
                 }
             }
             "vmtrace.jsonconfig" => {
@@ -3192,6 +3795,11 @@ impl Config {
                 self.ws.jwt_secret = Some(v.into());
             }
             "rpc.acl" => self.rpc_acl = (!v.is_empty()).then(|| v.into()),
+            "rpc.tls.policy" => {
+                v.parse::<xone_rpc::tls::Policy>()
+                    .map_err(|why| invalid(key, v, why))?;
+                self.rpc_tls_policy = v.to_owned();
+            }
             "rpc.historical" => {
                 crate::services::historical::check_url(v)
                     .map_err(|_| invalid(key, v, "an https URL, or http on a loopback host"))?;
@@ -3203,6 +3811,15 @@ impl Config {
                 self.rpc_txforward = (!v.is_empty()).then(|| v.to_owned());
             }
             "rpc.txforward.local" => self.rpc_txforward_local = flag(key, v)?,
+            "rpc.validator" => self.rpc_validator = flag(key, v)?,
+            "rpc.trace-workers" => {
+                let n: usize = num(key, v)?;
+                if n == 0 {
+                    return Err(invalid(key, v, "at least 1 (1 traces serially)"));
+                }
+                self.rpc_trace_workers = Some(n);
+            }
+            "rpc.trace-parallel-min-txs" => self.rpc_trace_parallel_min_txs = num(key, v)?,
             "rpc.record" => self.rpc_record = (!v.is_empty()).then(|| v.into()),
             "authrpc.addr" => self.authrpc.addr = v.to_owned(),
             "authrpc.port" => self.authrpc.port = num(key, v)?,
@@ -3216,14 +3833,39 @@ impl Config {
             "pidfile" => self.pid_file = Some(v.into()),
             "mine" => self.mining.mine = flag(key, v)?,
             "mine.shadow" => self.mining.shadow = flag(key, v)?,
+            "pq.epoch-prover" => self.pq_epoch_prover.enabled = flag(key, v)?,
+            "pq.epoch-prover.threads" => {
+                self.pq_epoch_prover.threads = num::<u64>(key, v)?
+                    .try_into()
+                    .ok()
+                    .filter(|n| {
+                        (1..=crate::services::pq_epoch_prover::MAX_PROVER_THREADS).contains(n)
+                    })
+                    .ok_or_else(|| invalid(key, v, "a thread count from 1 to 4"))?;
+            }
+            "pq.epoch-prover.backend" => {
+                self.pq_epoch_prover.backend =
+                    crate::services::pq_epoch_prover::EpochProverBackendKind::parse(v)
+                        .ok_or_else(|| invalid(key, v, "none, option-b or external"))?;
+            }
+            "mine.mainnet" => self.mining.mainnet = flag(key, v)?,
             "miner.etherbase" => self.mining.etherbase = Some(v.to_owned()),
             "miner.quietwindow" => self.mining.quiet_window = Some(num(key, v)?),
             "miner.handover" => self.mining.handover = Some(num(key, v)?),
+            "miner.coldstart" => self.mining.cold_start = flag(key, v)?,
             "miner.gaslimit" => self.mining.gas_limit = Some(num(key, v)?),
             "miner.gasfloor" => self.mining.gas_floor = Some(num(key, v)?),
             "builder.extradata" => self.mining.builder_extradata = Some(v.to_owned()),
+            "builder.max-blobs" | "miner.maxblobs" => {
+                self.mining.builder_max_blobs = Some(num(key, v)?)
+            }
             "password" => self.mining.password_file = Some(v.into()),
             "keystore" => self.mining.keystore = Some(v.into()),
+            "mine.pq-key" => self.mining.pq_key = Some(v.into()),
+            #[cfg(feature = "pq-profiles-lab")]
+            "mine.pq-profile-key" => self.mining.pq_profile_key = Some(v.into()),
+            #[cfg(feature = "pq-profiles-lab")]
+            "mine.pq-leaf-log-strict" => self.mining.pq_leaf_log_strict = flag(key, v)?,
             "signer.remote" => self.mining.signer_remote = Some(v.into()),
             "signer.address" => self.mining.signer_address = Some(v.into()),
             "signer.timeout" => self.mining.signer_timeout_ms = Some(num(key, v)?),
@@ -3232,6 +3874,11 @@ impl Config {
             "signer.tls-cert" => self.mining.signer_tls_cert = Some(v.into()),
             "signer.tls-key" => self.mining.signer_tls_key = Some(v.into()),
             "signer.tls-key-password" => self.mining.signer_tls_key_password = Some(v.into()),
+            "signer.tls.policy" => {
+                v.parse::<xone_rpc::tls::Policy>()
+                    .map_err(|why| invalid(key, v, why))?;
+                self.mining.signer_tls_policy = v.to_owned();
+            }
             "signer.allow-http" => self.mining.signer_allow_http = flag(key, v)?,
             "signer.token-file" => self.mining.signer_token_file = Some(v.into()),
             "unlock" => self.mining.unlock = list(v),
@@ -3284,6 +3931,10 @@ impl Config {
             "debug.logslowblock" => {
                 self.logging.slow_block = v.to_owned();
                 self.logging.slow_block_threshold()?;
+            }
+            "debug.logslowblock.tx" => {
+                self.logging.slow_tx = v.to_owned();
+                self.logging.slow_tx_threshold()?;
             }
             "tracing.otlp" => {
                 self.logging.otlp = (!v.is_empty()).then(|| v.to_owned());
@@ -3347,6 +3998,9 @@ impl Config {
             }
             "permissions.accounts" => self.permissions_accounts = Some(v.into()),
             "builder.disallow" => self.builder_disallow = Some(v.into()),
+            "rpc.send-policy" => self.rpc_send_policy = Some(v.into()),
+            "rpc.send-policy.journal" => self.rpc_send_policy_journal = Some(v.into()),
+            "rpc.send-policy.warn-only" => self.rpc_send_policy_warn_only = flag(key, v)?,
             "dev" => self.dev.enabled = flag(key, v)?,
             "dev.period" => {
                 let n: u64 = num(key, v)?;
@@ -3366,9 +4020,9 @@ impl Config {
                 self.dev.mnemonic = Some(v.to_owned()).filter(|m| !m.trim().is_empty())
             }
             "dev.seed" => self.dev.seed = Some(v.to_owned()).filter(|s| !s.is_empty()),
-            "dev.alloc" => self.dev.alloc = Some(PathBuf::from(v)).filter(|_| !v.is_empty()),
+            "dev.alloc" => self.dev.alloc = (!v.is_empty()).then_some(PathBuf::from(v)),
             "dev.connection-file" => {
-                self.dev.connection_file = Some(PathBuf::from(v)).filter(|_| !v.is_empty())
+                self.dev.connection_file = (!v.is_empty()).then_some(PathBuf::from(v))
             }
             "dev.order" => match v {
                 "fees" | "fifo" => self.dev.order = v.to_owned(),
@@ -3384,9 +4038,6 @@ impl Config {
                     "mainnet, apothem, istanbul, shanghai, cancun, prague or osaka",
                 ))
             }
-            "dev.explorer" => self.dev.explorer = flag(key, v)?,
-            "dev.explorer.addr" => self.dev.explorer_addr = v.to_owned(),
-            "dev.explorer.port" => self.dev.explorer_port = num(key, v)?,
             "dev.fork" => {
                 self.dev.fork = (!v.is_empty()).then(|| v.to_owned());
                 if let Some(u) = &self.dev.fork {
@@ -3446,21 +4097,10 @@ impl Config {
             }
             "metrics.influxdb.organization" => self.metrics_push.influx_organization = v.to_owned(),
             "metrics.influxdb.bucket" => self.metrics_push.influx_bucket = v.to_owned(),
-            "kafka.brokers" => {
-                self.kafka.brokers = (!v.is_empty()).then(|| v.to_owned());
-                if let Some(b) = &self.kafka.brokers {
-                    crate::kafka::parse_brokers(b).map_err(|_| {
-                        invalid(key, v, "host:port list, no credentials or URL userinfo")
-                    })?;
-                }
+            "metrics.influxdb.allow-plaintext" => {
+                self.metrics_push.influx_allow_plaintext = flag(key, v)?
             }
-            "kafka.topic" => {
-                if v.is_empty() {
-                    return Err(invalid(key, v, "a non-empty topic name"));
-                }
-                self.kafka.topic = v.to_owned();
-            }
-            "kafka.checkpoint" => self.kafka.checkpoint = (!v.is_empty()).then(|| PathBuf::from(v)),
+            "pprof.push.allow-plaintext" => self.pprof_push.allow_plaintext = flag(key, v)?,
             "pprof" => self.pprof.enabled = flag(key, v)?,
             "pprof.addr" => self.pprof.addr = v.to_owned(),
             "pprof.port" => self.pprof.port = num(key, v)?,
@@ -3481,15 +4121,17 @@ impl Config {
                 }
                 self.pprof_push.interval_secs = n;
             }
-            "mcp" => self.mcp.enabled = flag(key, v)?,
-            "mcp.addr" => self.mcp.addr = v.to_owned(),
-            "mcp.port" => self.mcp.port = num(key, v)?,
             "ui" => self.ui.enabled = flag(key, v)?,
             "ui.addr" => self.ui.addr = v.to_owned(),
             "ui.port" => self.ui.port = num(key, v)?,
             "ui.allow-remote" => self.ui_allow_remote = flag(key, v)?,
             "ui.vhosts" => self.ui_vhosts = list(v),
             "rpc.gascap" => self.limits.rpc_gas_cap = num(key, v)?,
+            "rpc.pending-block" => {
+                self.limits.rpc_pending_block = v
+                    .parse()
+                    .map_err(|_| invalid(key, v, "expected full, empty or none"))?
+            }
             "gpo.blocks" => self.limits.rpc_gpo_blocks = num(key, v)?,
             "gpo.percentile" => self.limits.rpc_gpo_percentile = num(key, v)?,
             "gpo.maxprice" => self.limits.rpc_gpo_max_price = num(key, v)?,
@@ -3514,8 +4156,24 @@ impl Config {
             "rpc.batch-request-limit" => self.limits.rpc_batch_items = num(key, v)?,
             "rpc.batch-response-max-size" => self.limits.rpc_response_bytes = num(key, v)?,
             "rpc.rangelimit" => self.limits.rpc_range_limit = num(key, v)?,
+            "rpc.proof-views-mb" => self.limits.rpc_proof_views_mb = num(key, v)?,
             "rpc.logs.maxresults" => self.limits.rpc_logs_max_results = num(key, v)?,
             "rpc.trace.maxitems" => self.limits.rpc_trace_max_items = num(key, v)?,
+            "rpc.logquerylimit" => self.limits.rpc_log_query_limit = num(key, v)?,
+            "rpc.max-filters" => self.limits.rpc_filters_max = pos_num(key, v)?,
+            "rpc.max-subscriptions-per-connection" => {
+                self.limits.rpc_subs_per_conn = pos_num(key, v)?;
+            }
+            "rpc.evm-memory-limit" => self.limits.rpc_call_memory_bytes = num(key, v)?,
+            "http.readtimeout" => {
+                self.limits.rpc_http_read_timeout_ms = pos_dur(key, v)?;
+            }
+            "http.readheadertimeout" => {
+                self.limits.rpc_http_read_header_timeout_ms = pos_dur(key, v)?;
+            }
+            "http.writetimeout" => {
+                self.limits.rpc_http_write_timeout_ms = pos_dur(key, v)?;
+            }
             "rpc.bucket.burst" => {
                 self.limits.rpc_bucket_burst = bucket_num(key, v)?;
             }
@@ -3571,6 +4229,13 @@ impl Config {
             "txpool.globalslots" => self.txpool.global_slots = num(key, v)?,
             "txpool.accountqueue" => self.txpool.account_queue = num(key, v)?,
             "txpool.globalqueue" => self.txpool.global_queue = num(key, v)?,
+            "txpool.max-tx-gas" => self.txpool.max_tx_gas = num(key, v)?,
+            "txpool.max-tx-size" => {
+                let n = parse_size(v, 0)
+                    .filter(|n| (1..=xone_builder::txpool::TX_MAX_SIZE).contains(n))
+                    .ok_or_else(|| invalid(key, v, "1 to 131072 bytes, or a size such as 64K"))?;
+                self.txpool.max_tx_size = n;
+            }
             "txpool.ingress" => {
                 self.txpool.ingress = v.to_owned();
                 self.txpool.tx_ingress()?;
@@ -3663,13 +4328,6 @@ impl P2p {
     }
 }
 
-/// `--p2p.maxupload`: a plain number is GiB per day (as before); a number with a
-/// 1024-based `K`, `M`, `G` or `T` suffix (an optional `iB` or `B` after it) is that size. `None`
-/// for anything else or a size beyond `u64`.
-pub fn parse_upload(v: &str) -> Option<u64> {
-    parse_size(v, 30)
-}
-
 /// A size: a number with a 1024-based `K`, `M`, `G` or `T` suffix (an optional `iB` or `B` after
 /// it), or a plain number of `2^plain_shift` bytes. `None` for anything else or beyond `u64`.
 pub fn parse_size(v: &str, plain_shift: u32) -> Option<u64> {
@@ -3677,7 +4335,7 @@ pub fn parse_size(v: &str, plain_shift: u32) -> Option<u64> {
     let digits = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
     let (n, unit) = v.split_at(digits);
     let n: u64 = n.parse().ok()?;
-    let unit = unit.to_ascii_uppercase();
+    let unit = unit.trim().to_ascii_uppercase();
     let unit = unit
         .strip_suffix("IB")
         .or_else(|| unit.strip_suffix('B'))
@@ -3693,8 +4351,74 @@ pub fn parse_size(v: &str, plain_shift: u32) -> Option<u64> {
     n.checked_mul(1u64 << shift)
 }
 
+/// A URL with its user info, query and the later or long segments of its path replaced by
+/// `<redacted>` (a provider key rides in any of them).
+fn redact_url(u: &str) -> String {
+    const R: &str = "<redacted>";
+    let (scheme, rest) = u.split_once("://").unwrap_or(("", u));
+    let sep = if scheme.is_empty() { "" } else { "://" };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (auth, tail) = rest.split_at(auth_end);
+    let auth = match auth.rfind('@') {
+        Some(at) => format!("{R}{}", &auth[at..]),
+        None => auth.to_owned(),
+    };
+    let (path, query) = tail.split_once(['?', '#']).unwrap_or((tail, ""));
+    let path = path
+        .split('/')
+        .enumerate()
+        .map(|(i, seg)| {
+            let later = i > 1 && !scheme.is_empty() && !seg.is_empty();
+            if later || seg.len() >= 16 {
+                R
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let query = if query.is_empty() { "" } else { "?<redacted>" };
+    format!("{scheme}{sep}{auth}{path}{query}")
+}
+
 #[cfg(test)]
 mod tests {
+    /// Lab builds refuse a leaf log that is behind the safety record unless the flag is set false.
+    #[cfg(feature = "pq-profiles-lab")]
+    #[test]
+    fn pq_leaf_log_strict_is_on_by_default() {
+        let mut c = Config::default();
+        assert!(c.mining.pq_leaf_log_strict);
+        c.set("mine.pq-leaf-log-strict", "false").unwrap();
+        assert!(!c.mining.pq_leaf_log_strict);
+        c.set("mine.pq-leaf-log-strict", "true").unwrap();
+        assert!(c.mining.pq_leaf_log_strict);
+    }
+
+    /// `--maxpendpeers` sizes the inbound handshake pool of the peer manager; 0 is the
+    /// default 64, and the outbound dial pool keeps its own size.
+    #[test]
+    fn maxpendpeers_reaches_the_peer_manager() {
+        use xone_net::peers::{Peers, DIAL_HANDSHAKES, MAX_HANDSHAKES};
+        let pool = |c: &Config| {
+            let mut pc = xone_net::peers::Config::new("t", 1, Default::default());
+            c.p2p.apply_peer_limits(&mut pc);
+            let key = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
+            let (peers, _rx) = Peers::new(pc.clone(), key);
+            (pc.max_handshakes, peers.meter().max_handshakes)
+        };
+        let mut c = Config::default();
+        assert_eq!(c.p2p.max_pending_peers, MAX_HANDSHAKES);
+        assert_eq!(pool(&c), (64, 64));
+        c.set("maxpendpeers", "128").unwrap();
+        assert_eq!(c.p2p.max_pending_peers, 128);
+        assert_eq!(pool(&c), (128, 128));
+        c.set("maxpendpeers", "0").unwrap();
+        assert_eq!(pool(&c), (0, 64));
+        assert!(c.set("maxpendpeers", "-1").is_err());
+        assert_eq!(DIAL_HANDSHAKES, 64);
+    }
+
     /// `--builder.disallow` is read at config validation: a malformed file is refused.
     #[test]
     fn builder_disallow_file_is_checked() {
@@ -3711,6 +4435,27 @@ mod tests {
             assert_eq!(c.validate().is_ok(), ok, "{text}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn eth_tx_sender_announce_is_off_by_default() {
+        let mut c = Config::default();
+        assert!(!c.p2p.eth_tx_sender_announce);
+        c.set("net.eth-tx-sender-announce", "true").unwrap();
+        assert!(c.p2p.eth_tx_sender_announce);
+        assert!(!c.p2p.eth73, "it does not turn on eth/73");
+        assert!(c.set("net.eth-tx-sender-announce", "maybe").is_err());
+    }
+
+    /// `--net.eth73` and `--net.serve-cells` (EIP-8408) are off unless set.
+    #[test]
+    fn eth73_and_cell_serving_are_off_by_default() {
+        let mut c = Config::default();
+        assert!(!c.p2p.eth73 && !c.p2p.serve_cells);
+        c.set("net.eth73", "true").unwrap();
+        c.set("net.serve-cells", "true").unwrap();
+        assert!(c.p2p.eth73 && c.p2p.serve_cells);
+        assert!(c.set("net.eth73", "maybe").is_err());
     }
 
     /// `--cpu-cores` takes a positive count.
@@ -3818,11 +4563,32 @@ mod tests {
 
     #[test]
     fn db_geometry_flags_take_byte_sizes() {
-        assert_eq!(parse_byte_size("4096"), Some(4096));
-        assert_eq!(parse_byte_size("64MB"), Some(64 << 20));
-        assert_eq!(parse_byte_size("2 TiB"), Some(2 << 40));
-        assert_eq!(parse_byte_size("1.5TB"), None);
-        assert_eq!(parse_byte_size("9PB"), None);
+        assert_eq!(parse_size("4096", 0), Some(4096));
+        assert_eq!(parse_size("64MB", 0), Some(64 << 20));
+        assert_eq!(parse_size("2 TiB", 0), Some(2 << 40));
+        assert_eq!(parse_size("1.5TB", 0), None);
+        for (v, want) in [
+            ("0", Some(0)),
+            ("1B", Some(1)),
+            ("1k", Some(1 << 10)),
+            ("1 KiB", Some(1 << 10)),
+            ("3 gb", Some(3 << 30)),
+            ("1T", Some(1 << 40)),
+            ("  7 MiB  ", Some(7 << 20)),
+            ("16777215TiB", Some(16_777_215 << 40)),
+            ("16777216TiB", None),
+            ("17179869184GiB", None),
+            ("18446744073709551616", None),
+            ("", None),
+            ("-1", None),
+            ("MB", None),
+            ("1 PB", None),
+            ("1 KBB", None),
+        ] {
+            assert_eq!(parse_size(v, 0), want, "{v:?}");
+        }
+        assert_eq!(parse_size("5", 30), Some(5 << 30));
+        assert_eq!(parse_size("9PB", 0), None);
         let mut c = Config::default();
         assert_eq!(c.db_geometry(), Ok(xone_db::mdbx::Geometry::default()));
         c.set("db.max-size", "2TB").unwrap();
@@ -3842,6 +4608,22 @@ mod tests {
     }
 
     use super::*;
+
+    proptest::proptest! {
+        /// A secret in a URL path, query or user info never survives `redact_url`.
+        #[test]
+        fn prop_redact_url_hides_a_generated_secret(s in "[A-Z0-9]{6,40}") {
+            for u in [
+                format!("https://eth.example/v2/{s}"),
+                format!("https://eth.example/v2/{s}/x"),
+                format!("https://eth.example/rpc?apikey={s}"),
+                format!("https://eth.example/rpc#{s}"),
+                format!("https://u:{s}@eth.example/rpc"),
+            ] {
+                proptest::prop_assert!(!redact_url(&u).contains(&s), "{u}");
+            }
+        }
+    }
 
     /// the local-transaction flags.
     #[test]
@@ -3906,6 +4688,76 @@ mod tests {
         assert!(c
             .set("rpc.historical", "http://archive.example.org")
             .is_err());
+    }
+
+    /// `--rpc.validator` needs `--mine` and refuses every public listener.
+    #[test]
+    fn rpc_validator_role_conflicts_are_refused() {
+        let mut c = Config::default();
+        c.set("rpc.validator", "true").unwrap();
+        assert!(c.check().unwrap_err().to_string().contains("needs --mine"));
+        c.set("mine", "true").unwrap();
+        c.check().unwrap();
+        for k in ["http", "ws", "graphql"] {
+            let mut d = c.clone();
+            d.set(k, "true").unwrap();
+            assert!(
+                d.check()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--rpc.validator"),
+                "{k}"
+            );
+        }
+        for extra in [
+            "[[rpc_endpoints]]\nport = 8600",
+            "[[rpc_endpoints]]\nkind = \"ws\"\nport = 8601",
+        ] {
+            let mut d = c.clone();
+            d.rpc_endpoints = Config::from_toml(extra).unwrap().rpc_endpoints;
+            let e = d.check().unwrap_err().to_string();
+            assert!(
+                e.contains("--rpc.validator") && e.contains("rpc_endpoints"),
+                "{e}"
+            );
+        }
+        let mut d = c.clone();
+        d.set("dev", "true").unwrap();
+        assert!(d.check().unwrap_err().to_string().contains("--dev"));
+        let mut d = c.clone();
+        d.set("rpc.txforward", "https://relay.example.org/rpc")
+            .unwrap();
+        assert!(d
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("--rpc.validator"));
+    }
+
+    /// A validator serves no `debug` (or other expensive or account) namespace on IPC, by default or
+    /// by `--ipc.api`; a non-validator keeps the unchanged default.
+    #[test]
+    fn rpc_validator_ipc_namespaces_are_allowlisted() {
+        let mut c = Config::default();
+        assert!(c.ipc_api().iter().any(|n| n == "debug"));
+        c.set("rpc.validator", "true").unwrap();
+        c.set("mine", "true").unwrap();
+        assert!(!c.ipc_api().iter().any(|n| n == "debug"));
+        assert!(c.ipc_api().iter().any(|n| n == "eth"));
+        c.check().unwrap();
+        for bad in ["debug", "trace", "personal", "Debug", "ots"] {
+            let mut d = c.clone();
+            d.set("ipc.api", &format!("eth,{bad}")).unwrap();
+            let e = d.check().unwrap_err().to_string();
+            assert!(
+                e.contains("--rpc.validator") && e.contains("IPC"),
+                "{bad}: {e}"
+            );
+        }
+        let mut d = c.clone();
+        d.set("ipc.api", "eth,net,xdpos").unwrap();
+        d.check().unwrap();
+        assert_eq!(d.ipc_api(), ["eth", "net", "xdpos"]);
     }
 
     /// `--rpc.txforward` takes https, or http on loopback only; off by default.
@@ -4004,6 +4856,21 @@ mod tests {
         }
     }
 
+    /// `--rlpx.pq`: off by default, a bad value is refused, and chains 50 and 51 refuse
+    /// anything but off whatever the build.
+    #[test]
+    fn rlpx_pq_is_off_by_default_and_refused_on_50_and_51() {
+        let mut c = Config::default();
+        assert_eq!(c.rlpx_pq(50), Ok(xone_net::rlpx::PqMode::Off));
+        assert!(c.set("rlpx.pq", "maybe").is_err());
+        c.set("rlpx.pq", "on").unwrap();
+        assert!(c.rlpx_pq(50).is_err());
+        assert!(c.rlpx_pq(51).is_err());
+        assert_eq!(c.rlpx_pq(551).is_ok(), xone_net::rlpx::PQ_BUILT);
+        c.set("rlpx.pq", "off").unwrap();
+        assert_eq!(c.rlpx_pq(51), Ok(xone_net::rlpx::PqMode::Off));
+    }
+
     /// `--p2p.proxy` takes ip:port; `--p2p.onlynet proxy` needs it and turns UDP
     /// discovery off.
     #[test]
@@ -4036,6 +4903,34 @@ mod tests {
     }
 
     #[test]
+    fn deprecated_trace_flags_are_accepted_and_flagged() {
+        let mut c = Config::default();
+        assert!(!c.trace_flags_ignored());
+        c.set("rpc.trace-workers", "3").unwrap();
+        assert!(c.trace_flags_ignored());
+        let mut c = Config::default();
+        c.set("rpc.trace-parallel-min-txs", "40").unwrap();
+        assert!(c.trace_flags_ignored());
+    }
+
+    /// `--rpc.trace-workers` (at least 1; half the cores by default) and `--rpc.trace-parallel-min-txs`.
+    #[test]
+    fn rpc_trace_worker_flags_are_checked() {
+        let mut c = Config::default();
+        assert_eq!(c.rpc_trace_workers, None);
+        assert_eq!(c.rpc_trace_parallel_min_txs, 8);
+        c.set("rpc.trace-workers", "3").unwrap();
+        c.set("rpc.trace-parallel-min-txs", "40").unwrap();
+        assert_eq!(c.rpc_trace_workers, Some(3));
+        assert_eq!(c.rpc_trace_parallel_min_txs, 40);
+        for bad in ["0", "-1", "many"] {
+            assert!(c.set("rpc.trace-workers", bad).is_err(), "{bad}");
+        }
+        assert_eq!(c.rpc_trace_workers, Some(3));
+        assert!(c.set("rpc.trace-parallel-min-txs", "x").is_err());
+    }
+
+    #[test]
     fn txpool_ingress_values_are_checked() {
         let mut c = Config::default();
         assert_eq!(c.txpool.tx_ingress().ok(), Some(TxIngress::All));
@@ -4043,10 +4938,26 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(c.txpool.tx_ingress().ok(), Some(TxIngress::Trusted));
         assert!(c.set("txpool.ingress", "some").is_err());
+        // both keys give their own name in the same error
+        c.txpool.gossip = "some".into();
+        assert!(c
+            .txpool
+            .tx_gossip()
+            .unwrap_err()
+            .to_string()
+            .contains("txpool.gossip"));
+        c.txpool.gossip = "all".into();
+        c.txpool.ingress = "some".into();
+        assert!(c
+            .txpool
+            .tx_ingress()
+            .unwrap_err()
+            .to_string()
+            .contains("txpool.ingress"));
         // a config file value is checked at start
         c.txpool.ingress = "everyone".into();
         assert!(c.check().is_err());
-        assert!(TX_INGRESS.iter().all(|v| {
+        assert!(["all", "trusted", "none"].iter().all(|v| {
             c.txpool.ingress = (*v).into();
             c.check().is_ok()
         }));
@@ -4103,6 +5014,15 @@ mod tests {
     }
 
     #[test]
+    fn push_allow_plaintext_keys_default_off() {
+        let mut c = Config::default();
+        assert!(!c.metrics_push.influx_allow_plaintext && !c.pprof_push.allow_plaintext);
+        c.set("metrics.influxdb.allow-plaintext", "true").unwrap();
+        c.set("pprof.push.allow-plaintext", "true").unwrap();
+        assert!(c.metrics_push.influx_allow_plaintext && c.pprof_push.allow_plaintext);
+    }
+
+    #[test]
     fn ethstats_allow_plaintext_is_a_config_key() {
         let mut c = Config::default();
         assert!(!c.ethstats_allow_plaintext);
@@ -4144,6 +5064,17 @@ mod tests {
             .set("snap.gap-rpc", "http://rpc.example:8545")
             .unwrap();
         assert_eq!(plain.redacted(), plain);
+        // several sources: each URL is redacted on its own
+        let mut two = Config::default();
+        two.set(
+            "snap.gap-rpc",
+            "http://127.0.0.1:8625,https://user:pw0rd@rpc.example/path",
+        )
+        .unwrap();
+        assert_eq!(
+            two.redacted().sync.snap_gap_rpc.as_deref(),
+            Some("http://127.0.0.1:8625,https://<redacted>@rpc.example/path")
+        );
     }
 
     /// dumpconfig hides the state-service token, the dev seed, and user info in every URL.
@@ -4301,32 +5232,34 @@ mod tests {
         assert!(Config::from_toml("bogus = 1").is_err());
     }
 
+    /// `--syncmode light` and `--light` still parse, so the refusal names the mode; with or without
+    /// a checkpoint or an upstream the check refuses it.
     #[test]
-    fn light_mode_needs_a_checkpoint_and_cannot_mine() {
+    fn light_mode_is_refused_with_a_clear_error() {
+        let refused = |c: &Config| {
+            let e = c.check().unwrap_err().to_string();
+            assert!(e.contains("syncmode"), "{e}");
+            assert!(e.contains("light-follow is not implemented"), "{e}");
+            assert!(e.contains("--syncmode snap or full"), "{e}");
+        };
         let mut c = Config::default();
         c.set("syncmode", "light").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(c.sync.mode, SyncMode::Light);
-        let e = c.check().unwrap_err().to_string();
-        assert!(e.contains("light.checkpoint"), "{e}");
+        refused(&c);
         c.set(
             "light.checkpoint",
             "0x1111111111111111111111111111111111111111111111111111111111111111",
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        assert!(c.check().is_ok());
-        c.set("mine", "true").unwrap_or_else(|e| panic!("{e}"));
-        let e = c.check().unwrap_err().to_string();
-        assert!(e.contains("cannot produce blocks"), "{e}");
-        c.mining.mine = false;
-        c.set("light.upstream", "http://example.com")
+        refused(&c);
+        c.set("light.upstream", "https://rpc.example")
             .unwrap_or_else(|e| panic!("{e}"));
-        let e = c.check().unwrap_err().to_string();
-        assert!(e.contains("https://"), "{e}");
-        c.set("light.upstream", "http://127.0.0.1:8545")
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert!(c.check().is_ok());
+        refused(&c);
+        let mut c = Config::default();
         c.set("light", "true").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(c.sync.mode, SyncMode::Light);
+        refused(&c);
+        assert!(Config::default().check().is_ok());
     }
 
     /// Modes the node does not run are refused by the flag and the config file alike, never accepted
@@ -4525,6 +5458,9 @@ mod tests {
         c.set("state.scheme", "hash")
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(c.set("state.scheme", "path").is_err());
+        c.set("engine.maxreorgdepth", "0")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(c.set("engine.maxreorgdepth", "64").is_err());
         // XDC unchanged: no preset without --chain, and the defaults do not move
         let mut x = Config::default();
         x.set("prune", "minimal").unwrap_or_else(|e| panic!("{e}"));
@@ -4608,11 +5544,143 @@ mod tests {
             }
         }
         assert_eq!(Profile::of(Network::Net2040), Some(Profile::Net2040));
+        assert_eq!(Profile::of(Network::Qnet), Some(Profile::Qnet));
+    }
+
+    /// `--network qnet` (and `5051`): only in a pq-devnet + rlpx-pq build, where it turns discovery
+    /// off and `--rlpx.pq` defaults to strict and refuses anything weaker.
+    #[test]
+    fn qnet_needs_its_features_defaults_to_strict_and_refuses_weaker_modes() {
+        for name in ["qnet", "5051"] {
+            let mut c = Config::default();
+            let r = c.set("network", name);
+            if !QNET_BUILD {
+                assert!(r.unwrap_err().to_string().contains("pq-devnet and rlpx-pq"));
+                continue;
+            }
+            r.unwrap();
+            assert_eq!(c.profile, Some(Profile::Qnet));
+            assert!(c.p2p.discovery_off());
+        }
+        let mut c = Config::default();
+        assert_eq!(
+            c.rlpx_pq(5051)
+                .is_ok_and(|m| m == xone_net::rlpx::PqMode::Strict),
+            xone_net::rlpx::PQ_BUILT
+        );
+        for weaker in ["off", "compat", "on"] {
+            c.set("rlpx.pq", weaker).unwrap();
+            assert!(c.rlpx_pq(5051).unwrap_err().contains("refused on QNet"));
+        }
+        c.set("rlpx.pq", "strict").unwrap();
+        assert_eq!(c.rlpx_pq(5051).is_ok(), xone_net::rlpx::PQ_BUILT);
+        // mainnet and Apothem stay off by default
+        let c = Config::default();
+        assert_eq!(c.rlpx_pq(50), Ok(xone_net::rlpx::PqMode::Off));
+        assert_eq!(c.rlpx_pq(51), Ok(xone_net::rlpx::PqMode::Off));
+    }
+
+    fn resolved(f: impl FnOnce(&mut Config), dir: &std::path::Path) -> bool {
+        let mut c = Config {
+            datadir: dir.to_path_buf(),
+            ..Config::default()
+        };
+        f(&mut c);
+        if c.resolve_state_disk() {
+            c.record_state_mode().unwrap_or_else(|e| panic!("{e}"));
+        }
+        c.state_disk()
+    }
+
+    /// A `state-mode` file left by a refused XDC start does not move a devnet start onto disk.
+    #[test]
+    fn stale_state_mode_file_is_ignored_off_xdc_chains() {
+        let d = std::env::temp_dir().join(format!("xone-sd-{}-stale", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(resolved(|_| {}, &d), "mainnet records disk");
+        assert!(d.join(STATE_MODE_FILE).exists());
+        let devnet = |c: &mut Config| c.set("network", "devnet").unwrap_or_else(|e| panic!("{e}"));
+        assert!(!resolved(devnet, &d), "devnet over a stale file");
+        assert!(resolved(|_| {}, &d), "mainnet still reads the file");
+    }
+
+    /// A new XDC mainnet or Apothem datadir defaults to the disk state; `--dev`, devnet and a custom
+    /// genesis keep the memory state; `--state.disk=false` is honoured; an existing datadir keeps
+    /// its mode, a recorded one on restart and an old unrecorded one in memory.
+    #[test]
+    fn new_xdc_datadirs_default_to_disk_state() {
+        let t = |name: &str| {
+            let d = std::env::temp_dir().join(format!("xone-sd-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            d
+        };
+        let set = |c: &mut Config, k: &str, v: &str| c.set(k, v).unwrap_or_else(|e| panic!("{e}"));
+        assert!(resolved(|_| {}, &t("main")), "mainnet");
+        assert!(
+            resolved(|c| set(c, "network", "apothem"), &t("apo")),
+            "apothem"
+        );
+        assert!(
+            !resolved(|c| set(c, "network", "devnet"), &t("devnet")),
+            "devnet"
+        );
+        assert!(!resolved(|c| set(c, "dev", "true"), &t("dev")), "dev");
+        assert!(
+            resolved(|c| c.network_id = Some(50), &t("nid50")),
+            "--networkid 50"
+        );
+        assert!(
+            !resolved(|c| c.network_id = Some(5551), &t("nid")),
+            "other --networkid"
+        );
+        assert!(
+            !resolved(|c| c.override_genesis = Some("g.json".into()), &t("gen")),
+            "custom genesis"
+        );
+        assert!(
+            !resolved(|c| set(c, "state.disk", "false"), &t("off")),
+            "explicit false"
+        );
+        // a datadir that already holds a store keeps the memory state
+        let old = t("old");
+        std::fs::create_dir_all(old.join("xone")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!resolved(|_| {}, &old), "existing datadir");
+        assert!(
+            resolved(|c| set(c, "state.disk", "true"), &old),
+            "explicit true on an existing datadir"
+        );
+        // a new datadir records disk, and the restart (the store now exists) keeps it
+        let new = t("restart");
+        assert!(resolved(|_| {}, &new));
+        std::fs::create_dir_all(new.join("xone")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(resolved(|_| {}, &new), "restart keeps the recorded mode");
+        // an offline tool (db, snapshot) reads the recorded mode with no flag
+        let off = Config {
+            datadir: new.clone(),
+            ..Config::default()
+        };
+        assert!(off.offline_state_disk(), "offline tool on a disk datadir");
+        let custom = Config {
+            datadir: new.clone(),
+            override_genesis: Some("g.json".into()),
+            ..Config::default()
+        };
+        assert!(
+            !custom.offline_state_disk(),
+            "stale file on a custom genesis"
+        );
+        assert!(recorded_state_disk(&new));
+        assert!(!recorded_state_disk(&old));
+        for n in [
+            "main", "apo", "devnet", "dev", "nid50", "nid", "gen", "off", "old", "restart",
+        ] {
+            let _ = std::fs::remove_dir_all(t(n));
+        }
     }
 
     /// An official Ethereum network defaults to the disk state (its state does not fit in memory);
-    /// an explicit `--state.disk=false` keeps the memory state. XDC unchanged: memory state unless
-    /// asked.
+    /// an explicit `--state.disk=false` keeps the memory state. Config alone (no datadir) leaves
+    /// XDC off: the XDC default is [`Config::resolve_state_disk`].
     #[test]
     fn ethereum_networks_default_to_disk_state_and_xdc_stays_in_memory() {
         let mut c = Config::default();
@@ -4626,6 +5694,40 @@ mod tests {
         e.set("state.disk", "false")
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(!e.state_disk(), "explicit false wins");
+    }
+
+    /// `--sync.overlap` on the disk state warns at start and is ignored; on the memory state it
+    /// does not warn and stays on.
+    #[test]
+    fn overlap_on_disk_state_warns_and_is_ignored() {
+        let mut c = Config::default();
+        c.set("sync.overlap", "true")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.overlap_warning(), None, "memory state");
+        assert!(c.overlap_enabled(), "memory state");
+        c.set("state.disk", "true")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(c.overlap_warning().is_some());
+        assert!(!c.overlap_enabled(), "disk state");
+    }
+
+    /// The retired net2040 profile warns at start; the other built-in networks do not.
+    #[test]
+    fn the_net2040_profile_warns_that_it_is_retired() {
+        for (flag, value) in [("net2040", "true"), ("network", "net2040")] {
+            let mut c = Config::default();
+            c.set(flag, value).unwrap_or_else(|e| panic!("{e}"));
+            let w = c
+                .sunset_warning()
+                .unwrap_or_else(|| panic!("{flag} does not warn"));
+            assert!(w.contains("retired on 2026-12-01"), "{w}");
+        }
+        for value in ["mainnet", "apothem", "devnet"] {
+            let mut c = Config::default();
+            c.set("network", value).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(c.sunset_warning(), None, "{value}");
+        }
+        assert_eq!(Config::default().sunset_warning(), None);
     }
 
     /// mainnet snap with the memory state is refused; the disk default and Hoodi pass.
@@ -4662,6 +5764,62 @@ mod tests {
         let err = c.validate().unwrap_err().to_string();
         let _ = std::fs::remove_file(&f);
         assert!(err.contains("current Ephemery genesis"), "{err}");
+    }
+
+    #[test]
+    fn fork_time_overrides_are_for_ethereum_chains_only() {
+        let mut c = Config::default();
+        c.set("override.amsterdam", "1900000000")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.fork_overrides["amsterdam"], 1_900_000_000);
+        assert!(c.validate().is_err(), "default XDC mainnet");
+        c.set("network", "apothem")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(c.validate().is_err(), "XDC network");
+        let mut e = Config::default();
+        e.set("chain", "hoodi").unwrap_or_else(|e| panic!("{e}"));
+        e.set("override.osaka", "1761677999")
+            .unwrap_or_else(|e| panic!("{e}"));
+        e.validate().unwrap_or_else(|e| panic!("{e}"));
+        assert!(e.set("override.osaka", "soon").is_err());
+    }
+
+    #[test]
+    fn evm2_is_the_default_engine_on_every_chain() {
+        use xone_evm::api::Engine;
+        let default = if Engine::Evm2.built() {
+            Engine::Evm2
+        } else {
+            Engine::Revm
+        };
+        for net in ["mainnet", "apothem"] {
+            let mut x = Config::default();
+            x.set("network", net).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(x.exec_engine(), Ok(default), "XDC {net}");
+            x.set("exec.backend", "revm")
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                x.exec_engine(),
+                Ok(Engine::Revm),
+                "--exec.backend revm on XDC {net}"
+            );
+        }
+        for chain in ["mainnet", "hoodi"] {
+            let mut e = Config::default();
+            e.set("chain", chain).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(e.exec_engine(), Ok(default), "Ethereum {chain}");
+            e.set("exec.backend", "revm")
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                e.exec_engine(),
+                Ok(Engine::Revm),
+                "--exec.backend revm on {chain}"
+            );
+        }
+        let mut x = Config::default();
+        x.set("exec.backend", "evm2")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(x.exec_engine().is_ok(), Engine::Evm2.built());
     }
 
     #[test]
@@ -4729,6 +5887,90 @@ mod tests {
         c.validate().unwrap();
         c.dev.fork = None;
         assert!(c.validate().is_err());
+    }
+
+    /// The Engine API skip interceptors are off by default and refused on chain ids 1, 50 and 51.
+    #[test]
+    fn engine_skip_interceptors_are_refused_on_public_chains() {
+        let mut c = Config::default();
+        c.validate().unwrap_or_else(|e| panic!("{e}"));
+        for (k, v) in [
+            ("network", "mainnet"),
+            ("apothem", "true"),
+            ("chain", "mainnet"),
+        ] {
+            for flag in ["debug.engine.skip-fcu", "debug.engine.skip-new-payload"] {
+                let mut c = Config::default();
+                c.set(k, v).unwrap_or_else(|e| panic!("{e}"));
+                c.set(flag, "2").unwrap_or_else(|e| panic!("{e}"));
+                let m = c.validate().expect_err("refused").to_string();
+                assert!(m.contains("--debug.engine.skip-fcu"), "{k} {flag} {m}");
+            }
+        }
+        for (k, v) in [("network", "mainnet"), ("apothem", "true")] {
+            let mut c = Config::default();
+            c.set(k, v).unwrap();
+            c.set("debug.engine.reorg-every", "2").unwrap();
+            c.set("debug.engine.reorg-depth", "1").unwrap();
+            let m = c.validate().expect_err("reorg refused").to_string();
+            assert!(m.contains("--debug.engine.skip-fcu"), "{k} {m}");
+        }
+        let mut half = Config::default();
+        half.set("dev", "true").unwrap();
+        half.set("debug.engine.reorg-every", "2").unwrap();
+        assert!(half.validate().is_err(), "every without depth");
+        c.set("debug.engine.skip-fcu", "1").unwrap();
+        c.set("dev", "true").unwrap_or_else(|e| panic!("{e}"));
+        c.validate().unwrap_or_else(|e| panic!("dev: {e}"));
+    }
+
+    /// `--engine.vops-profiles` is off by default, parses as a flag, and is refused on Ethereum
+    /// mainnet, Sepolia, Hoodi and XDC networks; a custom chain id and `--dev` pass.
+    #[test]
+    fn engine_vops_profiles_is_off_by_default_and_devnet_only() {
+        let mut c = Config::default();
+        assert!(!c.engine_vops_profiles);
+        c.validate().unwrap_or_else(|e| panic!("{e}"));
+        assert!(c.set("engine.vops-profiles", "maybe").is_err());
+        c.set("engine.vops-profiles", "true").unwrap();
+        assert!(c.engine_vops_profiles);
+        // the default network is XDC mainnet
+        let m = c
+            .validate()
+            .expect_err("default is XDC mainnet")
+            .to_string();
+        assert!(
+            m.contains("--engine.vops-profiles") && m.contains("XDC"),
+            "{m}"
+        );
+        for (k, v, want) in [
+            ("network", "mainnet", "XDC"),
+            ("apothem", "true", "XDC"),
+            ("chain", "mainnet", "Ethereum mainnet"),
+            ("chain", "sepolia", "Sepolia"),
+            ("chain", "hoodi", "Hoodi"),
+            ("networkid", "50", "XDC"),
+            ("networkid", "51", "XDC"),
+            ("networkid", "1", "Ethereum mainnet"),
+        ] {
+            let mut c = Config::default();
+            c.set(k, v).unwrap_or_else(|e| panic!("{k} {v}: {e}"));
+            c.set("engine.vops-profiles", "true").unwrap();
+            let m = c.validate().expect_err("refused").to_string();
+            assert!(
+                m.contains("--engine.vops-profiles") && m.contains(want),
+                "{k} {v} {m}"
+            );
+        }
+        let mut dev = Config::default();
+        dev.set("dev", "true").unwrap();
+        dev.set("engine.vops-profiles", "true").unwrap();
+        dev.validate().unwrap_or_else(|e| panic!("dev: {e}"));
+        let mut own = Config::default();
+        own.set("networkid", "9001").unwrap();
+        own.set("engine.vops-profiles", "true").unwrap();
+        own.validate()
+            .unwrap_or_else(|e| panic!("chain id 9001: {e}"));
     }
 
     /// `--signer.allow-http` is refused on XDC and Ethereum mainnet, and stays
@@ -4827,6 +6069,16 @@ mod tests {
         }
         for (d, ms) in [
             ("0", 0),
+            ("100ms", 100),
+            ("1m30s", 90_000),
+            ("1.5h", 5_400_000),
+            (".5s", 500),
+            ("5.s", 5000),
+            ("1us", 0),
+            ("1500µs", 1),
+            ("2000000ns", 2),
+            ("1h1m1s1ms", 3_661_001),
+            ("0.0015s", 1),
             ("5s", 5000),
             ("250ms", 250),
             ("1.5s", 1500),
@@ -4834,7 +6086,22 @@ mod tests {
         ] {
             assert_eq!(go_duration_ms(d), Some(ms), "{d}");
         }
-        for bad in ["", "5", "5x", "s"] {
+        // overflow of u64 milliseconds, negatives, and malformed text are refused
+        for bad in [
+            "",
+            "5",
+            "5x",
+            "s",
+            "-1s",
+            "-0s",
+            ".",
+            ".s",
+            "1e3s",
+            "5 s",
+            "1s ",
+            "99999999999999999999999999999h",
+            "5124095576030431h",
+        ] {
             assert_eq!(go_duration_ms(bad), None, "{bad}");
         }
     }
@@ -4889,6 +6156,12 @@ mod tests {
             (128, 2048, 5400)
         );
         assert!(c.set("txpool.lifetime", "3").is_err());
+        c.set("txpool.max-tx-gas", "50000000").unwrap();
+        c.set("txpool.max-tx-size", "64K").unwrap();
+        let p = c.txpool.pool_config();
+        assert_eq!((p.max_tx_gas, p.max_tx_size), (50_000_000, 65_536));
+        assert!(c.set("txpool.max-tx-size", "129K").is_err());
+        assert!(c.set("txpool.max-tx-size", "0").is_err());
         assert!(c.set("txpool.globalslots", "-1").is_err());
         assert_eq!(duration_secs("3h0m0s"), Some(10_800));
     }
@@ -4919,6 +6192,65 @@ mod tests {
         // a TOML file is held to the same rule
         c.ws.rpc_prefix = Some("ws".into());
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn tls_policy_flags_select_each_endpoint_independently() {
+        use xone_rpc::tls::Policy;
+        for (name, policy) in [
+            ("compatible", Policy::Compatible),
+            ("tls13", Policy::Tls13),
+            ("pq-only", Policy::PqOnly),
+            ("mlkem1024", Policy::Mlkem1024),
+        ] {
+            let mut c = Config::default();
+            c.set("rpc.tls.policy", name)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(c.rpc_tls_policy(), Ok(policy));
+            assert_eq!(c.signer_tls_policy(), Ok(Policy::Compatible));
+            c.set("signer.tls.policy", name)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(c.signer_tls_policy(), Ok(policy));
+        }
+    }
+
+    #[test]
+    fn tls_policy_refuses_invalid_values_and_removed_keys() {
+        let mut c = Config::default();
+        for key in ["rpc.tls.policy", "signer.tls.policy"] {
+            for value in ["", "1.3", "unknown"] {
+                assert!(c.set(key, value).is_err(), "{key}={value}");
+            }
+        }
+        for key in [
+            "rpc.tls.min-version",
+            "rpc.tls.pq-only",
+            "signer.tls.min-version",
+            "signer.tls.pq-only",
+            "signer.tls.mlkem1024",
+        ] {
+            assert!(c.set(key, "true").is_err(), "{key}");
+        }
+        // TOML settings go through validation even when the endpoints are unused.
+        let valid = Config::from_toml(
+            "rpc_tls_policy = \"tls13\"\n[mining]\nsigner_tls_policy = \"pq-only\"",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(valid.rpc_tls_policy(), Ok(xone_rpc::tls::Policy::Tls13));
+        assert_eq!(valid.signer_tls_policy(), Ok(xone_rpc::tls::Policy::PqOnly));
+        for input in [
+            "rpc_tls_policy = \"unknown\"",
+            "[mining]\nsigner_tls_policy = \"unknown\"",
+        ] {
+            let c = Config::from_toml(input).unwrap_or_else(|e| panic!("{e}"));
+            assert!(c.validate().is_err(), "{input}");
+        }
+        for input in [
+            "rpc_tls_pq_only = true",
+            "[mining]\nsigner_tls_min_version = \"1.3\"",
+        ] {
+            assert!(Config::from_toml(input).is_err(), "{input}");
+        }
     }
 
     #[test]
@@ -5263,22 +6595,105 @@ disk_stop_pct = 5
         c.sync.light_upstream = Some("https://rpc.example".into());
         assert!(c.check().is_err());
 
+        // each deprecated checkpoint flag is refused with the `xone snapshot checkpoint` flag
+        // that replaces it
+        let names = |c: &Config, replacement: &str| {
+            let e = c.check().unwrap_err().to_string();
+            assert!(e.contains("deprecated"), "{e}");
+            assert!(
+                e.contains(&format!("use `xone snapshot checkpoint {replacement}`")),
+                "{e}"
+            );
+        };
         let c2 = Config {
             snapshot_checkpoint_quorum: 2,
             ..Config::default()
         };
-        assert!(c2.check().is_err());
+        names(&c2, "--quorum");
 
         let c3 = Config {
             snapshot_discover: true,
             ..Config::default()
         };
-        assert!(c3.check().is_err());
+        names(&c3, "--discover");
 
         let c4 = Config {
             snapshot_fallback_providers: vec!["https://snap.example".into()],
             ..Config::default()
         };
-        assert!(c4.check().is_err());
+        names(&c4, "--fallback-providers");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        /// In full and snap mode, any `--light.upstream` value is refused by the check
+        /// and names the flag; with no value the check never names it.
+        #[test]
+        fn prop_light_upstream_is_refused_outside_light_mode(
+            snap in proptest::prelude::any::<bool>(),
+            upstream in proptest::option::of("(https?://)?[a-z0-9.:/@-]{0,30}"),
+        ) {
+            let mut c = Config::default();
+            c.sync.mode = if snap { SyncMode::Snap } else { SyncMode::Full };
+            c.sync.light_upstream = upstream.clone();
+            let named = c
+                .check()
+                .err()
+                .is_some_and(|e| e.to_string().contains("light.upstream"));
+            proptest::prop_assert_eq!(named, upstream.is_some());
+        }
+
+        /// Checkconfig refuses an `rpc_endpoints` entry exactly when its api list names a
+        /// namespace the listener's registry does not know.
+        #[test]
+        fn prop_checkconfig_refuses_an_unknown_endpoint_api(
+            api in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Strategy::prop_map(
+                        proptest::sample::select(vec!["eth", "net", "web3", "txpool", "debug", "xdc", "admin"]),
+                        str::to_owned,
+                    ),
+                    "zq[a-z]{1,6}",
+                ],
+                0..5,
+            ),
+            port in 1024u16..,
+        ) {
+            let list = api.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(", ");
+            let c = Config::from_toml(&format!("[[rpc_endpoints]]\nport = {port}\napi = [{list}]"))
+                .unwrap();
+            let unknown = api.iter().any(|a| a.starts_with("zq"));
+            let e = c.check_values().err();
+            proptest::prop_assert_eq!(
+                e.as_ref().is_some_and(|e| e.contains("rpc_endpoints[0].api")),
+                unknown,
+                "{:?}: {:?}",
+                api,
+                e
+            );
+        }
+    }
+
+    /// `--snapshot.checkpoint` was hex-checked and then never read: a valid pin is now refused
+    /// and names the command that enforces it; unset still passes.
+    #[test]
+    fn a_snapshot_checkpoint_pin_is_refused_not_ignored() {
+        let pin = format!("0x{}", "11".repeat(32));
+        let mut c = Config::default();
+        c.set("snapshot.checkpoint", &pin).unwrap();
+        let e = c.check().unwrap_err().to_string();
+        assert!(e.contains("snapshot.checkpoint"), "{e}");
+        assert!(
+            e.contains("use `xone snapshot checkpoint --checkpoint`"),
+            "{e}"
+        );
+        let mut bad = Config::default();
+        bad.set("snapshot.checkpoint", "0x12").unwrap();
+        assert!(bad
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("32-byte hex hash"));
+        assert!(Config::default().check().is_ok());
     }
 }

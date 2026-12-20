@@ -128,7 +128,9 @@ pub fn resolve_tag(
 ) -> Result<u64, RpcError> {
     match s {
         "latest" | "pending" => Ok(head),
-        "finalized" => finalized.ok_or_else(|| RpcError::server("finalized block not found")),
+        "finalized" | "committed" => {
+            finalized.ok_or_else(|| RpcError::server("finalized block not found"))
+        }
         "safe" => safe
             .or(finalized)
             .ok_or_else(|| RpcError::server("safe block not found")),
@@ -141,7 +143,7 @@ pub fn resolve_tag(
 /// count, where no block is selected). Block selectors use [`resolve_tag`].
 pub fn parse_tag(s: &str, head: u64) -> Result<u64, RpcError> {
     match s {
-        "latest" | "pending" | "safe" | "finalized" => Ok(head),
+        "latest" | "pending" | "safe" | "finalized" | "committed" => Ok(head),
         "earliest" => Ok(0),
         _ => parse_quantity(s),
     }
@@ -151,6 +153,7 @@ pub fn parse_tag(s: &str, head: u64) -> Result<u64, RpcError> {
 pub fn parse_quantity(s: &str) -> Result<u64, RpcError> {
     let h = s
         .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
         .ok_or_else(|| RpcError::invalid_params("hex string without 0x prefix"))?;
     if h.is_empty() {
         return Err(RpcError::invalid_params("hex string \"0x\""));
@@ -165,6 +168,38 @@ pub fn parse_quantity(s: &str) -> Result<u64, RpcError> {
         return Err(RpcError::invalid_params("invalid hex string"));
     }
     u64::from_str_radix(h, 16).map_err(|_| RpcError::invalid_params("hex number > 64 bits"))
+}
+
+/// hexutil takes hex digits only; `from_str_radix` takes `+` and `_`, `hex::decode` takes a second `0x`.
+pub(crate) fn all_hex(s: &str) -> bool {
+    s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A `u64` from hex digits only (`from_str_radix` takes `+` and `_`).
+pub(crate) fn hex_u64(h: &str) -> Option<u64> {
+    all_hex(h)
+        .then(|| u64::from_str_radix(h, 16).ok())
+        .flatten()
+}
+
+/// A `u64` from decimal digits only (`str::parse` takes a leading `+`).
+pub(crate) fn dec_u64(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// A `U256` quantity for the Engine, `xdpos` and `ops` helpers: one optional `0x`, hex digits only
+/// (`from_str_radix` takes a leading `+`, and a second `0x` is not a digit).
+pub(crate) fn parse_u256_hex(s: &str) -> Option<alloy_primitives::U256> {
+    let h = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if h.is_empty() || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    alloy_primitives::U256::from_str_radix(h, 16).ok()
 }
 
 /// geth `common.Address.UnmarshalText` (`common/types.go:695-707`): `0x`, `xdc` and `XDC`, case of
@@ -375,7 +410,11 @@ impl Params<'_> {
     pub fn is_pinned_tag(&self, i: usize) -> bool {
         matches!(
             self.at(i).and_then(Value::as_str),
-            None | Some("latest") | Some("pending") | Some("finalized") | Some("safe")
+            None | Some("latest")
+                | Some("pending")
+                | Some("finalized")
+                | Some("committed")
+                | Some("safe")
         )
     }
     /// A required block selector: tag, quantity, hash string or `{blockNumber|blockHash}`.
@@ -455,6 +494,12 @@ mod tests {
         assert!(parse_quantity("0x+1").is_err());
         assert_eq!(parse_bytes("0xDEad").unwrap(), [0xde, 0xad]);
         assert_eq!(parse_quantity("0xfF").unwrap(), 255);
+        assert!(parse_u256_hex("0x+1").is_none());
+        assert!(parse_u256_hex("0x0x1").is_none());
+        assert_eq!(
+            parse_u256_hex("0xfF").unwrap(),
+            alloy_primitives::U256::from(255)
+        );
     }
 
     #[test]
@@ -474,6 +519,13 @@ mod tests {
             102
         );
         assert!(resolve_tag("finalized", 105, None, None, 0).is_err());
+        // geth-XDC `rpc.BlockNumber`: `committed` is an alias of `finalized`
+        assert_eq!(
+            resolve_tag("committed", 105, Some(102), None, 0).unwrap(),
+            102
+        );
+        assert!(resolve_tag("committed", 105, None, None, 0).is_err());
+        assert_eq!(parse_tag("committed", 9).unwrap(), 9);
         // no Engine-API safe hash: the XDPoS committed block, as geth-XDC answers a block
         assert_eq!(resolve_tag("safe", 105, Some(102), None, 0).unwrap(), 102);
         assert!(resolve_tag("safe", 105, None, None, 0).is_err());
@@ -497,5 +549,22 @@ mod storage_failure_tests {
             "a read of the state store failed: state of block 0x01"
         );
         assert!(e.data.is_none());
+    }
+}
+
+#[cfg(test)]
+mod strict_digits_tests {
+    use super::{dec_u64, hex_u64};
+
+    #[test]
+    fn u64_helpers_take_digits_only() {
+        assert_eq!(hex_u64("1f"), Some(31));
+        assert_eq!(dec_u64("12"), Some(12));
+        for s in ["", "+1", "1_0", "0x1"] {
+            assert_eq!(hex_u64(s), None, "{s}");
+        }
+        for s in ["", "+2", "1_0"] {
+            assert_eq!(dec_u64(s), None, "{s}");
+        }
     }
 }

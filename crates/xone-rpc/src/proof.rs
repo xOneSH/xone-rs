@@ -47,7 +47,7 @@ pub fn get_account_with_proof(c: &Ctx, p: &Params) -> R {
         c.be.chain
             .header(hash)
             .ok_or_else(|| RpcError::server("no header for the selected block"))?;
-    let proof = c.be.state.get_proof(hash, a, &slots)?;
+    let proof = c.be.state.get_proof(hash, a, &slots, c.cancel)?;
     let nodes =
         proof.account_proof.len() + proof.storage.iter().map(|(_, _, n)| n.len()).sum::<usize>();
     if nodes > MAX_ACCOUNT_PROOF_NODES {
@@ -115,7 +115,7 @@ pub fn prove_many(items: &[Bytes], indices: &[usize]) -> (B256, Vec<Vec<(B256, B
     let mut leaves: Vec<(Nibbles, &Bytes)> =
         items.iter().enumerate().map(|(i, v)| (key(i), v)).collect();
     // the trie takes its leaves in key order; rlp(0) = 0x80 sorts after rlp(1..=127)
-    leaves.sort_by(|a, b| a.0.cmp(&b.0));
+    leaves.sort_by_key(|a| a.0);
     let targets = indices
         .iter()
         .filter(|&&i| i < items.len())
@@ -145,37 +145,8 @@ pub fn prove_many(items: &[Bytes], indices: &[usize]) -> (B256, Vec<Vec<(B256, B
     (root, proofs)
 }
 
-/// Inclusion proof of transaction and receipt `index` in a block.
-/// Refuses a partial or mismatched trie rather than return an unverifiable proof.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the block, the index and the chain readers of one inclusion proof; a struct would be a redesign of the proof API"
-)]
-pub fn receipt_inclusion_proof(
-    block_hash: B256,
-    block_number: u64,
-    tx_hash: B256,
-    txs: &[Bytes],
-    receipts: &[Bytes],
-    index: usize,
-    header_tx_root: B256,
-    header_receipt_root: B256,
-) -> Result<Value, RpcError> {
-    receipt_inclusion_proofs(
-        block_hash,
-        block_number,
-        txs,
-        receipts,
-        &[(index, tx_hash)],
-        header_tx_root,
-        header_receipt_root,
-    )?
-    .pop()
-    .ok_or_else(proof_unavailable)
-}
-
-/// [`receipt_inclusion_proof`] for each `(index, tx_hash)` of one block, from one build of each
-/// trie (a block whose T receipts match costs two builds, not 2T).
+/// Inclusion proof of transaction and receipt `index` for each `(index, tx_hash)` of one block,
+/// from one build of each trie (a block whose T receipts match costs two builds, not 2T).
 pub fn receipt_inclusion_proofs(
     block_hash: B256,
     block_number: u64,
@@ -281,6 +252,31 @@ mod tests {
     use super::*;
     use alloy_primitives::hex;
     use serde_json::Value;
+
+    /// One proof: [`receipt_inclusion_proofs`] with a one-element slice.
+    #[allow(clippy::too_many_arguments)]
+    fn receipt_inclusion_proof(
+        block_hash: B256,
+        block_number: u64,
+        tx_hash: B256,
+        txs: &[Bytes],
+        receipts: &[Bytes],
+        index: usize,
+        header_tx_root: B256,
+        header_receipt_root: B256,
+    ) -> Result<Value, RpcError> {
+        receipt_inclusion_proofs(
+            block_hash,
+            block_number,
+            txs,
+            receipts,
+            &[(index, tx_hash)],
+            header_tx_root,
+            header_receipt_root,
+        )?
+        .pop()
+        .ok_or_else(proof_unavailable)
+    }
 
     /// Recorded from $XONE_ARCHIVE_SSH `eth_getTransactionAndReceiptProof` for the second transaction of block
     /// 838067 (geth-XDC 6fc8e8c2), with the raw transactions and receipts of that block.
@@ -488,5 +484,51 @@ mod tests {
             B256::ZERO,
         )
         .is_err());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        /// For any block (1..=200 transactions and receipts of 32..80 bytes,
+        /// so the root is a hashed node) and any set of hit indices, one call proves every hit
+        /// from one build of each trie (two builds, not two per hit), and each proof equals the
+        /// proof of that hit alone and verifies against the block's receipt root.
+        #[test]
+        fn one_build_of_each_trie_proves_any_set_of_hits(
+            sizes in proptest::collection::vec(32usize..80, 1..=200),
+            picks in proptest::collection::vec(proptest::prelude::any::<u16>(), 1..12),
+        ) {
+            let items: Vec<Bytes> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| Bytes::from(vec![u8::try_from(i % 251).unwrap(); *n]))
+                .collect();
+            let receipts: Vec<Bytes> = items.iter().rev().cloned().collect();
+            let mut idx: Vec<usize> = picks.iter().map(|p| usize::from(*p) % items.len()).collect();
+            idx.sort_unstable();
+            idx.dedup();
+            let hits: Vec<(usize, B256)> = idx.iter().map(|i| (*i, keccak256(&items[*i]))).collect();
+            let tx_root = alloy_trie::root::ordered_trie_root_encoded(&items);
+            let receipt_root = alloy_trie::root::ordered_trie_root_encoded(&receipts);
+            BUILDS.with(|b| b.set(0));
+            let all = receipt_inclusion_proofs(B256::repeat_byte(1), 9, &items, &receipts, &hits, tx_root, receipt_root)
+                .unwrap();
+            proptest::prop_assert_eq!(BUILDS.with(std::cell::Cell::get), 2, "{} hits", hits.len());
+            proptest::prop_assert_eq!(all.len(), hits.len());
+            for ((i, tx), v) in hits.iter().zip(&all) {
+                let one = receipt_inclusion_proof(B256::repeat_byte(1), 9, *tx, &items, &receipts, *i, tx_root, receipt_root)
+                    .unwrap();
+                proptest::prop_assert_eq!(&one, v, "hit {}", i);
+                let key = Nibbles::unpack(alloy_rlp::encode(u64::try_from(*i).unwrap()));
+                let nodes: Vec<Bytes> = v["receiptProofValues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| Bytes::from(hex::decode(x.as_str().unwrap()).unwrap()))
+                    .collect();
+                alloy_trie::proof::verify_proof(receipt_root, key, Some(receipts[*i].to_vec()), nodes.iter())
+                    .map_err(|e| proptest::test_runner::TestCaseError::fail(format!("{i}: {e}")))?;
+            }
+        }
     }
 }

@@ -1,13 +1,15 @@
 # Mainnet signing ladder
 
-xone refuses `--mine` on XDC mainnet (chain id 50). This page lists the four rungs a build must climb
-before that refusal can be lifted, the evidence each rung records, and the code that exists for it today.
+xone refuses `--mine` on XDC mainnet (chain id 50) unless `--mine.mainnet` is set. This page lists the four
+rungs of the signing ladder, the evidence each rung records, and the code that exists for it today.
+On 2026-12-07 the owner decided to allow real mainnet block production behind `--mine.mainnet` before
+rungs 1 to 3 recorded a pass: the flag is an acknowledgement, not a qualification.
 The owner decides when the support matrix cell for mainnet signing changes. A rung that passes does not
 change it.
 
 Rules:
 
-1. Do not remove the mainnet refusal before all four rungs pass.
+1. Keep the mainnet refusal without `--mine.mainnet`; the support matrix cell stays `not-qualified` until all four rungs pass.
 2. Run each seat for 14 days and record every seal and every miss.
 3. Use shadow signing on mainnet first. Never broadcast a shadow block.
 4. Real signing on mainnet is future work and needs a fresh owner decision.
@@ -71,13 +73,14 @@ votes are signed with the shadow record, so a shadow run cannot block a later re
 
 Run 24 hours of mainnet shadow again for each release before it can be called signing-qualified.
 
-## Rung 4: guarded mainnet signing (future work)
+## Rung 4: guarded mainnet signing
 
-Not built. `--mine` on chain 50 stays refused with `ProducerError::PublicNetwork(50)`, and nothing in this
-build lifts it. The owner has decided that an opt-in is the last rung and needs a fresh owner decision after
-rungs 1 to 3 pass. The design to consider then: an explicit opt-in flag, a safety record in the datadir, a
-clock offset below 100 ms, at least 8 peers and a head at most 1 block behind the best peer. Default
-releases keep refusing until the owner changes the support matrix cell.
+Built as the opt-in flag `--mine.mainnet` (owner decision, 2026-12-07). Without it `--mine` on chain 50 is
+refused with `ProducerError::PublicNetwork(50)`, whose message names the flag. With it the producer runs
+every check it runs on other networks: the quiet window, a keystore and password or a remote signer, the
+safety record, the single-signer fence, and the `--signer.allow-http` refusal. The clock-offset, peer-count
+and head-lag preconditions considered for this rung are not built. xone has not been measured as a mainnet
+producer.
 
 ## Evidence to keep in this directory
 

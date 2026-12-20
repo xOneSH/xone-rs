@@ -29,6 +29,13 @@ const MAX_TRIES: u32 = 6;
 const PEER_TIMEOUTS: usize = 2;
 /// Request ids remembered for [`Sched::peer_of`].
 const SERVED: usize = 256;
+/// The first wait after an empty answer from a peer that already served the root (a busy server
+/// refuses with an empty answer: `xone_snap::server::Admission`); it doubles up to [`REFUSAL_MAX_WAIT`].
+pub const REFUSAL_WAIT: Duration = Duration::from_secs(1);
+pub const REFUSAL_MAX_WAIT: Duration = Duration::from_secs(30);
+/// Empty answers in a row from a peer that served the root before it counts as without the root
+/// (about two minutes of waits): a peer that answers empty forever does not stall the sync.
+pub const MAX_REFUSALS: u32 = 8;
 
 /// What the scheduler needs to know of a connected peer.
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +91,8 @@ pub struct Stats {
     pub timeouts: u64,
     pub reassigned: u64,
     pub no_data: u64,
+    /// Empty answers of a peer that served the root, waited out and asked again.
+    pub refused: u64,
 }
 
 #[derive(Default)]
@@ -94,6 +103,12 @@ pub struct Sched {
     rates: Rates<PeerId>,
     /// Peers that answered "no data" for a root: not asked for that root again.
     no_data: HashSet<(PeerId, B256)>,
+    /// Peers that served data at a root in this run: an empty answer from them at that root is a
+    /// refusal of a busy server, not a missing root.
+    proven: HashSet<(PeerId, B256)>,
+    /// Refusals in a row per peer, the time before which the peer is not asked again, and the
+    /// root they were for: only an answer at that root ends the run.
+    refused: HashMap<PeerId, (u32, Instant, Option<B256>)>,
     benched: HashMap<PeerId, Instant>,
     served: VecDeque<(u64, PeerId)>,
     pub stats: Stats,
@@ -117,6 +132,18 @@ impl Sched {
 
     pub fn has_flying(&self) -> bool {
         !self.flying.is_empty()
+    }
+
+    /// The end of the soonest wait of a refusing peer still ahead of `now`, while work is queued.
+    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        self.refused
+            .values()
+            .map(|r| r.1)
+            .filter(|t| *t > now)
+            .min()
     }
 
     /// The next finished request.
@@ -241,7 +268,11 @@ impl Sched {
                 self.queue[i].avoid.clear();
             }
             let job = &self.queue[i];
-            let idle = |c: &&&Cand| !self.flying.contains_key(&c.id) && !job.avoid.contains(&c.id);
+            let idle = |c: &&&Cand| {
+                !self.flying.contains_key(&c.id)
+                    && !job.avoid.contains(&c.id)
+                    && self.refused.get(&c.id).is_none_or(|r| r.1 <= now)
+            };
             let rested = |c: &&&Cand| self.benched.get(&c.id).is_none_or(|t| *t <= now);
             // a benched peer takes a request only when no peer that did not fail it could, busy or not
             let any_rested = able
@@ -275,6 +306,13 @@ impl Sched {
         out
     }
 
+    fn served_before(&self, peer: &PeerId, root: Option<B256>) -> bool {
+        match root {
+            Some(r) => self.proven.contains(&(*peer, r)),
+            None => self.proven.iter().any(|(p, _)| p == peer),
+        }
+    }
+
     fn any_no_data(&self, peers: &[Cand], root: Option<B256>) -> bool {
         peers.iter().any(|c| self.excluded(&c.id, root))
     }
@@ -302,9 +340,42 @@ impl Sched {
             now.saturating_duration_since(sent),
             u64::try_from(bytes).unwrap_or(0),
         );
+        let root = job.req.root();
+        if !msg.is_no_data() {
+            // data at another root (bytecodes name none) says nothing about this root: a peer
+            // that dropped it keeps refusing it while it serves codes
+            if self.refused.get(&peer).is_none_or(|x| x.2 == root) {
+                self.refused.remove(&peer);
+            }
+            if let Some(r) = root {
+                self.proven.insert((peer, r));
+            }
+        } else if self.served_before(&peer, root) {
+            // the peer served this root (bytecodes name none: any root): a busy server's
+            // refusal; wait and ask it again
+            let n = self
+                .refused
+                .get(&peer)
+                .filter(|x| x.2 == root)
+                .map_or(0, |x| x.0)
+                + 1;
+            if n <= MAX_REFUSALS {
+                let wait = REFUSAL_WAIT
+                    .saturating_mul(1 << (n - 1).min(5))
+                    .min(REFUSAL_MAX_WAIT);
+                self.refused.insert(peer, (n, now + wait, root));
+                self.stats.refused += 1;
+                self.queue.push_front(job);
+                return true;
+            }
+            self.refused.remove(&peer);
+            if let Some(r) = root {
+                self.proven.remove(&(peer, r));
+            }
+        }
         if msg.is_no_data() {
             self.stats.no_data += 1;
-            if let Some(r) = job.req.root() {
+            if let Some(r) = root {
                 self.no_data.insert((peer, r));
             }
             // another peer may have it; only when none is left does the empty answer stand
@@ -331,6 +402,7 @@ impl Sched {
     pub fn lost(&mut self, peer: &PeerId) {
         self.rates.forget(peer);
         self.benched.remove(peer);
+        self.refused.remove(peer);
         if let Some(Fly { job, .. }) = self.flying.remove(peer) {
             self.retry(job, *peer, PeerError::Disconnected);
         }
@@ -575,6 +647,43 @@ mod tests {
         assert!(s.is_idle());
     }
 
+    proptest::proptest! {
+        /// A scripted fake peer set that never answers (`xpre` xpre peers, `plain` others). An xOne
+        /// request ends in a timeout after at most `PEER_TIMEOUTS` asks of each xpre peer and no ask
+        /// of another; a state request ends after `MAX_TRIES` asks.
+        #[test]
+        fn a_silent_peer_set_ends_every_request_within_its_ask_bounds(
+            xpre in 1u8..5,
+            plain in 0u8..4,
+            xone in proptest::prelude::any::<bool>(),
+        ) {
+            let (mut s, mut now) = (Sched::default(), Instant::now());
+            let peers: Vec<Cand> = (0..xpre + plain)
+                .map(|i| Cand { xpre: i < xpre, ..peer(i + 1) })
+                .collect();
+            s.submit(storage(1), xone);
+            let mut asks: HashMap<PeerId, usize> = HashMap::new();
+            for _ in 0..50 {
+                for (p, _) in s.assign(now, &peers) {
+                    *asks.entry(p).or_default() += 1;
+                }
+                now += Duration::from_secs(16);
+                s.expire(now);
+                if s.is_idle() {
+                    break;
+                }
+            }
+            proptest::prop_assert_eq!(s.pop_done(), Some((1, Err(PeerError::Timeout))));
+            let total: usize = asks.values().sum();
+            if xone {
+                proptest::prop_assert!(asks.iter().all(|(p, n)| *n <= PEER_TIMEOUTS && p.0[0] <= xpre));
+                proptest::prop_assert_eq!(total, (xpre as usize * PEER_TIMEOUTS).min(MAX_TRIES as usize));
+            } else {
+                proptest::prop_assert_eq!(total, MAX_TRIES as usize);
+            }
+        }
+    }
+
     /// A peer that timed out once still gets the request again when no other peer can take it: a
     /// slow answer is not a lost one.
     #[test]
@@ -637,6 +746,67 @@ mod tests {
         s.submit(other, false);
         assert_eq!(s.usable(&peers, Some(ROOT)), 1);
         assert_eq!(s.usable(&peers, Some(B256::repeat_byte(9))), 2);
+    }
+
+    #[test]
+    fn an_empty_answer_of_a_peer_that_served_the_root_is_waited_out_and_asked_again() {
+        let (mut s, t0) = (Sched::default(), Instant::now());
+        let (one, two) = ([peer(1)], [peer(1), peer(2)]);
+        s.submit(range(1), false);
+        let sent = s.assign(t0, &one);
+        assert!(s.reply(sent[0].0, t0, answer(1), 100, &one));
+        assert!(s.pop_done().is_some());
+        // busy: the refusal is not surfaced and the peer is not asked before its wait ends
+        s.submit(range(2), false);
+        let sent = s.assign(t0, &one);
+        assert!(s.reply(sent[0].0, t0, empty(2), 100, &one));
+        assert!(s.pop_done().is_none());
+        assert_eq!(s.next_wake(t0), Some(t0 + REFUSAL_WAIT));
+        assert!(s.assign(t0, &one).is_empty());
+        // another peer takes the work meanwhile
+        assert_eq!(s.assign(t0, &two)[0].0, id(2));
+        s.cancel();
+        // the waits double: 1 s, then 2 s
+        s.submit(range(3), false);
+        let t1 = t0 + REFUSAL_WAIT;
+        let sent = s.assign(t1, &one);
+        assert!(s.reply(sent[0].0, t1, empty(3), 100, &one));
+        assert_eq!(s.next_wake(t1), Some(t1 + 2 * REFUSAL_WAIT));
+        let t2 = t1 + 2 * REFUSAL_WAIT;
+        let sent = s.assign(t2, &one);
+        assert!(s.reply(sent[0].0, t2, answer(3), 100, &one));
+        assert_eq!(s.pop_done().map(|(i, r)| (i, r.is_ok())), Some((3, true)));
+        assert_eq!((s.stats.refused, s.stats.no_data), (2, 0));
+        assert_eq!(s.usable(&one, Some(ROOT)), 1);
+    }
+
+    #[test]
+    fn a_peer_that_served_the_root_and_then_answers_empty_forever_gives_up_after_bounded_waits() {
+        let (mut s, mut now) = (Sched::default(), Instant::now());
+        let one = [peer(1)];
+        s.submit(range(1), false);
+        let sent = s.assign(now, &one);
+        assert!(s.reply(sent[0].0, now, answer(1), 100, &one));
+        assert!(s.pop_done().is_some());
+        s.submit(range(2), false);
+        let mut waited = Duration::ZERO;
+        loop {
+            let sent = s.assign(now, &one);
+            assert_eq!(sent.len(), 1);
+            assert!(s.reply(sent[0].0, now, empty(2), 100, &one));
+            if let Some(done) = s.pop_done() {
+                assert_eq!(done.0, 2);
+                break;
+            }
+            let t = s.next_wake(now).expect("a refusal waits");
+            assert!(t - now <= REFUSAL_MAX_WAIT);
+            waited += t - now;
+            now = t;
+        }
+        assert_eq!(s.stats.refused, u64::from(MAX_REFUSALS));
+        assert!(waited <= REFUSAL_MAX_WAIT * MAX_REFUSALS);
+        // and today's rule takes over: the root is gone from that peer
+        assert_eq!(s.usable(&one, Some(ROOT)), 0);
     }
 
     #[test]
@@ -735,5 +905,55 @@ mod tests {
         assert_eq!(sent[0].1.bytes(), Some(xone_snap::rate::MIN_REQUEST));
         // its deadline follows its answer time: shorter than the default 15 s
         assert!(s.next_deadline().unwrap() < now + xone_snap::rate::MAX_TIMEOUT);
+    }
+
+    #[test]
+    fn a_peer_that_answers_codes_but_empty_storage_at_a_served_root_gives_up_after_bounded_waits() {
+        let (mut s, mut now) = (Sched::default(), Instant::now());
+        let one = [peer(1)];
+        s.submit(storage(1), false);
+        let sent = s.assign(now, &one);
+        assert!(s.reply(sent[0].0, now, answer(1), 100, &one));
+        assert!(s.pop_done().is_some());
+        s.submit(storage(2), false);
+        let mut code = 100;
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            assert!(
+                rounds <= 2 * MAX_REFUSALS,
+                "the empty storage answers never ended the request"
+            );
+            let sent = s.assign(now, &one);
+            assert_eq!(sent.len(), 1);
+            assert!(s.reply(sent[0].0, now, empty(2), 100, &one));
+            if let Some(done) = s.pop_done() {
+                assert_eq!(done.0, 2);
+                break;
+            }
+            now = s.next_wake(now).expect("a refusal waits");
+            // the peer serves a bytecode request meanwhile: codes name no root
+            code += 1;
+            s.submit(
+                Snap::GetByteCodes(GetByteCodes {
+                    id: code,
+                    hashes: vec![],
+                    bytes: 512 * 1024,
+                }),
+                false,
+            );
+            // the code request goes first, as it does when another peer held the storage one
+            s.queue.rotate_left(1);
+            let sent = s.assign(now, &one);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].1.id(), code);
+            assert!(s.reply(sent[0].0, now, answer(code), 100, &one));
+            assert_eq!(
+                s.pop_done().map(|(i, r)| (i, r.is_ok())),
+                Some((code, true))
+            );
+        }
+        assert_eq!(s.stats.refused, u64::from(MAX_REFUSALS));
+        assert_eq!(s.usable(&one, Some(ROOT)), 0);
     }
 }

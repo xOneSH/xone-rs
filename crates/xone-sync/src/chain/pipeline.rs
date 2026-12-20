@@ -147,6 +147,7 @@ impl<S: Store, B: StateRead> StateRead for WaitingRoot<S, B> {
             Ok(r) => Ok(r),
             Err(Missing::NoRoot) => {
                 self.pipeline.flush().map_err(|_| Missing::NoRoot)?;
+                super::lock_rank::assert_store_before_history();
                 let g = self.store.read().unwrap_or_else(PoisonError::into_inner);
                 let root = g.state_at(self.parent)?.root_with(diff);
                 root

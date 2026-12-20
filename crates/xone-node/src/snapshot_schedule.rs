@@ -23,8 +23,14 @@ use crate::services::core::Core;
 pub const TICK: Duration = Duration::from_secs(30);
 /// An export running longer than this gets a WARN.
 pub const SLOW: Duration = Duration::from_secs(30 * 60);
-/// How long the manifest says a snapshot stays usable (as `xone snapshot export`).
-const MAX_AGE: u64 = 86_400;
+/// The shortest time a scheduled snapshot stays usable (as `xone snapshot export`'s default).
+const MIN_AGE: u64 = 86_400;
+/// The longest: the importer's `--max-age-cap` default, above which it refuses a file anyway.
+const MAX_AGE: u64 = 7 * 86_400;
+/// The block period of a chain other than XDC mainnet or Apothem (Ethereum slots, the slowest).
+const BLOCK_SECS: u64 = 12;
+/// The block period of XDC mainnet (50) and Apothem (51).
+const XDC_BLOCK_SECS: u64 = 2;
 
 static LAST_BLOCK: AtomicU64 = AtomicU64::new(0);
 static LAST_MILLIS: AtomicU64 = AtomicU64::new(0);
@@ -104,7 +110,9 @@ impl Schedule {
     }
 
     /// Delete this schedule's own part files (`xone-<chain>-<block>.snap.part` and its manifest's
-    /// `.snap.json.part`), left by an export that a crash or kill cut short. Other files stay.
+    /// `.snap.json.part`), and a `.snap.json` with no `.snap` (a crash between the two renames of
+    /// an export, or between the two deletes of [`Self::retain`]). Other files stay. Like the
+    /// orphan chunks of ADR-005 section 7, they carry nothing and the directory is fsynced after.
     pub fn remove_parts(&self) -> Vec<PathBuf> {
         let pre = format!("xone-{}-", self.chain_id);
         let mut gone = Vec::new();
@@ -117,13 +125,37 @@ impl Schedule {
                 .and_then(|r| {
                     r.strip_suffix(".snap.part")
                         .or_else(|| r.strip_suffix(".snap.json.part"))
+                        .or_else(|| {
+                            r.strip_suffix(".snap.json")
+                                .filter(|_| !e.path().with_extension("").exists())
+                        })
                 })
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             if ours && fs::remove_file(e.path()).is_ok() {
                 gone.push(e.path());
             }
         }
+        if !gone.is_empty() {
+            let _ = File::open(&self.dir).and_then(|d| d.sync_all());
+        }
         gone
+    }
+
+    /// How long the manifest says a snapshot stays usable. The newest `keep` files and the one
+    /// being written span `(keep + 1) x interval` blocks, and every kept file must still import,
+    /// so the limit is that span in seconds, clamped to [1 day, 7 days]: a freshness bound stays.
+    pub fn max_age(&self) -> u64 {
+        let files = u64::try_from(self.keep)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        files
+            .saturating_mul(self.interval)
+            .saturating_mul(if matches!(self.chain_id, 50 | 51) {
+                XDC_BLOCK_SECS
+            } else {
+                BLOCK_SECS
+            })
+            .clamp(MIN_AGE, MAX_AGE)
     }
 
     /// Whether a snapshot is due at proof block `at`, after the last one at `last`.
@@ -177,7 +209,7 @@ pub fn tick(core: &Core, s: &Schedule, now: u64) -> Result<Option<Written>, Stri
             sha: Sha256::new(),
             bytes: 0,
         };
-        let done = crate::snapshot::export_running(core, at, &mut w, now, MAX_AGE)?;
+        let done = crate::snapshot::export_running(core, at, &mut w, now, s.max_age())?;
         w.flush().map_err(|e| e.to_string())?;
         let sha = alloy_primitives::hex::encode(w.sha.finalize());
         let bytes = w.bytes;
@@ -192,17 +224,7 @@ pub fn tick(core: &Core, s: &Schedule, now: u64) -> Result<Option<Written>, Stri
             "chainId": s.chain_id,
             "createdAt": now,
         });
-        // the manifest first and the snapshot last, each through a synced part file: a `.snap`
-        // on disk always has its manifest
-        let mut mf = File::create(&mpart).map_err(|e| format!("{}: {e}", mpart.display()))?;
-        mf.write_all(format!("{m:#}\n").as_bytes())
-            .and_then(|()| mf.sync_all())
-            .map_err(|e| format!("{}: {e}", mpart.display()))?;
-        fs::rename(&mpart, &manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-        fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-        File::open(&s.dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| format!("{}: {e}", s.dir.display()))?;
+        publish(&s.dir, &part, &mpart, &path, &manifest, &format!("{m:#}\n"))?;
         Ok((bytes, sha))
     })();
     let (bytes, sha256) = match made {
@@ -229,6 +251,40 @@ pub fn tick(core: &Core, s: &Schedule, now: u64) -> Result<Option<Written>, Stri
         sha256,
         deleted,
     }))
+}
+
+/// Publishes a synced `part` as `path` with its manifest `json`: the manifest first and the
+/// snapshot last, each through a synced part file, so a `.snap` on disk always has its manifest.
+/// An error before the second rename leaves the files for the caller to remove. After it the
+/// snapshot is published: a failed directory fsync is logged and the files stay (not retried,
+/// ADR-005 section 9; a power cut can at worst lose the new entries, and an orphan manifest is
+/// removed at start).
+fn publish(
+    dir: &Path,
+    part: &Path,
+    mpart: &Path,
+    path: &Path,
+    manifest: &Path,
+    json: &str,
+) -> Result<(), String> {
+    let mut mf = File::create(mpart).map_err(|e| format!("{}: {e}", mpart.display()))?;
+    mf.write_all(json.as_bytes())
+        .and_then(|()| mf.sync_all())
+        .map_err(|e| format!("{}: {e}", mpart.display()))?;
+    fs::rename(mpart, manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    fs::rename(part, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(test)]
+    let synced = if tests::FAIL_SYNC.with(|f| f.get()) {
+        Err(std::io::ErrorKind::Other.into())
+    } else {
+        File::open(dir).and_then(|d| d.sync_all())
+    };
+    #[cfg(not(test))]
+    let synced = File::open(dir).and_then(|d| d.sync_all());
+    if let Err(e) = synced {
+        tracing::warn!(target: "xone::snapshot", dir = %dir.display(), error = %e, "snapshot published, but the directory sync failed; a power cut may lose it");
+    }
+    Ok(())
 }
 
 /// Start the schedule thread.
@@ -264,6 +320,58 @@ pub fn spawn(core: Arc<Core>, s: Schedule) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// The manifest limit follows the schedule, so every kept file still imports, and
+    /// stays within [1 day, 7 days].
+    #[test]
+    fn the_manifest_age_follows_the_schedule_and_is_bounded() {
+        let on = |chain_id, interval, keep| {
+            Schedule {
+                interval,
+                dir: PathBuf::new(),
+                keep,
+                chain_id,
+            }
+            .max_age()
+        };
+        let at = |interval, keep| on(51, interval, keep);
+        assert_eq!(at(900, 2), MIN_AGE); // a small schedule keeps the old 1 day
+        assert_eq!(at(0, 2), MIN_AGE);
+        assert_eq!(at(1_000_000, 100), MAX_AGE); // a huge one stops at the importer's cap
+                                                 // XDC, 2 s blocks: 43,200 blocks x 3 files x 2 s = 3 days
+        assert_eq!(at(43_200, 2), 3 * 86_400);
+        // another chain, 12 s slots: 7,200 blocks x 3 files x 12 s = 3 days
+        assert_eq!(on(1, 7_200, 2), 3 * 86_400);
+        // the oldest kept file is `keep x interval` blocks older than the newest
+        assert!(at(43_200, 2) >= 2 * 43_200 * 2);
+    }
+
+    thread_local! {
+        /// Makes the directory fsync in `publish` fail on this thread (crash-point hook).
+        pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A failed directory sync after both renames keeps the published snapshot
+    /// and manifest (before, `tick` deleted both).
+    #[test]
+    fn a_failed_dir_sync_after_publication_keeps_the_snapshot() {
+        let d = std::env::temp_dir().join(format!("xone-snappub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("xone-51-900.snap");
+        let part = path.with_extension("snap.part");
+        let manifest = manifest_path(&path);
+        let mpart = manifest.with_extension("json.part");
+        fs::write(&part, b"snap").unwrap();
+        FAIL_SYNC.with(|f| f.set(true));
+        let r = publish(&d, &part, &mpart, &path, &manifest, "{}\n");
+        FAIL_SYNC.with(|f| f.set(false));
+        assert_eq!(r, Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), b"snap");
+        assert_eq!(fs::read(&manifest).unwrap(), b"{}\n");
+        assert!(!part.exists() && !mpart.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     fn sched(dir: &Path, keep: usize) -> Schedule {
         Schedule {
             interval: 100,
@@ -282,17 +390,24 @@ mod tests {
         assert!(s.due(Some(900), 1000));
     }
 
-    /// An interrupted export's part files go at start; other files stay.
+    /// An interrupted export's part files and orphan manifest go at start; other files stay.
     #[test]
     fn start_removes_only_this_schedules_part_files() {
         let d = std::env::temp_dir().join(format!("xone-snapparts-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        let mine = ["xone-51-900.snap.json.part", "xone-51-900.snap.part"];
+        // and a manifest whose snapshot is missing (a crash between the two renames)
+        let mine = [
+            "xone-51-2700.snap.json",
+            "xone-51-900.snap.json.part",
+            "xone-51-900.snap.part",
+        ];
         let other = [
             "xone-50-100.snap.part",
+            "xone-50-100.snap.json",
             "xone-51-x.snap.part",
             "xone-51-1800.snap",
+            "xone-51-1800.snap.json",
             "notes.txt",
         ];
         for f in mine.iter().chain(&other) {

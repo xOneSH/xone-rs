@@ -15,7 +15,7 @@ Options:
       --network <network>
           also probe this network's built-in bootnodes
 
-          [possible values: mainnet, apothem, devnet, devnet551, net2040]
+          [possible values: mainnet, apothem, devnet, devnet551, net2040, qnet]
 
       --datadir <dir>
           also probe the datadir's static-nodes.json and trusted-nodes.json

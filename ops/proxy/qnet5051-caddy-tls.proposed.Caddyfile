@@ -1,0 +1,43 @@
+# Proposed TLS changes for the QNet 5051 public RPC proxy (Caddy 2.11). NOT APPLIED.
+# The live proxy keeps its current config until the owner approves this change.
+# Read docs/ops/qnet5051-public-rpc.md first: it records what runs today and why.
+#
+# Change 1: 5051.qcrpc.xone.sh accepts TLS 1.3 only. Today it also accepts TLS 1.2 with classical
+# ECDHE, which can never use the hybrid group. Only the `protocols` line is new.
+5051.qcrpc.xone.sh {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			disable_http_challenge
+		}
+		protocols tls1.3
+		curves x25519mlkem768 x25519 secp256r1
+	}
+	# rate_limit and `import rpc` exactly as in the live site block
+}
+
+# Change 2: a new strict name that refuses classical key exchange. TLS 1.3 and X25519MLKEM768 only.
+# The name is a placeholder; the owner picks it. It needs a DNS A record (DNS-only, not proxied, so
+# the TLS ends here and not at a CDN) and one line in each nginx stream map:
+#     5051-strict.qcrpc.xone.sh 127.0.0.1:18443;
+# Clients without X25519MLKEM768 (OpenSSL before 3.5, LibreSSL, older Node.js and Java) are refused
+# at the handshake. The existing names are not changed.
+5051-strict.qcrpc.xone.sh {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			disable_http_challenge
+		}
+		protocols tls1.3
+		curves x25519mlkem768
+	}
+	# rate_limit and `import rpc` exactly as in the 5051.qcrpc.xone.sh site block
+}
+
+# Check after the change (OpenSSL 3.5 or later):
+#   H=5051.qcrpc.xone.sh
+#   echo | openssl s_client -connect $H:443 -servername $H -tls1_2                        # must fail: protocol version
+#   echo | openssl s_client -connect $H:443 -servername $H -tls1_3 -groups X25519MLKEM768  # must work
+#   S=5051-strict.qcrpc.xone.sh
+#   echo | openssl s_client -connect $S:443 -servername $S -tls1_3 -groups X25519          # must fail: handshake failure
+#   echo | openssl s_client -connect $S:443 -servername $S -tls1_3 -groups X25519MLKEM768  # must work

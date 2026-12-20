@@ -88,7 +88,7 @@ impl Auth {
                 .map(Zeroizing::new)
                 .ok_or_else(|| "GOOGLE_OAUTH_ACCESS_TOKEN is not set".into()),
             TokenSource::File(p) => {
-                let d = crate::secure_file::read_secret_file(p, None, 8192)
+                let d = crate::secure_file::read_secret_file(p, 8192)
                     .map_err(|e| format!("cannot read GCP token file: {e}"))?;
                 let t = std::str::from_utf8(&d).map_err(|_| "GCP token file is not UTF-8")?;
                 Ok(Zeroizing::new(t.trim().to_string()))
@@ -266,8 +266,11 @@ mod tests {
 
     #[test]
     fn pem_to_address() {
-        let one = secp256k1::SecretKey::from_slice(&[&[0u8; 31][..], &[1]].concat()).unwrap();
-        let pk = secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), &one);
+        let one = secp256k1::SecretKey::from_secret_bytes(
+            [&[0u8; 31][..], &[1]].concat().try_into().unwrap(),
+        )
+        .unwrap();
+        let pk = secp256k1::PublicKey::from_secret_key(&one);
         assert_eq!(
             address_from_pem(&pem(&pk)).unwrap(),
             "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
@@ -331,8 +334,7 @@ mod tests {
                 let text = String::from_utf8_lossy(&buf[..n]).to_string();
                 assert!(text.contains("Authorization: Bearer test-token\r\n"));
                 let out = if text.starts_with(&format!("GET /v1/{name}/publicKey ")) {
-                    let pk =
-                        secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), &sk);
+                    let pk = secp256k1::PublicKey::from_secret_key(&sk);
                     serde_json::json!({"pem": pem(&pk), "algorithm": "EC_SIGN_SECP256K1_SHA256"})
                         .to_string()
                 } else {
@@ -345,7 +347,7 @@ mod tests {
                             .try_into()
                             .unwrap(),
                     );
-                    let mut sig = secp256k1::Secp256k1::new().sign_ecdsa(&m, &sk);
+                    let mut sig = secp256k1::ecdsa::sign(m, &sk);
                     sig.normalize_s();
                     let c = sig.serialize_compact();
                     // flip to high-S: s' = n - s
@@ -386,7 +388,7 @@ mod tests {
     #[test]
     fn signs_through_custody_with_a_fake_cloud_kms() {
         let name = "projects/p/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1";
-        let sk = secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let sk = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap();
         let url = fake_kms(sk, name);
         let d = tempfile::tempdir().unwrap();
         let auth = Auth::with_source(TokenSource::File(token_file(d.path(), "test-token\n")));

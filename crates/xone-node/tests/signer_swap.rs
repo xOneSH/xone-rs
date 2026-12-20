@@ -78,6 +78,15 @@ fn setup_v2_network(base: &Path) -> (PathBuf, PathBuf, Vec<(Address, PathBuf)>, 
         period: 1,
         chain_id: 4242,
         base_port: 31100,
+        switch_block: None,
+        upgrades: xone_node::dev::Upgrades::Devnet,
+        pq: false,
+        pq_mldsa87: false,
+        keys: None,
+        faucet: None,
+        supply: xone_node::dev::Supply::treasury(alloy_primitives::Address::repeat_byte(0x7e)),
+        pq_backup: None,
+        pq_v05: false,
     };
     let made = netgen::init(base, &plan).unwrap();
 
@@ -101,13 +110,13 @@ fn setup_v2_network(base: &Path) -> (PathBuf, PathBuf, Vec<(Address, PathBuf)>, 
     let pw_file = base.join("pw.txt");
     std::fs::write(&pw_file, "test-pass\n").unwrap();
     std::fs::set_permissions(&pw_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let pw = xone_signer::local_keystore::read_password_file(&pw_file, None).unwrap();
+    let pw = xone_signer::local_keystore::read_password_file(&pw_file).unwrap();
 
     let mut keystores = Vec::new();
     let ks_dir = base.join("keystores");
     for (idx, addr) in made.masternodes.iter().enumerate() {
         let vk_path = netgen::node_dir(base, idx + 1).join("validator.key");
-        let acct = import_keystore(&ks_dir, &vk_path, &pw, Kdf::Light, None).unwrap();
+        let acct = import_keystore(&ks_dir, &vk_path, &pw, Kdf::Light).unwrap();
         assert_eq!(acct.address, *addr);
         keystores.push((*addr, acct.path));
     }
@@ -321,6 +330,15 @@ fn failover_enforces_quiet_window_and_prevents_double_sign() {
         period: 1,
         chain_id: 4243,
         base_port: 31200,
+        switch_block: None,
+        upgrades: xone_node::dev::Upgrades::Devnet,
+        pq: false,
+        pq_mldsa87: false,
+        keys: None,
+        faucet: None,
+        supply: xone_node::dev::Supply::treasury(alloy_primitives::Address::repeat_byte(0x7e)),
+        pq_backup: None,
+        pq_v05: false,
     };
     let solo_dir = dir.join("solo1");
     let made1 = netgen::init(&solo_dir, &plan1).unwrap();
@@ -341,9 +359,9 @@ fn failover_enforces_quiet_window_and_prevents_double_sign() {
     std::fs::write(&t_path1, tmp_t1).unwrap();
     assert_eq!(spec1.quiet_window(), 2);
 
-    let pw = xone_signer::local_keystore::read_password_file(&pw_file, None).unwrap();
+    let pw = xone_signer::local_keystore::read_password_file(&pw_file).unwrap();
     let vk1 = netgen::node_dir(&solo_dir, 1).join("validator.key");
-    let acct = import_keystore(&solo_dir.join("ks"), &vk1, &pw, Kdf::Light, None).unwrap();
+    let acct = import_keystore(&solo_dir.join("ks"), &vk1, &pw, Kdf::Light).unwrap();
     assert_eq!(acct.address, solo_addr);
     let _ = (g_path, t_path, addr1, ks1);
 
@@ -395,7 +413,7 @@ fn failover_enforces_quiet_window_and_prevents_double_sign() {
     let mut attach_dummy = |target: &xone_node::services::net::NetHandle, target_id, seed: u8| {
         let mut pc = xone_net::peers::Config::new("dummy", 4243, node_a.core.genesis);
         pc.head = node_a.core.genesis;
-        let k = secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
+        let k = secp256k1::SecretKey::from_secret_bytes([seed; 32]).unwrap();
         let (dp, mut drx) = xone_net::peers::Peers::new(pc, k);
         rt.spawn(async move { while drx.recv().await.is_some() {} });
         let (x, y) = tokio::io::duplex(1 << 16);

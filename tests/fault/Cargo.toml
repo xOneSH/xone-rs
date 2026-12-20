@@ -18,7 +18,7 @@ xone-db = { workspace = true, features = ["fault-injection"] }
 xone-node.workspace = true
 xone-primitives.workspace = true
 xone-state.workspace = true
-xone-sync.workspace = true
+xone-sync = { workspace = true, features = ["testkit"] }
 alloy-rlp.workspace = true
 xone-net = { path = "../../crates/xone-net" }
 
@@ -33,3 +33,8 @@ path = "src/bin/stress.rs"
 [[bin]]
 name = "xone-state-bench"
 path = "src/bin/state_bench.rs"
+
+# Not a rule crate: it keeps the default rustc and clippy lints rather than the workspace set
+# (see the `[workspace.lints]` comment in the root Cargo.toml). Silences cargo's reminder.
+[lints.cargo]
+missing_lints_inheritance = "allow"

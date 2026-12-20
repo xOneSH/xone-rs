@@ -350,36 +350,8 @@ fn rows_at<'r, 'e>(
     err: &'r RefCell<Option<StoreError>>,
     absent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, String> + 'r,
 ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + 'r {
-    let mut now = Paged {
-        rd,
-        t: now,
-        at: from.to_vec(),
-        page,
-        buf: Default::default(),
-        done: false,
-        err,
-    }
-    .map(|(k, v)| (k, Some(v)))
-    .peekable();
-    let mut newer = newer_than(rd, hist, n, key_len, from, page, err, absent).peekable();
-    std::iter::from_fn(move || loop {
-        let row = match (now.peek(), newer.peek()) {
-            (None, None) => return None,
-            (Some(_), None) => now.next(),
-            (None, Some(_)) => newer.next(),
-            (Some(a), Some(b)) => match a.0.cmp(&b.0) {
-                std::cmp::Ordering::Less => now.next(),
-                std::cmp::Ordering::Greater => newer.next(),
-                std::cmp::Ordering::Equal => {
-                    now.next();
-                    newer.next()
-                }
-            },
-        };
-        if let Some((k, Some(v))) = row {
-            return Some((k, v));
-        }
-    })
+    let newer = newer_than(rd, hist, n, key_len, from, page, err, absent);
+    merge_rows(rd, now, newer, from, page, err)
 }
 
 /// Rows per page of the scans behind [`root_at`].
@@ -709,17 +681,20 @@ impl Iterator for MergeChanges<'_> {
     }
 }
 
+/// Merge the head table `now`, from key `from`, with the `newer` rows that override it. A
+/// `None` value in `newer` hides the key.
 fn merge_rows<'r, 'e>(
     rd: &'r Rd<'e>,
     now: T,
     newer: NewerIter<'r>,
+    from: &[u8],
     page: usize,
     err: &'r RefCell<Option<StoreError>>,
 ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + 'r {
     let mut now = Paged {
         rd,
         t: now,
-        at: Vec::new(),
+        at: from.to_vec(),
         page,
         buf: Default::default(),
         done: false,
@@ -777,7 +752,7 @@ fn raw_rows_at<'r, 'e>(
         return Box::new(rows_at(rd, hist, now, n, key_len, from, page, err, absent));
     }
     let newer = changeset_newer(rd, sets, n, key_len, page, err, absent);
-    Box::new(merge_rows(rd, now, newer, page, err))
+    Box::new(merge_rows(rd, now, newer, &[], page, err))
 }
 
 /// State root after canonical block `n` (head number `head`): archive index, head tables, or the
@@ -817,7 +792,7 @@ pub fn root_of_block(rd: &Rd<'_>, n: u64, head: u64) -> Result<B256, StoreError>
         rd,
         T::StorageHistory,
         T::HashedStorages,
-        T::StorageChangeSets,
+        crate::mdbx::slotcs::TABLE,
         n,
         head,
         64,
@@ -859,33 +834,10 @@ pub fn walk_accounts_at(
     head: u64,
     mut f: impl FnMut(B256, Account),
 ) -> Result<(), StoreError> {
-    let err = RefCell::new(None);
-    for (k, v) in raw_rows_at(
-        rd,
-        T::AccountHistory,
-        T::HashedAccounts,
-        T::AccountChangeSets,
-        n,
-        head,
-        32,
-        &[],
-        ROOT_PAGE,
-        &err,
-        |v| Ok(account_change(v)?.map(<[u8]>::to_vec)),
-    ) {
-        let (Ok(h), Some(a)) = (B256::try_from(k.as_slice()), dec_account(&v)) else {
-            fail(
-                &err,
-                StoreError::Damaged(format!("account row at block {n}")),
-            );
-            break;
-        };
+    walk_accounts_from(rd, n, head, &[], |h, a| {
         f(h, a);
-    }
-    match err.into_inner() {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+        true
+    })
 }
 
 /// Hashed slots after block `n`, in key order, with bounded pages.
@@ -895,44 +847,10 @@ pub fn walk_slots_at(
     head: u64,
     mut f: impl FnMut(B256, B256, U256),
 ) -> Result<(), StoreError> {
-    let err = RefCell::new(None);
-    for (k, v) in raw_rows_at(
-        rd,
-        T::StorageHistory,
-        T::HashedStorages,
-        T::StorageChangeSets,
-        n,
-        head,
-        64,
-        &[],
-        ROOT_PAGE,
-        &err,
-        |v| {
-            storage_value(v)?;
-            Ok(Some(v.to_vec()).filter(|v| v.iter().any(|b| *b != 0)))
-        },
-    ) {
-        let row = match (
-            k.get(..32).map(B256::try_from),
-            k.get(32..).map(B256::try_from),
-            storage_value(&v),
-        ) {
-            (Some(Ok(a)), Some(Ok(s)), Ok(v)) => Some((a, s, v)),
-            _ => None,
-        };
-        let Some((a, s, v)) = row else {
-            fail(
-                &err,
-                StoreError::Damaged(format!("storage row at block {n}")),
-            );
-            break;
-        };
-        f(a, s, v);
-    }
-    match err.into_inner() {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    walk_slots_from(rd, n, head, &[], |a, k, v| {
+        f(a, k, v);
+        true
+    })
 }
 
 /// [`walk_accounts_at`] starting at hashed key `from`, stopping when `f` returns false.
@@ -987,7 +905,7 @@ pub fn walk_slots_from(
         rd,
         T::StorageHistory,
         T::HashedStorages,
-        T::StorageChangeSets,
+        crate::mdbx::slotcs::TABLE,
         n,
         head,
         64,
@@ -1059,7 +977,7 @@ impl<D: SegDir> StoreReader<D> {
             // previous shard. The changeset tables hold one row per change.
             return Ok((
                 rd.entries(T::AccountChangeSets).map_err(db)?,
-                rd.entries(T::StorageChangeSets).map_err(db)?,
+                rd.entries(crate::mdbx::slotcs::TABLE).map_err(db)?,
             ));
         }
         Ok((
@@ -1311,7 +1229,7 @@ pub fn storage_changes(
         rd,
         &key,
         T::StorageHistory,
-        T::StorageChangeSets,
+        crate::mdbx::slotcs::TABLE,
         from,
         to,
         limit,

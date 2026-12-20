@@ -265,4 +265,64 @@ mod tests {
         assert!(read_key(&k).unwrap_err().contains("chmod 600"));
         let _ = fs::remove_dir_all(&d);
     }
+
+    /// for generated key file names and for every kind of thing already at the name (a file at any
+    /// mode, a link to a file, a dangling link, a link to a directory) a write is refused and
+    /// writes nothing through the name; a free name gets a 0600 file; a read of any mode with a
+    /// group or other bit is refused.
+    #[test]
+    fn key_file_write_and_read_hold_for_generated_names_and_modes() {
+        use std::os::unix::fs::symlink;
+        let d = std::env::temp_dir().join(format!("xone-enrtree-keyp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let victim = d.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        let sub = d.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let hex = format!("{}\n", "22".repeat(32));
+        for name in ["tree.key", "a", "x y.key", "..dots", "ünï.key"] {
+            for kind in 0..5u8 {
+                let k = d.join(name);
+                let _ = fs::remove_file(&k);
+                match kind {
+                    0 => {}
+                    1 => symlink(&victim, &k).unwrap(),
+                    2 => symlink(d.join("missing"), &k).unwrap(),
+                    3 => symlink(&sub, &k).unwrap(),
+                    _ => fs::write(&k, "old").unwrap(),
+                }
+                let r = write_key(&k, &hex);
+                assert_eq!(r.is_ok(), kind == 0, "{name} {kind}");
+                assert_eq!(
+                    fs::read_to_string(&victim).unwrap(),
+                    "keep",
+                    "{name} {kind}"
+                );
+                assert!(!d.join("missing").exists(), "{name} {kind}");
+                if kind == 0 {
+                    assert_eq!(
+                        fs::metadata(&k).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                }
+                if kind == 0 || kind == 4 {
+                    for mode in 0..0o1000u32 {
+                        fs::set_permissions(&k, fs::Permissions::from_mode(mode)).unwrap();
+                        let ok = fs::File::open(&k).is_ok();
+                        let r = read_key(&k);
+                        if mode & 0o077 != 0 && ok {
+                            assert!(r.is_err(), "{name} {mode:o}");
+                        }
+                        if kind == 0 && mode & 0o077 == 0 && mode & 0o400 != 0 {
+                            assert!(r.is_ok(), "{name} {mode:o}: owner-only key refused");
+                        }
+                    }
+                }
+                let _ = fs::set_permissions(&k, fs::Permissions::from_mode(0o600));
+                let _ = fs::remove_file(&k);
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
 }

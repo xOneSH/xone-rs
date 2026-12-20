@@ -11,6 +11,7 @@ use std::{
 use serde_json::{json, Value};
 
 use crate::observe::wire;
+use xone_rpc::historical::TxError;
 
 /// Forwards running at once; a call over the cap keeps the local error.
 pub const MAX_IN_FLIGHT: usize = 8;
@@ -49,30 +50,40 @@ impl Archive {
         })
     }
 
-    fn post(&self, body: &str) -> Result<Value, String> {
+    fn post(&self, body: &str) -> Result<Value, TxError> {
         let t = &self.target;
-        let (mut s, tcp) = wire::connect(t, true, TIMEOUT).map_err(|e| e.to_string())?;
+        let (mut s, tcp) =
+            wire::connect(t, true, TIMEOUT).map_err(|e| TxError::NotSent(e.to_string()))?;
         tcp.set_read_timeout(Some(TIMEOUT))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| TxError::NotSent(e.to_string()))?;
         tcp.set_write_timeout(Some(TIMEOUT))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| TxError::NotSent(e.to_string()))?;
         let req = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             t.path,
             t.host,
             body.len()
         );
-        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        let raw = super::gaprpc::read_answer(&mut s, MAX_ANSWER)?;
-        super::gaprpc::http_json(&raw)
+        // From here the upstream may hold the body: every failure is `Unknown`.
+        s.write_all(req.as_bytes())
+            .map_err(|e| TxError::Unknown(e.to_string()))?;
+        let raw = super::gaprpc::read_answer(&mut s, MAX_ANSWER, TIMEOUT * 3)
+            .map_err(TxError::Unknown)?;
+        super::gaprpc::http_json(&raw).map_err(TxError::Unknown)
     }
 }
 
 impl xone_rpc::historical::Forward for Archive {
     fn forward(&self, method: &str, params: &Value) -> Result<Value, String> {
+        self.forward_tx(method, params).map_err(|e| match e {
+            TxError::NotSent(m) | TxError::Unknown(m) => m,
+        })
+    }
+
+    fn forward_tx(&self, method: &str, params: &Value) -> Result<Value, TxError> {
         if self.in_flight.fetch_add(1, Ordering::AcqRel) >= MAX_IN_FLIGHT {
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
-            return Err("upstream endpoint busy".into());
+            return Err(TxError::NotSent("upstream endpoint busy".into()));
         }
         let body =
             json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();

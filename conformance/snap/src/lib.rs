@@ -217,5 +217,5 @@ pub async fn serve(
 }
 
 pub fn key() -> SecretKey {
-    SecretKey::from_slice(B256::random().as_slice()).expect("32 random bytes are a key")
+    SecretKey::from_secret_bytes(B256::random().0).expect("32 random bytes are a key")
 }

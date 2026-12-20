@@ -1,6 +1,6 @@
 # V2 follower vectors and BFT vectors
 
-Read by `crates/xone-consensus/tests/v2_vectors.rs`, `v2_header.rs` and (the `bft-*` files) `bft_vectors.rs`. Never edit by hand: the archive builders are in `build/`, the pinned-geth oracle is `crates/xone-consensus/oracle/v2` (PIN = `conformance/PIN`).
+Read by `crates/xone-consensus/tests/v2_vectors.rs`, `v2_header.rs` and (the `bft-*` files) `bft_vectors.rs`. Never edit by hand: the archive builders are in `built/`, the pinned-geth oracle is `crates/xone-consensus/oracle/v2` (PIN = `conformance/PIN`).
 
 | file | from | what |
 | --- | --- | --- |
@@ -19,8 +19,8 @@ Read by `crates/xone-consensus/tests/v2_vectors.rs`, `v2_header.rs` and (the `bf
 ## Regenerating
 
 ```
-ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 -L 127.0.0.1:17071:127.0.0.1:10071 $XONE_ARCHIVE_SSH &   # not needed by build/, which calls ssh itself
-cd conformance/vectors/v2/build
+ssh -N -L 127.0.0.1:17105:127.0.0.1:21105 -L 127.0.0.1:17071:127.0.0.1:10071 $XONE_ARCHIVE_SSH &   # not needed by built/, which calls ssh itself
+cd conformance/vectors/v2/built
 python3 -I gap.py apothem ../gap-apothem.json
 python3 -I gap.py net2040 ../gap-net2040.json
 python3 -I leader.py apothem ../leader-apothem.json
@@ -32,7 +32,7 @@ GETH_SRC=<geth-XDC checkout at PIN> ./run.sh rule > ../../../../conformance/vect
 GETH_SRC=<geth-XDC checkout at PIN> ./run.sh timer ../../../xone-chainspec/generated/forks.json ../../../../conformance/vectors/consensus/net2040.forks.json > ../../../../conformance/vectors/v2/bft-timer.json
 ```
 
-`build/*.py` import `../../reward/build/arch.py` (ssh + curl, cached in `cache.db`, which is ignored). Python 3 with `pycryptodome`. The oracle needs Go 1.25 with `GOTOOLCHAIN=local`; its overlay adds `export.go.txt` to the engine package for the build only.
+`built/*.py` import `../../reward/built/arch.py` (ssh + curl, cached in `cache.db`, which is ignored). Python 3 with `pycryptodome`. The oracle needs Go 1.25 with `GOTOOLCHAIN=local`; its overlay adds `export.go.txt` to the engine package for the build only.
 
 ## Gap record
 

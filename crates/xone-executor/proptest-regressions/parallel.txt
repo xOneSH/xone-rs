@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc f6bae57769ead989e055b9e448d138739ff6cd96484d56a3d1d401aa7c73bd81 # shrinks to n = 3, shared = false, sync = false, one_sender = false, code = [0, 0], wide = None
+cc e9645fc8ddc7bf389a4bb0f98eba674d525464a1b5b4e4ff710822ebefe6a3ae # shrinks to n = 2, shared = true, sync = false, one_sender = false, code = [3], wide = None

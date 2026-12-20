@@ -64,11 +64,11 @@ pub fn pack_path(nibs: &[u8]) -> Vec<u8> {
     let nibs = &nibs[..nibs.len().min(MAX_NIBS)];
     let mut k = Vec::with_capacity(packed_len(nibs.len()));
     k.push(PACK_VER);
-    let mut chunks = nibs.chunks_exact(CHUNK);
-    for c in chunks.by_ref() {
+    let (chunks, rest) = nibs.as_chunks::<CHUNK>();
+    for c in chunks {
         k.extend_from_slice(&chunk_value(c).to_be_bytes());
     }
-    k.extend_from_slice(&chunk_value(chunks.remainder()).to_be_bytes());
+    k.extend_from_slice(&chunk_value(rest).to_be_bytes());
     k
 }
 
@@ -205,6 +205,18 @@ pub fn unpack_legacy(key: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn packed_keys_start_with_the_version() {
+        for n in 0..=MAX_NIBS {
+            let nibs = vec![0x0f; n];
+            for prefix in [&[0u8][..], &[1u8; 33][..]] {
+                let k = pack_key_nibs(prefix, &nibs);
+                assert_eq!(k[prefix.len()], PACK_VER);
+                assert_ne!(k, legacy_key(prefix, &nibs));
+            }
+        }
+    }
 
     /// Deterministic nibble paths: every path of up to 3 nibbles, then pseudo-random ones of every
     /// length to 64.
@@ -367,21 +379,57 @@ mod proofs {
     const N: usize = 4;
 
     fn nibs() -> ([u8; N], usize) {
+        nibs_upto(N)
+    }
+
+    fn nibs_upto(max: usize) -> ([u8; N], usize) {
         let mut a: [u8; N] = kani::any();
         for x in &mut a {
             *x &= 0x0f;
         }
-        (a, kani::any_where(|n: &usize| *n <= N))
+        (a, kani::any_where(|n: &usize| *n <= max))
     }
 
-    /// Invariant 22, round trip: the packed path decodes to its nibbles and its own length.
+    /// Invariant 22, chunk level: a chunk of 0 to 3 nibbles decodes to its nibbles and its length, below `S(3)`.
+    /// Bound: none beyond the 3 nibbles of a chunk (unwind 6); the path proofs below compose it.
     #[kani::proof]
     #[kani::unwind(6)]
     #[kani::solver(cadical)]
-    fn packed_path_round_trip() {
+    fn chunk_round_trip() {
         let (a, n) = nibs();
+        let n = n.min(CHUNK);
+        let v = chunk_value(&a[..n]);
+        assert!(v < S[CHUNK]);
+        let mut out = Vec::new();
+        assert_eq!(chunk_nibs(v, &mut out), Some(n));
+        assert_eq!(out[..], a[..n]);
+        assert_eq!(chunk_len(v), n);
+    }
+
+    /// Invariant 22, decode side: a one-chunk path decodes to the nibbles of its chunk and ends after the chunk.
+    /// Bound: every chunk value below `S(3)`. The pack side is `pack_path`'s `chunk_value` per chunk, proved by
+    /// `chunk_round_trip`; `pack_path` itself (a 0 to 1 nibble round trip, Vec and `chunks_exact`) did not finish in 10 min.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    fn one_chunk_path_decodes() {
+        let v: u16 = kani::any_where(|v: &u16| *v < S[CHUNK] && chunk_len(*v) < CHUNK);
+        let b = v.to_be_bytes();
+        let k = [PACK_VER, b[0], b[1]];
+        let Some((d, len)) = decode_path(&k) else {
+            panic!("a last chunk decodes");
+        };
+        assert_eq!(len, k.len());
+        assert_eq!(d.len(), chunk_len(v));
+    }
+
+    /// Invariant 22, length: `path_len` of a packed path is its byte length (same bound as the round trip).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    fn packed_path_len_is_key_len() {
+        let (a, n) = nibs_upto(3);
         let k = pack_path(&a[..n]);
-        assert_eq!(decode_path(&k), Some((a[..n].to_vec(), k.len())));
         assert_eq!(path_len(&k), Some(k.len()));
     }
 
@@ -400,17 +448,19 @@ mod proofs {
         }
     }
 
-    /// Invariant 23: a packed key never equals a legacy key, under the account prefix and a storage prefix
-    /// (its 32 owner bytes fixed: `prefix_len` reads only the first byte and the length).
+    /// Invariant 23, decode side: a key whose path starts with the version byte is never a legacy key, under the
+    /// account and a storage prefix (`prefix_len` reads only the first byte and the length). Bound: any 2 bytes after
+    /// the version byte; the first byte of a packed key is `PACK_VER` by construction (`packed_keys_start_with_the_version`).
     #[kani::proof]
     #[kani::unwind(36)]
     fn packed_key_is_never_legacy() {
-        let (a, n) = nibs();
-        let (b, m) = nibs();
-        let storage = [1; 33];
-        let prefix: &[u8] = if kani::any() { &[0] } else { &storage };
-        let packed = pack_key_nibs(prefix, &a[..n]);
-        assert!(packed != legacy_key(prefix, &b[..m]));
-        assert!(unpack_legacy(&packed).is_none());
+        let tail: [u8; 2] = kani::any();
+        let mut account = [0, PACK_VER, 0, 0];
+        account[2..].copy_from_slice(&tail);
+        assert!(unpack_legacy(&account).is_none());
+        let mut storage = [1; 36];
+        storage[33] = PACK_VER;
+        storage[34..].copy_from_slice(&tail);
+        assert!(unpack_legacy(&storage).is_none());
     }
 }

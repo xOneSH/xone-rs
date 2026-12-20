@@ -55,9 +55,7 @@ fn sample(hp: &str, path: &str, to: Duration) -> Result<Sample, String> {
 }
 
 fn rpc_params(hp: &str, path: &str, m: &str, params: Value, to: Duration) -> Result<Value, String> {
-    // eth_getBlockByNumber needs params; the shared helper sends none
-    let req = json!({"jsonrpc":"2.0","id":1,"method":m,"params":params}).to_string();
-    super::wait::post(hp, path, &req, to, m)
+    super::wait::post(hp, path, m, params, to)
 }
 
 /// The stable stage of `now` (the `stage` of `--json`): the same cases as `describe`.

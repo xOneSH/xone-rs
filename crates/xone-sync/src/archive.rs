@@ -33,7 +33,8 @@ pub struct BlockFile {
 
 impl BlockFile {
     /// Whether the file was a gzip archive (read through a spool).
-    pub fn was_gzip(&self) -> bool {
+    #[cfg(test)]
+    fn was_gzip(&self) -> bool {
         self.spool.is_some()
     }
 }
@@ -142,18 +143,7 @@ pub enum BlockWriter {
     Gzip(GzEncoder<BufWriter<File>>),
 }
 
-/// Creates the export file `path`, gzip-compressed when its name ends in `.gz` (as geth does).
-pub fn create_block_file(path: &Path) -> io::Result<BlockWriter> {
-    create_block_file_as(path, is_gz_name(path))
-}
-
-/// [`create_block_file`] with the format given: an export that is written under a temporary name
-/// and renamed (`xone export`) still wants the format of its final name.
-pub fn create_block_file_as(path: &Path, gzip: bool) -> io::Result<BlockWriter> {
-    Ok(block_writer(File::create(path)?, gzip))
-}
-
-/// [`create_block_file_as`] for a file that must not exist yet: the open fails on any
+/// Creates the export file `path` (gzip when `gzip`) and fails if it exists: the open fails on any
 /// file or link already at `path`, so the export never writes through a link it did not make.
 pub fn create_new_block_file_as(path: &Path, gzip: bool) -> io::Result<BlockWriter> {
     let f = std::fs::OpenOptions::new()
@@ -224,7 +214,7 @@ mod tests {
         let d = dir("roundtrip");
         let data: Vec<u8> = (0..200_000u32).flat_map(|i| i.to_le_bytes()).collect();
         let gz = d.join("blocks.rlp.gz");
-        let mut w = create_block_file(&gz).unwrap();
+        let mut w = create_new_block_file_as(&gz, is_gz_name(&gz)).unwrap();
         w.write_all(&data).unwrap();
         w.finish().unwrap();
         assert_eq!(fs::read(&gz).unwrap()[..2], GZIP_MAGIC);
@@ -242,7 +232,7 @@ mod tests {
         assert!(!spool.exists());
         // a plain file is read in place
         let plain = d.join("blocks.rlp");
-        let mut w = create_block_file(&plain).unwrap();
+        let mut w = create_new_block_file_as(&plain, is_gz_name(&plain)).unwrap();
         w.write_all(&data).unwrap();
         w.finish().unwrap();
         let f = open_block_file(&plain).unwrap();
@@ -256,7 +246,7 @@ mod tests {
         let d = dir("damaged");
         let data = vec![0xc0u8; 100_000];
         let gz = d.join("ok.rlp.gz");
-        let mut w = create_block_file(&gz).unwrap();
+        let mut w = create_new_block_file_as(&gz, is_gz_name(&gz)).unwrap();
         w.write_all(&data).unwrap();
         w.finish().unwrap();
         let good = fs::read(&gz).unwrap();

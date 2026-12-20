@@ -1,0 +1,15 @@
+# Verdict-freeze record of the consensus verify libraries (docs/pq/implementations.md section 7b).
+# One line per covered crate: the crate, then every version Cargo.lock holds for it, ascending.
+# A git source appends @ and the resolved commit (the fragment of the lockfile source line).
+# ci/check-verdict-freeze.sh fails when Cargo.lock and this file differ. Change this file only in the
+# change that bumps the crate, with the vector run of rule item 2 and the dated row of the 7b table.
+fips204 0.5.1
+fips205 0.5.0
+fn-dsa 0.4.0
+k256 0.13.4 0.14.0
+lean_xmss 0.1.0@0f4c99b4d19dfaec289f8710a3f31c48d5b82474 0.1.0@c61a17c4349fc810cb3715cf6d7ae71a871da365
+ml-dsa 0.1.2
+secp256k1 0.30.0 0.31.1 0.33.1
+secp256k1-sys 0.10.1 0.11.0 0.14.1
+sha3 0.10.9 0.11.0 0.12.0
+slh-dsa 0.2.0

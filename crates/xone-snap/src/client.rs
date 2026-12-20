@@ -215,7 +215,7 @@ use crate::{
     },
     mpt::{self, compact, NodeError, Trie},
     proof::{verify_range, ProofError},
-    server::{hashed_root, Snapshot},
+    server::hashed_root,
 };
 
 /// Why one exchange failed.
@@ -439,9 +439,14 @@ impl StateStore {
         }
     }
 
-    /// The state in a form the [server](crate::server) answers from.
-    pub fn snapshot(&self) -> Snapshot {
-        Snapshot::from_hashed(self.accounts.clone(), &self.storage, self.codes.clone())
+    /// The state in a form the test [server](crate::server::Server) answers from.
+    #[cfg(feature = "testkit")]
+    pub fn snapshot(&self) -> crate::server::Snapshot {
+        crate::server::Snapshot::from_hashed(
+            self.accounts.clone(),
+            &self.storage,
+            self.codes.clone(),
+        )
     }
 }
 
@@ -2190,7 +2195,9 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
         }
         if self.store.bounded() {
             let root = self.store.progress().root;
-            self.heal_top_down(vec![(None, Nibbles::default(), root)])?;
+            // the pivot moved, so the held accounts hash to the old root: hashing all of them
+            // to find that out was minutes of every move on a large state
+            self.heal_top_down(vec![(None, Nibbles::default(), root)], true)?;
             return Ok(self.store.reconciled()?);
         }
         let w = self.heal_loop(false)?;
@@ -2211,7 +2218,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
     fn heal(&mut self) -> Result<(), SyncError> {
         if self.store.bounded() {
             let root = self.store.progress().root;
-            self.heal_top_down(vec![(None, Nibbles::default(), root)])?;
+            self.heal_top_down(vec![(None, Nibbles::default(), root)], false)?;
             // The storage tries of every dirty account go in one queue: a request carries the paths of
             // many accounts, and the requests of a level overlap across peers. One walk per account
             // was four to six round trips each, for thousands of contracts.
@@ -2221,7 +2228,7 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
                     .iter()
                     .map(|(a, r)| (Some(*a), Nibbles::default(), *r))
                     .collect();
-                self.heal_top_down(start)?;
+                self.heal_top_down(start, false)?;
                 let done: Vec<B256> = dirty.into_iter().map(|(a, _)| a).collect();
                 self.store.clean_many(&done)?;
             }
@@ -2244,7 +2251,13 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
     ///
     /// A disk store keeps the roots it computes for the upper paths, so a pivot that moves
     /// or a restart re-hashes only the subtrees whose leaves changed since.
-    fn heal_top_down(&mut self, start: HealFront) -> Result<(), SyncError> {
+    ///
+    /// With `blind_root` the root of the account trie is fetched without hashing the held
+    /// leaves under it (the reconcile after a pivot move, where it differs).
+    fn heal_top_down(&mut self, start: HealFront, blind_root: bool) -> Result<(), SyncError> {
+        let is_blind = |acct: &Option<B256>, p: &Nibbles| {
+            (1..BLIND_DEPTH).contains(&p.len()) || (blind_root && acct.is_none() && p.is_empty())
+        };
         self.store.heal_pass_start();
         let mut queue: std::collections::VecDeque<_> = start.into();
         let (mut checked, mut fetched, mut said) = (0u64, 0u64, std::time::Instant::now());
@@ -2281,12 +2294,12 @@ impl<P: PeerSource, B: Backend> Syncer<'_, P, B> {
             let batch: Vec<_> = queue.drain(queue.len() - n..).collect();
             let look: Vec<(Option<B256>, Nibbles)> = batch
                 .iter()
-                .filter(|(_, p, _)| !(1..BLIND_DEPTH).contains(&p.len()))
+                .filter(|(a, p, _)| !is_blind(a, p))
                 .map(|(a, p, _)| (*a, *p))
                 .collect();
             let mut roots = self.store.leaf_roots(&look)?.into_iter();
             for (acct, path, h) in batch {
-                let blind = (1..BLIND_DEPTH).contains(&path.len());
+                let blind = is_blind(&acct, &path);
                 if blind || roots.next() != Some(h) {
                     differ.push((acct, path, h));
                 }

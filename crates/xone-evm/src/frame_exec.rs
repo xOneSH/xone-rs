@@ -1,15 +1,18 @@
-//! EIP-8141 frame execution, as EELS `devnets/bogota/2` (`vm/frame_interpreter.py`,
-//! `frame_processing.py`, `keyed_nonces.py`): the frames run in order as top-level calls on one
+//! EIP-8141 frame execution, as EELS `hegota-devnet-0` (`vm/frame_interpreter.py`,
+//! `frame_processing.py`): the frames run in order as top-level calls on one
 //! journal, `APPROVE` consumes the nonce and collects the payment, and the gas settles from the
 //! frame receipts. The frame opcodes are in [`crate::frame_ops`].
 //!
 //! Not yet modelled: a later frame's refill of an earlier frame's storage charge (the EELS
-//! outstanding-charge owners) and the EIP-7906 assertion opcodes.
+//! outstanding-charge owners).
 
 use crate::frame::{
-    gas as fg, Checked, FrameError, FrameTx, Mode, Scheme, APPROVE_EXECUTION, APPROVE_PAYMENT,
-    APPROVE_SCOPE, ATOMIC_BATCH, FRAME_ENTRY_POINT, MAX_NONCE_SEQ, NONCE_MANAGER,
+    gas as fg, Checked, FrameError, FrameTx, Mode, APPROVE_EXECUTION, APPROVE_PAYMENT,
+    APPROVE_SCOPE, ATOMIC_BATCH, FRAME_ENTRY_POINT, MAX_NONCE_SEQ, SET_DELEGATE_DATA_LENGTH,
+    SET_DELEGATE_SELECTOR,
 };
+use crate::frame_claim::{is_protocol_verifier_on, ClaimSet, SECP256K1_VERIFIER};
+use crate::frame_proof::{exec_proof_frame, Proven};
 use crate::handler::{XdcCtx, XdcError, XdcEvm, XdcHandler};
 use crate::journal::{StorageProbe, WideJournal};
 use crate::special::{FrameGasUsed, FrameReceipt};
@@ -30,8 +33,8 @@ use revm::{
 };
 use std::collections::HashMap;
 
-const WARM_ACCESS: u64 = 100;
-const COLD_ACCOUNT_ACCESS: u64 = 3_000;
+pub(crate) const WARM_ACCESS: u64 = 100;
+pub(crate) const COLD_ACCOUNT_ACCESS: u64 = 3_000;
 
 /// `FrameStatus`.
 pub const FAILURE: u8 = 0;
@@ -44,7 +47,8 @@ pub const SKIPPED: u8 = 2;
 pub struct FrameCx {
     pub tx: FrameTx,
     pub signature_hash: B256,
-    pub signers: Vec<Option<Address>>,
+    /// The full 40-byte signing digest ([`crate::frame::FrameTx::signature_hash_40`]).
+    pub signature_hash_40: [u8; 40],
     /// The sender's account nonce before any frame ran.
     pub legacy_nonce: u64,
     pub max_cost: U256,
@@ -55,6 +59,9 @@ pub struct FrameCx {
     pub sender_approved: bool,
     /// EELS `outstanding_charge_owners`: the frame that paid each outstanding slot creation.
     pub owners: HashMap<(Address, U256), usize>,
+    /// The claims the proof frames prove (empty with no proof frame). Every claim of a
+    /// valid transaction holds, so the set is fixed before any frame runs.
+    pub claims: ClaimSet,
 }
 
 /// What a journal checkpoint keeps of the [`FrameCx`].
@@ -126,49 +133,6 @@ pub enum Approval {
     Halt,
 }
 
-/// `nonce_slot`: keccak(pad32(sender) || key) in the nonce manager.
-pub fn nonce_slot(sender: Address, key: U256) -> U256 {
-    let mut b = [0u8; 64];
-    b[12..32].copy_from_slice(sender.as_slice());
-    b[32..].copy_from_slice(&key.to_be_bytes::<32>());
-    U256::from_be_bytes(keccak256(b).0)
-}
-
-/// Keyed nonce reads and writes warm nothing for later access (EELS `keyed_nonces.py`): run `f`
-/// and put back the cold flags of the nonce manager and of `slots`.
-fn nonce_io<DB: Database + StorageProbe, T>(
-    j: &mut WideJournal<DB>,
-    slots: &[U256],
-    f: impl FnOnce(&mut WideJournal<DB>) -> Result<T, DB::Error>,
-) -> Result<T, DB::Error> {
-    let tid = j.inner.transaction_id;
-    let acct = j.inner.state.get(&NONCE_MANAGER);
-    let cold = acct.is_none_or(|a| a.is_cold_transaction_id(tid));
-    let slot_cold: Vec<bool> = slots
-        .iter()
-        .map(|s| {
-            acct.and_then(|a| a.storage.get(s))
-                .is_none_or(|x| x.is_cold_transaction_id(tid))
-        })
-        .collect();
-    let r = f(j);
-    if let Some(a) = j.inner.state.get_mut(&NONCE_MANAGER) {
-        if cold {
-            a.mark_cold();
-        }
-        for (s, c) in slots.iter().zip(slot_cold) {
-            if let (true, Some(x)) = (c, a.storage.get_mut(s)) {
-                x.mark_cold();
-            }
-        }
-    }
-    r
-}
-
-fn low(v: U256) -> u64 {
-    u64::try_from(v).unwrap_or(u64::MAX)
-}
-
 /// EELS `attempt_approval`: approve `scope` for the executing frame's target. State gas comes from
 /// `gas`'s reservoir and never spills into execution gas.
 pub fn attempt_approval<DB: Database + StorageProbe>(
@@ -191,7 +155,7 @@ pub fn attempt_approval<DB: Database + StorageProbe>(
     if exe && (f.sender_approved || target != sender) {
         return Ok(Approval::Refused);
     }
-    let (max_cost, keys, seq) = (f.max_cost, f.tx.nonce_keys.clone(), f.tx.nonce_seq);
+    let max_cost = f.max_cost;
     if pay {
         if f.payer.is_some() || !(f.sender_approved || exe) {
             return Ok(Approval::Refused);
@@ -206,50 +170,15 @@ pub fn attempt_approval<DB: Database + StorageProbe>(
         }
     }
     if pay {
-        let state = if keys.is_empty() {
-            let a = &j.load_account(sender)?.data.info;
-            if a.nonce == MAX_NONCE_SEQ {
-                return Ok(Approval::Halt);
-            }
-            if a.is_empty() {
-                fg::NEW_ACCOUNT
-            } else {
-                0
-            }
-        } else {
-            let slots: Vec<U256> = keys.iter().map(|k| nonce_slot(sender, *k)).collect();
-            let first = nonce_io(j, &slots, |j| {
-                j.load_account(NONCE_MANAGER)?;
-                let mut first = 0;
-                for s in &slots {
-                    if j.sload(NONCE_MANAGER, *s)?.data.is_zero() {
-                        first += 1;
-                    }
-                }
-                Ok(first)
-            })?;
-            first * fg::KEYED_NONCE_FIRST_USE
-        };
+        let a = &j.load_account(sender)?.data.info;
+        if a.nonce == MAX_NONCE_SEQ {
+            return Ok(Approval::Halt);
+        }
+        let state = if a.is_empty() { fg::NEW_ACCOUNT } else { 0 };
         if gas.reservoir() < state || !gas.record_state_cost(state) {
             return Ok(Approval::Halt);
         }
-        if keys.is_empty() {
-            j.load_account_mut(sender)?.data.bump_nonce();
-        } else {
-            let v = if seq == MAX_NONCE_SEQ {
-                U256::from(MAX_NONCE_SEQ)
-            } else {
-                U256::from(seq) + U256::from(1)
-            };
-            let slots: Vec<U256> = keys.iter().map(|k| nonce_slot(sender, *k)).collect();
-            nonce_io(j, &slots, |j| {
-                j.load_account(NONCE_MANAGER)?;
-                for s in &slots {
-                    j.sstore(NONCE_MANAGER, *s, v)?;
-                }
-                Ok(())
-            })?;
-        }
+        j.load_account_mut(sender)?.data.bump_nonce();
         if !j.load_account_mut(target)?.data.decr_balance(max_cost) {
             return Ok(Approval::Halt);
         }
@@ -261,7 +190,10 @@ pub fn attempt_approval<DB: Database + StorageProbe>(
 }
 
 /// EELS `execute_default_verify_code`: a VERIFY frame whose target has no code approves the
-/// frame's allowed scope on a secp256k1 signature over the signature hash by the target.
+/// frame's allowed scope on a proven secp256k1 claim over the signature hash by the target.
+///
+/// There is no signature list: the frame's data must be empty and the transaction must prove
+/// the claim `(SECP256K1_VERIFIER, target, signature hash)`.
 fn default_verify<DB: Database + StorageProbe>(
     j: &mut WideJournal<DB>,
     gas: &mut Gas,
@@ -275,17 +207,60 @@ fn default_verify<DB: Database + StorageProbe>(
     if allowed == 0 {
         return Ok(Approval::Refused);
     }
-    let i = usize::from(allowed & APPROVE_EXECUTION == 0);
-    let Some(sig) = f.tx.signatures.get(i) else {
-        return Ok(Approval::Refused);
-    };
-    if sig.scheme != Scheme::Secp256k1
-        || !sig.message.is_empty()
-        || f.signers.get(i).copied().flatten() != Some(target)
-    {
+    let proven = frame.data.is_empty()
+        && f.claims.has(
+            U256::from_be_slice(SECP256K1_VERIFIER.as_slice()),
+            U256::from_be_slice(target.as_slice()),
+            U256::from_be_bytes(f.signature_hash.0),
+        );
+    if !proven {
         return Ok(Approval::Refused);
     }
     attempt_approval(j, allowed, gas)
+}
+
+/// EELS `execute_default_set_delegate_code` (hegota-devnet-0): the set-delegate operation of the
+/// default code gives the sender, an account without code, the ECDSA-disabled delegation
+/// `0xef0101 || delegate` (EIP-7851). `Refused` reverts the frame; `Halt` is a charge its pool
+/// could not cover. The write is the last step, so a halt leaves nothing to undo.
+fn set_delegate<DB: Database + StorageProbe>(
+    j: &mut WideJournal<DB>,
+    gas: &mut Gas,
+    data: &[u8],
+) -> Result<Approval, DB::Error> {
+    let Some(f) = j.frame.as_ref() else {
+        return Ok(Approval::Refused);
+    };
+    let sender = f.tx.sender;
+    if data.len() != SET_DELEGATE_DATA_LENGTH {
+        return Ok(Approval::Refused);
+    }
+    let delegate = Address::from_slice(&data[4..]);
+    let proven = f.claims.has(
+        U256::from_be_slice(SECP256K1_VERIFIER.as_slice()),
+        U256::from_be_slice(sender.as_slice()),
+        U256::from_be_bytes(f.signature_hash.0),
+    );
+    if delegate.is_zero() || !proven {
+        return Ok(Approval::Refused);
+    }
+    let alive = !j.load_account(sender)?.data.info.is_empty();
+    for (state, exec) in [
+        (if alive { 0 } else { fg::NEW_ACCOUNT }, 0),
+        (0, fg::SET_DELEGATE_WRITE),
+        (fg::AUTH_BASE, 0),
+    ] {
+        if gas.reservoir() < state
+            || !gas.record_state_cost(state)
+            || !gas.record_regular_cost(exec)
+        {
+            return Ok(Approval::Halt);
+        }
+    }
+    let code = crate::self_delegate::indicator(delegate);
+    let hash = keccak256(&code);
+    j.set_code_with_hash(sender, crate::code::Code::analyse(code).into_revm(), hash);
+    Ok(Approval::Granted)
 }
 
 fn failed(execution: u64) -> FrameReceipt {
@@ -308,7 +283,7 @@ fn skipped() -> FrameReceipt {
 }
 
 /// The loop a frame's call runs in: plain, or with the inspector's hooks.
-type ExecLoop<DB, I> =
+pub(crate) type ExecLoop<DB, I> =
     fn(&mut XdcHandler<DB, I>, &mut XdcEvm<DB, I>, FrameInit) -> Result<FrameResult, XdcError<DB>>;
 
 fn plain_loop<DB: Database + StorageProbe, I>(
@@ -330,7 +305,7 @@ fn inspected_loop<DB: Database + StorageProbe, I: Inspector<XdcCtx<DB>, EthInter
 /// The memory of a frame's entry call. Every frame starts empty: the shared buffer still holds the
 /// length of the frame before it, and growing that memory writes zeros only past that length, so a
 /// frame would otherwise read the bytes the earlier frame left (EIP-8141: each frame is its own call).
-fn frame_memory(local: &mut impl LocalContextTr, limit: u64) -> SharedMemory {
+pub(crate) fn frame_memory(local: &mut impl LocalContextTr, limit: u64) -> SharedMemory {
     local.clear();
     let mut memory = SharedMemory::new_with_buffer(local.shared_memory_buffer().clone());
     memory.set_memory_limit(limit);
@@ -348,6 +323,9 @@ fn exec_frame<DB: Database + StorageProbe, I>(
         None => return Ok((failed(0), 0)),
     };
     let (budget, state_budget) = (frame.execution_gas, frame.state_gas);
+    let profile = evm.ctx.journaled_state.frame.as_ref().map(|f| f.tx.profile);
+    // a claim-only protocol verifier: only a proof frame can invoke it
+    let claim_only = profile.is_some_and(|p| is_protocol_verifier_on(p, target));
     let mut gas = Gas::new_with_regular_gas_and_reservoir(budget, state_budget);
     let j = &mut evm.ctx.journaled_state;
     let cp = j.checkpoint();
@@ -376,7 +354,7 @@ fn exec_frame<DB: Database + StorageProbe, I>(
     }
 
     let precompile = j.precompile_addresses().contains(&target);
-    if frame.mode == Mode::Verify && !precompile && code_hash == KECCAK_EMPTY {
+    if frame.mode == Mode::Verify && !precompile && !claim_only && code_hash == KECCAK_EMPTY {
         return match default_verify(j, &mut gas)? {
             Approval::Halt => bail(j, cp, failed(budget)),
             Approval::Refused => bail(j, cp, failed(budget - gas.remaining())),
@@ -399,6 +377,41 @@ fn exec_frame<DB: Database + StorageProbe, I>(
         return bail(j, cp, failed(budget - gas.remaining()));
     }
 
+    // a claim-only protocol verifier halts the frame in every mode, after the entry access charge and
+    // the balance check for its value (EELS `execute_frame`)
+    if claim_only {
+        return bail(j, cp, failed(budget));
+    }
+
+    if frame.mode == Mode::Sender
+        && code_hash == KECCAK_EMPTY
+        && frame.data.starts_with(&SET_DELEGATE_SELECTOR)
+        && j.frame
+            .as_ref()
+            .is_some_and(|f| f.tx.profile.hegota0_frames() && target == f.tx.sender)
+    {
+        return match set_delegate(j, &mut gas, &frame.data)? {
+            Approval::Granted => {
+                j.checkpoint_commit();
+                let r = FrameReceipt {
+                    status: SUCCESS,
+                    gas_used: FrameGasUsed {
+                        execution: budget - gas.remaining(),
+                        state: state_budget.saturating_sub(gas.reservoir()),
+                    },
+                    logs: vec![],
+                };
+                Ok((r, 0))
+            }
+            Approval::Refused => bail(j, cp, failed(budget - gas.remaining())),
+            Approval::Halt => bail(j, cp, failed(budget)),
+        };
+    }
+
+    // a frame is a message call: it touches its target even with no value (EELS `process_message`
+    // `touch_account`), so a balance the callee loses to SELFDESTRUCT is committed
+    j.touch_account(target);
+
     let ctx = &mut evm.ctx;
     ctx.tx.caller = origin;
     ctx.tx.kind = TxKind::Call(target);
@@ -406,12 +419,20 @@ fn exec_frame<DB: Database + StorageProbe, I>(
     ctx.tx.data = frame.data.clone();
     let limit = ctx.cfg().memory_limit();
     let memory = frame_memory(ctx.local_mut(), limit);
-    let input = create_init_frame(ctx, gas.tracker_mut())?;
+    let mut input = create_init_frame(ctx, gas.tracker_mut())?;
+    // EIP-7851: a target whose own code is `0xef0101 || delegate` runs the delegate's code
+    if ctx.chain().rules.set_self_delegate {
+        if let Some(i) = input.as_mut() {
+            if !crate::self_delegate::resolve_first_frame(ctx, i, gas.tracker_mut())? {
+                input = None;
+            }
+        }
+    }
     let Some(mut input) = input.filter(|_| gas.state_gas_spilled() == 0) else {
         return bail(&mut ctx.journaled_state, cp, failed(budget));
     };
     if let FrameInput::Call(c) = &mut input {
-        c.is_static = matches!(frame.mode, Mode::Verify | Mode::Assert);
+        c.is_static = frame.mode == Mode::Verify;
         // no transfer without value: the entry point caller is never loaded
         if frame.value.is_zero() {
             c.value = CallValue::Apparent(U256::ZERO);
@@ -532,18 +553,7 @@ fn run_inner<DB: Database + StorageProbe, I>(
     let basefee = U256::from(evm.ctx.block.basefee());
     let blob_price = U256::from(evm.ctx.block.blob_gasprice().unwrap_or(0));
     let blob_fee = U256::from(tx.blob_gas()) * blob_price;
-    let max_gas = U256::from(c.max_gas.max(1));
-    let required = max_gas * basefee + blob_fee;
-    let max_fee = tx.max_fee();
-    if max_fee < required {
-        return Err(FrameError::MaxFee.into());
-    }
-    let tip_total = tx
-        .max_priority_fee()
-        .saturating_mul(max_gas)
-        .min(max_fee - required);
-    let max_cost = required + tip_total;
-    let price = basefee + tip_total / max_gas;
+    let crate::frame::Fees { max_cost, price } = tx.fees(c.max_gas, basefee, blob_price)?;
 
     evm.ctx.tx = TxEnv {
         // type 3 so BLOBHASH reads the hashes; no priority fee, so GASPRICE is `price`
@@ -566,40 +576,11 @@ fn run_inner<DB: Database + StorageProbe, I>(
     let j = &mut evm.ctx.journaled_state;
     let db = |e: DB::Error| RunError::Evm(XdcError::<DB>::Database(e));
     let legacy_nonce = j.load_account(tx.sender).map_err(db)?.data.info.nonce;
-    if tx.nonce_keys.is_empty() {
-        check_sequence(legacy_nonce, tx.nonce_seq)?;
-    } else {
-        let slots: Vec<U256> = tx
-            .nonce_keys
-            .iter()
-            .map(|k| nonce_slot(tx.sender, *k))
-            .collect();
-        let current = nonce_io(j, &slots, |j| {
-            j.load_account(NONCE_MANAGER)?;
-            slots
-                .iter()
-                .map(|s| j.sload(NONCE_MANAGER, *s).map(|v| low(v.data)))
-                .collect::<Result<Vec<u64>, _>>()
-        })
-        .map_err(db)?;
-        for cur in current {
-            if tx.nonce_seq == MAX_NONCE_SEQ {
-                if cur != 0 {
-                    return Err(FrameError::NonceLow {
-                        want: cur,
-                        got: tx.nonce_seq,
-                    }
-                    .into());
-                }
-            } else {
-                check_sequence(cur, tx.nonce_seq)?;
-            }
-        }
-    }
+    check_sequence(legacy_nonce, tx.nonce_seq)?;
     j.frame = Some(Box::new(FrameCx {
         tx: tx.clone(),
         signature_hash: c.signature_hash,
-        signers: c.signers.clone(),
+        signature_hash_40: tx.signature_hash_40(),
         legacy_nonce,
         max_cost,
         current: 0,
@@ -607,13 +588,13 @@ fn run_inner<DB: Database + StorageProbe, I>(
         payer: None,
         sender_approved: false,
         owners: HashMap::new(),
+        claims: ClaimSet::of(tx),
     }));
 
     // `process_frames`
     let mut refund: i64 = 0;
     let mut batch: Option<Mark> = None;
     let mut skip = false;
-    let mut prefix: Option<Mark> = None;
     let n = tx.frames.len();
     let mut index = 0;
     while index < n {
@@ -641,6 +622,31 @@ fn run_inner<DB: Database + StorageProbe, I>(
             });
         }
         j.inner.transient_storage.clear();
+        if frame.mode == Mode::Proof {
+            match exec_proof_frame(evm, run_loop).map_err(ev)? {
+                Proven::Holds => {}
+                Proven::Fails => {
+                    return Err(FrameError::Execution("proof frame claim does not hold").into())
+                }
+                Proven::Unsupported => return Err(FrameError::Unsupported.into()),
+            }
+            let f = evm
+                .ctx
+                .journaled_state
+                .frame
+                .as_mut()
+                .ok_or(FrameError::Unsupported)?;
+            f.receipts.push(FrameReceipt {
+                status: SUCCESS,
+                gas_used: FrameGasUsed {
+                    execution: frame.execution_gas,
+                    state: 0,
+                },
+                logs: vec![],
+            });
+            index += 1;
+            continue;
+        }
         let origin = if frame.mode == Mode::Sender {
             tx.sender
         } else {
@@ -656,23 +662,6 @@ fn run_inner<DB: Database + StorageProbe, I>(
         let f = j.frame.as_mut().ok_or(FrameError::Unsupported)?;
         f.receipts.push(receipt);
 
-        if frame.mode == Mode::Assert && fail {
-            if let Some(p) = prefix.take() {
-                if let Some(b) = batch.take() {
-                    j.checkpoint_revert(b.cp);
-                }
-                j.checkpoint_revert(p.cp);
-                let f = j.frame.as_mut().ok_or(FrameError::Unsupported)?;
-                unroll(&mut f.receipts[p.first..]);
-                refund = p.refund;
-            }
-            let f = j.frame.as_mut().ok_or(FrameError::Unsupported)?;
-            for _ in index + 1..n {
-                f.receipts.push(skipped());
-            }
-            break;
-        }
-
         let terminates = batch.is_some() && !has_batch;
         if fail {
             if let Some(b) = batch.take() {
@@ -685,14 +674,6 @@ fn run_inner<DB: Database + StorageProbe, I>(
         } else if terminates {
             batch = None;
             j.checkpoint_commit();
-        }
-        let paid = j.frame.as_ref().is_some_and(|f| f.payer.is_some());
-        if prefix.is_none() && paid {
-            prefix = Some(Mark {
-                cp: j.checkpoint(),
-                first: index + 1,
-                refund,
-            });
         }
         if let Some(len) = stop {
             let f = j.frame.as_ref().ok_or(FrameError::Unsupported)?;
@@ -720,9 +701,6 @@ fn run_inner<DB: Database + StorageProbe, I>(
     if batch.take().is_some() {
         j.checkpoint_commit();
     }
-    if prefix.take().is_some() {
-        j.checkpoint_commit();
-    }
     let f = j.frame.take().ok_or(FrameError::Unsupported)?;
     let payer = f
         .payer
@@ -737,7 +715,13 @@ fn run_inner<DB: Database + StorageProbe, I>(
     }
     let floor = c.intrinsic.calldata_floor;
     let before = c.standard_gas_limit.saturating_sub(unused);
-    let applied = u64::try_from(refund.max(0)).unwrap_or(0).min(before / 5);
+    let counter = u64::try_from(refund.max(0)).unwrap_or(0);
+    // EIP-3298 (devnet row): `applied_refund = refund_counter`, no `MAX_REFUND_QUOTIENT` cap
+    let applied = if evm.ctx.chain.rules.eip3298 {
+        counter.min(before)
+    } else {
+        counter.min(before / 5)
+    };
     let after = before - applied;
     let payer_exec = after.saturating_sub(state_used).max(floor);
     let block_exec = before.saturating_sub(state_used).max(floor);
@@ -751,16 +735,45 @@ fn run_inner<DB: Database + StorageProbe, I>(
         .saturating_mul(used)
         .min(max_cost.saturating_sub(base_paid));
     let back = max_cost.saturating_sub(base_paid).saturating_sub(tip);
-    let coinbase = evm.ctx.block.beneficiary();
+    // the credit: Ethereum's rule burns the base fee and pays the tip to the coinbase. XDC's
+    // (`xdcFrameFeeRule` "coinbase", the XDC default) pays the whole fee but the blob fee to the
+    // coinbase owner, as `fees::credit` pays every other transaction from `TIPTRC21Fee` (nothing
+    // without an owner); before that row XDC too burns the header base fee.
+    let chain = &evm.ctx.chain;
+    let (to, credit) = if !chain.rules.frame_fee_burn && chain.rules.fee_to_owner {
+        (
+            chain.fee_owner,
+            base_paid.saturating_sub(blob_fee).saturating_add(tip),
+        )
+    } else {
+        (Some(evm.ctx.block.beneficiary()), tip)
+    };
+    // a credit above the legal balance bound fails the transaction, as the handler fails a refund
+    // or a fee credit above it (`WideBalanceError::AboveBound`)
+    let above = || {
+        RunError::Evm(XdcError::<DB>::Transaction(
+            crate::handler::XdcTxError::WideBalance(xone_primitives::WideBalanceError::AboveBound),
+        ))
+    };
     let j = &mut evm.ctx.journaled_state;
-    j.load_account_mut(payer)
+    if !j
+        .load_account_mut(payer)
         .map_err(db)?
         .data
-        .incr_balance(back);
-    j.load_account_mut(coinbase)
-        .map_err(db)?
-        .data
-        .incr_balance(tip);
+        .incr_balance(back)
+    {
+        return Err(above());
+    }
+    if let Some(to) = to {
+        if !j
+            .load_account_mut(to)
+            .map_err(db)?
+            .data
+            .incr_balance(credit)
+        {
+            return Err(above());
+        }
+    }
     j.take_logs();
 
     Ok(FrameRun {

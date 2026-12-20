@@ -170,14 +170,10 @@ fn views_of_two_blocks_over_one_merged_parent_subset_are_independent_not_a_root_
             }
         }
         let parent = b256(&pair.0.parent_hash);
-        let mut p = StateProvider::new(merged.clone(), pair.0.number - 1, parent, 4);
-        p.insert_side(b256(&pair.0.hash), parent, da.clone())
-            .unwrap();
-        p.insert_side(b256(&pair.1.hash), parent, db.clone())
-            .unwrap();
+        let p = StateProvider::new(merged.clone(), pair.0.number - 1, parent, 4);
         let (va, vb) = (
-            p.at(b256(&pair.0.hash)).unwrap(),
-            p.at(b256(&pair.1.hash)).unwrap(),
+            p.at(parent).unwrap().child(&da),
+            p.at(parent).unwrap().child(&db),
         );
         let vp = p.at(parent).unwrap();
         for (v, d, other) in [(&va, &da, &db), (&vb, &db, &da)] {

@@ -1,0 +1,17 @@
+[package]
+name = "xone-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The one TLS policy (versions and key exchange groups) of every rustls endpoint of xOneRS, and the log of the negotiated group"
+
+[lints]
+workspace = true
+
+[dependencies]
+tracing.workspace = true
+# The TLS stack the workspace already uses (xone-rpc, xone-signer, xone-node, xone-rpc-client):
+# aws-lc-rs provider, no OpenSSL. Same feature set as theirs, so the lockfile gains no crate.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }

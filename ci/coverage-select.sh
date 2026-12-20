@@ -7,10 +7,10 @@
 #   $OUT/blocks.json  the selected blocks, the block and pattern counts, the regions run
 #   $OUT/report.txt   llvm-cov report of the three crates over the whole range
 #   $OUT/uncovered.txt  file:line of each function of the three crates that no block enters
-# OUT defaults to conformance/coverage. Needs the llvm-tools component.
+# OUT defaults to conformance/coverage-data. Needs the llvm-tools component.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-OUT=${OUT:-conformance/coverage}
+OUT=${OUT:-conformance/coverage-data}
 TC=${RUSTUP_TOOLCHAIN:-$(rustc --version | awk '{print $2}')}
 BIN=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host/{print $2}')/bin
 [ -x "$BIN/llvm-cov" ] || { echo "coverage-select: rustup component add llvm-tools --toolchain $TC" >&2; exit 2; }

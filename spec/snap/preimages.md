@@ -1,6 +1,6 @@
 # xpre/1: preimages for an address-keyed state
 
-Code: `xone_snap::preimage` (codec), `xone_snap::server::Server::preimages`, `xone_net::rlpx::Sub::Xpre`.
+Code: `xone_snap::preimage` (codec), the node's `SnapServer` (`xone-node` `services/snap.rs`, from the store's preimage table; `xone_snap::server::Server::preimages` in tests), `xone_net::rlpx::Sub::Xpre`.
 
 snap/1 transfers state by hashed key and carries no preimages (`eth/protocols/snap/protocol.go`). The xOne
 state is keyed by address and slot (ADR-005 `PlainAccountState`, `PlainStorageState`, the checkpoints, the

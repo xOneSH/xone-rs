@@ -1,12 +1,11 @@
 //! Authenticated snapshot serving: a finalized `.xsnap` and its signed manifest,
 //! with admin bearer tokens, bounded concurrent downloads, and HTTP Range resume.
-//! The importer uses the same digest and pin checks as `snapshot import`.
 //! Plaintext is allowed only on loopback; otherwise TLS files are required.
 
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -53,14 +52,8 @@ pub struct ServeManifest {
 pub enum ServeError {
     #[error("{0}")]
     Msg(String),
-    #[error("wrong network: expected chain id {expected}, got {got}")]
-    WrongNetwork { expected: u64, got: u64 },
-    #[error("snapshot digest mismatch")]
-    BadDigest,
     #[error("manifest signature is invalid")]
     BadSignature,
-    #[error("unsupported snapshot serve manifest version {0}")]
-    Version(String),
 }
 
 impl From<String> for ServeError {
@@ -152,59 +145,6 @@ pub fn build_manifest(
     };
     m.signature = sign(token, &canonical(&m));
     Ok(m)
-}
-
-/// Verifies the signed manifest against `path` and `expected_chain`.
-pub fn verify_offer(
-    m: &ServeManifest,
-    path: &Path,
-    expected_chain: u64,
-    token: &str,
-) -> Result<(), ServeError> {
-    if m.version != VERSION {
-        return Err(ServeError::Version(m.version.clone()));
-    }
-    if m.chain_id != expected_chain {
-        return Err(ServeError::WrongNetwork {
-            expected: expected_chain,
-            got: m.chain_id,
-        });
-    }
-    check_signature(token, m)?;
-    let (sha, keccak, bytes) = file_digests(path)?;
-    if sha != m.sha256 || keccak != m.keccak || bytes != m.bytes {
-        return Err(ServeError::BadDigest);
-    }
-    Ok(())
-}
-
-/// Copies a verified snapshot into an empty destination directory (the served
-/// artefact a second node would import).
-pub fn install_verified(
-    m: &ServeManifest,
-    src: &Path,
-    dest_dir: &Path,
-    expected_chain: u64,
-    token: &str,
-) -> Result<PathBuf, ServeError> {
-    verify_offer(m, src, expected_chain, token)?;
-    fs::create_dir_all(dest_dir).map_err(|e| format!("{}: {e}", dest_dir.display()))?;
-    let dest = dest_dir.join("snapshot.xsnap");
-    if dest.exists() {
-        return Err(ServeError::Msg(format!(
-            "{}: destination is not empty",
-            dest.display()
-        )));
-    }
-    fs::copy(src, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    let man = dest_dir.join("manifest.json");
-    fs::write(
-        &man,
-        serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("{}: {e}", man.display()))?;
-    verify_offer(m, &dest, expected_chain, token)?;
-    Ok(dest)
 }
 
 pub fn parse_pins_file(text: &str) -> Result<Vec<Pin>, ServeError> {
@@ -589,84 +529,10 @@ pub(crate) fn try_acquire(inflight: &AtomicUsize, max: usize) -> Option<Inflight
     }
 }
 
-/// Pull `/snapshot` with optional Range into `dest`, then verify the manifest.
-pub fn fetch_range(
-    addr: SocketAddr,
-    token: &str,
-    dest: &Path,
-    start: u64,
-) -> Result<u64, ServeError> {
-    let mut s = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    let range = if start > 0 {
-        format!("Range: bytes={start}-\r\n")
-    } else {
-        String::new()
-    };
-    write!(
-        s,
-        "GET /snapshot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n{range}\r\n"
-    )
-    .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).map_err(|e| e.to_string())?;
-    let at = out
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "no HTTP body".to_owned())?;
-    let head = String::from_utf8_lossy(&out[..at]);
-    if !head.contains("200 OK") && !head.contains("206 Partial") {
-        return Err(ServeError::Msg(
-            head.lines().next().unwrap_or("http error").into(),
-        ));
-    }
-    let body = &out[at + 4..];
-    let mut f = if start == 0 {
-        File::create(dest).map_err(|e| e.to_string())?
-    } else {
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dest)
-            .map_err(|e| e.to_string())?
-    };
-    f.write_all(body).map_err(|e| e.to_string())?;
-    Ok(body.len() as u64)
-}
-
-pub fn fetch_manifest(addr: SocketAddr, token: &str) -> Result<ServeManifest, ServeError> {
-    let mut s = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    write!(
-        s,
-        "GET /manifest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\r\n"
-    )
-    .map_err(|e| e.to_string())?;
-    let out = read_manifest_reply(&mut s)?;
-    let at = out
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "no HTTP body".to_owned())?;
-    serde_json::from_slice(&out[at + 4..]).map_err(|e| e.to_string().into())
-}
-
-/// Largest `/manifest` reply read: a peer that keeps sending is refused.
-const MAX_MANIFEST_REPLY: u64 = 64 * 1024 * 1024;
-
-fn read_manifest_reply(r: &mut impl Read) -> Result<Vec<u8>, ServeError> {
-    let mut out = Vec::new();
-    r.take(MAX_MANIFEST_REPLY + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
-    if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_REPLY {
-        return Err(format!("manifest reply above {MAX_MANIFEST_REPLY} bytes").into());
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     /// the bearer token and the manifest HMAC go through `ct_eq`, never `==`.
     #[test]
@@ -690,18 +556,6 @@ mod tests {
         assert!(!authorized(&req("Bearer s3creX"), "s3cret"));
         assert!(!authorized(&req("Bearer s3cre"), "s3cret"));
         assert!(!authorized("GET / HTTP/1.1\r\n\r\n", "s3cret"));
-    }
-
-    /// the manifest reply read stops above MAX_MANIFEST_REPLY bytes.
-    #[test]
-    fn a_manifest_reply_above_the_cap_is_refused() {
-        let mut big = std::io::repeat(b'x');
-        assert!(read_manifest_reply(&mut big).is_err());
-        let mut small: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n{}";
-        assert_eq!(
-            read_manifest_reply(&mut small).ok().map(|b| b.len()),
-            Some(21)
-        );
     }
 
     /// a suffix range is the last n bytes; `bytes=-0` is 416; `bytes=-` is ignored.
@@ -766,8 +620,26 @@ mod tests {
         p
     }
 
+    /// One raw GET with a bearer token: the status line and headers, and the body.
+    fn get(addr: SocketAddr, path: &str, token: &str, extra: &str) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n{extra}\r\n"
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            String::from_utf8_lossy(&out[..at]).into_owned(),
+            out[at + 4..].to_vec(),
+        )
+    }
+
     #[test]
-    fn manifest_digest_signature_wrong_network_and_second_datadir() {
+    fn manifest_signature_and_digests() {
         let dir = scratch("verify");
         let file = payload(&dir);
         let token = "tok";
@@ -785,31 +657,17 @@ mod tests {
             token,
         )
         .unwrap();
-        verify_offer(&m, &file, 51, token).unwrap();
-        assert!(matches!(
-            verify_offer(&m, &file, 50, token),
-            Err(ServeError::WrongNetwork {
-                expected: 50,
-                got: 51
-            })
-        ));
+        check_signature(token, &m).unwrap();
+        assert_eq!(
+            file_digests(&file).unwrap(),
+            (m.sha256.clone(), m.keccak, m.bytes)
+        );
         let mut bad = m.clone();
         bad.signature = "00".repeat(32);
-        assert_eq!(
-            verify_offer(&bad, &file, 51, token),
-            Err(ServeError::BadSignature)
-        );
+        assert_eq!(check_signature(token, &bad), Err(ServeError::BadSignature));
         let other = dir.join("wrong");
         fs::write(&other, b"nope").unwrap();
-        assert_eq!(
-            verify_offer(&m, &other, 51, token),
-            Err(ServeError::BadDigest)
-        );
-        let dest = dir.join("fresh");
-        let got = install_verified(&m, &file, &dest, 51, token).unwrap();
-        assert_eq!(fs::read(&got).unwrap(), fs::read(&file).unwrap());
-        verify_offer(&m, &got, 51, token).unwrap();
-        assert!(install_verified(&m, &file, &dest, 51, token).is_err());
+        assert_ne!(file_digests(&other).unwrap().0, m.sha256);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -870,27 +728,21 @@ mod tests {
             String::from_utf8_lossy(&out)
         );
 
-        let got = fetch_manifest(addr, &token).unwrap();
-        assert_eq!(got, m);
-        verify_offer(&got, &file, 51, &token).unwrap();
+        let (head, reply) = get(addr, "/manifest", &token, "");
+        assert!(head.contains("200"), "{head}");
+        assert_eq!(serde_json::from_slice::<ServeManifest>(&reply).unwrap(), m);
 
         // resume: first 100 bytes, then the rest
         let dest = dir.join("down.xsnap");
-        let mut s = TcpStream::connect(addr).unwrap();
-        write!(
-            s,
-            "GET /snapshot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nRange: bytes=0-99\r\n\r\n"
-        )
-        .unwrap();
-        let mut out = Vec::new();
-        s.read_to_end(&mut out).unwrap();
-        let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        assert!(String::from_utf8_lossy(&out[..at]).contains("206"));
-        fs::write(&dest, &out[at + 4..]).unwrap();
+        let (head, first) = get(addr, "/snapshot", &token, "Range: bytes=0-99\r\n");
+        assert!(head.contains("206"), "{head}");
+        fs::write(&dest, &first).unwrap();
         assert_eq!(fs::metadata(&dest).unwrap().len(), 100);
-        fetch_range(addr, &token, &dest, 100).unwrap();
-        assert_eq!(fs::read(&dest).unwrap(), fs::read(&file).unwrap());
-        verify_offer(&m, &dest, 51, &token).unwrap();
+        let (head, rest) = get(addr, "/snapshot", &token, "Range: bytes=100-\r\n");
+        assert!(head.contains("206"), "{head}");
+        let mut all = first;
+        all.extend(rest);
+        assert_eq!(all, fs::read(&file).unwrap());
 
         stop.store(true, Ordering::SeqCst);
         let _ = th.join();

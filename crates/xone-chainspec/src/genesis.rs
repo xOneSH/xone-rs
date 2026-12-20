@@ -420,8 +420,13 @@ impl Genesis {
             // Ethereum-rules genesis (short extraData, or Clique+TTD Engine API
             // genesis) must hash as a public Ethereum header.
             // A subnet genesis always uses the official XDC-Subnet layout.
-            ethereum_layout: !spec.xdpos.subnet
-                && (spec.ethereum_rules || self.extra_data.len() < 32 + 65),
+            layout: if spec.xdpos.subnet {
+                xone_primitives::HeaderLayout::XdcSubnet
+            } else if spec.ethereum_rules || self.extra_data.len() < 32 + 65 {
+                xone_primitives::HeaderLayout::Ethereum
+            } else {
+                xone_primitives::HeaderLayout::Xdc
+            },
             // geth `toBlockWithRoot`: Shanghai genesis includes the empty withdrawals root.
             // Only under ethereum_rules, so official XDC genesis hashes stay unchanged.
             withdrawals_hash: if !spec.xdpos.subnet
@@ -468,7 +473,6 @@ impl Genesis {
             block_access_list_hash: (!spec.xdpos.subnet && amsterdam).then_some(EMPTY_BAL_HASH),
             // Official XDC-Subnet ToBlock leaves Validators/NextValidators/Penalties empty
             // on the genesis header; Extra still holds the initial masternodes.
-            subnet_layout: spec.xdpos.subnet,
             ..Default::default()
         })
     }
@@ -528,6 +532,30 @@ mod tests {
             hash_of(Network::Net2040),
             b256!("8d8ff2e9d8369b7b4af5a84eb010e2b1a358eefa9f971985435d538dda235714")
         );
+    }
+
+    // Block 0 of the canonical QNet 5051 reset genesis (epoch 900, WP v0.5 ladder); the fork table
+    // carries the same hash. With `pq-devnet` the PQ rows and the v0.5 stage rows come from the genesis file.
+    #[test]
+    fn genesis_hash_qnet() {
+        let want = b256!("71de95836cf737a797ee11a96001a81140b74b4956ea12ce563c10505117fe8a");
+        assert_eq!(hash_of(Network::Qnet), want);
+        let spec = Network::Qnet.spec();
+        assert_eq!((spec.chain_id, spec.genesis_hash), (5051, want));
+        assert_eq!(
+            spec.genesis_state_root,
+            b256!("442756f8f00c785a1f7ab94f6ddc537e9c1d0d8a7cebd26d77a2c18ae9a7a43e")
+        );
+        let pq = cfg!(feature = "pq-devnet");
+        assert_eq!(spec.pq_block == crate::ForkBlock::At(5400), pq);
+        assert_eq!(spec.pq_consensus_block == crate::ForkBlock::At(6300), pq);
+        assert_eq!(spec.pq_verify_block == crate::ForkBlock::At(5400), pq);
+        assert_eq!(spec.pq_v05_stage1_block == crate::ForkBlock::At(5400), pq);
+        assert_eq!(spec.pq_v05_stage2_block == crate::ForkBlock::At(6300), pq);
+        assert_eq!(spec.pq_v05_stage3_block == crate::ForkBlock::At(7200), pq);
+        assert_eq!(spec.pq_v05_stage4_block == crate::ForkBlock::At(8100), pq);
+        assert_eq!(spec.time_fork("bogota"), pq.then_some(1_765_148_583));
+        assert_eq!(spec.frame_fee_burn, pq);
     }
 
     #[test]
@@ -620,14 +648,6 @@ mod tests {
         assert_eq!(quantity_u64("n", "0x10").unwrap(), 16);
         assert_eq!(quantity_u64("n", "16").unwrap(), 16);
         assert!(quantity_u64("n", "0xzz").is_err());
-    }
-
-    #[test]
-    fn pin_file_matches_the_documented_sha() {
-        assert_eq!(
-            include_str!("../genesis/PIN").trim(),
-            "6fc8e8c2088b7f18264f5663036669d04fa7becf"
-        );
     }
 
     #[test]

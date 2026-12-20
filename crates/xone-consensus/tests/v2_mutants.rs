@@ -33,7 +33,7 @@ const MUTANTS: &[(&str, &str, &str, &str, &str)] = &[
     ("frozen sort replaced by a strict comparison", "v2/gap_snapshot.rs", "sort_slice(&mut pool, |a, b| a.1 >= b.1);", "sort_slice(&mut pool, |a, b| a.1 > b.1);", "v2_vectors"),
     ("first V2 epoch pool read from state", "v2/gap_snapshot.rs", "Ok(number - r == switch_block)", "Ok(number == switch_block + 1)", "v2_vectors"),
     ("commit without the grandparent round check", "v2/commit.rs", "if proposed.round.wrapping_sub(2) != grand.round {", "if false {", "v2_vectors"),
-    ("commit again below the highest committed", "v2/commit.rs", "h.round >= grand.round || h.number >= grand.number", "h.round > grand.round", "v2_vectors"),
+    ("commit again below the highest committed", "v2/commit.rs", "h.round >= grand.round || h.number > grand.number", "h.round > grand.round", "v2_vectors"),
     ("minePeriod not enforced", "verify/header.rs", "&& parent.timestamp.wrapping_add(mine_period) > h.timestamp", "&& false", "v2_header"),
     ("derived lists ignored", "verify/header.rs", "(masternodes, penalties) = (want.validators, want.penalties);", "let _ = want;", "v2_header"),
 ];
@@ -43,6 +43,24 @@ impl Drop for Restore {
     fn drop(&mut self) {
         fs::write(&self.0, &self.1).unwrap();
     }
+}
+
+/// Every row names text that occurs once in its file, so the slow run below does not stop at a
+/// stale row. Reads the sources only; no build.
+#[test]
+fn every_row_names_text_that_occurs_once() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stale = vec![];
+    for (name, file, from, ..) in MUTANTS {
+        let n = fs::read_to_string(src.join(file))
+            .unwrap()
+            .matches(from)
+            .count();
+        if n != 1 {
+            stale.push(format!("{name}: `{from}` occurs {n} times in {file}"));
+        }
+    }
+    assert!(stale.is_empty(), "stale rows:\n{}", stale.join("\n"));
 }
 
 #[test]

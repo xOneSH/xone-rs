@@ -23,7 +23,7 @@ fn genesis() -> B256 {
 }
 
 fn key(i: u8) -> SecretKey {
-    SecretKey::from_slice(&[i; 32]).unwrap()
+    SecretKey::from_secret_bytes([i; 32]).unwrap()
 }
 
 fn cfg() -> Config {
@@ -139,7 +139,7 @@ async fn next_event(rx: &mut Receiver<Event>) -> Event {
 /// The next `Message` event, skipping Connected.
 async fn next_msg(rx: &mut Receiver<Event>) -> (PeerId, Message) {
     loop {
-        if let Event::Message { peer, msg } = next_event(rx).await {
+        if let Event::Message { peer, msg, .. } = next_event(rx).await {
             return (peer, msg);
         }
     }
@@ -235,6 +235,33 @@ async fn shutdown_aborts_peers_that_stopped_reading() {
     let (took, r) = shutdown_trial(50, 7, c).await;
     assert_eq!((r.closed, r.aborted), (43, 7));
     assert!(took < Duration::from_millis(900), "{took:?}");
+}
+
+/// An in-memory session has no socket address, and a peer that is already gone has none either.
+/// The pool must not give each such peer its own verify budget.
+#[tokio::test]
+async fn a_session_without_a_socket_address_has_no_remote_ip() {
+    let (node, _events) = Peers::new(cfg(), key(1));
+    let k2 = key(2);
+    let k3 = key(3);
+    let _a = join(&node, k2).await;
+    let _b = join(&node, k3).await;
+    assert_eq!(node.remote_ip(&peer_id(&k2)), None);
+    assert_eq!(node.remote_ip(&peer_id(&k3)), None);
+    assert_eq!(node.remote_ip(&peer_id(&key(9))), None);
+}
+
+#[tokio::test]
+async fn disconnect_all_closes_sessions_but_still_accepts_new_ones() {
+    let (node, _events) = Peers::new(cfg(), key(1));
+    let mut f = join(&node, key(2)).await;
+    let r = node.disconnect_all().await;
+    assert_eq!((r.closed, r.aborted), (1, 0));
+    assert_eq!(f.until_disconnect().await, DisconnectReason::Quitting);
+    assert_eq!(node.peer_count(), 0);
+    // not marked closed: a later start accepts again
+    let _f2 = join(&node, key(3)).await;
+    assert_eq!(node.peer_count(), 1);
 }
 
 /// The gate: 100 trials, p99 at or under 5 s. Ignored by default (about a minute in debug).
@@ -576,6 +603,107 @@ async fn per_peer_queues_are_bounded() {
     );
 }
 
+/// Many peers' large answers while the app reads nothing. The shared path holds at most
+/// `event_bytes` and the rest waits in each peer's own queue; once the app reads, every answer
+/// arrives and the budget returns to 0.
+#[tokio::test]
+async fn shared_event_path_holds_at_most_its_byte_budget() {
+    const PEERS: u8 = 8;
+    const EACH: usize = 4;
+    const BUDGET: usize = 1 << 20;
+    let mut c = cfg();
+    c.event_bytes = BUDGET;
+    let (node, mut rx) = Peers::new(c, key(1));
+    let body = alloy_rlp::encode(alloy_primitives::Bytes::from(vec![0u8; 256 << 10]));
+    let mut fakes = Vec::new();
+    for i in 0..PEERS {
+        let mut f = join(&node, key(40 + i)).await;
+        for _ in 0..EACH {
+            f.send(codes::NODE_DATA, &body).await;
+        }
+        fakes.push(f);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let queued = rx.len();
+    let mut msgs = Vec::new();
+    for _ in 0..queued {
+        if let Ok(Event::Message { msg, .. }) = rx.try_recv() {
+            msgs.push(msg);
+        }
+    }
+    let held = msgs.len() * body.len();
+    assert!(held > 0, "no answer reached the app");
+    assert!(
+        held <= BUDGET,
+        "the shared path held {} KiB of {} answers, budget {} KiB",
+        held >> 10,
+        msgs.len(),
+        BUDGET >> 10
+    );
+    let mut got = msgs.len();
+    while got < usize::from(PEERS) * EACH {
+        if let Event::Message { msg, .. } = next_event(&mut rx).await {
+            assert!(matches!(msg, Message::Opaque { code, .. } if code == codes::NODE_DATA));
+            got += 1;
+        }
+    }
+    assert_eq!(node.peer_count(), usize::from(PEERS), "a peer was dropped");
+    assert_eq!(node.event_bytes(), 0, "bytes leaked");
+    drop(fakes);
+}
+
+/// A `subscribe` watcher that nothing reads holds at most `event_bytes` of message bodies;
+/// past that its messages are skipped, it stays subscribed, and the main path gets every message.
+#[tokio::test]
+async fn unread_watcher_holds_at_most_its_byte_budget() {
+    const EACH: usize = 12;
+    const BUDGET: usize = 1 << 20;
+    let mut c = cfg();
+    c.event_bytes = BUDGET;
+    let (node, mut rx) = Peers::new(c, key(1));
+    let mut watcher = node.subscribe();
+    let body = alloy_rlp::encode(alloy_primitives::Bytes::from(vec![0u8; 256 << 10]));
+    let mut f = join(&node, key(60)).await;
+    for _ in 0..EACH {
+        f.send(codes::NODE_DATA, &body).await;
+    }
+    let mut got = 0;
+    while got < EACH {
+        if let Event::Message { msg, .. } = next_event(&mut rx).await {
+            assert!(matches!(msg, Message::Opaque { code, .. } if code == codes::NODE_DATA));
+            got += 1;
+        }
+    }
+    let mut watched = 0;
+    while let Ok(ev) = watcher.try_recv() {
+        if let Event::Message { .. } = ev {
+            watched += 1;
+        }
+    }
+    let held = watched * body.len();
+    assert!(watched > 0, "no answer reached the watcher");
+    assert!(
+        held <= BUDGET,
+        "the watcher held {} KiB of {watched} answers, budget {} KiB",
+        held >> 10,
+        BUDGET >> 10
+    );
+    // the drained watcher is still subscribed and gets the next message
+    f.send(codes::NODE_DATA, &body).await;
+    let _ = next_msg(&mut rx).await;
+    loop {
+        let ev = timeout(T, watcher.recv())
+            .await
+            .expect("watcher timed out")
+            .expect("watcher was dropped");
+        if let Event::Message { .. } = ev {
+            break;
+        }
+    }
+    assert_eq!(node.peer_count(), 1, "the peer was dropped");
+    drop(f);
+}
+
 /// when the app is slow, `PooledTransactions` answers are shed like tx gossip. Run 15 on
 /// Ethereum mainnet: peers answering our own `GetPooledTransactions` filled the 64-slot response
 /// queue during an app stall and were dropped for `RateExceeded`, several at once.
@@ -600,8 +728,48 @@ async fn pooled_transactions_during_an_app_stall_do_not_drop_the_peer() {
     assert_eq!(node.peer_count(), 1, "the peer was dropped");
 }
 
+/// HUNT H69: an app stall (chain service awaiting an import) leaves the shared event channel full;
+/// one honest NewBlockHashes per 2 s block then overflows the 16-slot Block queue. The overflow is
+/// shed like tx gossip, not scored, so the announcer is neither dropped nor banned.
+#[tokio::test(start_paused = true)]
+async fn hunt_h69_block_announcements_during_an_app_stall_do_not_ban_the_peer() {
+    let mut c = cfg();
+    c.event_queue = 1;
+    c.idle_timeout = Duration::from_secs(3600);
+    c.ping_interval = Duration::from_secs(3600);
+    c.pong_timeout = Duration::from_secs(3600);
+    let (node, _rx) = Peers::new(c, key(1));
+    let mut f = join(&node, key(2)).await;
+    let mut dropped_at = None;
+    for i in 0..60u64 {
+        let ann = Message::NewBlockHashes(vec![eth::BlockAnnounce {
+            hash: B256::from(U256::from(1000 + i)),
+            number: 1000 + i,
+        }]);
+        let (code, body) = eth::encode(Framing::RequestId, &ann).unwrap();
+        if f.conn.send(code, &body).await.is_err() {
+            dropped_at.get_or_insert(i);
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if node.peer_count() == 0 {
+            dropped_at.get_or_insert(i + 1);
+            break;
+        }
+    }
+    assert_eq!(
+        dropped_at, None,
+        "an honest announcer was dropped during a 2-minute app stall"
+    );
+    drop(f);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (r, _) = join_with(&node, key(2), both(), 64 * 1024, |v| status(v, NET)).await;
+    assert!(r.is_ok(), "the honest peer is banned: rejoin refused {r:?}");
+}
+
 /// snap/1 and xpre/1 sit after the 229 eth codes in name order; a peer that shares only snap/1
-/// (geth) gets snap at 229 and never an xpre/1 frame; a request reaches the app as `Message::Sub`.
+/// (geth) gets snap at 229 and never an xpre/1 frame; a request reaches the app as `Message::Sub`,
+/// an answer only when it answers our request.
 #[tokio::test]
 async fn snap_and_xpre_codes_follow_eth() {
     use xone_net::rlpx::Sub;
@@ -646,6 +814,28 @@ async fn snap_and_xpre_codes_follow_eth() {
     )
     .unwrap();
     assert_eq!(f.recv().await.unwrap(), (238, vec![0xc0]));
+    // A snap answer reaches the app only for a request this node sent
+    f.conn.send(229 + 1, b"\xc1\x06").await.unwrap(); // AccountRange id 6, never asked
+    node.send(
+        &xone,
+        Message::Sub {
+            sub: Sub::Snap,
+            code: 0,
+            body: vec![0xc1, 0x05].into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(f.recv().await.unwrap(), (229, vec![0xc1, 0x05]));
+    f.conn.send(229 + 1, b"\xc1\x05").await.unwrap();
+    let (_, m) = next_msg(&mut rx).await;
+    assert_eq!(
+        m,
+        Message::Sub {
+            sub: Sub::Snap,
+            code: 1,
+            body: vec![0xc1, 0x05].into()
+        }
+    );
 
     // a geth-like peer: snap/1 only
     let mut caps = both();
@@ -1115,6 +1305,45 @@ async fn a_banned_node_is_refused_until_unbanned() {
     assert_eq!(node.peer_count(), 2);
 }
 
+/// a ban by geth's 32-byte `enode.ID` (keccak of the key) closes the session and refuses the node
+/// in and out; banning twice is a no-op, the cap is shared with key bans, and an unban by the same
+/// id lets it connect again.
+#[tokio::test]
+async fn a_node_banned_by_its_enode_id_hash_is_refused_until_unbanned() {
+    use alloy_primitives::keccak256;
+    let (node, _rx) = Peers::new(cfg(), key(1));
+    let id = peer_id(&key(2));
+    let h = keccak256(id);
+    let mut f = join(&node, key(2)).await;
+    assert_eq!(node.ban_hash(h), Ok(true));
+    assert_eq!(node.ban_hash(h), Ok(false));
+    assert_eq!(f.until_disconnect().await, DisconnectReason::UselessPeer);
+    assert!(!node.is_allowed(&id));
+    let (r, _) = join_with(&node, key(2), both(), 64 * 1024, |v| status(v, NET)).await;
+    assert!(matches!(
+        r,
+        Err(NetError::Rejected(DisconnectReason::UselessPeer))
+    ));
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+    assert!(matches!(
+        node.dial(addr, id).await,
+        Err(NetError::Rejected(DisconnectReason::UselessPeer))
+    ));
+    assert_eq!(node.banned_hashes(), vec![h]);
+    assert!(node.banned().is_empty());
+    let _o = join(&node, key(3)).await;
+    assert!(node.unban_hash(&h));
+    assert!(!node.unban_hash(&h));
+    let _g = join(&node, key(2)).await;
+    assert_eq!(node.peer_count(), 2);
+    for i in 0..xone_net::peers::MAX_BANS - 1 {
+        node.ban_hash(keccak256(i.to_be_bytes())).unwrap();
+    }
+    node.ban(peer_id(&key(3))).unwrap();
+    assert!(node.ban_hash(h).is_err());
+    assert!(node.ban(id).is_err());
+}
+
 #[tokio::test]
 async fn a_local_transactions_packet_reaches_a_connected_peer() {
     use alloy_primitives::Bytes;
@@ -1453,6 +1682,40 @@ async fn silent_inbound_sockets_do_not_take_dial_handshake_permits() {
     assert!(held.await.unwrap().is_err());
 }
 
+/// `admin_setMaxPeers`: lowering closes the lowest-scored ordinary peers and spares static and
+/// trusted ones; raising lets new peers in again.
+#[tokio::test]
+async fn set_max_peers_lowers_by_score_and_spares_reserved_peers() {
+    let mut c = cfg();
+    c.max_peers = 6;
+    c.dial_ratio = 0;
+    let (node, _rx) = Peers::new(c, key(1));
+    node.add_static(peer_id(&key(30)));
+    node.add_trusted(peer_id(&key(31)));
+    let mut keep = Vec::new();
+    for i in [30u8, 31, 10, 11, 12, 13] {
+        keep.push(join(&node, key(i)).await);
+    }
+    assert_eq!(node.max_peers(), 6);
+    // peer 12 has the best score
+    node.credit_inclusion(&std::collections::BTreeMap::from([(peer_id(&key(12)), 5)]));
+    assert_eq!(node.set_max_peers(3), 3);
+    assert_eq!(node.max_peers(), 3);
+    let ids = node.peer_ids();
+    assert_eq!(ids.len(), 3);
+    for i in [30u8, 31, 12] {
+        assert!(ids.contains(&peer_id(&key(i))), "peer {i} was dropped");
+    }
+    // below the reserved count only ordinary peers go
+    assert_eq!(node.set_max_peers(1), 1);
+    assert_eq!(node.peer_count(), 2);
+    // raised: an ordinary peer joins again
+    node.set_max_peers(3);
+    let _n = join(&node, key(14)).await;
+    assert_eq!(node.peer_count(), 3);
+    drop(keep);
+}
+
 /// a stale outbound peer does not give its slot to an inbound candidate when the inbound
 /// share is full: the dial share stays.
 #[tokio::test(start_paused = true)]
@@ -1495,6 +1758,75 @@ async fn a_stale_outbound_peer_is_not_evicted_for_an_inbound_one() {
     assert!(node.peer_ids().contains(&peer_id(&key(5))));
 }
 
+/// For any peer limit, stale outbound peers (the whole dial share) never give a slot to an inbound
+/// candidate while the inbound share is full. Generated limit, async paused-time harness.
+#[test]
+fn prop_stale_outbound_peers_survive_a_full_inbound_share() {
+    use proptest::prelude::*;
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 8,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    runner
+        .run(&(3usize..=9), |max_peers| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let out_n = max_peers / 3; // dial share at dial_ratio 3
+                let mut c = eth_cfg();
+                c.max_peers = max_peers;
+                c.dial_ratio = 3;
+                c.stale_after = Duration::from_secs(5);
+                let (node, _rx) = Peers::new(c, key(1));
+                let fork = eth_cfg().fork_schedule.id(genesis(), 0, 0);
+                let st = |latest| move |v| status69_at(v, latest, fork);
+                let caps = || vec![Cap::eth(69)];
+                let mut keep = vec![];
+                for i in 10..10 + u8::try_from(max_peers - out_n).unwrap() {
+                    let (r, f) = join_with(&node, key(i), caps(), 64 * 1024, st(1_000)).await;
+                    r.unwrap();
+                    keep.push(f);
+                }
+                let hello = LocalHello {
+                    name: "fake".into(),
+                    caps: caps(),
+                };
+                let mut outs = vec![];
+                for i in 50..50 + u8::try_from(out_n).unwrap() {
+                    let k = key(i);
+                    let (a, b) = duplex(64 * 1024);
+                    let fake = async {
+                        let mut conn = Conn::accept(b, k, &hello).await?;
+                        let v = conn.eth_version;
+                        conn.send(codes::STATUS, &st(5)(v)).await?;
+                        let (code, _) = conn.recv().await?;
+                        assert_eq!(code, codes::STATUS);
+                        Ok::<_, NetError>(conn)
+                    };
+                    let (r, conn) = tokio::join!(node.attach(a, Some(peer_id(&k))), fake);
+                    r.unwrap();
+                    outs.push((k, conn));
+                }
+                node.set_head_view(1_000, 0);
+                tokio::time::advance(Duration::from_secs(6)).await;
+                let (r, _c) = join_with(&node, key(4), caps(), 64 * 1024, st(1_000)).await;
+                prop_assert!(
+                    matches!(r, Err(NetError::Rejected(DisconnectReason::TooManyPeers))),
+                    "{r:?}"
+                );
+                for (k, _) in &outs {
+                    prop_assert!(node.peer_ids().contains(&peer_id(k)));
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+}
+
 /// an own BFT message that finds the peer's own queue full is not marked as seen by that
 /// peer, so a later send of the same message (the vote resent on the round timer) reaches it.
 #[tokio::test]
@@ -1531,4 +1863,81 @@ async fn an_own_message_refused_by_a_full_queue_is_sent_again() {
             break;
         }
     }
+}
+
+/// Six nodes, each linked to three others (a prism: two triangles and three rungs, nine links, with
+/// cycles). Every node relays what it gets, once per peer and never back to its sender. One vote costs at
+/// most two sends per link (one each way), 18 in all, and every node hands it to its application once.
+#[tokio::test]
+async fn a_vote_in_a_six_node_mesh_is_sent_at_most_twice_per_link_and_handled_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    const LINKS: [(usize, usize); 9] = [
+        (0, 1),
+        (1, 2),
+        (2, 0),
+        (3, 4),
+        (4, 5),
+        (5, 3),
+        (0, 3),
+        (1, 4),
+        (2, 5),
+    ];
+    let mut nodes = Vec::new();
+    let mut rxs = Vec::new();
+    for i in 0..6 {
+        let (n, rx) = Peers::new(cfg(), key(40 + i));
+        nodes.push(n);
+        rxs.push(rx);
+    }
+    for (a, b) in LINKS {
+        let (x, y) = duplex(64 * 1024);
+        let (r1, r2) = tokio::join!(
+            nodes[a].attach(x, None),
+            nodes[b].attach(y, Some(nodes[a].id()))
+        );
+        r1.unwrap();
+        r2.unwrap();
+    }
+    for n in &nodes {
+        assert_eq!(n.peer_count(), 3);
+    }
+    let sends = Arc::new(AtomicUsize::new(0));
+    let handled: Vec<Arc<AtomicUsize>> = (0..6).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    for (i, mut rx) in rxs.into_iter().enumerate() {
+        let (node, sends, handled) = (nodes[i].clone(), sends.clone(), handled[i].clone());
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let Event::Message {
+                    peer,
+                    msg: Message::Bft(m),
+                    ..
+                } = ev
+                {
+                    // the application verified it: relay
+                    handled.fetch_add(1, Ordering::SeqCst);
+                    sends.fetch_add(node.relay_bft(&m, &peer), Ordering::SeqCst);
+                }
+            }
+        });
+    }
+    let v = vote(77);
+    sends.fetch_add(nodes[0].broadcast_bft(&v), Ordering::SeqCst);
+    let t = Instant::now();
+    while (1..6).any(|i| handled[i].load(Ordering::SeqCst) == 0) {
+        assert!(t.elapsed() < T, "the vote did not reach every node");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // let any copy still on a link arrive
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        handled[0].load(Ordering::SeqCst),
+        0,
+        "never back to its origin"
+    );
+    for (i, h) in handled.iter().enumerate().skip(1) {
+        assert_eq!(h.load(Ordering::SeqCst), 1, "node {i} handled it once");
+    }
+    let n = sends.load(Ordering::SeqCst);
+    assert!(n <= 2 * LINKS.len(), "{n} sends for one vote");
 }

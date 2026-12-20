@@ -53,3 +53,49 @@ Reading the table:
 - Verifying one proof takes about 9 ms whatever N is. A 108-signature ML-DSA-65 QC takes 10.20 ms per round (`bandwidth-model.md` table 5). CPU does not decide between them.
 - Time budget in a 2 s round: sign 225 ms (p50) on each voter, plus gather, plus proving 0.15 to 0.22 s on the aggregator (8 vCPU), plus 9 ms verify on every node. This is about 0.45 s of the 2 s round before network time, so it fits but is not small. The p99 sign time of 1.5 s does not fit and needs work (prepare the path ahead, or a later leanVM).
 - No ECDSA-sized PQ QC exists in any row. At 108 signers the smallest PQ QC is still about 25x the ECDSA QC.
+
+## 4. Hypothetical leanVM proof on the EL: bytes and ms per block (arithmetic)
+
+Research arithmetic only. No EL verifies a leanVM proof, none is planned, and nothing here is measured on an EL. Every output below is labelled arithmetic.
+
+### Inputs (lab, not a performance claim)
+
+| Input | Value | Source in this file |
+| --- | --- | --- |
+| Proof size, 8 signers | 148.3 KiB = 151,859 B (148.3 x 1,024 = 151,859.2) | section 2 table, line 27 |
+| Proof size, 108 signers | 170.4 KiB = 174,490 B (170.4 x 1,024 = 174,489.6, rounded up) | section 2 table, line 30 |
+| Verify time | about 9 ms per proof (8.66 to 9.26 ms over all rows) | section 2 table, lines 27 to 34; summary at line 53 |
+| Block limit | 8,388,608 B (EIP-7934 limit as quoted in this repo) | `pq-tx-type.md` line 92 and `qc-size-decision.md` line 48 |
+
+KiB versus kB: the table quotes KiB (1,024 B) first and kB (1,000 B) in brackets. The two are different units. 148.3 KiB is 151,859 B, which the table rounds to 151.9 kB. The arithmetic below uses bytes.
+
+Caveats on the inputs. They are a stale pin: leanVM `c5ee9d23`, the pq-devnet-0 revision (line 7), and a later devnet revision may change proof size and verify time. They come from one run on a shared 8 vCPU cloud VM that is not validator hardware (line 9). The record says the run started after another job on the host had finished, but the host was shared, and the proving-time spreads in the same table reach 260% (line 31), so treat the verify time as an order of magnitude. The EL cost of verifying a proof was not measured at all, only the standalone verifier of the lab harness.
+
+### Outputs (arithmetic)
+
+Proofs per block (floor of 8,388,608 / proof size): 55 at 151,859 B, 48 at 174,490 B. This ignores the rest of the block and any gas limit, so it is an upper bound for the precompile case only.
+
+Bytes and verify time per block for k proofs, with ms = 9 ms x k (arithmetic; assumes verifies run one after another, no batching and no parallelism):
+
+| k proofs | Bytes, 8 signers | % of limit | Bytes, 108 signers | % of limit | ms per block |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 151,859 | 1.81% | 174,490 | 2.08% | 9 |
+| 4 | 607,436 | 7.24% | 697,960 | 8.32% | 36 |
+| 16 | 2,429,744 | 28.96% | 2,791,840 | 33.28% | 144 |
+
+### The two cases
+
+- **Precompile.** The proof is call data of a transaction, so it counts against the block limit. The table is byte-only: it does not include gas. Call data is already charged gas per byte, and a block gas limit may allow fewer proofs than the byte cap does. The precompile's own gas price is not set here and would need a measurement on an EL.
+- **Block-witness data.** The proof travels beside the block. Whether witness bytes would count against the EIP-7934 limit depends on a design that does not exist in this repo. The proof counts above (55 and 48) apply only if witness bytes are charged to that limit. Otherwise the byte cap does not bound how many proofs a block can carry, a separate witness byte or proof-count limit would be needed to bound verify time, and the ms per block grows with k as 9 ms x k.
+
+### Should an EL ever verify STARKs
+
+Options only. Owner decision; not chosen.
+
+| Option | What it would need |
+| --- | --- |
+| Yes | A measured verify cost on a quiet host at a current leanVM revision, a gas rule or a witness rule that bounds k, a proof-format pin that outlives devnet revisions, and a second independent verifier. |
+| No | A recorded reason (for example the table above at the chosen k, or the pinned-revision risk) and a statement that STARK aggregation stays at the consensus layer. |
+| Not yet | A revisit trigger. The record to revisit is the pq-devnet-2 genesis and a quiet-host measurement. |
+
+This section makes no claim of quantum resistance and no performance claim.

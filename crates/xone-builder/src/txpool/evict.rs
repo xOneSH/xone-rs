@@ -46,9 +46,9 @@ impl Lookup {
 /// Order key of an effective tip `min(tip, feeCap - baseFee)`, which may be negative
 /// (`EffectiveGasTipValue`, `core/types/transaction.go:424-438`).
 fn eff_tip(t: &Tx, base: u128) -> (bool, u128) {
-    match t.fee_cap().checked_sub(base) {
-        Some(room) => (true, room.min(t.tip_cap())),
-        None => (false, u128::MAX - (base - t.fee_cap())),
+    match t.effective_tip(base) {
+        Some(tip) => (true, tip),
+        None => (false, u128::MAX - base.saturating_sub(t.per_gas_fee_cap())),
     }
 }
 
@@ -68,9 +68,9 @@ impl PriceHeap {
                 return c;
             }
         }
-        a.fee_cap()
-            .cmp(&b.fee_cap())
-            .then_with(|| a.tip_cap().cmp(&b.tip_cap()))
+        a.per_gas_fee_cap()
+            .cmp(&b.per_gas_fee_cap())
+            .then_with(|| a.min_tip_value(None).cmp(&b.min_tip_value(None)))
     }
 
     /// `priceHeap.Less`: price, then the higher nonce is "less".

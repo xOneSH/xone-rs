@@ -10,6 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The least a service gets to stop once the total budget is spent.
+const STOP_GRACE: Duration = Duration::from_millis(100);
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct ServiceError(pub String);
@@ -88,7 +91,7 @@ impl Shutdown {
 
 /// Watches the critical workers: a worker that returns or panics while the node is not
 /// draining is a fault. The first fault is the node's one terminal event: it is logged once, readiness
-/// fails at once, and [`Node::run`] stops the services in order and returns
+/// fails at once, and [`Node::run_with`] stops the services in order and returns
 /// [`NodeError::WorkerFailed`]. Later faults (the knock-on ends of other workers) are ignored.
 #[derive(Clone, Default)]
 pub struct Supervisor {
@@ -260,9 +263,11 @@ impl Node {
         let mut late = vec![];
         while let Some(mut s) = self.services.pop() {
             let name = s.name().to_owned();
+            // A slow service must not zero the budget of the ones after it: they would be
+            // reported late though they stop at once, and exit 3 follows. Each gets a short grace.
             let budget = self
                 .per_service
-                .min(self.total.saturating_sub(begin.elapsed()));
+                .min(self.total.saturating_sub(begin.elapsed()).max(STOP_GRACE));
             let (tx, rx) = mpsc::channel();
             let spawned = thread::Builder::new()
                 .name(format!("stop-{name}"))
@@ -286,13 +291,8 @@ impl Node {
         }
     }
 
-    /// Start, wait for a shutdown request, stop.
-    pub fn run(&mut self, shutdown: &Shutdown) -> Result<(), NodeError> {
-        self.run_with(shutdown, || {})
-    }
-
-    /// [`Self::run`], calling `started` once every service has started; a failed start
-    /// never calls it.
+    /// Start, wait for a shutdown request, stop. Calls `started` once every service has
+    /// started; a failed start never calls it.
     pub fn run_with(
         &mut self,
         shutdown: &Shutdown,
@@ -515,7 +515,7 @@ mod tests {
                 .unwrap(),
         }));
         let t = Instant::now();
-        let r = n.run(&Shutdown::default());
+        let r = n.run_with(&Shutdown::default(), || {});
         assert!(t.elapsed() < Duration::from_secs(2));
         let want = NodeError::WorkerFailed {
             worker: "sync-worker".into(),
@@ -557,7 +557,10 @@ mod tests {
         let mut n = node();
         n.add(Box::new(fake("a", &log)));
         n.internal_stop().request();
-        assert_eq!(n.run(&Shutdown::default()), Err(NodeError::DiskFull));
+        assert_eq!(
+            n.run_with(&Shutdown::default(), || {}),
+            Err(NodeError::DiskFull)
+        );
         assert_eq!(snapshot(&log), ["start a", "stop a"]);
         assert_eq!(NodeError::DiskFull.exit_code(), 4);
     }
@@ -616,7 +619,7 @@ mod tests {
         let sd = Shutdown::default();
         sd.request();
         let begin = Instant::now();
-        let r = n.run(&sd);
+        let r = n.run_with(&sd, || {});
         assert!(
             begin.elapsed() < Duration::from_millis(900),
             "{:?}",
@@ -628,6 +631,39 @@ mod tests {
         assert!(snapshot(&log).contains(&"stop good".to_owned()));
     }
 
+    /// Stops in a few ms.
+    struct Brief(Fake);
+
+    impl Service for Brief {
+        fn name(&self) -> &str {
+            self.0.name
+        }
+        fn start(&mut self) -> Result<(), ServiceError> {
+            self.0.start()
+        }
+        fn stop(&mut self) {
+            thread::sleep(Duration::from_millis(20));
+            self.0.stop();
+        }
+    }
+
+    /// A slow service that stops first spends the whole total budget; the instant ones after it
+    /// are not reported late (the 6 Dec exit-3 cascade: ethstats, pool, chain, ... all "late").
+    #[test]
+    fn slow_first_stop_does_not_make_instant_services_late() {
+        let log = Arc::new(Mutex::new(vec![]));
+        let mut n = Node::new(Duration::from_millis(300), Duration::from_millis(300));
+        // a few ms each, so a zero budget cannot be met by luck
+        for name in ["a", "b", "c"] {
+            n.add(Box::new(Brief(fake(name, &log))));
+        }
+        let mut slow = fake("slow", &log);
+        slow.block_stop = true;
+        n.add(Box::new(slow));
+        n.start().unwrap();
+        assert_eq!(n.stop(), Err(NodeError::StopTimeout(vec!["slow".into()])));
+    }
+
     #[test]
     fn ten_stop_requests_make_one_stop() {
         let sd = Shutdown::default();
@@ -637,7 +673,7 @@ mod tests {
         let stops = f.stops.clone();
         let mut n = node();
         n.add(Box::new(f));
-        assert_eq!(n.run(&sd), Ok(()));
+        assert_eq!(n.run_with(&sd, || {}), Ok(()));
         for _ in 0..10 {
             assert_eq!(n.stop(), Ok(()));
         }
@@ -667,7 +703,7 @@ mod tests {
         let mut node = Node::new(Duration::from_secs(1), Duration::from_secs(2));
         node.add(Box::new(NoopService("x")));
         node.finished().request();
-        assert_eq!(node.run(&Shutdown::default()), Ok(()));
+        assert_eq!(node.run_with(&Shutdown::default(), || {}), Ok(()));
     }
 
     /// a worker fault while a service blocks in stop still exits with the fault (5), not 3.
@@ -679,7 +715,7 @@ mod tests {
         slow.block_stop = true;
         n.add(Box::new(slow));
         assert!(n.supervisor().fail("import", "panicked: boom"));
-        let r = n.run(&Shutdown::default());
+        let r = n.run_with(&Shutdown::default(), || {});
         assert_eq!(
             r,
             Err(NodeError::WorkerFailed {
@@ -699,6 +735,9 @@ mod tests {
         slow.block_stop = true;
         n.add(Box::new(slow));
         n.internal_stop().request();
-        assert_eq!(n.run(&Shutdown::default()), Err(NodeError::DiskFull));
+        assert_eq!(
+            n.run_with(&Shutdown::default(), || {}),
+            Err(NodeError::DiskFull)
+        );
     }
 }

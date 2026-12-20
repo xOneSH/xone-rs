@@ -1,9 +1,5 @@
-//! Resource-isolation primitives of ADR-007 (operations limits), plus the node config,
-//! datadir marker and bounded lifecycle of the CLI config and lifecycle work.
-//!
-//! The primitives are pure, single-owner values: no threads, no I/O, no clock reads,
-//! no global state; callers pass time in milliseconds. `config`, `datadir`, `enode`
-//! and `lifecycle` do I/O and own threads.
+//! The node: its config, datadir marker, bounded lifecycle and services. The ADR-007 limit
+//! primitives (`BoundedQueue`, `TokenBucket`, ...) live in `xone_primitives::limits`.
 #![forbid(unsafe_code)]
 
 pub mod big_block;
@@ -12,6 +8,8 @@ pub mod bootnodes;
 pub mod build_bench;
 pub mod builder;
 pub use builder::NodeBuilder;
+/// Whether this build has the devnet-only `pq-devnet` feature (`network init --pq` needs it).
+pub const PQ_DEVNET_BUILD: bool = cfg!(feature = "pq-devnet");
 pub mod autocompact;
 pub mod checkpoint;
 pub mod config;
@@ -32,21 +30,18 @@ pub mod era_source;
 pub mod eth_install;
 pub mod evidence;
 pub mod exex;
-pub mod explorer;
 pub mod export_genesis;
 pub mod fetch;
-pub mod firehose;
 pub mod fixtures;
 pub mod fork;
+pub mod fsutil;
 pub mod history_seed;
 pub mod hooks;
 pub mod impersonate;
 pub mod invalid;
-pub mod kafka;
 pub mod keyman;
 pub mod keystore;
 pub mod lifecycle;
-pub mod mcp;
 pub mod netgen;
 pub mod netws;
 pub mod observe;
@@ -55,6 +50,8 @@ pub mod p2p;
 pub mod peercheck;
 pub mod permissions;
 pub mod pidfile;
+#[cfg(feature = "pq-devnet")]
+pub mod pq_account;
 pub mod progress;
 pub mod publish;
 pub mod re_execute;
@@ -70,43 +67,14 @@ pub mod snapshot_serve;
 pub mod snapshot_verify;
 pub mod supply;
 pub mod syncstop;
-pub mod torrent;
 pub mod trace_store;
 pub mod txfilter;
 pub mod ui;
 /// unclean-shutdown record in the datadir.
 pub mod unclean;
+pub mod verify_history;
+pub mod warm_keys;
 
 pub use config::{Config, ConfigError, Profile};
 pub use disk::{Action, DiskWatermark};
 pub use lifecycle::{Node, NodeError, Service, Shutdown};
-pub use xone_primitives::limits::{
-    BoundedQueue, Disconnect, Offence, Overflow, PeerBudget, PeerLimits, Push, TokenBucket,
-};
-
-/// Scheduling class (ADR-007 section 3). Lower value runs first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Priority {
-    /// Round timer and vote path.
-    P0Consensus,
-    /// Block verification and durable commit.
-    P1Verify,
-    /// Sync.
-    P2Sync,
-    /// RPC traces and snapshot serving.
-    P3Serve,
-    /// Pruning.
-    P4Prune,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Priority::*;
-
-    #[test]
-    fn consensus_orders_before_everything() {
-        assert!(
-            P0Consensus < P1Verify && P1Verify < P2Sync && P2Sync < P3Serve && P3Serve < P4Prune
-        );
-    }
-}

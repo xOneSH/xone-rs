@@ -9,7 +9,13 @@ description = "Test-only simulator of the V2 vote path. No other crate may depen
 
 [dependencies]
 alloy-primitives.workspace = true
+alloy-rlp.workspace = true
 xone-chainspec.workspace = true
 xone-consensus.workspace = true
 xone-db = { workspace = true, features = ["fault-injection"] }
 xone-primitives.workspace = true
+
+# Not a rule crate: it keeps the default rustc and clippy lints rather than the workspace set
+# (see the `[workspace.lints]` comment in the root Cargo.toml). Silences cargo's reminder.
+[lints.cargo]
+missing_lints_inheritance = "allow"

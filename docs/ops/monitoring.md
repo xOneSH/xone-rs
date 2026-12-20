@@ -125,6 +125,43 @@ endpoint cannot grow memory. It is a separate process that only reads `/readyz`,
 touches block import. The URL is read from a file and never printed; SIGTERM stops polling and
 any pending retry.
 
+## External devnet EL liveness
+
+Run [the devnet liveness watcher](../../ops/devnet/liveness-watch.py) as a separate long-running
+process from the EL and its validator services. Give it access to the validator unit's systemd
+journal and to a private copy of the EL's Engine JWT secret. Keep the Engine and Beacon REST
+listeners private. Choose a peer on the same devnet with an independent EL build and host.
+
+```sh
+python3 ops/devnet/liveness-watch.py --instance pq1-test-el \
+  --rpc http://127.0.0.1:8545 --peer-rpc http://PEER_HOST:8545 \
+  --beacon http://127.0.0.1:5052 --engine http://127.0.0.1:8551 \
+  --jwt-file /etc/xone/engine.jwt --validator-unit lighthouse-vc.service \
+  --webhook-file /etc/xone/health.url
+```
+
+Each minute the watcher checks the local head's age (120 seconds by default), compares its
+execution height with the independent peer and the verified execution payload at the beacon
+head (four blocks by default), issues an authenticated read-only `engine_exchangeCapabilities`
+call, and checks the previous two minutes of validator logs for `No synced beacon nodes`.
+An unavailable probe or an optimistic beacon head counts as a failure. Four consecutive failing
+samples trigger an alert. For an unresponsive EL, this leaves time for probe timeouts and delivery
+within the five-minute target. If the EL still answers RPC while its head has stopped advancing,
+the head-age check waits for the age threshold before counting failures. At the default threshold
+that signal alone can take about six minutes to alert. The watcher logs the alert and POSTs JSON with `instance`, `event` and `failures` to the webhook URL read from
+the file. It retries failed delivery at the next poll and sends recovery when all active
+signals clear.
+
+For a pause drill, start the watcher with a healthy disposable devnet EL and a test webhook.
+Record the time, send `kill -STOP "$TEST_EL_PID"`, and verify that the receiver gets an
+`unhealthy` event with the `head` and `engine` failures within five minutes. Send
+`kill -CONT "$TEST_EL_PID"` even if the drill fails, then confirm a `recovered` event after
+the test EL catches up. Under the watcher's account, confirm journal access with
+`journalctl -u lighthouse-vc.service -n 5`. Then run
+`journalctl -u lighthouse-vc.service --since=-2min --grep 'No synced beacon nodes' -n 1`
+to verify that the local journalctl supports PCRE2 filtering. It exits 1 if there are no
+matches. Check stderr for permission or unsupported-option errors.
+
 ## Built-in node page
 
 `--ui` (experimental) serves one read-only page with head, sync, peer count, gas price, last block gas, tx pool counts and the peer list. It is off by default and listens on `127.0.0.1:8756` (`--ui.addr`, `--ui.port`). It needs `--http`: the page and the JSON endpoints call the node's own HTTP RPC (the page also has a `/rpc` proxy) that forwards only a fixed list of read methods. A write method (for example `eth_sendRawTransaction` or `admin_addPeer`) and a batch call get a 403. A non-loopback `--ui.addr` is refused unless `--ui.allow-remote` is set; the page has no login, and with `--ui.allow-remote` any host that reaches it can read node status, the peer list (peer addresses and node ids) and the log tail. For a remote host, use an SSH tunnel. Every request must carry a `Host` header that is a loopback name or address (`localhost`, `127.0.0.0/8`, `[::1]`); with `--ui.allow-remote` an IP address or a name listed in `--ui.vhosts` is also accepted. Any other `Host`, and a `/rpc` or `/ui/api/` request whose `Origin` is not the page's own host, gets a 403, so a web page on another DNS name cannot read the node page. With `--ui` the node also keeps the last 2000 log lines in memory (none without `--ui`). Before a line is stored it is cut to 4 KiB and known secret shapes are masked on a best-effort basis: the `--ethstats` value and its secret, tokens, JWT and password file contents and paths as written, keystore paths, `password=`/`token=`/`secret=` values and URL user info. Other secret shapes can still appear, so treat the log tail as sensitive. The same read methods are served as GET-only JSON at `/ui/api/peers`, `/ui/api/txpool`, `/ui/api/blocks` and `/ui/api/logs`, and as a `text/event-stream` at `/ui/api/events` (a `status` event every 3 s, one `log` event per new line). The page uses the event stream and falls back to polling every 3 s. Other methods on `/ui/api/` get a 405; there is no CORS header.
@@ -167,6 +204,8 @@ overlap is not counted twice, and the pruning done once per run is not in any bl
 | `xone_block_gas_used` | gauge | Gas used by the last imported block (0 before the first). |
 | `xone_block_import_last_seconds` | gauge | Import time of the last imported block, as recorded in `xone_block_import_seconds`. |
 | `xone_block_import_gas_total` | counter | Gas of the blocks counted in `xone_block_import_seconds` (the same value as `xone_gas_imported_total`). `rate(xone_block_import_gas_total[5m]) / rate(xone_block_import_seconds_sum[5m])` is gas per second of import time. |
+| `xone_block_state_reads` | histogram | Reads of one imported block by `kind`, from a cache or the database. |
+| `xone_block_cache_hit_ratio` | histogram | Share of the reads of one imported block served from a cache, by `cache`. |
 | `xone_bal_size_bytes` | histogram | RLP size of the EIP-7928 block access list kept with each imported block (a block without one is not counted). Buckets: 1, 4, 16, 64, 256 KiB, 1, 4 and 16 MiB, then `+Inf`. |
 | `xone_bal_accounts_total` | counter | Accounts listed in those block access lists. Divide by `xone_bal_size_bytes_count` for accounts per block. |
 | `xone_bal_storage_slots_total` | counter | Storage slots, written or read, listed in those block access lists. |
@@ -179,6 +218,47 @@ remembered for the received time (at most 512), so a flood of announcements cost
 
 `xone_txs_executed_total{type,status}` counts the transactions of imported blocks, from their receipts. `type` is `legacy`, `access_list`, `dynamic_fee`, `blob`, `set_code` or `other`; `status` is `success` or `failed` (a receipt does not tell a revert from an exceptional halt). The two panels on the sync dashboard show the rate by type and the failed rate.
 
+## Disk-state warm start
+
+With `--state.disk --state.warm-start`, a clean stop saves hot keys in `hot-keys.bin`. On a restart at
+the same head, xOneRS uses those keys to load values from the database before block import starts.
+The startup fill has a 15-second budget. Code-cache loads apply to the revm backend. Warm start
+is off by default. See the [CLI flags](../cli/flags.md) for the flag behavior.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `xone_warm_start_keys` | gauge | Hashed account and storage-slot keys loaded into the disk-state caches at startup. |
+| `xone_warm_start_codes` | gauge | Code hashes loaded into the revm code cache at startup. |
+| `xone_warm_start_tries` | gauge | Kept storage tries loaded at startup. |
+| `xone_warm_start_ms` | gauge | Milliseconds spent reading the hot-key file and filling the caches at startup. |
+| `xone_warm_start_ignored_total` | counter | Files ignored at startup because they were stale, damaged, or unreadable. |
+
+For a restart comparison, collect these metrics together with first-block import timings and peak memory
+on the same replay. The gauges show the work done at startup, while the import metrics show how the next
+blocks perform.
+
+## Hegota feature metrics
+
+A node whose chain schedules Bogota (`bogotaTime`: hegota-devnet-0, or an XDC lab chain that accepts frame
+transactions) exports these families; a chain without `bogotaTime` (mainnet, Apothem) exports none of them.
+Every label set is fixed.
+
+| Family | Labels | What it counts |
+|---|---|---|
+| `xone_txs_executed_total{type="frame"}` | `status` | EIP-8141 frame transactions (type 6) of imported blocks, by receipt status. Elsewhere type 6 never occurs. |
+| `xone_evm_frame_verify_total` | `verifier` (`0x81a1`, `0x81a3`), `outcome` | Proof frames evaluated natively on a protocol verifier: `valid`, `invalid`, `malformed` (input not the verifier's fixed length), `out_of_gas`. Every evaluation counts: block execution, payload builds, calls and the pool's direct evaluation. |
+| `xone_evm_frame_verify_gas_total` | `verifier` | Gas those evaluations charged (21,200 for leanSPHINCS). |
+| `xone_evm_setselfdelegate_writes_total` | none | EIP-7851 indicators written at the end of a successful transaction, on either engine. |
+| `xone_txpool_frame_refused_total` | `reason` | Pool refusals of frame transactions by the rules of `crates/xone-builder/src/txpool/frame.rs` (14 reasons, `other` included). |
+| `xone_requests_total`, `xone_requests_bytes_total` | `type` (`0x05`, `0x06`) | EIP-8483 registration requests of imported blocks: records (bytes over the width the registration runtime names; 140 and 104 when it names none, which is the devnet-0 size) and request-data bytes. |
+| `xone_bal_payload_halvings_total` | none | Payload builds that shortened the body after an `AccessListTooLarge` refusal, keeping the longest prefix that still leaves room for the system-call item list (an EIP-8483 backlog drain at the EIP-7928 item cap). |
+
+The verifier, indicator, refusal and halving counters are process-wide and count every execution, not only
+imported blocks. The overview dashboard (`ops/grafana/xone-overview.json`) has five "Hegota" panels for them.
+A node shows them in Grafana when Prometheus scrapes it and it is visible on SkyNet. The
+hegota-devnet-0 node meets both conditions. Not exported yet: the EIP-8483 queue length (it needs the queue
+pointers read at the system call) and import refusals for `AccessListTooLarge`.
+
 ## Peers per autonomous system
 
 With `--p2p.asmap` and `--metrics`, `xone_peers_by_asn{asn="<number>"}` counts the connected peers in each autonomous system. A peer the map does not cover counts as `asn="none"`. At most 64 ASNs get their own series (the 64 with the most peers). The rest are summed as `asn="other"`, so the series count stays bounded. Without a map, the metric has no series. How to get and refresh the map: [asmap](asmap.md).
@@ -189,6 +269,7 @@ With `--p2p.asmap` and `--metrics`, `xone_peers_by_asn{asn="<number>"}` counts t
 |---|---|---|
 | `xone_discv4_messages_total` | `dir` (`in`, `out`), `type` (`ping`, `pong`, `findnode`, `neighbors`, `enrrequest`, `enrresponse`) | discv4 packets. `in` counts packets that decoded and passed the netrestrict and allowlist checks. |
 | `xone_discv5_messages_total` | `dir`, `type` (`findnode`, `ping`, `talkreq`, `session`, `node_inserted`) | discv5 messages the node sends (`findnode`, `ping`) and the events it receives (`talkreq`, `session`, `node_inserted`). The discv5 library does not report its wire packets, so other types are not counted. |
+| `xone_enr_client_total` | `client` (16 known names: `geth`, `nethermind`, `besu`, `erigon`, `reth`, `ethrex`, `nimbus`, `nimbus-eth1`, `xone`, `xdc`, `openethereum`, `parity`, `akula`, `silkworm`, `ethereumjs`, `py-evm`; any other name is `other`) | Node records first seen with an EIP-7636 `client` entry, by the declared name only (cleaned to lowercase letters, digits and `-`, 16 characters, then matched exactly); the version is never a label. The entry is self-declared. Counts a node id once while it is kept (at most 4096). |
 | `xone_discv4_table_op_seconds` | `op` (`lookup`, `insert`, `revalidate`) | Histogram of the wall time of one routing-table operation. Buckets: 10 us to 50 ms. |
 
 The label sets are fixed, so the series count does not grow with the peers. The counters are relaxed atomics, so they cost nothing measurable with the metrics port off. A rise of `in` `findnode` or `ping` with a flat peer count shows a discovery storm.
@@ -199,7 +280,7 @@ On Ethereum-rules networks `xone_txpool_blob_bytes` is the sidecar bytes of the 
 
 ## Snap-sync metrics
 
-During `--syncmode snap` the node exports `xone_snap_phase` (0 idle, 1 accounts, 2 reconcile, 3 storage, 4 codes, 5 heal, 6 codes after heal, 7 verify), the counters `xone_snap_accounts_total`, `xone_snap_slots_total`, `xone_snap_codes_total` and `xone_snap_heal_nodes_total` (rows stored by this process), `xone_snap_pivot_number`, `xone_snap_pivot_moves_total`, `xone_snap_peers` and `xone_snap_progress_timestamp_seconds` (Unix time of the last stored batch or phase change). `XoneSnapStalled` fires when the phase is not idle and that timestamp is 15 minutes old. A phase that makes no stored batch for long, such as the codes phase on a large state, shows in its own counters; the 30 s `codes progress` log line still gives the fetched and remaining numbers.
+During `--syncmode snap` the node exports `xone_snap_phase` (0 idle, 1 accounts, 2 reconcile, 3 storage, 4 codes, 5 heal, 6 codes after heal, 7 verify, 8 access lists: the snap/2 catch-up of a store whose rows are complete but stale, which runs before accounts), the counters `xone_snap_accounts_total`, `xone_snap_slots_total`, `xone_snap_codes_total` and `xone_snap_heal_nodes_total` (rows stored by this process), `xone_snap_pivot_number`, `xone_snap_pivot_moves_total`, `xone_snap_peers` and `xone_snap_progress_timestamp_seconds` (Unix time of the last stored batch or phase change). `XoneSnapStalled` fires when the phase is not idle and that timestamp is 15 minutes old. It covers phase 8 too: the catch-up sets the timestamp when it starts. A phase that makes no stored batch for long, such as the codes phase on a large state, shows in its own counters; the 30 s `codes progress` log line still gives the fetched and remaining numbers.
 
 ## Health checks during snap sync
 
@@ -292,7 +373,7 @@ With `admin` in the HTTP API list, Nethermind's `admin_pauseBlockProcessing` clo
 
 `admin_verifyTrie(block)` recomputes the block's state root from the flat state and compares it with the header. It answers `Starting.` and writes the result to the node log (`verify trie: block N …: state root … matches`, or `MISMATCH` with both roots). The check holds the store for its whole run, so it starts only while block processing is paused, and only one runs at a time. Resume block processing after the result appears in the log.
 
-With `debug` enabled, Nethermind's `debug_deleteChainSlice(startNumber)` needs the same pause: it rewinds the head to `startNumber - 1` and answers how many levels it deleted. It is refused with `-32002` while processing runs, and always on a node that produces blocks. `debug_getChainLevel(n)` lists the canonical block and the side blocks held at height `n`, and `debug_getFromDb(table, key)` reads one MDBX table as `debug_dbGet` does.
+With `debug` enabled, `debug_setHead` needs the same pause, and `debug_dbGet` reads one MDBX table. Nethermind's `debug_deleteChainSlice`, `debug_getChainLevel` and `debug_getFromDb` are not served (`-32601`).
 
 ## Consensus client (Ethereum rules)
 
@@ -305,16 +386,73 @@ Under `--chain mainnet`, `sepolia` or `hoodi`, the node follows the chain only w
 - `/readyz` reports `no_consensus_client` (503) after 120 s without a forkchoice update.
 - `xone_engine_consensus_client_missing` is 1 in that state, and the alert `XoneConsensusClientMissing` fires after 3 min. `xone_engine_auth_failures_total` counts refused JWTs.
 
-XDC chains use XDPoS and have no consensus client, so none of this applies there. `--sync.beacon-light` drives the node in process and is not watched.
+XDC chains use XDPoS and have no consensus client, so none of this applies there. `--beacon.light` drives the node in process and is not watched.
+
+### Capture an execution node stall on Linux
+
+If the head and journal stop and local RPC times out while the process stays alive, save
+the last head, the time of the last log line, and the execution and consensus client log
+excerpts around the stall. Use a wait channel such as `futex_wait_queue` to locate parked
+threads, then inspect their stacks to identify the code waiting on each lock. The stripped
+release binary of a devnet freeze investigation yielded raw addresses.
+
+For a diagnostic devnet run, build from the affected revision with the same target and
+features as the affected node. Keep the release settings and override symbol stripping
+and debug information. For a native build:
+
+```sh
+CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  cargo build --locked --release -p xone --bin xone
+```
+
+Keep the exact binary that runs on the node and record its version and checksum. Use its
+own symbols for the trace. Addresses from an earlier build need that earlier build's
+symbols, even if a later build used the same source revision.
+
+Before restarting a stalled instance, capture the thread states, then attach GDB on the
+node host if ptrace access is available. Attaching briefly pauses the process. Set
+`pid` to the execution node PID and run:
+
+```sh
+umask 077
+capture=$(mktemp -d)
+date -u > "$capture/time.txt"
+ps -L -p "$pid" -o pid,tid,stat,wchan:32,comm > "$capture/threads.txt"
+gdb -nx -batch -p "$pid" \
+  -ex 'set print frame-arguments none' \
+  -ex 'thread apply all bt' \
+  -ex 'detach' > "$capture/backtraces.txt" 2>&1
+```
+
+Use the thread IDs to match the wait channels to the callers in the backtraces.
+Review the output and log excerpts for sensitive data before sharing them. Include
+the binary version, whether the node was following or catching up, and whether the
+local RPC probe timed out. Once the trace is saved, resume normal incident recovery.
 
 ## Heap profiles and continuous profiling
 
-Both need a build with `--features profiling` (the default release binary has no profiler).
+Both need a build with `--features profiling` (the default release binary has no profiler). Build with the `profiling` profile, `cargo build --profile profiling --features profiling -p xone`: the `release` profile strips symbols, so its profiles show addresses instead of function names.
 
 - **Heap**: start the node with `_RJEM_MALLOC_CONF=prof:true,prof_active:false,lg_prof_sample:19`. jemalloc reads its options only at process start, and the binary forbids `unsafe`, so it cannot set them itself. `GET /debug/pprof/heap?seconds=N` on the `--pprof` listener turns allocation sampling on at the first request, waits N s (default 30), and answers the in-use heap as `profile.proto`. Later requests answer at once. Without the variable the endpoint answers 500 with this hint; a build without the profiler answers 501.
   `go tool pprof -http :0 http://127.0.0.1:6060/debug/pprof/heap?seconds=60` (or `pprof -top`) reads it. `inuse_space` shows the live bytes per allocation stack.
 - **Push**: `--pprof.push.url http://pyroscope:4040` (and `--pprof.push.interval`, default 60 s, 10 to 3600) pushes a CPU profile of each interval to `POST <url>/ingest?name=xone{network=<chain id>,role=node|producer,version=<v>}&from&until&format=pprof`. Once heap sampling is on, the heap profile follows it. The `Authorization` header value comes only from `XONE_PPROF_PUSH_AUTH` (for example `Bearer <token>`, or `Basic <base64>` for Grafana Cloud). A failed push is logged once until a push works again.
 - **Overhead**: the CPU sampler runs at 100 Hz all the time while pushing. Heap sampling takes one stack sample per 512 KiB allocated on average (`lg_prof_sample:19`). The project has not measured either on net2040 yet. On a local `--dev` node (2026-11-25) with a 10 s interval, a CPU push was 12 to 32 KB and a heap push about 1.4 KB.
+
+## Slow-block line
+
+`--debug.logslowblock <duration>` writes one warn record per imported block whose import took at least the duration (`0` logs every block, a negative value is off, the default). The message is one JSON line with the field names of geth's slow-block log, so one script can read the lines of several clients.
+
+| Section | Fields |
+|---|---|
+| `block` | `number`, `hash`, `gas_used`, `tx_count` |
+| `timing` | `execution_ms`, `state_read_ms` (database reads on a cache miss, including the wait for the parallel prefetch; summed over all reading threads for the whole import, so it can exceed `execution_ms` under `--exec.parallel` or a concurrent `eth_call`; code reads are not included), `state_hash_ms` (the state root, inside `execution_ms`), `commit_ms`, `total_ms`; xOne extras `verify_ms`, `senders_ms`, `history_ms` |
+| `throughput` | `mgas_per_sec` |
+| `state_reads` | `accounts`, `storage_slots`, `code`, `code_bytes`: every load of the block, cache hit or miss |
+| `cache` | `account`, `storage`, `code`, each with `hits`, `misses`, `hit_rate` (percent, 0 to 100); `code` also has `hit_bytes`, `miss_bytes` |
+| `state_writes` | `accounts`, `accounts_deleted`, `storage_slots`, `storage_slots_deleted`, `code`, `code_bytes`: counted from the block's state diff |
+| `slow_txs` | `index`, `hash`, `gas_used`, `ms` of each transaction that took at least `--debug.logslowblock.tx <duration>` (off by default; at most 16, in block order); empty when off |
+
+Account and storage counters need a disk-state node (`--state.disk`); they stay 0 otherwise. The code counters work on every node, memory state included: they are the change of the shared code cache over the import, so an `eth_call` that runs at the same time adds to them. A read of code the block deployed itself is not counted. `slow_txs` times come from the serial transaction loop, or, under `--exec.parallel`, from the speculation of each transaction (a re-run adds its time). The same read counters feed the histograms `xone_block_state_reads{kind}` (`account`, `storage_slot`, `code`; reads of one block, buckets 0, 10, 100, 1000, 10000, 100000, 1000000) and `xone_block_cache_hit_ratio{cache}` (`account`, `storage`, `code`; 0 to 1, buckets 0.5, 0.8, 0.9, 0.95, 0.99, 0.999, 1). They count every imported block, not only slow ones. A block with no read of a cache adds no ratio.
 
 ## Censorship detector
 

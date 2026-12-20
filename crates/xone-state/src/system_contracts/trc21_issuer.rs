@@ -115,17 +115,7 @@ pub fn validate_trc21_tx(s: &impl StateRead, from: Address, token: Address, data
 #[cfg(test)]
 mod pool_tests {
     use super::*;
-    use crate::Account;
-
-    struct St(BTreeMap<(Address, B256), U256>);
-    impl StateRead for St {
-        fn account(&self, _: Address) -> Option<Account> {
-            None
-        }
-        fn storage(&self, a: Address, k: B256) -> U256 {
-            self.0.get(&(a, k)).copied().unwrap_or(U256::ZERO)
-        }
-    }
+    use crate::testkit::MemState;
 
     #[test]
     fn validate_follows_the_reference_reader() {
@@ -136,11 +126,11 @@ mod pool_tests {
             d.extend_from_slice(&U256::from(v).to_be_bytes::<32>());
             d
         };
-        let empty = St(BTreeMap::new());
+        let empty = MemState::default();
         assert!(!validate_trc21_tx(&empty, from, token, &[0xa9]));
         // no token balance: accepted
         assert!(validate_trc21_tx(&empty, from, token, &transfer(1_000)));
-        let st = St(BTreeMap::from([
+        let st = MemState::slots(BTreeMap::from([
             ((token, balance_slot(from)), U256::from(100)),
             ((token, min_fee_slot()), U256::from(10)),
         ]));

@@ -10,22 +10,23 @@
 //! The pool owns no state reader and no clock. Every call that reads the chain takes `state`, the state of
 //! the head the pool was last [`Pool::reset`] to, and every call that stamps a time takes `now` in seconds.
 
+pub mod announce;
 pub mod censor;
 pub mod diagnose;
 pub mod evict;
 pub mod frame;
-pub mod gossip_sched;
 pub mod lifecycle;
 mod list;
 pub mod locals;
 pub mod pending;
+pub mod pq;
 pub mod prop_stats;
 pub mod propagate;
 pub mod queued;
 pub mod special;
 pub mod validate;
 
-use alloy_primitives::{keccak256, Address, B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use evict::{Lookup, Priced};
 use list::{List, Tx};
 use queued::{Noncer, Queue};
@@ -35,13 +36,14 @@ use std::{
     sync::Arc,
 };
 use xone_chainspec::ChainSpec;
+use xone_evm::frame::Profile;
 use xone_evm::{
     basefee::{GAS_2500X_MULTIPLIER, XDC_BASE_FEE},
     gas::IntrinsicTables,
     route::is_special_tx,
     spec::{rules, SpecError},
 };
-use xone_executor::tx::{decode, decode_from, Tx as Decoded, TxError};
+use xone_executor::tx::{decode_in, Tx as Decoded, TxError};
 use xone_state::StateRead;
 
 /// geth `txSlotSize`, `legacypool.go:51`.
@@ -67,6 +69,12 @@ pub struct Config {
     pub global_queue: u64,
     /// Seconds an account may stay idle in the queue.
     pub lifetime_secs: u64,
+    /// Operator cap on one transaction's gas (`--txpool.max-tx-gas`); 0 keeps the protocol cap only.
+    /// Special transactions are exempt.
+    pub max_tx_gas: u64,
+    /// Operator cap on one transaction's size in bytes (`--txpool.max-tx-size`); 0 or above
+    /// [`TX_MAX_SIZE`] means [`TX_MAX_SIZE`]. Special transactions are exempt.
+    pub max_tx_size: u64,
 }
 
 impl Default for Config {
@@ -79,6 +87,8 @@ impl Default for Config {
             account_queue: 64,
             global_queue: 1024,
             lifetime_secs: 3 * 60 * 60,
+            max_tx_gas: 0,
+            max_tx_size: TX_MAX_SIZE,
         }
     }
 }
@@ -96,6 +106,8 @@ impl Config {
             account_queue: or(self.account_queue, d.account_queue),
             global_queue: or(self.global_queue, d.global_queue),
             lifetime_secs: or(self.lifetime_secs, d.lifetime_secs),
+            max_tx_gas: self.max_tx_gas,
+            max_tx_size: or(self.max_tx_size, TX_MAX_SIZE).min(TX_MAX_SIZE),
         }
     }
 }
@@ -107,6 +119,8 @@ pub struct PoolTx {
     pub hash: B256,
     pub size: u64,
     pub tx: Decoded,
+    /// The PQ part of a type `0x50` transaction ([`pq`]); `None` for every other type.
+    pub pq: Option<Arc<xone_primitives::pq_tx::PqTx>>,
 }
 
 impl PoolTx {
@@ -114,6 +128,16 @@ impl PoolTx {
     /// Trailing bytes after a typed payload are an error (geth `UnmarshalBinary`): they would give one
     /// transaction two hashes.
     pub fn decode(raw: &[u8], chain_id: u64) -> Result<Arc<Self>, Error> {
+        Self::decode_in(raw, chain_id, Profile::Hegota0)
+    }
+
+    /// [`Self::decode`] under the frame-transaction [`Profile`] of the pool head
+    /// ([`Pool::frame_profile`]); only a type-6 transaction reads it.
+    pub fn decode_in(raw: &[u8], chain_id: u64, profile: Profile) -> Result<Arc<Self>, Error> {
+        #[cfg(feature = "pq-devnet")]
+        if raw.first() == Some(&xone_primitives::pq_tx::PQ_TX_TYPE) {
+            return pq::decode(raw, chain_id);
+        }
         let cons = xone_executor::tx::consensus_encoding(raw).map_err(|e| match e {
             TxError::Type(t) => Error::TypeNotSupported(format!("received type {t}")),
             e => Error::Decode(e.to_string()),
@@ -126,21 +150,35 @@ impl PoolTx {
                 return Err(Error::Decode("typed transaction: trailing bytes".into()));
             }
         }
-        let mut tx = decode(&cons, chain_id).map_err(|e| match e {
+        let mut tx = decode_in(&cons, chain_id, None, true, profile).map_err(|e| match e {
             TxError::Type(t) => Error::TypeNotSupported(format!("received type {t}")),
             e => Error::InvalidSender(e.to_string()),
         })?;
         frame_admit(&mut tx)?;
         Ok(Arc::new(Self {
-            hash: keccak256(&cons),
+            hash: xone_executor::tx::tx_hash(&cons),
             size: u64::try_from(cons.len()).unwrap_or(u64::MAX),
             tx,
+            pq: None,
         }))
     }
 
     /// [`Self::decode`] with a known sender: signature values are still checked, recovery is skipped.
     /// Used only for impersonated admission.
-    pub fn decode_from(raw: &[u8], chain_id: u64, from: Address) -> Result<Arc<Self>, Error> {
+    pub fn decode_from(
+        raw: &[u8],
+        chain_id: u64,
+        from: Address,
+        profile: Profile,
+    ) -> Result<Arc<Self>, Error> {
+        #[cfg(feature = "pq-devnet")]
+        if raw.first() == Some(&xone_primitives::pq_tx::PQ_TX_TYPE) {
+            let t = pq::decode(raw, chain_id)?;
+            if t.from() != from {
+                return Err(Error::InvalidSender("type 0x50 sender mismatch".into()));
+            }
+            return Ok(t);
+        }
         let cons = xone_executor::tx::consensus_encoding(raw).map_err(|e| match e {
             TxError::Type(t) => Error::TypeNotSupported(format!("received type {t}")),
             e => Error::Decode(e.to_string()),
@@ -153,15 +191,17 @@ impl PoolTx {
                 return Err(Error::Decode("typed transaction: trailing bytes".into()));
             }
         }
-        let mut tx = decode_from(&cons, chain_id, Some(from)).map_err(|e| match e {
-            TxError::Type(t) => Error::TypeNotSupported(format!("received type {t}")),
-            e => Error::InvalidSender(e.to_string()),
-        })?;
+        let mut tx =
+            decode_in(&cons, chain_id, Some(from), true, profile).map_err(|e| match e {
+                TxError::Type(t) => Error::TypeNotSupported(format!("received type {t}")),
+                e => Error::InvalidSender(e.to_string()),
+            })?;
         frame_admit(&mut tx)?;
         Ok(Arc::new(Self {
-            hash: keccak256(&cons),
+            hash: xone_executor::tx::tx_hash(&cons),
             size: u64::try_from(cons.len()).unwrap_or(u64::MAX),
             tx,
+            pq: None,
         }))
     }
 
@@ -192,6 +232,50 @@ impl PoolTx {
             .unwrap_or(self.tx.gas_price_u128())
     }
 
+    /// Per-gas fee cap. For EIP-8141 frame transactions `tx.gas_price` is the total `max_fee`,
+    /// so the per-gas cap is `max_fee / max_gas`.
+    pub fn per_gas_fee_cap(&self) -> u128 {
+        if self.tx.frame.is_some() {
+            if self.tx.gas == 0 {
+                return 0;
+            }
+            return u128::try_from(self.tx.gas_price / U256::from(self.tx.gas))
+                .unwrap_or(u128::MAX);
+        }
+        self.fee_cap()
+    }
+
+    /// Effective per-gas tip at `base_fee`; `None` when the transaction cannot cover `base_fee`.
+    /// For EIP-8141 frame transactions, matches the executor's charged tip
+    /// `min(max_priority_fee, (max_fee - max_gas * base_fee) / max_gas)`.
+    pub fn effective_tip(&self, base_fee: u128) -> Option<u128> {
+        if self.tx.frame.is_some() {
+            if self.tx.gas == 0 {
+                return None;
+            }
+            let base_total = U256::from(self.tx.gas).checked_mul(U256::from(base_fee))?;
+            let rem = self.tx.gas_price.checked_sub(base_total)?;
+            let room = u128::try_from(rem / U256::from(self.tx.gas)).unwrap_or(u128::MAX);
+            return Some(room.min(self.tip_cap()));
+        }
+        self.fee_cap()
+            .checked_sub(base_fee)
+            .map(|room| room.min(self.tip_cap()))
+    }
+
+    /// Tip used for pool `min_tip` checks and tip ordering when `base_fee` is optional.
+    /// Frame transactions use their charged effective tip at `base_fee` (or per-gas cap when
+    /// no base fee is active); non-frame transactions use `tip_cap()`.
+    pub fn min_tip_value(&self, base_fee: Option<u128>) -> u128 {
+        if self.tx.frame.is_some() {
+            return match base_fee {
+                Some(b) => self.effective_tip(b).unwrap_or(0),
+                None => self.per_gas_fee_cap().min(self.tip_cap()),
+            };
+        }
+        self.tip_cap()
+    }
+
     /// geth `types.IsSpecialTx`: a target of 0x89 or 0x90 (`xone_evm::route::is_special_tx`).
     pub fn is_special(&self) -> bool {
         is_special_tx(self.tx.to)
@@ -205,7 +289,13 @@ impl PoolTx {
     }
 
     /// geth `Cost`: `gas * gasPrice + value`; `None` above 2^256-1 (which no balance can pay).
+    /// An EIP-8141 frame transaction's `gasPrice` is its `max_fee`, already the most its payer can
+    /// be charged in all (`calculate_frame_transaction_fees`); that, not `max gas x max_fee`, is
+    /// its cost. At XDC's 625 gwei base fee the product is out of every lab payer's reach.
     pub fn cost(&self) -> Option<U256> {
+        if self.tx.frame.is_some() {
+            return self.tx.gas_price.checked_add(self.tx.value);
+        }
         U256::from(self.tx.gas)
             .checked_mul(self.tx.gas_price)?
             .checked_add(self.tx.value)
@@ -231,6 +321,12 @@ pub enum Error {
     TypeNotSupported(String),
     #[error("oversized data: transaction size {size}, limit {limit}")]
     Oversized { size: u64, limit: u64 },
+    /// `--txpool.max-tx-size`: local policy, so a gossiping peer is not charged for it.
+    #[error("transaction size {size} above the node's pool cap {limit}")]
+    OperatorSizeCap { size: u64, limit: u64 },
+    /// `--txpool.max-tx-gas`: local policy, so a gossiping peer is not charged for it.
+    #[error("transaction gas {gas} above the node's pool cap {cap}")]
+    OperatorGasCap { cap: u64, gas: u64 },
     #[error("max initcode size exceeded: code size {size} limit {limit}")]
     MaxInitCodeSize { size: u64, limit: u64 },
     #[error("transaction gas limit too high: cap {cap}, tx {gas}")]
@@ -294,6 +390,34 @@ pub enum Error {
     /// text is the validator's.
     #[error("{0}")]
     ApplyToken(String),
+    /// PQ transaction type (`pq-tx-type.md` section 3 step 3): a classical transaction from an account with a
+    /// PQ registry entry, which the next block refuses ([`xone_executor::hybrid`]).
+    #[error("classical transaction from a hybrid account: {0}")]
+    HybridSender(Address),
+    /// EIP-7851 (the XDC devnet row `setSelfDelegateBlock`): the sender holds `0xef0101 ||
+    /// delegate`, its ECDSA key is retired, and the next block refuses it on every route.
+    #[error("sender key retired by an 0xef0101 delegation: {0}")]
+    RetiredKeySender(Address),
+    /// A type `0x50` to 0x89, 0x90 or an XDCx receiver: the block runs a `0x50` only in the EVM,
+    /// except a mode 1 from a 0x88 candidate on the 0x89 sign route.
+    #[error("type 0x50 transaction to a special address")]
+    PqRoute,
+    /// The registry refuses the mode transition at the head (it may pass at a later head).
+    #[error("type 0x50 registry: {0}")]
+    PqTransition(String),
+    /// The secp256k1 or the PQ part of `auth` does not verify.
+    #[error("invalid type 0x50 signature: {0}")]
+    PqSignature(String),
+    /// The origin has no PQ verify left ([`pq::VerifyBudget`]); it may send again later.
+    #[error("type 0x50 verify budget of the origin is spent")]
+    PqVerifyBudget,
+}
+
+/// Contract code by hash, for the admission checks that read a sender's code (EIP-7851 retired
+/// keys, [`validate::refused_as_retired`]). The node supplies it ([`Pool::set_code_reader`]);
+/// without one the pool reads no code.
+pub trait CodeReader: Send + Sync {
+    fn code(&self, hash: B256) -> Option<alloy_primitives::Bytes>;
 }
 
 /// Runs the apply-token probes for a transaction on the pool's head state, with the head header
@@ -311,7 +435,11 @@ fn frame_admit(tx: &mut Decoded) -> Result<(), Error> {
     let Some(f) = tx.frame.as_deref() else {
         return Ok(());
     };
-    let c = xone_evm::frame::validate(f).map_err(|e| Error::FrameTx(e.to_string()))?;
+    let c = xone_evm::frame::validate(f).map_err(|e| {
+        // a frame rule of the EIP (structure, limits): one bounded label, not the message
+        frame::counters::refused(frame::counters::FRAME_RULES);
+        Error::FrameTx(e.to_string())
+    })?;
     frame::prefix(f)?;
     tx.gas = c.max_gas;
     Ok(())
@@ -349,6 +477,10 @@ pub(crate) struct Head {
     /// The gas tables of geth `Config.Rules(head.Number, ..)` as xone-evm computes them, built once per head.
     pub(crate) gas: IntrinsicTables,
     pub(crate) rules: xone_evm::spec::XdcRules,
+    /// The rules of the next block, the one a pooled transaction goes into: a type `0x50` is
+    /// gated, priced and verified under them ([`pq`]).
+    #[cfg(feature = "pq-devnet")]
+    pub(crate) next_rules: xone_evm::spec::XdcRules,
 }
 
 impl Head {
@@ -359,12 +491,17 @@ impl Head {
         gas_limit: u64,
     ) -> Result<Self, Error> {
         let r = rules(spec, number)?;
+        // rules the next block cannot have fall back to the head's
+        #[cfg(feature = "pq-devnet")]
+        let next_rules = rules(spec, number.saturating_add(1)).unwrap_or_else(|_| r.clone());
         Ok(Self {
             number,
             time,
             gas_limit,
             gas: IntrinsicTables::new(&r),
             rules: r,
+            #[cfg(feature = "pq-devnet")]
+            next_rules,
         })
     }
 }
@@ -401,19 +538,23 @@ impl Trc21Fees {
             .and_then(|c| c.checked_add(t.tx.value));
         Some((cap, cost))
     }
-}
 
-/// What [`Pool::clear_generation`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClearReport {
-    /// Transactions removed.
-    pub removed: usize,
-    /// Hashes of the generation that were no longer in the pool.
-    pub already_absent: usize,
-    /// Transactions in the pool afterwards (later arrivals, kept special transactions).
-    pub retained: usize,
-    /// Of the generation, special transactions kept because `include_special` was false.
-    pub kept_special: usize,
+    /// The running TRC21 capacity of a block being built, read at its parent: a transaction to a
+    /// registered token is taken only if the capacity left covers `gas * price` (the executor's
+    /// `buyGas` check), and then `used * price` is taken from it (`SettleTRC21TokenFee`). False
+    /// skips the transaction, as geth's miner does with a transaction the apply refuses. Any
+    /// other transaction is taken.
+    pub fn charge(&mut self, t: &PoolTx, used: u64) -> bool {
+        let Some(cap) = t.tx.to.and_then(|to| self.caps.get_mut(&to)) else {
+            return true;
+        };
+        let price = U256::from(self.price);
+        if *cap < price.saturating_mul(U256::from(t.tx.gas)) {
+            return false;
+        }
+        *cap = cap.saturating_sub(price.saturating_mul(U256::from(used)));
+        true
+    }
 }
 
 pub struct Pool {
@@ -427,13 +568,12 @@ pub struct Pool {
     pub(crate) pending: BTreeMap<Address, List>,
     pub(crate) queue: Queue,
     pub(crate) all: Lookup,
-    /// EIP-8141 frame transactions with keyed nonces, one per sender. They do not use the
-    /// account nonce, so they live beside the per-sender lists and are always executable.
-    pub(crate) keyed: BTreeMap<Address, Arc<PoolTx>>,
     /// Runs the validation prefix of a frame transaction that needs simulation.
     pub(crate) sim: Option<Arc<dyn frame::PrefixSimulator>>,
     /// Runs the apply-token probes of a TRC21 or XDCX listing `apply(token)` call.
     pub(crate) apply_prober: Option<Arc<dyn ApplyProber>>,
+    /// Reads a sender's code ([`CodeReader`]).
+    pub(crate) code_reader: Option<Arc<dyn CodeReader>>,
     pub(crate) priced: Priced,
     pub(crate) nonces: Noncer,
     /// The next [`Pool::reset_touched`] must be a full reset (set by a change the touched set cannot describe).
@@ -461,12 +601,37 @@ pub struct Pool {
     pub(crate) priority: BTreeSet<Address>,
     /// Locals and priority senders: never picked for price eviction.
     pub(crate) protected: BTreeSet<Address>,
+    /// Who handed in the batch being admitted ([`Pool::add_decoded_from`]).
+    pub(crate) origin: pq::Origin,
+    /// PQ verifies per origin, and the shared bucket ([`pq::VerifyBudget`]).
+    pub(crate) pq_budget: pq::VerifyBudget,
+    pub(crate) pq_stats: pq::PqStats,
+    /// Signature verdicts made outside the pool lock, by transaction hash, until the admission of
+    /// that transaction uses them or its batch ends ([`Pool::pq_record`]).
+    pub(crate) pq_verdicts: BTreeMap<B256, pq::Verdict>,
+    /// Set while [`Pool::pq_prepare`] runs the admission checks: the PQ stage keeps a ticket in
+    /// `pq_ticket` and does not verify.
+    pub(crate) pq_defer: bool,
+    pub(crate) pq_ticket: Option<pq::PqTicket>,
+    /// Signatures that verified for a hash and a registry stamp ([`pq::VerifiedCache`]).
+    pub(crate) pq_cache: pq::VerifiedCache,
+    /// Set by the PQ checks when the signature is accepted: the hash and the stamp to cache if
+    /// the transaction is admitted.
+    pub(crate) pq_verified: Option<(B256, B256)>,
+    /// The accept came from [`pq::VerifiedCache`], so a later refusal spends no token.
+    pub(crate) pq_from_cache: bool,
 }
 
 impl Pool {
     /// Lets the pool refuse an `apply(token)` call whose token fails the apply-token probes.
     pub fn set_apply_prober(&mut self, prober: Arc<dyn ApplyProber>) {
         self.apply_prober = Some(prober);
+    }
+
+    /// Lets the pool read a sender's code: from `setSelfDelegateBlock` it refuses and drops the
+    /// transactions of a sender whose key an EIP-7851 delegation retired.
+    pub fn set_code_reader(&mut self, reader: Arc<dyn CodeReader>) {
+        self.code_reader = Some(reader);
     }
 }
 
@@ -494,9 +659,9 @@ impl Pool {
             pending: BTreeMap::new(),
             queue: Queue::default(),
             all: Lookup::default(),
-            keyed: BTreeMap::new(),
             sim: None,
             apply_prober: None,
+            code_reader: None,
             priced: Priced::default(),
             nonces: Noncer::default(),
             full_next: false,
@@ -509,6 +674,15 @@ impl Pool {
             locals: BTreeSet::new(),
             priority: BTreeSet::new(),
             protected: BTreeSet::new(),
+            origin: pq::Origin::Local,
+            pq_budget: pq::VerifyBudget::default(),
+            pq_stats: pq::PqStats::default(),
+            pq_verdicts: BTreeMap::new(),
+            pq_defer: false,
+            pq_ticket: None,
+            pq_cache: pq::VerifiedCache::default(),
+            pq_verified: None,
+            pq_from_cache: false,
         })
     }
 
@@ -523,14 +697,30 @@ impl Pool {
         self.head.number
     }
 
+    /// EIP-7851 is on for the block `next` when the XDC devnet row `setSelfDelegateBlock` is
+    /// reached or when Bogota is on at the pool head's time, the same rule as the block rules
+    /// (`xone_evm` spec: `set_self_delegate = row || bogota`). Bogota lab chains set
+    /// `bogotaTime` and no row, so gating on the row alone let the pool admit and keep
+    /// transactions from retired (`0xef0101`) senders that every block refuses.
+    pub(crate) fn retired_key_rule_on(&self, next: u64) -> bool {
+        self.spec.set_self_delegate.is_active(next) || self.spec.is_bogota_at(next, self.head.time)
+    }
+
+    /// The frame-transaction profile at the pool head: EIP-8141 PROOF frames once `proofFramesTime`
+    /// has passed, else bogota/2.
+    pub fn frame_profile(&self) -> Profile {
+        xone_evm::spec::frame_profile(&self.spec, self.head.number, self.head.time)
+    }
+
+    /// Whether the pool head is at Bogota, where an EIP-8141 frame transaction (type 6) exists.
+    /// Before it the type is unknown, as to a client without EIP-8141.
+    pub fn frame_txs_on(&self) -> bool {
+        self.spec.is_bogota_at(self.head.number, self.head.time)
+    }
+
     /// Cancun, Prague and Osaka at the pool head ([`time_forks`]).
     pub fn time_forks(&self) -> [bool; 3] {
         time_forks(&self.spec, &self.head)
-    }
-
-    /// geth `SetGasTip`, `legacypool.go:442-463`: raising the minimum drops everything below it.
-    pub fn set_gas_tip<S: StateRead>(&mut self, state: &S, tip: u128) {
-        self.set_min_tip(state, tip, true);
     }
 
     /// The minimum tip a transaction needs for admission (`miner_getMinPriorityFee`).
@@ -545,15 +735,16 @@ impl Pool {
 
     /// Updates the minimum tip for future admission. Already held transactions stay
     /// unless `revalidate` is set, in which case those below the new tip are dropped as in
-    /// [`Self::set_gas_tip`].
+    /// geth `SetGasTip`, `legacypool.go:442-463`.
     pub fn set_min_tip<S: StateRead>(&mut self, state: &S, tip: u128, revalidate: bool) {
         let old = self.min_tip;
         self.min_tip = tip;
         if revalidate && tip > old {
+            let base = self.pending_base_fee(self.head.number);
             let drop: Vec<B256> = self
                 .all
                 .values()
-                .filter(|t| t.tip_cap() < tip)
+                .filter(|t| t.min_tip_value(base) < tip)
                 .map(|t| t.hash)
                 .collect();
             for h in &drop {
@@ -611,42 +802,6 @@ impl Pool {
         all.len()
     }
 
-    /// The hashes in the pool now: the generation a later [`Pool::clear_generation`] may remove.
-    /// Taking it changes nothing.
-    pub fn generation(&self) -> Vec<B256> {
-        self.all.values().map(|t| t.hash).collect()
-    }
-
-    /// Removes the transactions of `generation` that are still in the pool, through the normal
-    /// removal path (indexes, raw bytes and nonce tracking follow it). A transaction that
-    /// arrived after the snapshot is not in `generation` and stays. Special transactions (the
-    /// validator sign transactions) stay too unless `include_special`; they are counted as
-    /// `retained`. Removing locally does not recall what was already sent to other nodes.
-    pub fn clear_generation<S: StateRead>(
-        &mut self,
-        state: &S,
-        generation: &[B256],
-        include_special: bool,
-    ) -> ClearReport {
-        let (mut removed, mut already_absent, mut kept_special) = (0, 0, 0);
-        for h in generation {
-            match self.all.get(h).map(|t| t.is_special()) {
-                None => already_absent += 1,
-                Some(true) if !include_special => kept_special += 1,
-                Some(_) => {
-                    self.remove_tx(state, *h, true);
-                    removed += 1;
-                }
-            }
-        }
-        ClearReport {
-            removed,
-            already_absent,
-            retained: self.all.count(),
-            kept_special,
-        }
-    }
-
     /// `(size of the lookup in tx, in slots)`.
     pub fn len(&self) -> (usize, usize) {
         (self.all.count(), self.all.slots())
@@ -659,7 +814,7 @@ impl Pool {
     /// geth `Stats`: executable and queued counts.
     pub fn stats(&self) -> (usize, usize) {
         (
-            self.pending.values().map(List::len).sum::<usize>() + self.keyed.len(),
+            self.pending.values().map(List::len).sum::<usize>(),
             self.queue.stats(),
         )
     }
@@ -669,9 +824,6 @@ impl Pool {
             return Status::Unknown;
         };
         let (from, n) = (tx.from(), tx.tx.nonce);
-        if self.keyed.get(&from).is_some_and(|t| t.hash == *hash) {
-            return Status::Pending;
-        }
         if self.pending.get(&from).is_some_and(|l| l.contains(n)) {
             Status::Pending
         } else if self.queue.get(&from).is_some_and(|l| l.contains(n)) {
@@ -694,15 +846,12 @@ impl Pool {
         BTreeMap<Address, Vec<Arc<PoolTx>>>,
         BTreeMap<Address, Vec<Arc<PoolTx>>>,
     ) {
-        let mut p: BTreeMap<Address, Vec<Arc<PoolTx>>> = self
+        let p: BTreeMap<Address, Vec<Arc<PoolTx>>> = self
             .pending
             .iter()
             .filter(|(_, l)| !l.is_empty())
             .map(|(a, l)| (*a, l.flatten()))
             .collect();
-        for (a, t) in &self.keyed {
-            p.entry(*a).or_default().push(t.clone());
-        }
         (p, self.queue.content())
     }
 
@@ -729,6 +878,11 @@ impl Pool {
     /// A transaction refused for a reason that later state cannot change.
     pub fn emit_invalid(&mut self, hash: B256) {
         self.emit(lifecycle::Event::Invalid(hash));
+    }
+
+    /// A transaction a reorg took off the chain and the pool accepted again.
+    pub fn emit_reinjected(&mut self, hash: B256) {
+        self.emit(lifecycle::Event::Reinjected(hash));
     }
 
     pub(crate) fn queue_tx_event(&mut self, tx: &Tx) {
@@ -888,19 +1042,15 @@ mod trc21_short_calldata_tests {
     use super::*;
     use alloy_primitives::Bytes;
     use xone_executor::tx::Tx;
-    use xone_state::{Account, StateRead};
+    use xone_state::Account;
 
-    struct Rich;
-    impl StateRead for Rich {
-        fn account(&self, _: Address) -> Option<Account> {
-            Some(Account {
-                balance: U256::from(10u64).pow(U256::from(24)).into(),
-                ..Account::default()
-            })
-        }
-        fn storage(&self, _: Address, _: alloy_primitives::B256) -> U256 {
-            U256::ZERO
-        }
+    use xone_state::testkit::MemState;
+
+    fn rich() -> MemState {
+        MemState::every(Account {
+            balance: U256::from(10u64).pow(U256::from(24)).into(),
+            ..Account::default()
+        })
     }
 
     /// P1 (the geth panic on a TRC21 transaction with short calldata): the reader slices the calldata only after
@@ -920,7 +1070,7 @@ mod trc21_short_calldata_tests {
             50_000_000,
         )
         .unwrap();
-        p.reset(&Rich, 1_700_000_000, HEAD, 50_000_000).unwrap();
+        p.reset(&rich(), 1_700_000_000, HEAD, 50_000_000).unwrap();
         p.trc21
             .caps
             .insert(token, U256::from(10u64).pow(U256::from(24)));
@@ -948,12 +1098,14 @@ mod trc21_short_calldata_tests {
                     blob_fee_cap: None,
                     blob_hashes: vec![],
                     authorizations: vec![],
+                    authorities: vec![],
                     frame: None,
                 },
+                pq: None,
             });
             let cost = p.trc21.cost(&t);
             assert!(cost.is_some(), "a registered token has a cost, data {len}");
-            let r = p.add_decoded(&Rich, 1_700_000_000, vec![Ok(t)]);
+            let r = p.add_decoded(&rich(), 1_700_000_000, vec![Ok(t)]);
             assert_eq!(r.len(), 1);
             outcomes.push(format!("{:?}", r[0]));
         }
@@ -976,14 +1128,15 @@ mod frame_admit_tests {
     use super::*;
     use alloy_primitives::Bytes;
     use k256::ecdsa::SigningKey;
-    use xone_evm::frame::{Frame, FrameTx, Mode, Scheme, Signature};
+    use xone_evm::frame::{Frame, FrameTx, Mode};
 
     fn signed(flags: u8, keys: Vec<U256>) -> Decoded {
         let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
         let pk = key.verifying_key().to_encoded_point(false);
-        let sender = Address::from_slice(&keccak256(&pk.as_bytes()[1..])[12..]);
-        let mut f = FrameTx {
+        let sender = Address::from_slice(&alloy_primitives::keccak256(&pk.as_bytes()[1..])[12..]);
+        let f = FrameTx {
             chain_id: 1,
+            profile: xone_evm::frame::Profile::Hegota0,
             nonce_keys: keys,
             nonce_seq: 0,
             sender,
@@ -996,22 +1149,10 @@ mod frame_admit_tests {
                 value: U256::ZERO,
                 data: Bytes::new(),
             }],
-            signatures: vec![Signature {
-                scheme: Scheme::Secp256k1,
-                signer: Bytes::new(),
-                message: Bytes::new(),
-                signature: Bytes::from(vec![0u8; 65]),
-            }],
             max_fee: Bytes::from_static(&[10]),
             max_priority_fee: Bytes::from_static(&[1]),
             blob_hashes: vec![],
         };
-        let (sig, rec) = key
-            .sign_prehash_recoverable(f.signature_hash().as_slice())
-            .unwrap();
-        let mut b = vec![rec.to_byte()];
-        b.extend_from_slice(&sig.to_bytes());
-        f.signatures[0].signature = Bytes::from(b);
         Decoded {
             ty: 6,
             chain_id: Some(1),
@@ -1027,13 +1168,14 @@ mod frame_admit_tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: Some(Box::new(f)),
         }
     }
 
-    /// EIP-8141: the pool takes the basic self-relay prefix, priced at its max gas, keyed nonces
-    /// included (their sequences are checked against state later), and refuses a lone
-    /// execution-only VERIFY frame and a bad signature.
+    /// EIP-8141: the pool takes the basic self-relay prefix, priced at its max gas, and refuses a
+    /// lone execution-only VERIFY frame and a nonce key (reserved at hegota-devnet-0). The nonce
+    /// sequence is checked against state later, not at admission.
     #[test]
     fn self_relay_only() {
         let mut t = signed(3, vec![]);
@@ -1046,11 +1188,6 @@ mod frame_admit_tests {
         let mut t = signed(2, vec![]);
         assert!(matches!(frame_admit(&mut t), Err(Error::FrameTx(_))));
         let mut t = signed(3, vec![U256::from(1)]);
-        frame_admit(&mut t).unwrap();
-        let mut t = signed(3, vec![]);
-        if let Some(f) = t.frame.as_deref_mut() {
-            f.nonce_seq = 1;
-        }
         assert!(matches!(frame_admit(&mut t), Err(Error::FrameTx(_))));
     }
 
@@ -1072,6 +1209,7 @@ mod frame_admit_tests {
             hash: B256::ZERO,
             size: 200,
             tx: t,
+            pq: None,
         };
         assert!(matches!(
             validate::basics(&p, &tx),

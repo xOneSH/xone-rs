@@ -6,6 +6,7 @@ Test-only simulators of the V2 signer and of the V2 BFT protocol. No other crate
 | --- | --- | --- |
 | `src/lib.rs` | one validator's vote path through the safety unit: kills at seven points, stale restores, degraded storage (ADR-010) | `cargo test -p xone-sim --lib` |
 | `src/net.rs` | 4 to 14 validators running the real step machine `xone_consensus::v2::bft::Bft` over a lossy network | `cargo test -p xone-sim --release --test bft_seeds -- --nocapture` |
+| `src/net.rs` (`run_with`) | the same machine at a configured validator count (21, 73, 108), with a hybrid-size signature stand-in, a byte budget per link and byte caps per message | `cargo test -p xone-sim --release --test sized -- --nocapture` |
 
 A seed is one run. `SIM_SEEDS=<n>` changes the count (default: 10,000 in a release build, 300 in a debug build). `cargo test -p xone-consensus --test bft_mutants -- --ignored --nocapture` runs the seeded mutants against the vectors and against this simulator.
 
@@ -71,9 +72,21 @@ A run goes on for 100 ticks after the recovery so that the safety checks see the
 
 `xone-consensus/tests/bft_mutants.rs` edits the source, runs the tests, restores the files (`MUTANT_FILTER=<text>` selects some). The simulator, in a debug build with its 300 seeds, catches: the lock check dropped from the voting rule and from the safety unit (the vote oracle of item 3), duplicate votes counted (a Byzantine validator's signature variants make a QC with no quorum: item 5), a signature sent before it is persisted (item 4), and a SyncInfo that is accepted when it does not verify (item 5). The vectors and `tests/bft_machine.rs` catch the rule-level mutants (the lock check in the voting rule alone is caught by the vectors; the simulator does not notice it, because the safety unit repeats the check) and the mutants that stop the machine from handing its QC or TC to the driver. The simulator catches those last two only in the 10,000-seed release run (seeds 806 and 1983), not in the 300 debug seeds.
 
+## Sized runs
+
+`run(seed)` is the run above, unchanged: 4 to 14 validators from the seed, `Stand`, messages with no size. `run_with(seed, &Setup)` changes four things and keeps every safety check of "What is asserted":
+
+- **Validator count.** `Setup::n` fixes `n` (for example 21, 73 or 108); the seed draws everything else as before, with `f = floor((n - 1) / 3)` and the quorum `min_signers(n, 0.667)`.
+- **Signature size.** `Sig::Hybrid65` and `Sig::Hybrid44` use `HybridStand`: the `Stand` check on the first 52 bytes and a signature of exactly 3,374 B (65 B ECDSA + 3,309 B ML-DSA-65) or 2,485 B (65 B ECDSA + 2,420 B ML-DSA-44); sizes from FIPS 204 Table 2, as in `docs/pq/hybrid.md` and `docs/pq/qc-size-decision.md` (arithmetic). A forged MAC, another signer, another digest and another length are refused.
+- **Sized network** (`NetModel`). A vote, timeout or SyncInfo has the size of its RLP body (what `xone-net` puts on the wire and checks against its cap); a block is a 3 KiB header allowance (the `header_fixed` estimate of `labs/pq/src/limits.rs`) plus its RLP QC. Each directed link sends at most `link_bytes_per_tick` bytes a tick, in order, so a copy is delayed by the bytes queued before it and by its own size, on top of the latency of the fault model. A message over its cap is dropped before it is queued and counted in `Metrics::dropped_by_cap` (vote, timeout, SyncInfo, block). Two cap profiles: `Caps::Current`, the `MAX_VOTE`, `MAX_TIMEOUT`, `MAX_SYNC_INFO` and `MAX_MESSAGE` of `crates/xone-net/src/eth/codes.rs` today (a test pins them against that file), and `Caps::Parametric`, the largest valid message of the scheme at `n` masternodes (one signature per vote or timeout, `n` per certificate, every integer at its widest). Neither is a proposal for the shipping caps. A message to oneself is local and has no size.
+- **Horizon.** With `Setup::horizon` the run ends that many ticks after GST and reports its recovery instead of failing on it, because a sized network breaks the post-GST delivery bound that the liveness check relies on (and a hybrid run under the current caps never forms a QC). Safety is checked on every step exactly as in `run`.
+
+`Metrics` per run: the highest round an honest validator entered, the highest block committed, the rounds of which an honest validator held a QC and a TC, and for every round first sealed at or after GST the ticks from that seal to the first honest QC. `tests/sized.rs` runs classical, hybrid-65 and hybrid-44 on the same seeds under both cap profiles and prints commits per 900 rounds (one epoch), TCs per round, QC ticks p50/p99 and drops by cap. Those numbers are lab, not a performance claim: the budget, caps, horizon and timing are parameters of a simulation, not a measured network. Fewer seeds run at the large sizes (`SIM_SIZED_SEEDS`, default 3 in a release build).
+
 ## Limits
 
 - One epoch; no epoch switch, penalties or masternode changes.
+- The sized network has a budget per directed link, not per node: a broadcast to 107 peers is not serialised on the sender's uplink. There is no gossip relay, no message compression and no CPU time for verification (the `labs/pq` `roundsim` times verification and has no network).
 - The signature scheme is a stand-in; real ECDSA is in the vectors and the machine tests.
 - Block production is simplified: the leader seals one block a round on its highest QC; a block is valid if its leader, QC, parent and height are right. The leader's own guard against a second block in a round is a set in the simulator, not the safety record.
 - The disk is `MemStore` with fault points, not the file store of ADR-005 and ADR-010 section 4 (Gate B). Stale restores and two hosts on one key are not simulated here.

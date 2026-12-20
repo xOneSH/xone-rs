@@ -2,6 +2,8 @@
 
 Live follow of the Hoodi execution chain, driven by Lighthouse over the Engine API. Every number below was read from the process, its logs, or an RPC response during the run. Times are Asia/Calcutta (IST, UTC+5:30).
 
+Note: this run used Lighthouse v8.3.2 (16 Nov), which predates the Glamsterdam fork on Hoodi (2026-12-15). Following Hoodi past the fork needs Lighthouse v8.4.0-rc.1 or later; see [ethereum.md](ethereum.md).
+
 This is not a finished follow: at the last sample the canonical head was still genesis, and Lighthouse still reported `el_offline: true` because the running execution binary predated the eth on authrpc change.
 
 ## Setup

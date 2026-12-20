@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
+#![expect(clippy::unwrap_used, clippy::expect_used)] // integration test: a panic is the failure report
 //! Vectors printed by the geth-XDC oracle (`oracle/run.sh`, pinned in `oracle/PIN`): the snap/1
 //! messages, XDC slim accounts with wide balances, the tries and the verdict of
 //! `trie.VerifyRangeProof` on valid ranges and on mutations of them.

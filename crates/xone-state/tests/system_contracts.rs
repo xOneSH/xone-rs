@@ -11,25 +11,15 @@
 
 use alloy_primitives::{Address, B256, U256};
 use serde_json::Value;
-use std::{collections::BTreeMap, str::FromStr};
+use std::str::FromStr;
 use xone_state::{
     system_contracts::{mapping_slot, randomize_0x90, signer_0x89, validator_0x88},
+    testkit::MemState,
     Account, StateRead,
 };
 
-struct Slots(BTreeMap<(Address, B256), U256>);
-
-impl StateRead for Slots {
-    fn account(&self, _: Address) -> Option<Account> {
-        None
-    }
-    fn storage(&self, a: Address, s: B256) -> U256 {
-        self.0.get(&(a, s)).copied().unwrap_or_default()
-    }
-}
-
 /// Reads shifted by `d` slots: a reader whose slot arithmetic is off by `d` sees this state.
-struct Shifted(Slots, u64);
+struct Shifted(MemState, u64);
 
 impl StateRead for Shifted {
     fn account(&self, _: Address) -> Option<Account> {
@@ -60,19 +50,18 @@ fn lines() -> Vec<Value> {
         .collect()
 }
 
-fn state(v: &Value, contract: Address) -> Slots {
-    Slots(
+fn state(v: &Value, contract: Address) -> MemState {
+    MemState::slots(
         v["slots"]
             .as_object()
             .unwrap()
             .iter()
-            .map(|(k, x)| ((contract, B256::from_str(k).unwrap()), word(x)))
-            .collect(),
+            .map(|(k, x)| ((contract, B256::from_str(k).unwrap()), word(x))),
     )
 }
 
 /// `Ok(n)`: the number of archive answers the readers reproduced; `Err`: the first difference.
-fn check<S: StateRead>(wrap: impl Fn(Slots) -> S) -> Result<usize, String> {
+fn check<S: StateRead>(wrap: impl Fn(MemState) -> S) -> Result<usize, String> {
     let mut n = 0;
     for v in lines() {
         let at = v["number"].as_u64().unwrap();

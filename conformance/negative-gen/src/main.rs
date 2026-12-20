@@ -130,13 +130,9 @@ fn rules() -> Vec<Rule> {
     vec![
         // ---- common header fields, V1 and V2
         rule!("unsealed_field_set", "header", "UnsealedFields",
-            "set withdrawalsHash on a block before Amsterdam",
-            |s| !s.spec.amsterdam.is_active(s.n()),
+            "set withdrawalsHash (XDC headers have no field after BaseFee)",
+            |_| true,
             |o, _, _| o.h.withdrawals_hash = Some(B256::ZERO)),
-        rule!("amsterdam_field_missing", "header", "UnsealedFields",
-            "clear blockAccessListHash on an Amsterdam block",
-            |s| s.spec.amsterdam.is_active(s.n()),
-            |o, _, _| o.h.block_access_list_hash = None),
         rule!("nonce_invalid", "header", "InvalidVote",
             "set the nonce to 0x0000000000000001",
             |_| true,
@@ -463,27 +459,8 @@ fn rules() -> Vec<Rule> {
                 o.v.body.transactions.extend(std::iter::repeat_n(sign, more));
             },
             ["signing_tx_bound"]),
-        rule!("body_withdrawals_missing", "body", "WithdrawalsMissing",
-            "drop the withdrawals list of a block whose header commits to one",
-            |s| s.h.withdrawals_hash.is_some(),
-            |o, _, _| o.v.body.withdrawals = None),
-        rule!("body_withdrawal_added", "body", "WithdrawalsRootMismatch",
-            "add one withdrawal to the empty list",
-            |s| s.h.withdrawals_hash.is_some(),
-            // a well-formed withdrawal (index 0, validator 0, 0x11.., 1 gwei): only the root differs
-            |o, _, _| o.v.body.withdrawals = Some(vec![Bytes::from_static(&WITHDRAWAL)])),
-        rule!("body_access_list_hash_missing", "body", "AccessListHashMissing",
-            "clear blockAccessListHash on an Amsterdam block",
-            |s| s.spec.amsterdam.is_active(s.n()),
-            |o, _, _| o.h.block_access_list_hash = None),
     ]
 }
-
-/// `rlp([0, 0, 0x1111..11, 1])`, one EIP-4895 withdrawal that decodes.
-const WITHDRAWAL: [u8; 25] = [
-    0xd8, 0x80, 0x80, 0x94, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
-    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x01,
-];
 
 fn main() {
     let dir = vector::vectors_dir();

@@ -3,6 +3,9 @@
 Hosts: followers first. A producer (signer) host is upgraded only with the owner present, one at a time.
 Stamps below are `xone --version`. Do every step on one host, then repeat. The rehearsal that proves these
 steps on a loopback devnet is in `docs/ops/release-rehearsal.md`.
+For a signing node, `ci/drill-upgrade-rollback.sh` walks sections A, B2 and B3 on a 4-masternode loopback chain
+(`REL_N=<old xone> REL_N1=<new xone>`; `DRILL_V2=1` starts the chain in V2 with `network init --v2`, so the safety record carries V2 votes, timeouts and QC rounds; both binaries must include the V2 genesis fix, an older release stalls at block 0. A V1 `network init` chain of more than one masternode halts after the first checkpoint, block 900, unless `--switch-block 900` starts V2 there) and checks that the keystore and node
+key are unchanged, the safety record never drops, and the node seals again after each step.
 
 ## Rules that decide the path
 
@@ -144,7 +147,7 @@ resume.
 
 For coordinated upgrades at a target block height without manual stop timing:
 
-1. Stage and verify the new binary before the fork height. Pass the raw release binary (`xone-rs-v<version>-linux-<amd64|arm64>`) and the release `SHA256SUMS`; `prepare` checks `SHA256SUMS.minisig` next to it (or `--sig <file>`) with `minisign` against the pinned release key `keys/xone-release.minisign.pub`, built into `xone` (`--pubkey <file>` to use another key file). A missing signature, a missing `minisign`, a signature by another key, a changed `SHA256SUMS` or a binary not listed in it is refused and nothing is staged. A packager GPG signature is accepted only with `--gpg --sig <file> [--keyring <pub.gpg>]`.
+1. Stage and verify the new binary before the fork height. Pass the raw release binary (`xone-rs-v<version>-linux-<amd64|arm64>`) and the release `SHA256SUMS`; `prepare` checks `SHA256SUMS.minisig` next to it (or `--sig <file>`) with `minisign` against the two pinned release keys built into `xone`, the primary `keys/xone-release.minisign.pub` and the first key `keys/xone-release-2026-v1.minisign.pub`; a signature by either is accepted (`--pubkey <file>` uses that key file instead of both). A missing signature, a missing `minisign`, a signature by another key, a changed `SHA256SUMS` or a binary not listed in it is refused and nothing is staged. A packager GPG signature is accepted only with `--gpg --sig <file> [--keyring <pub.gpg>]`.
 
    ```bash
    xone upgrade prepare /path/to/xone-rs-v1.2.0-linux-amd64 \
@@ -165,3 +168,34 @@ For coordinated upgrades at a target block height without manual stop timing:
    ```
 
    Pass `--auto-rollback` to `xone upgrade run` to fall back to `previousBinary` automatically if the newly activated binary exits non-zero.
+
+## Drill
+
+`ci/upgrade-drill.sh OLD_XONE NEW_XONE` rehearses A and B on a temp directory (no host, no network): the
+installer's `use` switch, a `--dev` datadir with its node key, keystore key and safety record, then the
+datadir, keys and safety record are asserted after the upgrade, after the rollback, and after a start on each side.
+
+`ci/drill-installer-upgrade-rollback.sh` runs the installer path: `install.sh apothem --binary --version OLD --no-service --mode full`,
+`one.sh update --version NEW`, `one.sh rollback`, `one.sh restart`, and the rollback again, on a syncing Apothem follower with
+the node account (default installer: https://xone.sh/install.sh; `--installer FILE` for one that is not published). After each
+step it asserts the release stamp and the pin in `.one-node`, the keystore, password file, node key and safety record
+byte for byte, every other `.one-node` setting, the node's command line (`--mine` stays on), `xone db metadata` (chain id,
+genesis, schema), the hash of a block from the step before, and a head that keeps rising. It was run
+on 5 Dec 2026 (`--no-service`) and on 7 Dec 2026 (systemd user unit).
+
+With the installer, `one.sh update --version V` needs `minisign` on the host, to check that release's signed `SHA256SUMS`;
+it refuses without it, while the install of the pinned release only warns. Install minisign before the first upgrade.
+v0.2.12 cannot snap sync Apothem (the unit restart-loops at "the source does not serve a required block below its
+head"): build a datadir from empty with v0.2.13, or full sync.
+
+Steps the drill does not cover and that need a real test host (not a production or fleet host):
+
+1. Package install of a signed release (`ops/install.md` steps 1-5, signature and checksum verification).
+2. The systemd unit: `systemctl stop` exits 0 within 15 s, `start`, `journalctl` clean. Covered for the installer's systemd user unit on a
+   full-sync datadir by the 7 Dec run; not at the tip, and not for
+   the system-level `xone@<net>` unit of steps A3 and A4.
+3. A datadir with real history on a real network (follow a testnet), with the head rising after each swap. Still open: the
+   tip run of 7 Dec did not pass.
+4. A format change with a migration (`xone db migrate`) and the restore of the pre-upgrade backup (B3).
+5. A signer host: the owner-present swap, one signer at a time, the safety record kept, no double start.
+6. `web3_clientVersion` equals the new stamp after A4 and the old stamp after B2.

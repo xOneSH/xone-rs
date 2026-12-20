@@ -7,7 +7,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use xone_chainspec::{ChainSpec, ExpTimeoutConfig, ForkBlock, Genesis, Network, V2Config};
+use xone_chainspec::{
+    ChainSpec, ExpTimeoutConfig, ForkBlock, Genesis, Network, PqReadiness, V2Config,
+};
 
 use crate::Config;
 
@@ -19,8 +21,75 @@ pub const MARKER: &str = "xone-chain.json";
 /// `rules.ethereum`; an older marker takes it from the build. A marker with an older version
 /// is converted on read and rewritten. 3: `fork.tip_increase_masternodes` and
 /// `xdpos.maxMasternodesV2` carry the network constants; an older marker that holds
-/// the unset placeholders (`never`, `0`) takes the build's values.
-pub const SCHEDULE_VERSION: u32 = 3;
+/// the unset placeholders (`never`, `0`) takes the build's values. 4: the xOne-only rows
+/// (`xone.wide_balance_fix`, `xone.coinbase_owner_per_tx`, `xone.eip7997_factory`) are recorded;
+/// an older marker takes the build's values for them. 5: the time forks of an Ethereum chain are
+/// recorded as `time.<fork>` rows (value and `from` are the unix time); an older marker takes the
+/// build's times. 6: the PQ rows (`xone.pq_block`, `xone.pq_consensus_block`) are recorded;
+/// an older marker (a `pqDevnet` datadir of version 5) takes the build's values for them. 7: the
+/// PQ transaction row (`xone.pq_tx_block`) is recorded; an older marker takes the build's
+/// value, refused when that block is at or below the head ([`refuse_pq_tx_backfill`]). 8: the chain
+/// PQ policy row (`xone.pq_policy`, its `policyHash` from its registration height) is recorded;
+/// an older marker takes the build's value under the same refusal.
+/// 9: the strict PQ consensus row (`xone.pq_strict_block`) is recorded; an older marker takes the
+/// build's value. 10: the PQ readiness row (`xone.pq_readiness`: `pqReadinessBlock` and every
+/// value of `pqReadinessRule`, from the block) is recorded; an older marker takes the build's value,
+/// refused when that block is at or below the head ([`refuse_pq_tx_backfill`]).
+/// 11: the SLH-DSA backup switch row (`xone.pq_backup_switch_block`) is recorded; an older marker
+/// takes the build's value, refused when its epoch's keys are already read at or below the head
+/// ([`refuse_pq_tx_backfill`]).
+/// 12: the fixed-verify row (`xone.pq_fixed_verify_block`) is recorded; an older marker takes the
+/// build's value, refused when that block is at or below the head ([`refuse_pq_tx_backfill`]): the
+/// chain ran those blocks with the placeholder gas and without 0x0026 and 0x0101.
+/// 13: the frame rows (`xone.frame_fee_rule`, `xone.lean_sphincs_set`), which apply from
+/// `bogotaTime`, are recorded with `from` the Bogota time; an older marker takes the build's
+/// values. A change to them is judged against the head block's timestamp, not its number.
+/// 14: the remaining consensus rows (`xone.receipt_gas_fix`, `xone.restricted_ecrecover`,
+/// `xone.set_self_delegate`, `xone.pq_verify_block`, `xone.pq_v05_stage1_block`..`stage4_block`,
+/// and the five time rows `xone.eip8131_time`, `xone.eip3298_time`, `xone.eip7709_time`,
+/// `xone.eip8116_time`, `xone.eip8151_base_2800_time`) are recorded; an older marker takes the
+/// build's values.
+pub const SCHEDULE_VERSION: u32 = 17;
+
+/// The [`Schedule`] row of [`ChainSpec::pq_tx_block`].
+const PQ_TX_ROW: &str = "xone.pq_tx_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_policy`]: the `policyHash`, or `none`.
+const PQ_POLICY_ROW: &str = "xone.pq_policy";
+/// The [`Schedule`] row of [`ChainSpec::pq_readiness`]: [`readiness_text`], or `none`.
+const PQ_READINESS_ROW: &str = "xone.pq_readiness";
+/// The [`Schedule`] row of [`ChainSpec::pq_backup_switch_block`].
+const PQ_BACKUP_ROW: &str = "xone.pq_backup_switch_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_fixed_verify_block`].
+const PQ_FIXED_VERIFY_ROW: &str = "xone.pq_fixed_verify_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_registry_upgrade_block`].
+const PQ_REGISTRY_UPGRADE_ROW: &str = "xone.pq_registry_upgrade_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_registry_v2_upgrade_block`].
+const PQ_REGISTRY_V2_UPGRADE_ROW: &str = "xone.pq_registry_v2_upgrade_block";
+/// The [`Schedule`] row of [`ChainSpec::pq_verify_extended_block`].
+const PQ_VERIFY_EXTENDED_ROW: &str = "xone.pq_verify_extended_block";
+/// The schedule rows of the frame fee rule and the leanSPHINCS set.
+/// Their `from` is a unix time (the Bogota time), so they are checked like `time.*` rows.
+const FRAME_ROWS: [&str; 7] = [
+    "xone.frame_fee_rule",
+    "xone.lean_sphincs_set",
+    "xone.eip8131_time",
+    "xone.eip3298_time",
+    "xone.eip7709_time",
+    "xone.eip8116_time",
+    "xone.eip8151_base_2800_time",
+];
+/// Rows a marker records from a version on, whose backfill into an older marker is refused at or
+/// below the head ([`refuse_pq_tx_backfill`]): `(row, first version that records it)`.
+const BACKFILL_CHECKED_ROWS: [(&str, u32); 8] = [
+    (PQ_TX_ROW, 7),
+    (PQ_POLICY_ROW, 8),
+    (PQ_READINESS_ROW, 10),
+    (PQ_BACKUP_ROW, 11),
+    (PQ_FIXED_VERIFY_ROW, 12),
+    (PQ_REGISTRY_UPGRADE_ROW, 15),
+    (PQ_VERIFY_EXTENDED_ROW, 16),
+    (PQ_REGISTRY_V2_UPGRADE_ROW, 17),
+];
 
 /// Rows an older build recorded as unset placeholders before the network constants were applied
 /// (mainnet and Apothem, and custom chains): `(name, placeholder)`.
@@ -78,6 +147,154 @@ pub fn schedule_of(spec: &ChainSpec) -> Schedule {
     for (k, f) in spec.effective.rows() {
         s.insert(format!("effective.{k}"), fork(f));
     }
+    // time forks (Ethereum rules): `from` is a unix time, not a block; see `time_changes`
+    for (t, name) in spec.eip7910.iter().flat_map(|e| &e.time_forks) {
+        s.insert(
+            format!("time.{name}"),
+            Rule {
+                value: t.to_string(),
+                from: Some(*t),
+            },
+        );
+    }
+    // xOne-only rows: not geth-XDC fork rows, but they change consensus results
+    // the frame fee rule and the leanSPHINCS set apply from bogotaTime
+    let bogota = spec.time_fork("bogota");
+    s.insert(
+        FRAME_ROWS[0].into(),
+        Rule {
+            value: if spec.frame_fee_burn {
+                "burn"
+            } else {
+                "coinbase"
+            }
+            .into(),
+            from: bogota,
+        },
+    );
+    s.insert(
+        FRAME_ROWS[1].into(),
+        Rule {
+            value: if spec.lean_sphincs_160 { "160" } else { "144" }.into(),
+            from: bogota,
+        },
+    );
+    s.insert("xone.wide_balance_fix".into(), fork(spec.wide_balance_fix));
+    s.insert(
+        "xone.coinbase_owner_per_tx".into(),
+        fork(spec.coinbase_owner_per_tx),
+    );
+    s.insert("xone.receipt_gas_fix".into(), fork(spec.receipt_gas_fix));
+    s.insert(
+        "xone.restricted_ecrecover".into(),
+        fork(spec.restricted_ecrecover),
+    );
+    s.insert(
+        "xone.set_self_delegate".into(),
+        fork(spec.set_self_delegate),
+    );
+    s.insert("xone.pq_verify_block".into(), fork(spec.pq_verify_block));
+    s.insert(
+        "xone.pq_v05_stage1_block".into(),
+        fork(spec.pq_v05_stage1_block),
+    );
+    s.insert(
+        "xone.pq_v05_stage2_block".into(),
+        fork(spec.pq_v05_stage2_block),
+    );
+    s.insert(
+        "xone.pq_v05_stage3_block".into(),
+        fork(spec.pq_v05_stage3_block),
+    );
+    s.insert(
+        "xone.pq_v05_stage4_block".into(),
+        fork(spec.pq_v05_stage4_block),
+    );
+    let opt_time = |t: Option<u64>| match t {
+        Some(ts) => Rule {
+            value: ts.to_string(),
+            from: Some(ts),
+        },
+        None => Rule {
+            value: "none".into(),
+            from: None,
+        },
+    };
+    s.insert(FRAME_ROWS[2].into(), opt_time(spec.eip8131_time));
+    s.insert(FRAME_ROWS[3].into(), opt_time(spec.eip3298_time));
+    s.insert(FRAME_ROWS[4].into(), opt_time(spec.eip7709_time));
+    s.insert(FRAME_ROWS[5].into(), opt_time(spec.eip8116_time));
+    s.insert(FRAME_ROWS[6].into(), opt_time(spec.eip8151_base_2800_time));
+    s.insert("xone.pq_block".into(), fork(spec.pq_block));
+    s.insert(
+        "xone.pq_consensus_block".into(),
+        fork(spec.pq_consensus_block),
+    );
+    s.insert(PQ_TX_ROW.into(), fork(spec.pq_tx_block));
+    s.insert(PQ_FIXED_VERIFY_ROW.into(), fork(spec.pq_fixed_verify_block));
+    s.insert(
+        PQ_REGISTRY_UPGRADE_ROW.into(),
+        fork(spec.pq_registry_upgrade_block),
+    );
+    s.insert(
+        PQ_REGISTRY_V2_UPGRADE_ROW.into(),
+        fork(spec.pq_registry_v2_upgrade_block),
+    );
+    s.insert(
+        PQ_VERIFY_EXTENDED_ROW.into(),
+        fork(spec.pq_verify_extended_block),
+    );
+    s.insert("xone.pq_strict_block".into(), fork(spec.pq_strict_block));
+    // the readiness gate decides which masternodes a switch header lists, from its block on
+    s.insert(
+        PQ_READINESS_ROW.into(),
+        spec.pq_readiness.as_ref().map_or_else(
+            || Rule {
+                value: "none".into(),
+                from: None,
+            },
+            |r| Rule {
+                value: readiness_text(r),
+                from: Some(r.block),
+            },
+        ),
+    );
+    // The backup row decides which vote and timeout signatures count from its epoch. The node reads
+    // and keeps that epoch's keys at its gap block (`PqStore`), so the row applies from that gap
+    // block: a change is refused once the head has reached it, when the stored key maps are built.
+    s.insert(PQ_BACKUP_ROW.into(), {
+        let mut rule = fork(spec.pq_backup_switch_block);
+        rule.from = rule.from.map(|n| n.saturating_sub(spec.xdpos.gap));
+        rule
+    });
+    // a policy is never edited in place: a changed hash is a schedule change from its registration
+    s.insert(
+        PQ_POLICY_ROW.into(),
+        spec.pq_policy().map_or_else(
+            || Rule {
+                value: "none".into(),
+                from: None,
+            },
+            |p| Rule {
+                value: format!("{:?}", p.policy_hash()),
+                from: Some(p.activation.registration),
+            },
+        ),
+    );
+    // unset follows Amsterdam, which is its own row
+    s.insert(
+        "xone.eip7997_factory".into(),
+        spec.eip7997_factory.map_or_else(
+            || Rule {
+                value: "amsterdam".into(),
+                from: match spec.amsterdam {
+                    ForkBlock::At(n) => Some(n),
+                    _ => None,
+                },
+            },
+            fork,
+        ),
+    );
     let x = &spec.xdpos;
     let at = |v: String, from: u64| Rule {
         value: v,
@@ -116,6 +333,23 @@ pub fn schedule_of(spec: &ChainSpec) -> Schedule {
         }
     }
     s
+}
+
+/// A PQ readiness rule as a stable `name=value` list. Every field is named here, so a new
+/// [`PqReadiness`] field does not compile until it is recorded.
+fn readiness_text(r: &PqReadiness) -> String {
+    let PqReadiness {
+        block,
+        min_registered,
+        floor,
+        last_start_block,
+    } = *r;
+    let opt = |v: Option<u64>| v.map_or_else(|| "none".to_owned(), |n| n.to_string());
+    format!(
+        "block={block},minRegistered={},floor={floor},lastStartBlock={}",
+        opt(min_registered),
+        opt(last_start_block)
+    )
 }
 
 /// A v2 round configuration as a stable `name=value` list in field order. Every field is
@@ -242,17 +476,64 @@ fn upgrade_schedule(have: &Schedule, version: u32, want: &Schedule) -> Schedule 
     out
 }
 
+/// A marker older than version 7 has no [`PQ_TX_ROW`], one older than 8 no [`PQ_POLICY_ROW`], one
+/// older than 10 no [`PQ_READINESS_ROW`], one older than 11 no [`PQ_BACKUP_ROW`] and one older than 12
+/// no [`PQ_FIXED_VERIFY_ROW`] ([`BACKFILL_CHECKED_ROWS`]); [`upgrade_schedule`] takes the build's value for such a row
+/// unchecked. Refuse that value when it takes effect at or below the stored head (`head`, read only
+/// when needed): the chain was made without those rules there. A `pqTxBlock` at or below
+/// `pqBlock` never gets here; the chain spec loader refuses it.
+fn refuse_pq_tx_backfill(
+    have: &Schedule,
+    version: u32,
+    want: &Schedule,
+    head: impl FnOnce() -> Result<Option<u64>, DatadirError>,
+) -> Result<(), DatadirError> {
+    let backfilled: Vec<(&str, u64)> = BACKFILL_CHECKED_ROWS
+        .iter()
+        .filter(|(row, since)| version < *since && !have.contains_key(*row))
+        .filter_map(|(row, _)| want.get(*row).and_then(|r| r.from).map(|t| (*row, t)))
+        .collect();
+    let Some(first) = backfilled.iter().map(|(_, t)| *t).min() else {
+        return Ok(());
+    };
+    match head()? {
+        Some(h) if first <= h => Err(DatadirError::ScheduleActive {
+            head: h,
+            changes: backfilled
+                .iter()
+                .filter(|(_, t)| *t <= h)
+                .map(|(row, t)| format!("{row} absent -> {t} (active)"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// The rules whose value differs between `have` and `want` (absent on one side included), as
 /// `(name, have, want)`, and whether one of them already applies at `head`.
 ///
 /// A v2 round configuration (`xdpos.v2.config.{round}`) is keyed by a round: with the round of the
 /// head block known (`head_round`) it applies once that round is reached, so a configuration for a
 /// future round can be announced. Without it the row counts from the switch block.
+#[cfg(test)]
 fn schedule_changes(
     have: &Schedule,
     want: &Schedule,
     head: Option<u64>,
     head_round: Option<u64>,
+) -> (Vec<String>, bool) {
+    schedule_changes_at(have, want, head, head_round, None)
+}
+
+/// [`schedule_changes`] with the head block's timestamp, which decides whether a frame row
+/// (whose `from` is the Bogota time) already applies.
+fn schedule_changes_at(
+    have: &Schedule,
+    want: &Schedule,
+    head: Option<u64>,
+    head_round: Option<u64>,
+    head_time: Option<u64>,
 ) -> (Vec<String>, bool) {
     let none = Rule {
         value: "absent".into(),
@@ -264,6 +545,9 @@ fn schedule_changes(
         .keys()
         .chain(want.keys().filter(|k| !have.contains_key(*k)))
     {
+        if k.starts_with(TIME_PREFIX) {
+            continue;
+        }
         let (a, b) = (have.get(k).unwrap_or(&none), want.get(k).unwrap_or(&none));
         if a.value == b.value {
             continue;
@@ -272,9 +556,13 @@ fn schedule_changes(
         let round = k
             .strip_prefix("xdpos.v2.config.")
             .and_then(|r| r.parse::<u64>().ok());
-        let live = match (round, head_round) {
-            (Some(r), Some(hr)) => from.is_some() && hr >= r,
-            _ => matches!((from, head), (Some(f), Some(h)) if f <= h),
+        let live = if FRAME_ROWS.contains(&k.as_str()) {
+            matches!((from, head_time), (Some(f), Some(h)) if f <= h)
+        } else {
+            match (round, head_round) {
+                (Some(r), Some(hr)) => from.is_some() && hr >= r,
+                _ => matches!((from, head), (Some(f), Some(h)) if f <= h),
+            }
         };
         active |= live;
         out.push(format!(
@@ -282,6 +570,38 @@ fn schedule_changes(
             a.value,
             b.value,
             if live { " (active)" } else { "" }
+        ));
+    }
+    (out, active)
+}
+
+const TIME_PREFIX: &str = "time.";
+
+/// The time-fork rows whose time differs between `have` and `want` (absent on one side
+/// included), and whether one of them is at or below `head_time`, the timestamp of the head
+/// block (geth `CheckCompatible`: a fork that the chain has passed cannot move).
+fn time_changes(have: &Schedule, want: &Schedule, head_time: Option<u64>) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut active = false;
+    for k in have
+        .keys()
+        .chain(want.keys().filter(|k| !have.contains_key(*k)))
+        .filter(|k| k.starts_with(TIME_PREFIX))
+    {
+        let (a, b) = (have.get(k), want.get(k));
+        if a.map(|r| &r.value) == b.map(|r| &r.value) {
+            continue;
+        }
+        let from = [a, b].into_iter().flatten().filter_map(|r| r.from).min();
+        let live = matches!((from, head_time), (Some(f), Some(h)) if f <= h);
+        active |= live;
+        let v = |r: Option<&Rule>| r.map_or("absent".to_owned(), |r| r.value.clone());
+        out.push(format!(
+            "{} {} -> {}{}",
+            &k[TIME_PREFIX.len()..],
+            v(a),
+            v(b),
+            if live { " (passed)" } else { "" }
         ));
     }
     (out, active)
@@ -307,6 +627,8 @@ pub enum DatadirError {
     ScheduleActive { head: u64, changes: String },
     #[error("the consensus rules of this datadir changed ahead of its head ({head}): {changes}; pass --chainspec.update to record the new schedule")]
     ScheduleChange { head: String, changes: String },
+    #[error("the fork times of this datadir changed where the chain has passed them (head time {head_time}): {changes}; the chain was made under the recorded times and cannot run under these")]
+    TimeForkPassed { head_time: u64, changes: String },
     #[error("--networkid {given} does not match the genesis chain id {genesis}")]
     NetworkId { given: u64, genesis: u64 },
     #[error(
@@ -323,6 +645,8 @@ pub enum DatadirError {
     },
     #[error("genesis json: {0}")]
     GenesisJson(String),
+    #[error("--chainspec.strict: chain {chain_id}: {gaps}")]
+    RewardGap { chain_id: u64, gaps: String },
     #[error("genesis: {0}")]
     Genesis(#[from] xone_chainspec::Error),
 }
@@ -355,6 +679,11 @@ fn identify(genesis_json: &str) -> Result<(ChainSpec, Genesis, Marker), DatadirE
     let genesis = Genesis::from_json(genesis_json)?;
     let spec = match v["config"]["chainId"].as_u64() {
         Some(id) => match Network::ALL.into_iter().find(|n| n.spec().chain_id == id) {
+            Some(Network::Qnet) if !crate::config::QNET_BUILD => {
+                return Err(DatadirError::GenesisJson(
+                    crate::config::QNET_FEATURES.into(),
+                ));
+            }
             Some(n) => n.spec(),
             None => {
                 let spec = ChainSpec::from_genesis_json(genesis_json)?;
@@ -409,9 +738,39 @@ pub fn marker(datadir: &Path) -> Result<Marker, DatadirError> {
     })
 }
 
+/// Warn about each reward schedule gap of `spec`; with `strict` refuse the chain instead.
+pub fn check_reward_schedule(spec: &ChainSpec, strict: bool) -> Result<(), DatadirError> {
+    let gaps = xone_chainspec::reward_schedule_gaps(spec);
+    if strict && !gaps.is_empty() {
+        let gaps = gaps
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(DatadirError::RewardGap {
+            chain_id: spec.chain_id,
+            gaps,
+        });
+    }
+    for g in &gaps {
+        eprintln!("WARN chain {}: {g}", spec.chain_id);
+    }
+    Ok(())
+}
+
 /// Write the marker for `genesis_json`, or check an existing one against it.
 pub fn init(datadir: &Path, genesis_json: &str) -> Result<Marker, DatadirError> {
-    let want = identity(genesis_json)?;
+    init_checked(datadir, genesis_json, false)
+}
+
+/// [`init`] after [`check_reward_schedule`] (`xone init`, `--chainspec.strict`).
+pub fn init_checked(
+    datadir: &Path,
+    genesis_json: &str,
+    strict: bool,
+) -> Result<Marker, DatadirError> {
+    let (spec, _, want) = identify(genesis_json)?;
+    check_reward_schedule(&spec, strict)?;
     let update = Network::ALL
         .into_iter()
         .any(|n| n.spec().chain_id == want.chain_id);
@@ -429,6 +788,14 @@ fn stored_head(datadir: &Path) -> Result<Option<u64>, DatadirError> {
 /// read (no block, a V1 head, the store in use by a running node, or a read error): the caller then
 /// keeps the conservative rule.
 fn stored_head_round(datadir: &Path) -> Option<u64> {
+    stored_head_block(datadir)?
+        .extra_fields_v2()
+        .ok()
+        .map(|x| x.round)
+}
+
+/// The committed head header, read-only; `None` when it cannot be read.
+fn stored_head_block(datadir: &Path) -> Option<xone_primitives::Header> {
     let dir = datadir.join("xone");
     let path = dir.join("chain.mdbx");
     if !path.exists() {
@@ -438,8 +805,7 @@ fn stored_head_round(datadir: &Path) -> Option<u64> {
         xone_db::segments::OsDir::open(&dir).ok()?,
         xone_db::segments::BLOCKS_PER_FILE,
     );
-    let h = xone_sync::mdbx::stored_head_header(&path, &segs).ok()??;
-    h.extra_fields_v2().ok().map(|x| x.round)
+    xone_sync::mdbx::stored_head_header(&path, &segs).ok()?
 }
 
 /// Check `want` against the datadir's marker. A schedule change at a rule the chain already
@@ -457,6 +823,7 @@ fn settle(datadir: &Path, want: &Marker, update: bool) -> Result<Option<Marker>,
     let (Some(old), Some(new)) = (&have.schedule, &want.schedule) else {
         return Ok((have.schedule.is_none() && want.schedule.is_some()).then(|| want.clone()));
     };
+    refuse_pq_tx_backfill(old, have.schedule_version, new, || stored_head(datadir))?;
     let old = &upgrade_schedule(old, have.schedule_version, new);
     let stale = have.schedule_version < SCHEDULE_VERSION;
     if old == new {
@@ -472,7 +839,29 @@ fn settle(datadir: &Path, want: &Marker, update: bool) -> Result<Option<Marker>,
     } else {
         None
     };
-    let (changes, active) = schedule_changes(old, new, head, head_round);
+    // A head that exists but cannot be read is treated as later than every fork time: the
+    // change is refused rather than recorded under rules the chain may not have been built with.
+    let head_time = match stored_head_block(datadir) {
+        Some(h) => Some(h.timestamp),
+        None => head.map(|_| u64::MAX),
+    };
+    let (times, passed) = time_changes(old, new, head_time);
+    if passed {
+        return Err(DatadirError::TimeForkPassed {
+            head_time: head_time.unwrap_or(0),
+            changes: times.join(", "),
+        });
+    }
+    let (changes, active) = schedule_changes_at(old, new, head, head_round, head_time);
+    let record = || {
+        if !times.is_empty() {
+            tracing::warn!(changes = %times.join(", "), "fork times changed ahead of the head; recording them");
+        }
+        Ok(Some(want.clone()))
+    };
+    if changes.is_empty() {
+        return record();
+    }
     if active {
         return Err(DatadirError::ScheduleActive {
             head: head.unwrap_or(0),
@@ -485,7 +874,7 @@ fn settle(datadir: &Path, want: &Marker, update: bool) -> Result<Option<Marker>,
             changes: changes.join(", "),
         });
     }
-    Ok(Some(want.clone()))
+    record()
 }
 
 /// A missing datadir (and its missing parents) is created with mode 0700, as geth does; a datadir
@@ -530,15 +919,12 @@ fn may_update(cfg: &Config, chain_id: u64) -> bool {
 }
 
 /// Start-up check: pick the genesis (`--override.genesis`, else the profile's built-in,
-/// else XDC mainnet), reject a `--networkid` that disagrees, then [`init`].
-pub fn prepare(cfg: &Config) -> Result<Marker, DatadirError> {
-    prepare_chain(cfg).map(|(m, _, _)| m)
-}
-
-/// [`prepare`], and the chain spec and genesis the node runs. With `--chainspec` the spec is the fork table
+/// else XDC mainnet), reject a `--networkid` that disagrees, then [`init`],
+/// and return the chain spec and genesis the node runs. With `--chainspec` the spec is the fork table
 /// of a private chain; chain ids 50 and 51 are public and have only their built-in spec.
 pub fn prepare_chain(cfg: &Config) -> Result<(Marker, ChainSpec, Genesis), DatadirError> {
     let (marker, spec, genesis) = resolve_chain(cfg)?;
+    check_reward_schedule(&spec, cfg.chainspec_strict)?;
     let update = may_update(cfg, marker.chain_id);
     Ok((init_marker(&cfg.datadir, marker, update)?, spec, genesis))
 }
@@ -593,15 +979,50 @@ fn check_table_genesis(
     Ok(())
 }
 
+/// `json` with the `--override.<fork>` times of `cfg` applied, and a WARN line for each; `json`
+/// itself when there are none.
+fn patch_fork_times(json: &str, cfg: &Config) -> Result<String, DatadirError> {
+    if cfg.fork_overrides.is_empty() {
+        return Ok(json.to_owned());
+    }
+    let (json, changes) = xone_chainspec::apply_time_overrides(json, &cfg.fork_overrides)
+        .map_err(|e| DatadirError::GenesisJson(e.to_string()))?;
+    for (fork, old, new) in changes {
+        tracing::warn!(
+            fork,
+            ?old,
+            new,
+            "fork time overridden from the command line"
+        );
+    }
+    Ok(json)
+}
+
+/// The `--override.<fork>` changes of `cfg` as `(fork, bundled time, new time)`, in fork-name
+/// order; empty without overrides. The genesis is the one a start patches.
+pub fn fork_override_changes(
+    cfg: &Config,
+) -> Result<Vec<xone_chainspec::TimeChange>, DatadirError> {
+    if cfg.fork_overrides.is_empty() {
+        return Ok(Vec::new());
+    }
+    let json = match (cfg.ethereum_chain, &cfg.override_genesis) {
+        (Some(eth), _) => eth.genesis_json().to_owned(),
+        (None, Some(p)) => std::fs::read_to_string(p).map_err(io(p))?,
+        (None, None) => return Ok(Vec::new()),
+    };
+    xone_chainspec::apply_time_overrides(&json, &cfg.fork_overrides)
+        .map(|(_, changes)| changes)
+        .map_err(|e| DatadirError::GenesisJson(e.to_string()))
+}
+
 /// The genesis, chain spec and marker the configuration selects, without touching the datadir.
 fn resolve_chain(cfg: &Config) -> Result<(Marker, ChainSpec, Genesis), DatadirError> {
     if let Some(eth) = cfg.ethereum_chain {
-        let spec = eth
-            .spec()
-            .map_err(|e| DatadirError::GenesisJson(e.to_string()))?;
-        let genesis = eth
-            .genesis()
-            .map_err(|e| DatadirError::GenesisJson(e.to_string()))?;
+        let json = patch_fork_times(eth.genesis_json(), cfg)?;
+        let bad = |e: xone_chainspec::Error| DatadirError::GenesisJson(e.to_string());
+        let spec = ChainSpec::from_ethereum_genesis_json(&json).map_err(bad)?;
+        let genesis = Genesis::from_json(&json).map_err(bad)?;
         let marker = Marker {
             chain_id: spec.chain_id,
             genesis_hash: spec.genesis_hash.to_string(),
@@ -617,7 +1038,7 @@ fn resolve_chain(cfg: &Config) -> Result<(Marker, ChainSpec, Genesis), DatadirEr
         return Ok((marker, spec, genesis));
     }
     let json = match &cfg.override_genesis {
-        Some(p) => std::fs::read_to_string(p).map_err(io(p))?,
+        Some(p) => patch_fork_times(&std::fs::read_to_string(p).map_err(io(p))?, cfg)?,
         None => cfg
             .profile
             .map_or(Network::Mainnet, |p| p.network())
@@ -651,6 +1072,8 @@ fn resolve_chain(cfg: &Config) -> Result<(Marker, ChainSpec, Genesis), DatadirEr
                 return Err(DatadirError::ChainspecWithoutGenesis);
             }
             let genesis = Genesis::from_json(&json)?;
+            spec.read_pq_rows_from_genesis(&json, &genesis)
+                .map_err(|e| DatadirError::GenesisJson(e.to_string()))?;
             let hash = genesis.hash(&spec)?;
             check_table_genesis(&mut spec, hash, genesis.state_root())?;
             let marker = Marker {
@@ -675,6 +1098,34 @@ fn resolve_chain(cfg: &Config) -> Result<(Marker, ChainSpec, Genesis), DatadirEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_override_reaches_the_chain_spec_and_a_bad_order_is_refused() {
+        let mut cfg = Config {
+            ethereum_chain: Some(xone_chainspec::EthereumNetwork::Hoodi),
+            ..Config::default()
+        };
+        cfg.fork_overrides.insert("amsterdam".into(), 1_900_000_000);
+        let (_, spec, _) = resolve_chain(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.time_fork("amsterdam"), Some(1_900_000_000));
+        cfg.fork_overrides.insert("amsterdam".into(), 1_762_955_000);
+        assert!(resolve_chain(&cfg).is_err());
+        // the same through --override.genesis
+        let d = dir("ovgen");
+        std::fs::create_dir_all(&d).unwrap();
+        let g = d.join("eth.json");
+        std::fs::write(&g, xone_chainspec::EthereumNetwork::Hoodi.genesis_json()).unwrap();
+        let mut cfg = Config {
+            override_genesis: Some(g),
+            ..Config::default()
+        };
+        cfg.fork_overrides.insert("amsterdam".into(), 1_900_000_000);
+        let (_, spec, _) = resolve_chain(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spec.time_fork("amsterdam"), Some(1_900_000_000));
+        // a fork table would drop the override: refused
+        cfg.chainspec = Some(d.join("forks.json"));
+        assert!(cfg.validate().is_err());
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("xone-dd-{name}-{}", std::process::id()));
@@ -703,6 +1154,12 @@ mod tests {
     #[test]
     fn hash_equals_chainspec_for_every_built_in() {
         for n in Network::ALL {
+            // a build that cannot run QNet refuses its genesis, naming the features
+            if n == Network::Qnet && !crate::config::QNET_BUILD {
+                let e = identity(n.genesis_json()).unwrap_err().to_string();
+                assert!(e.contains("pq-devnet and rlpx-pq"), "{e}");
+                continue;
+            }
             let m = identity(n.genesis_json()).unwrap_or_else(|e| panic!("{}: {e}", n.name()));
             assert_eq!(
                 m.genesis_hash,
@@ -772,12 +1229,15 @@ mod tests {
             ..Config::default()
         };
         assert!(matches!(
-            prepare(&cfg),
+            prepare_chain(&cfg).map(|(m, _, _)| m),
             Err(DatadirError::ChainMismatch { .. })
         ));
         cfg.profile = Some(crate::config::Profile::Apothem);
         cfg.network_id = Some(50);
-        assert!(matches!(prepare(&cfg), Err(DatadirError::NetworkId { .. })));
+        assert!(matches!(
+            prepare_chain(&cfg).map(|(m, _, _)| m),
+            Err(DatadirError::NetworkId { .. })
+        ));
         std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
     }
 
@@ -865,6 +1325,67 @@ mod tests {
         assert_eq!(stored_head_round(&dir("no-store")), None);
     }
 
+    /// The `--chainspec` path reads `pqBlock` and `pqConsensusBlock` from the genesis file, with the
+    /// same rules as `--override.genesis`: refused beside `pqDevnet`, and scheduled only in a `pq-devnet` build.
+    #[test]
+    fn a_chainspec_table_reads_the_pq_rows_of_its_genesis() {
+        use serde_json::{json, Value};
+        let d = dir("table-pq-rows");
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let mut t: Value = serde_json::from_str(xone_chainspec::FORKS_JSON).unwrap_or_default();
+        let mut n = t["networks"]["devnet"].take();
+        n["chainId"] = json!("777");
+        let zero = alloy_primitives::B256::ZERO.to_string();
+        n["genesis"] = json!({"hash": zero, "stateRoot": zero});
+        let tpath = d.join("forks.json");
+        let table = json!({"pin": t["pin"], "networks": {"p": n}}).to_string();
+        std::fs::write(&tpath, table).unwrap_or_else(|e| panic!("{e}"));
+        let gpath = d.join("genesis.json");
+        let cfg = Config {
+            datadir: d.join("data"),
+            override_genesis: Some(gpath.clone()),
+            chainspec: Some(tpath),
+            ..Config::default()
+        };
+        let mut g: Value = serde_json::from_str(Network::Devnet.genesis_json()).unwrap_or_default();
+        g["config"]["chainId"] = json!(777);
+        // devnet: epoch 900, V2 switch 2700
+        g["config"][xone_chainspec::PQ_BLOCK_KEY] = json!(3600);
+        g["config"][xone_chainspec::PQ_CONSENSUS_BLOCK_KEY] = json!(3600);
+        g["config"][xone_chainspec::PQ_TX_BLOCK_KEY] = json!(3601);
+        std::fs::write(&gpath, g.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        match resolve(&cfg) {
+            Ok((m, spec, _)) => {
+                if !xone_chainspec::PQ_DEVNET_BUILD {
+                    panic!("scheduled rows without the feature");
+                }
+                assert_eq!(spec.pq_block, ForkBlock::At(3600));
+                assert_eq!(spec.pq_consensus_block, ForkBlock::At(3600));
+                assert_eq!(spec.pq_tx_block, ForkBlock::At(3601));
+                let rows = m.schedule.unwrap_or_default();
+                assert_eq!(rows.get(PQ_TX_ROW).and_then(|r| r.from), Some(3601));
+                assert_eq!(
+                    rows.get("xone.pq_consensus_block").and_then(|r| r.from),
+                    Some(3600)
+                );
+            }
+            Err(e) => assert!(
+                !xone_chainspec::PQ_DEVNET_BUILD && e.to_string().contains("pq-devnet"),
+                "{e}"
+            ),
+        }
+        // 2700 is the V2 switch block itself: refused in a pq-devnet build
+        g["config"][xone_chainspec::PQ_CONSENSUS_BLOCK_KEY] = json!(2700);
+        std::fs::write(&gpath, g.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(resolve(&cfg).is_err());
+        g["config"][xone_chainspec::PQ_CONSENSUS_BLOCK_KEY] = Value::Null;
+        g["config"][xone_chainspec::PQ_BLOCK_KEY] = Value::Null;
+        g["config"][xone_chainspec::PQ_DEVNET_KEY] = json!(true);
+        std::fs::write(&gpath, g.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(resolve(&cfg).is_err(), "pqDevnet beside the rows");
+        std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    }
+
     /// a `--chainspec` table must agree with its genesis file, and needs one.
     #[test]
     fn a_chainspec_table_must_match_its_genesis_file() {
@@ -901,6 +1422,48 @@ mod tests {
         std::fs::write(&tpath, table(zero.clone(), zero.clone())).unwrap();
         let (_, spec, _) = resolve(&cfg).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((spec.genesis_hash, spec.genesis_state_root), (hash, root));
+        assert!(!spec.pq_devnet());
+
+        let mut pq_genesis: Value = serde_json::from_str(gjson).unwrap();
+        pq_genesis["config"]["chainId"] = json!(777);
+        pq_genesis["config"][xone_chainspec::PQ_DEVNET_KEY] = json!(true);
+        std::fs::write(&gpath, pq_genesis.to_string()).unwrap();
+        let (_, spec, _) = resolve(&cfg).unwrap();
+        assert!(spec.pq_devnet());
+
+        pq_genesis["config"]["chainId"] = json!(778);
+        std::fs::write(&gpath, pq_genesis.to_string()).unwrap();
+        assert!(matches!(
+            resolve(&cfg),
+            Err(DatadirError::GenesisJson(reason)) if reason.contains("chainId must match")
+        ));
+
+        pq_genesis["config"]["chainId"] = json!(777);
+        pq_genesis["config"]["xoneRules"] = json!("ethereum");
+        std::fs::write(&gpath, pq_genesis.to_string()).unwrap();
+        assert!(matches!(
+            resolve(&cfg),
+            Err(DatadirError::GenesisJson(reason)) if reason.contains("pqDevnet")
+        ));
+        pq_genesis["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("xoneRules");
+
+        pq_genesis["config"][xone_chainspec::PQ_DEVNET_KEY] = json!("true");
+        std::fs::write(&gpath, pq_genesis.to_string()).unwrap();
+        assert!(matches!(resolve(&cfg), Err(DatadirError::GenesisJson(_))));
+
+        pq_genesis["config"][xone_chainspec::PQ_DEVNET_KEY] = json!(true);
+        for chain_id in [50, 51] {
+            pq_genesis["config"]["chainId"] = json!(chain_id);
+            std::fs::write(&gpath, pq_genesis.to_string()).unwrap();
+            assert!(
+                matches!(resolve(&cfg), Err(DatadirError::GenesisJson(reason)) if reason.contains("not allowed on chain id"))
+            );
+        }
+        std::fs::write(&gpath, gjson).unwrap();
+
         // a wrong hash or state root is refused
         let other = alloy_primitives::B256::repeat_byte(7).to_string();
         std::fs::write(&tpath, table(other.clone(), root.to_string())).unwrap();
@@ -941,7 +1504,9 @@ mod tests {
         assert_eq!((m.chain_id, existing), (51, false));
         assert!(!d.exists());
         // after a start wrote the marker, the same config matches it
-        prepare(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        prepare_chain(&cfg)
+            .map(|(m, _, _)| m)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert!(matches!(check_chain(&cfg), Ok((_, true))));
         // another chain or a wrong --networkid is refused, and the marker is unchanged
         cfg.profile = Some(crate::config::Profile::Mainnet);
@@ -957,6 +1522,176 @@ mod tests {
         ));
         assert_eq!(marker(&d).unwrap_or_else(|e| panic!("{e}")).chain_id, 51);
         std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn hunt_h51_frame_rows_are_in_the_schedule_marker() {
+        // one XDC genesis with bogotaTime, differing only in xdcFrameFeeRule / xoneLeanSphincsSet
+        let base = Network::Net2040
+            .genesis_json()
+            .replace("\"chainId\": 2040", "\"chainId\": 777");
+        let with = |key: &str, val: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(&base).unwrap();
+            v["config"]["bogotaTime"] = serde_json::json!(0);
+            v["config"][key] = serde_json::json!(val);
+            v.to_string()
+        };
+        for (key, a, b) in [
+            ("xdcFrameFeeRule", "coinbase", "burn"),
+            ("xoneLeanSphincsSet", "144", "160"),
+        ] {
+            let (ja, jb) = (with(key, a), with(key, b));
+            let (sa, _, ma) = identify(&ja).unwrap_or_else(|e| panic!("{e}"));
+            let (sb, _, mb) = identify(&jb).unwrap_or_else(|e| panic!("{e}"));
+            assert!(
+                (sa.frame_fee_burn, sa.lean_sphincs_160)
+                    != (sb.frame_fee_burn, sb.lean_sphincs_160)
+            );
+            assert_eq!(ma.genesis_hash, mb.genesis_hash);
+            let d = dir(&format!("hunt-h51-{key}"));
+            init_marker(&d, ma.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+            let r = init_marker(&d, mb.clone(), false);
+            std::fs::remove_dir_all(&d).ok();
+            assert_ne!(
+                ma.schedule, mb.schedule,
+                "{key} {a} -> {b} is not recorded in the schedule marker"
+            );
+            assert!(
+                matches!(
+                    r,
+                    Err(DatadirError::ScheduleChange { .. } | DatadirError::TimeForkPassed { .. })
+                ),
+                "{key} {a} -> {b}: restart accepted: {r:?}"
+            );
+        }
+        // the rows carry the Bogota time as from
+        let (_, _, m) = identify(&with("xdcFrameFeeRule", "burn")).unwrap();
+        let sched = m.schedule.unwrap();
+        assert_eq!(sched["xone.frame_fee_rule"].value, "burn");
+        assert_eq!(sched["xone.frame_fee_rule"].from, Some(0));
+        assert_eq!(sched["xone.lean_sphincs_set"].value, "144");
+    }
+
+    #[test]
+    fn hunt_h71_consensus_rows_are_in_the_schedule_marker() {
+        use serde_json::{json, Value};
+        let xdc = Network::Net2040
+            .genesis_json()
+            .replace("\"chainId\": 2040", "\"chainId\": 777");
+        let eth = format!(
+            r#"{{"config":{{"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+            "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+            "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+            "terminalTotalDifficulty":0,"shanghaiTime":0,"cancunTime":0,"pragueTime":0,
+            "osakaTime":0,"amsterdamTime":0,"bogotaTime":0}},
+            "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+            "difficulty":"0x0","mixHash":"0x{z}","coinbase":"0x{a}","alloc":{{}},
+            "baseFeePerGas":"0x7"}}"#,
+            z = "0".repeat(64),
+            a = "0".repeat(40),
+        );
+        let prague: Vec<(&str, Value)> = vec![("pragueBlock", json!(1))];
+        type ForkCase<'a> = (&'a str, &'a str, Vec<(&'a str, Value)>);
+        let mut cases: Vec<ForkCase<'_>> = vec![
+            ("xdc", "wideBalanceFixBlock", vec![]),
+            ("xdc", "coinbaseOwnerPerTxBlock", vec![]),
+            ("xdc", "receiptGasFixBlock", vec![]),
+            ("xdc", "restrictedEcrecoverBlock", prague.clone()),
+            ("xdc", "setSelfDelegateBlock", prague),
+            ("eth", "eip8131Time", vec![]),
+            ("eth", "eip3298Time", vec![]),
+            ("eth", "eip7709Time", vec![]),
+            ("eth", "eip8116Time", vec![]),
+            ("eth", "eip8151Base2800Time", vec![]),
+        ];
+        if cfg!(feature = "pq-devnet") {
+            let pq: Vec<(&str, Value)> = vec![("pqDevnet", json!(true))];
+            cases.push(("xdc", "pqVerifyBlock", pq.clone()));
+            cases.push(("xdc", "pqV05Stage1Block", pq));
+            cases.push((
+                "xdc",
+                "pqV05Stage2Block",
+                vec![("pqDevnet", json!(true)), ("pqV05Stage1Block", json!(2))],
+            ));
+            cases.push((
+                "xdc",
+                "pqV05Stage3Block",
+                vec![
+                    ("pqDevnet", json!(true)),
+                    ("pqVerifyBlock", json!(1)),
+                    ("pqV05Stage1Block", json!(2)),
+                    ("pqV05Stage2Block", json!(3)),
+                ],
+            ));
+            cases.push((
+                "xdc",
+                "pqV05Stage4Block",
+                vec![
+                    ("pqDevnet", json!(true)),
+                    ("pqVerifyBlock", json!(1)),
+                    ("pqV05Stage1Block", json!(2)),
+                    ("pqV05Stage2Block", json!(3)),
+                    ("pqV05Stage3Block", json!(4)),
+                ],
+            ));
+        }
+        for (kind, key, prereqs) in cases {
+            let base = if kind == "eth" { &eth } else { &xdc };
+            let make = |val: u64| {
+                let mut v: Value = serde_json::from_str(base).unwrap();
+                for (pk, pv) in &prereqs {
+                    v["config"][*pk] = pv.clone();
+                }
+                v["config"][key] = json!(val);
+                v.to_string()
+            };
+            let (_, _, ma) = identify(&make(5)).unwrap();
+            let (_, _, mb) = identify(&make(9)).unwrap();
+            assert_eq!(ma.genesis_hash, mb.genesis_hash, "{key}");
+            assert_ne!(
+                ma.schedule, mb.schedule,
+                "{key} 5 -> 9 is not recorded in the schedule marker"
+            );
+            let d = dir(&format!("hunt-h71-{key}"));
+            init_marker(&d, ma, false).unwrap_or_else(|e| panic!("{key}: {e}"));
+            let r = init_marker(&d, mb, false);
+            std::fs::remove_dir_all(&d).ok();
+            assert!(
+                matches!(r, Err(DatadirError::ScheduleChange { .. })),
+                "{key}: restart with edited genesis was accepted: {r:?}"
+            );
+        }
+    }
+    /// A frame row change after bogotaTime has passed is refused: the comparison uses the head
+    /// timestamp, not the block number.
+    #[test]
+    fn frame_row_changes_are_judged_by_the_head_timestamp() {
+        let rule = |v: &str, from: u64| Rule {
+            value: v.into(),
+            from: Some(from),
+        };
+        let mut old = Schedule::new();
+        old.insert(FRAME_ROWS[0].into(), rule("coinbase", 1_000));
+        let mut new = Schedule::new();
+        new.insert(FRAME_ROWS[0].into(), rule("burn", 1_000));
+        // not reported as a block-numbered change
+        // judged by the head timestamp: passed at or after the Bogota time, ahead before it
+        assert!(schedule_changes_at(&old, &new, Some(5), None, Some(1_000)).1);
+        assert!(!schedule_changes_at(&old, &new, Some(5_000), None, Some(999)).1);
+        // no head timestamp: a change, but not active
+        let (c, a) = schedule_changes_at(&old, &new, None, None, None);
+        assert_eq!((c.len(), a), (1, false));
+    }
+
+    /// A version-12 marker has no frame rows: it takes the build's values.
+    #[test]
+    fn a_version_12_marker_takes_the_frame_rows_of_the_build() {
+        let want = schedule_of(&Network::Net2040.spec());
+        let mut v12 = want.clone();
+        for k in FRAME_ROWS {
+            assert!(v12.remove(k).is_some(), "{k}");
+        }
+        assert_eq!(upgrade_schedule(&v12, 12, &want), want);
     }
 
     #[test]
@@ -1039,6 +1774,91 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
     }
 
+    fn time_row(t: u64) -> Rule {
+        Rule {
+            value: t.to_string(),
+            from: Some(t),
+        }
+    }
+
+    /// A time fork at or below the head timestamp cannot move; one ahead of it can.
+    #[test]
+    fn a_passed_fork_time_is_refused_and_a_future_one_is_not() {
+        let old: Schedule = [("time.osaka".to_owned(), time_row(1000))].into();
+        let new: Schedule = [("time.osaka".to_owned(), time_row(2000))].into();
+        // head at the old time, and past it: refused, with both times named
+        for head in [1000, 1500] {
+            let (list, passed) = time_changes(&old, &new, Some(head));
+            assert!(passed, "head {head}");
+            assert_eq!(list, ["osaka 1000 -> 2000 (passed)"]);
+        }
+        // head before both times, or no block: allowed
+        assert!(!time_changes(&old, &new, Some(999)).1);
+        assert!(!time_changes(&old, &new, None).1);
+        // moved earlier than the head: the new time is already past
+        let early: Schedule = [("time.osaka".to_owned(), time_row(500))].into();
+        assert!(time_changes(&new, &early, Some(600)).1);
+        // a head that exists but cannot be read counts as later than every time
+        assert!(time_changes(&old, &new, Some(u64::MAX)).1);
+        // no change, no report
+        assert!(time_changes(&old, &old, Some(5000)).0.is_empty());
+        // a fork the marker lacks counts from the time it now has
+        assert!(time_changes(&Schedule::new(), &new, Some(2000)).1);
+    }
+
+    /// An Ethereum chain records its fork times; a change ahead of the head is recorded
+    /// without `--chainspec.update`, and a marker of the previous version takes the build's times.
+    #[test]
+    fn fork_times_are_recorded_and_a_future_change_is_rewritten() {
+        let d = dir("forktimes");
+        let json = xone_chainspec::EthereumNetwork::Hoodi.genesis_json();
+        let want = identity(json).unwrap_or_else(|e| panic!("{e}"));
+        let rows = want.schedule.clone().unwrap_or_default();
+        assert_eq!(rows["time.amsterdam"], time_row(1_797_361_944));
+        init_marker(&d, want.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+        // the same times again: nothing to do
+        init_marker(&d, want.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+        // Amsterdam moved later, with no block stored: recorded, no flag needed
+        let mut later = want.clone();
+        later
+            .schedule
+            .as_mut()
+            .map(|s| s.insert("time.amsterdam".into(), time_row(1_800_000_000)));
+        init_marker(&d, later.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            marker(&d).unwrap_or_else(|e| panic!("{e}")).schedule,
+            later.schedule
+        );
+        // a version-4 marker has no time rows: it takes the build's, with no refusal
+        let mut v4 = want.clone();
+        v4.schedule_version = 4;
+        if let Some(s) = v4.schedule.as_mut() {
+            s.retain(|k, _| !k.starts_with(TIME_PREFIX));
+        }
+        std::fs::write(
+            d.join(MARKER),
+            serde_json::to_string(&v4).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        init_marker(&d, want.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            marker(&d).unwrap_or_else(|e| panic!("{e}")).schedule,
+            want.schedule
+        );
+        std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// XDC networks have no time forks: their schedule has no `time.` rows.
+    #[test]
+    fn an_xdc_schedule_has_no_time_rows() {
+        let m = identity(Network::Net2040.genesis_json()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(m
+            .schedule
+            .unwrap_or_default()
+            .keys()
+            .all(|k| !k.starts_with(TIME_PREFIX)));
+    }
+
     /// The schedule of a private chain with v2 round configurations, as a version-0 build wrote
     /// it: `Debug` text for every round configuration and one fork row it did not model.
     fn version0(spec: &ChainSpec, want: &Schedule) -> Schedule {
@@ -1108,6 +1928,541 @@ mod tests {
             },
         );
         assert_eq!(upgrade_schedule(&real, 0, &want), real);
+    }
+
+    /// the xOne-only rows are recorded: a v3 marker without them opens unchanged, and a change to
+    /// one on a current marker is refused where it applies.
+    #[test]
+    fn the_xone_only_rows_are_recorded_and_a_change_is_refused() {
+        let spec = Network::Net2040.spec();
+        let want = schedule_of(&spec);
+        for k in [
+            "xone.wide_balance_fix",
+            "xone.coinbase_owner_per_tx",
+            "xone.eip7997_factory",
+        ] {
+            assert!(want.contains_key(k), "{k}");
+            // a marker of the previous version lacks the row and takes the build's value
+            let mut v3 = want.clone();
+            v3.remove(k);
+            assert_eq!(upgrade_schedule(&v3, 3, &want), want, "{k}");
+            // a current marker that records another value: a change, active at block 0
+            let mut have = want.clone();
+            have.insert(
+                k.into(),
+                Rule {
+                    value: "0".into(),
+                    from: Some(0),
+                },
+            );
+            let (list, active) = schedule_changes(&have, &want, Some(1), None);
+            assert!(
+                active && list.len() == 1 && list[0].starts_with(k),
+                "{list:?}"
+            );
+        }
+    }
+
+    /// A version-5 marker of a `pqDevnet` datadir has no PQ rows: it takes the build's values (both
+    /// at block 0), opens unchanged and is rewritten with both rows recorded.
+    #[test]
+    fn a_version_5_pq_devnet_marker_takes_the_pq_rows_of_the_build() {
+        let d = dir("schedule-v5-pq");
+        let mut json: serde_json::Value =
+            serde_json::from_str(Network::Net2040.genesis_json()).unwrap_or_default();
+        json["config"]["chainId"] = 5052.into();
+        json["config"][xone_chainspec::PQ_DEVNET_KEY] = true.into();
+        let (_, _, want) = identify(&json.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        let rows = want.schedule.clone().unwrap_or_default();
+        let at0 = Rule {
+            value: "0".into(),
+            from: Some(0),
+        };
+        assert_eq!(rows.get("xone.pq_block"), Some(&at0));
+        assert_eq!(rows.get("xone.pq_consensus_block"), Some(&at0));
+        let mut v5 = rows.clone();
+        v5.remove("xone.pq_block");
+        v5.remove("xone.pq_consensus_block");
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let old = Marker {
+            schedule: Some(v5),
+            schedule_version: 5,
+            ..want.clone()
+        };
+        std::fs::write(
+            d.join(MARKER),
+            serde_json::to_string(&old).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        init_marker(&d, want.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(marker(&d).unwrap_or_else(|e| panic!("{e}")), want);
+        std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// A version-6 marker has no `xone.pq_tx_block` row: it takes the build's value, opens
+    /// unchanged and is rewritten as version 7 with the row recorded.
+    #[test]
+    fn a_version_6_marker_takes_the_pq_tx_row_of_the_build() {
+        let d = dir("schedule-v6-pq-tx");
+        let mut json: serde_json::Value =
+            serde_json::from_str(Network::Net2040.genesis_json()).unwrap_or_default();
+        json["config"]["chainId"] = 5052.into();
+        json["config"][xone_chainspec::PQ_DEVNET_KEY] = true.into();
+        if cfg!(feature = "pq-devnet") {
+            json["config"][xone_chainspec::PQ_TX_BLOCK_KEY] = 2801.into();
+        }
+        let (_, _, want) = identify(&json.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        let rows = want.schedule.clone().unwrap_or_default();
+        let from = cfg!(feature = "pq-devnet").then_some(2801);
+        assert_eq!(rows.get(PQ_TX_ROW).map(|r| r.from), Some(from));
+        let mut v6 = rows.clone();
+        v6.remove(PQ_TX_ROW);
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+        let old = Marker {
+            schedule: Some(v6),
+            schedule_version: 6,
+            ..want.clone()
+        };
+        std::fs::write(
+            d.join(MARKER),
+            serde_json::to_string(&old).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        init_marker(&d, want.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+        let now = marker(&d).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((now.schedule_version, &now), (SCHEDULE_VERSION, &want));
+        std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// The backfill of `xone.pq_tx_block` into an older marker is refused when the row is at or
+    /// below the head; above the head, without a head, never, or already recorded, it is taken.
+    #[test]
+    fn a_backfilled_pq_tx_row_at_or_below_the_head_is_refused() {
+        let at = |n: u64| Rule {
+            value: n.to_string(),
+            from: Some(n),
+        };
+        let want: Schedule = [(PQ_TX_ROW.to_string(), at(2801))].into();
+        let none = Schedule::new();
+        let head = |h: Option<u64>| move || Ok(h);
+        for h in [2801, 2802, 12_700] {
+            let e = refuse_pq_tx_backfill(&none, 6, &want, head(Some(h)));
+            assert!(
+                matches!(&e, Err(DatadirError::ScheduleActive { head, .. }) if *head == h),
+                "{e:?}"
+            );
+        }
+        for h in [None, Some(0), Some(2800)] {
+            assert!(
+                refuse_pq_tx_backfill(&none, 6, &want, head(h)).is_ok(),
+                "{h:?}"
+            );
+        }
+        // a recorded row or a v7 marker goes through the ordinary schedule check instead
+        assert!(refuse_pq_tx_backfill(&want, 6, &want, head(Some(9_999))).is_ok());
+        assert!(refuse_pq_tx_backfill(&none, 7, &want, head(Some(9_999))).is_ok());
+        let never: Schedule = [(
+            PQ_TX_ROW.to_string(),
+            Rule {
+                value: "never".into(),
+                from: None,
+            },
+        )]
+        .into();
+        assert!(refuse_pq_tx_backfill(&none, 6, &never, head(Some(9_999))).is_ok());
+    }
+
+    /// `pqBackupSwitchBlock` is a recorded row (`SCHEDULE_VERSION` 11): adding, moving or removing it
+    /// is a schedule change. It applies from the gap block of its epoch, where that epoch's keys are
+    /// read and kept, so it is refused from there on and an explicit update is needed before.
+    #[test]
+    fn a_changed_pq_backup_switch_row_is_a_schedule_change() {
+        let base = Network::Devnet.spec();
+        let (epoch, gap) = (base.xdpos.epoch, base.xdpos.gap);
+        let (row, later) = (4 * epoch, 5 * epoch);
+        let with = |b: ForkBlock| {
+            let mut s = base.clone();
+            s.pq_backup_switch_block = b;
+            schedule_of(&s)
+        };
+        let never = with(ForkBlock::Never);
+        let at = with(ForkBlock::At(row));
+        assert_eq!(
+            never.get(PQ_BACKUP_ROW),
+            Some(&Rule {
+                value: "never".into(),
+                from: None
+            })
+        );
+        assert_eq!(
+            at.get(PQ_BACKUP_ROW),
+            Some(&Rule {
+                value: row.to_string(),
+                from: Some(row - gap)
+            })
+        );
+        let moved = with(ForkBlock::At(later));
+        let others = |a: &Schedule, b: &Schedule| {
+            a.iter()
+                .filter(|(k, _)| *k != PQ_BACKUP_ROW)
+                .eq(b.iter().filter(|(k, _)| *k != PQ_BACKUP_ROW))
+        };
+        assert!(others(&never, &at) && others(&at, &moved));
+        // added, moved or removed: found below and above the head, active from the gap block
+        for (have, want, what) in [
+            (&never, &at, "added"),
+            (&at, &moved, "moved"),
+            (&at, &never, "removed"),
+        ] {
+            let (list, active) = schedule_changes(have, want, Some(row - gap - 1), None);
+            assert!(
+                !active && list.len() == 1 && list[0].starts_with(PQ_BACKUP_ROW),
+                "{what} {list:?}"
+            );
+            assert!(
+                !schedule_changes(have, want, None, None).1,
+                "{what}: no head"
+            );
+            for h in [row - gap, row, row + 1] {
+                let (list, active) = schedule_changes(have, want, Some(h), None);
+                assert!(
+                    active && list[0].ends_with("(active)"),
+                    "{what} {h} {list:?}"
+                );
+            }
+        }
+        // a datadir does not take the change silently: ahead of the head it needs an update
+        let d = dir("schedule-pq-backup");
+        let json = Network::Net2040
+            .genesis_json()
+            .replace("\"chainId\": 2040", "\"chainId\": 777");
+        let plain = identity(&json).unwrap_or_else(|e| panic!("{e}"));
+        let mut scheduled = plain.clone();
+        if let Some(s) = scheduled.schedule.as_mut() {
+            s.insert(PQ_BACKUP_ROW.into(), at[PQ_BACKUP_ROW].clone());
+        }
+        init_marker(&d, plain.clone(), false).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(
+            init_marker(&d, scheduled.clone(), false),
+            Err(DatadirError::ScheduleChange { .. })
+        ));
+        init_marker(&d, scheduled.clone(), true).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(marker(&d).unwrap_or_else(|e| panic!("{e}")), scheduled);
+        assert!(matches!(
+            init_marker(&d, plain, false),
+            Err(DatadirError::ScheduleChange { .. })
+        ));
+        std::fs::remove_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// A version-10 marker has no `xone.pq_backup_switch_block` row: it takes the build's value, refused
+    /// when that row applies at or below the head (`BACKFILL_CHECKED_ROWS`), as for the other PQ rows.
+    #[test]
+    fn a_backfilled_pq_backup_switch_row_at_or_below_the_head_is_refused() {
+        let base = Network::Devnet.spec();
+        let (epoch, gap) = (base.xdpos.epoch, base.xdpos.gap);
+        let row = 4 * epoch;
+        let schedule = |b: ForkBlock| {
+            let mut s = base.clone();
+            s.pq_backup_switch_block = b;
+            schedule_of(&s)
+        };
+        let want = schedule(ForkBlock::At(row));
+        let mut v10 = want.clone();
+        v10.remove(PQ_BACKUP_ROW);
+        let head = |h: Option<u64>| move || Ok(h);
+        for h in [row - gap, row, row + 1_000] {
+            let e = refuse_pq_tx_backfill(&v10, 10, &want, head(Some(h)));
+            assert!(
+                matches!(&e, Err(DatadirError::ScheduleActive { head, changes }) if *head == h && changes.contains(PQ_BACKUP_ROW)),
+                "{e:?}"
+            );
+        }
+        for h in [None, Some(0), Some(row - gap - 1)] {
+            assert!(
+                refuse_pq_tx_backfill(&v10, 10, &want, head(h)).is_ok(),
+                "{h:?}"
+            );
+        }
+        // a version-11 marker, a recorded row and a build without the row go the ordinary way
+        assert!(refuse_pq_tx_backfill(&v10, 11, &want, head(Some(9_999))).is_ok());
+        assert!(refuse_pq_tx_backfill(&want, 10, &want, head(Some(9_999))).is_ok());
+        let off = schedule(ForkBlock::Never);
+        assert!(refuse_pq_tx_backfill(&v10, 10, &off, head(Some(9_999))).is_ok());
+        // the upgrade of such a marker takes the build's row
+        assert_eq!(upgrade_schedule(&v10, 10, &want), want);
+    }
+
+    /// `pqFixedVerifyBlock` is a recorded row (`SCHEDULE_VERSION` 12): never when unset, its block when
+    /// set; a version-11 marker has no such row and takes the build's value, refused when that block is
+    /// at or below the head (`BACKFILL_CHECKED_ROWS`): the chain ran those blocks with the placeholder
+    /// verify gas and without 0x0026 and 0x0101. A chain with no row is never refused.
+    #[test]
+    fn a_backfilled_pq_fixed_verify_row_at_or_below_the_head_is_refused() {
+        let base = Network::Devnet.spec();
+        let schedule = |b: ForkBlock| {
+            let mut s = base.clone();
+            s.pq_fixed_verify_block = b;
+            schedule_of(&s)
+        };
+        let row = 4_000;
+        let want = schedule(ForkBlock::At(row));
+        assert_eq!(
+            schedule(ForkBlock::Never).get(PQ_FIXED_VERIFY_ROW),
+            Some(&Rule {
+                value: "never".into(),
+                from: None
+            })
+        );
+        assert_eq!(
+            want.get(PQ_FIXED_VERIFY_ROW).and_then(|r| r.from),
+            Some(row)
+        );
+        let mut v11 = want.clone();
+        v11.remove(PQ_FIXED_VERIFY_ROW);
+        let head = |h: Option<u64>| move || Ok(h);
+        for h in [row, row + 1, 9_999] {
+            let e = refuse_pq_tx_backfill(&v11, 11, &want, head(Some(h)));
+            assert!(
+                matches!(&e, Err(DatadirError::ScheduleActive { head, changes }) if *head == h && changes.contains(PQ_FIXED_VERIFY_ROW)),
+                "{e:?}"
+            );
+        }
+        for h in [None, Some(0), Some(row - 1)] {
+            assert!(
+                refuse_pq_tx_backfill(&v11, 11, &want, head(h)).is_ok(),
+                "{h:?}"
+            );
+        }
+        // a version-12 marker, a recorded row and a build without the row go the ordinary way
+        assert!(refuse_pq_tx_backfill(&v11, 12, &want, head(Some(9_999))).is_ok());
+        assert!(refuse_pq_tx_backfill(&want, 11, &want, head(Some(9_999))).is_ok());
+        let off = schedule(ForkBlock::Never);
+        let mut v11_off = off.clone();
+        v11_off.remove(PQ_FIXED_VERIFY_ROW);
+        assert!(refuse_pq_tx_backfill(&v11_off, 11, &off, head(Some(9_999))).is_ok());
+        // the upgrade of such a marker takes the build's row, and moving the row later is a schedule change
+        assert_eq!(upgrade_schedule(&v11, 11, &want), want);
+        assert_eq!(upgrade_schedule(&v11_off, 11, &off), off);
+        assert_ne!(schedule(ForkBlock::At(row + 1)), want);
+    }
+
+    /// The policy row is checked the same way from version 8: a version-7 marker that lacks it takes
+    /// a build value whose registration is above the head, and is refused at or below it.
+    #[test]
+    fn a_backfilled_pq_policy_row_at_or_below_the_head_is_refused() {
+        let hash = Rule {
+            value: format!("{:?}", alloy_primitives::B256::repeat_byte(7)),
+            from: Some(1800),
+        };
+        let want: Schedule = [(PQ_POLICY_ROW.to_string(), hash)].into();
+        let none = Schedule::new();
+        let head = |h: Option<u64>| move || Ok(h);
+        for h in [1800, 1801, 9_000] {
+            let e = refuse_pq_tx_backfill(&none, 7, &want, head(Some(h)));
+            assert!(
+                matches!(&e, Err(DatadirError::ScheduleActive { head, changes }) if *head == h && changes.contains(PQ_POLICY_ROW)),
+                "{e:?}"
+            );
+        }
+        for h in [None, Some(1799)] {
+            assert!(refuse_pq_tx_backfill(&none, 7, &want, head(h)).is_ok());
+        }
+        assert!(refuse_pq_tx_backfill(&none, 8, &want, head(Some(9_999))).is_ok());
+        assert!(refuse_pq_tx_backfill(&want, 7, &want, head(Some(9_999))).is_ok());
+    }
+
+    /// A policy row is recorded by its hash from its registration height; a different policy on the
+    /// same datadir is a schedule change, refused once the registration height is reached.
+    #[test]
+    fn a_changed_pq_policy_is_a_schedule_change() {
+        let mut json: serde_json::Value =
+            serde_json::from_str(Network::Net2040.genesis_json()).unwrap_or_default();
+        json["config"]["chainId"] = 5053.into();
+        let (spec, _, plain) = identify(&json.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        let rows = plain.schedule.clone().unwrap_or_default();
+        assert_eq!(
+            rows.get(PQ_POLICY_ROW).map(|r| (r.value.as_str(), r.from)),
+            Some(("none", None))
+        );
+        if !cfg!(any(feature = "pq-devnet", feature = "pq-profiles-lab")) {
+            return;
+        }
+        let e = spec.xdpos.epoch;
+        let r = (spec.xdpos.v2.as_ref().map_or(0, |v| v.switch_block) / e + 1) * e;
+        let row = |ids: &[u16]| {
+            serde_json::json!({
+                "version": 1,
+                "consensus": { "pair": "ecdsa+mldsa65", "mode": "hybrid", "aggregate": "none" },
+                "accounts": { "schemes": ids, "mode": "hybrid" },
+                "minCategory": 3,
+                "activation": { "registration": r, "hybrid": r + 2 * e }
+            })
+        };
+        json["config"][xone_chainspec::PQ_POLICY_KEY] = row(&[2]);
+        let (spec2, _, a) = identify(&json.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        let hash = spec2.pq_policy().map(|p| format!("{:?}", p.policy_hash()));
+        let ra = a.schedule.clone().unwrap_or_default();
+        assert_eq!(
+            ra.get(PQ_POLICY_ROW).map(|x| Some(x.value.clone())),
+            Some(hash)
+        );
+        assert_eq!(ra.get(PQ_POLICY_ROW).and_then(|x| x.from), Some(r));
+        json["config"][xone_chainspec::PQ_POLICY_KEY] = row(&[2, 3]);
+        let (_, _, b) = identify(&json.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        let rb = b.schedule.clone().unwrap_or_default();
+        let (changes, active) = schedule_changes(&ra, &rb, Some(r - 1), None);
+        assert_eq!((changes.len(), active), (1, false), "{changes:?}");
+        assert!(changes[0].starts_with(PQ_POLICY_ROW), "{changes:?}");
+        let (_, active) = schedule_changes(&ra, &rb, Some(r), None);
+        assert!(active);
+    }
+
+    /// The datadir records the policy from its registration height, and the rules apply its account
+    /// list from the same height: with `pqTxBlock < head < registration` a changed list is not an
+    /// active change, and the stored blocks are judged by the same rule under the old and the new
+    /// list. From `registration` the change is active and the two lists judge differently.
+    #[test]
+    fn a_changed_pq_policy_between_pq_tx_block_and_registration_does_not_move_the_verdict_of_a_stored_block(
+    ) {
+        if !cfg!(any(feature = "pq-devnet", feature = "pq-profiles-lab")) {
+            return;
+        }
+        let mut json: serde_json::Value =
+            serde_json::from_str(Network::Net2040.genesis_json()).unwrap_or_default();
+        json["config"]["chainId"] = 5053.into();
+        let (spec, _, _) = identify(&json.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        let e = spec.xdpos.epoch;
+        let r = (spec.xdpos.v2.as_ref().map_or(0, |v| v.switch_block) / e + 1) * e;
+        let mut load = |ids: &[u16]| {
+            json["config"][xone_chainspec::PQ_POLICY_KEY] = serde_json::json!({
+                "version": 1,
+                "consensus": { "pair": "ecdsa+mldsa65", "mode": "hybrid", "aggregate": "none" },
+                "accounts": { "schemes": ids, "mode": "hybrid" },
+                "minCategory": 3,
+                "activation": { "registration": r, "hybrid": r + 2 * e }
+            });
+            let (mut s, _, m) = identify(&json.to_string()).unwrap_or_else(|e| panic!("{e}"));
+            // `pqTxBlock` is well below `registration`
+            s.pq_tx_block = xone_chainspec::ForkBlock::At(5);
+            (s, m.schedule.unwrap_or_default())
+        };
+        let (old_spec, old) = load(&[2]);
+        let (new_spec, new) = load(&[2, 3]);
+        assert_eq!(old.get(PQ_POLICY_ROW).and_then(|x| x.from), Some(r));
+        let verdict = |s: &ChainSpec, h: u64, id: u16| {
+            xone_evm::spec::rules(s, h)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .pq_account_allowed(id)
+        };
+        for head in [6, r / 2, r - 1] {
+            assert!(5 < head && head < r);
+            let (changes, active) = schedule_changes(&old, &new, Some(head), None);
+            assert_eq!(
+                (changes.len(), active),
+                (1, false),
+                "head {head}: {changes:?}"
+            );
+            for h in 6..=head {
+                assert!(verdict(&old_spec, h, 3), "old list, block {h}");
+                assert!(verdict(&new_spec, h, 3), "new list, block {h}");
+            }
+        }
+        for head in [r, r + 1] {
+            let (_, active) = schedule_changes(&old, &new, Some(head), None);
+            assert!(active, "head {head}");
+            assert!(!verdict(&old_spec, head, 3) && verdict(&new_spec, head, 3));
+        }
+    }
+
+    /// The readiness gate decides which masternodes a switch header lists, so it is a schedule row
+    /// from its block. Adding, removing, moving or editing it is a schedule change, refused once
+    /// its block is at or below the head. A marker older than version 10 has no row: it takes the
+    /// build's row when its block is above the head and is refused at or below it.
+    #[test]
+    fn a_changed_pq_readiness_rule_is_a_schedule_change() {
+        let mut spec = Network::Net2040.spec();
+        let none = schedule_of(&spec);
+        assert_eq!(
+            none.get(PQ_READINESS_ROW)
+                .map(|r| (r.value.as_str(), r.from)),
+            Some(("none", None))
+        );
+        let rule = PqReadiness {
+            block: 3600,
+            min_registered: None,
+            floor: 4,
+            last_start_block: None,
+        };
+        spec.pq_readiness = Some(rule);
+        let gated = schedule_of(&spec);
+        assert_eq!(
+            gated
+                .get(PQ_READINESS_ROW)
+                .map(|r| (r.value.as_str(), r.from)),
+            Some((
+                "block=3600,minRegistered=none,floor=4,lastStartBlock=none",
+                Some(3600)
+            ))
+        );
+        for edited in [
+            PqReadiness {
+                block: 4500,
+                ..rule
+            },
+            PqReadiness {
+                min_registered: Some(5),
+                ..rule
+            },
+            PqReadiness { floor: 5, ..rule },
+            PqReadiness {
+                last_start_block: Some(5400),
+                ..rule
+            },
+        ] {
+            spec.pq_readiness = Some(edited);
+            let want = schedule_of(&spec);
+            let (changes, active) = schedule_changes(&gated, &want, Some(3599), None);
+            assert_eq!(
+                (changes.len(), active),
+                (1, false),
+                "{edited:?} {changes:?}"
+            );
+            assert!(changes[0].starts_with(PQ_READINESS_ROW), "{changes:?}");
+            assert!(
+                schedule_changes(&gated, &want, Some(3600), None).1,
+                "{edited:?}"
+            );
+        }
+        let (changes, active) = schedule_changes(&none, &gated, Some(3599), None);
+        assert_eq!((changes.len(), active), (1, false), "{changes:?}");
+        assert!(schedule_changes(&none, &gated, Some(3600), None).1, "added");
+        assert!(
+            schedule_changes(&gated, &none, Some(3600), None).1,
+            "removed"
+        );
+        let mut v9 = gated.clone();
+        v9.remove(PQ_READINESS_ROW);
+        let head = |h: Option<u64>| move || Ok(h);
+        for h in [3600, 3601, 9_000] {
+            let e = refuse_pq_tx_backfill(&v9, 9, &gated, head(Some(h)));
+            assert!(
+                matches!(&e, Err(DatadirError::ScheduleActive { head, changes }) if *head == h && changes.contains(PQ_READINESS_ROW)),
+                "{e:?}"
+            );
+        }
+        for h in [None, Some(0), Some(3599)] {
+            assert!(
+                refuse_pq_tx_backfill(&v9, 9, &gated, head(h)).is_ok(),
+                "{h:?}"
+            );
+        }
+        assert!(refuse_pq_tx_backfill(&v9, 10, &gated, head(Some(9_000))).is_ok());
+        assert!(
+            refuse_pq_tx_backfill(&v9, 9, &none, head(Some(9_000))).is_ok(),
+            "no row in the build"
+        );
+        assert_eq!(upgrade_schedule(&v9, 9, &gated), gated);
     }
 
     /// a version-0 marker of an unchanged private chain is accepted and rewritten in the

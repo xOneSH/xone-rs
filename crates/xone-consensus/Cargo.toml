@@ -18,13 +18,46 @@ thiserror.workspace = true
 tracing.workspace = true
 aes.workspace = true
 xone-chainspec.workspace = true
-xone-db.workspace = true
 xone-evm.workspace = true
 xone-primitives.workspace = true
 xone-signer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 xone-state.workspace = true
+# Feature `pq-devnet` only: ML-DSA-65 signing of hybrid votes, timeouts and seals; the same
+# pin xone-evm verifies with. `zeroize` wipes the seed and the expanded key when a key is dropped.
+ml-dsa = { version = "=0.1.2", optional = true, default-features = false, features = ["alloc", "zeroize"] }
+# Feature `pq-devnet` only: wipes the ML-DSA-65 seed copies made while a key file is opened.
+zeroize = { workspace = true, optional = true }
+# Feature `pq-devnet` only: SLH-DSA-SHA2-128s signing of the backup votes and timeouts from
+# `pqBackupSwitchBlock` (`v2::hybrid::BackupKey`); the same pin xone-evm verifies with.
+fips205 = { version = "=0.5.0", optional = true, default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
+
+# Feature `pq-profiles-lab` only: the post-quantum signature profile library (typed message, pair verify).
+# Optional and off by default: no default or release build reaches it.
+xone-pq-profile = { path = "../xone-pq-profile", optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
+# the shared test fakes: testkit::MemChain here, testkit::MemState in xone-state
+xone-consensus = { path = ".", features = ["testkit"] }
+xone-state = { workspace = true, features = ["testkit"] }
+# v2::hybrid tests (feature `pq-devnet`) sign ML-DSA-65 with a second implementation; dev-only, same pin as labs/pq.
+fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-65"] }
+# v2::hybrid kill-switch tests sign the SLH-DSA-SHA2-128s backup; dev-only, same pin as labs/pq.
+fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
+# tests/pq_remote_signer.rs: the private socket and state directory of the reference signer.
+tempfile = "3"
+
+[features]
+# The shared in-memory BlockReader of the tests (testkit::MemChain). Not for a release artifact.
+testkit = []
+# Devnet only: the hybrid ECDSA + ML-DSA-65 scheme (`v2::hybrid`), verified through xone-evm's
+# devnet ML-DSA-65 verify. Off by default; bin/xone does not enable it. Selected at run time only by
+# the chain-spec flag `pq_devnet`, which no named network sets. `xone-primitives/pq-devnet` only lets the
+# node set the PQ size limits (`pq_limits::activate`) it already sets through xone-node; nothing else.
+pq-devnet = ["dep:ml-dsa", "dep:zeroize", "dep:fips205", "xone-evm/pq-devnet", "xone-primitives/pq-devnet"]
+# Lab only, off by default, never with `pq-devnet`: verification of votes, timeouts, certificates and seals
+# under the post-quantum signature profile row of a chain spec (`v2::profile`), and their signing (`v2::profile_sign`,
+# `unit`). No built-in network has a row.
+pq-profiles-lab = ["dep:xone-pq-profile", "xone-evm/pq-profiles-lab", "xone-chainspec/pq-profiles-lab", "xone-primitives/pq-profiles-lab", "xone-signer/pq-profiles-lab"]

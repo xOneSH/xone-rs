@@ -14,8 +14,8 @@
 //! a restart resumes.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use xone_consensus::verify::Body;
@@ -31,6 +31,9 @@ pub const RUNNING: i64 = 0;
 pub const VERIFIED: i64 = 1;
 pub const MISMATCH: i64 = -1;
 pub const NO_HISTORY: i64 = -2;
+/// The verify store could not be opened (a local I/O fault, not a bad snapshot): the pass does not
+/// run and `/readyz` is not affected.
+pub const OPEN_FAILED: i64 = -3;
 
 static STATUS: AtomicI64 = AtomicI64::new(OFF);
 static BLOCK: AtomicU64 = AtomicU64::new(0);
@@ -63,17 +66,33 @@ pub trait Blocks {
     }
 }
 
+/// Import rate over windows of at least one second: `(window start, counter then, busy)`.
+struct Rate(Instant, u64, bool);
+
+impl Rate {
+    /// Whether more than [`BUSY_BLOCKS`] blocks per second were imported. The answer is
+    /// re-measured once a second and cached in between.
+    fn busy(&mut self, at: Instant, counter: u64) -> bool {
+        let secs = at.saturating_duration_since(self.0).as_secs_f64();
+        if secs >= 1.0 {
+            self.2 = counter.saturating_sub(self.1) as f64 / secs > BUSY_BLOCKS as f64;
+            (self.0, self.1) = (at, counter);
+        }
+        self.2
+    }
+}
+
 /// The node's own committed history, read with no chain lock.
 pub struct StoreBlocks<'a> {
     pub core: &'a Core,
-    last: AtomicU64,
+    rate: Mutex<Rate>,
 }
 
 impl<'a> StoreBlocks<'a> {
     pub fn new(core: &'a Core) -> Self {
         Self {
             core,
-            last: AtomicU64::new(core.imported.load(Relaxed)),
+            rate: Mutex::new(Rate(Instant::now(), core.imported.load(Relaxed), false)),
         }
     }
 }
@@ -88,9 +107,11 @@ impl Blocks for StoreBlocks<'_> {
     }
 
     fn busy(&self) -> bool {
-        let now = self.core.imported.load(Relaxed);
-        let before = self.last.swap(now, Relaxed);
-        now.saturating_sub(before) > BUSY_BLOCKS
+        let counter = self.core.imported.load(Relaxed);
+        self.rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .busy(Instant::now(), counter)
     }
 }
 
@@ -163,7 +184,8 @@ pub fn spawn(
             let verify = match Core::open_opts(core.spec.clone(), &genesis, &dir, 0, opts) {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = mismatch(format!("{}: {e}", dir.display()));
+                    STATUS.store(OPEN_FAILED, Relaxed);
+                    tracing::error!(target: "xone::snapshot", dir = %dir.display(), error = %e, "background verification did not start: cannot open the verify store");
                     return;
                 }
             };
@@ -176,4 +198,26 @@ pub fn spawn(
         target.number
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_is_blocks_per_second_and_cached_within_a_second() {
+        let t0 = Instant::now();
+        let mut r = Rate(t0, 0, false);
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // 100 blocks in 1 s: busy; asked again inside the next second it keeps the answer.
+        assert!(r.busy(at(1000), 100));
+        assert!(r.busy(at(1100), 100));
+        // 32 blocks in the next second: not above the limit.
+        assert!(!r.busy(at(2000), 132));
+        // 40 blocks in 2 s is 20 per second: not busy.
+        assert!(!r.busy(at(4000), 172));
+        // Many calls within one second (one per replayed block) never flip the answer.
+        assert!(!r.busy(at(4100), 5000));
+        assert!(r.busy(at(5000), 5000));
+    }
 }

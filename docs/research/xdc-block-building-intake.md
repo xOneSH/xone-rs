@@ -3,11 +3,10 @@
 Status: **research, opt-in, no protocol change.** Today an xOneRS masternode builds every block
 from its own pool only:
 
-- `eth_sendBundle`, `eth_cancelBundle` and `mev_sendBundle` answer "this node does not relay
-  bundles" (`crates/xone-rpc/src/bundle_compat.rs`);
+- `eth_sendBundle`, `eth_cancelBundle` and `mev_sendBundle` answer `-32601`, as geth-XDC does;
 - `select` in `crates/xone-builder/src/producer/build.rs` orders special transactions first,
   then the priority senders, then the rest by price;
-- `eth_callBundle` and `mev_simBundle` only simulate (`docs/rpc/mev.md`).
+- `eth_callBundle` and `mev_simBundle` answer `-32601` too.
 
 This note compares three ways to take outside content. Sources are read for behaviour only, and
 LGPL code is not copied:
@@ -46,7 +45,7 @@ LGPL code is not copied:
 | Metrics | received, simulated, included, dropped (by reason), simulation time | bids received, won, gas, revokes (bsc `worker/bid*` gauges) | bids received, used, failed |
 | Off switch | Off by default (`--builder.bundles`) | Off by default, and needs registered builders | Off by default, and needs an auctioneer key |
 | Censorship / centralisation | Low: content only gets added, the pool still fills the rest | High: a winning builder decides the whole block; with few builders they become gatekeepers of the 108 masternodes | Medium: a single auctioneer decides who backruns; it can exclude searchers but cannot drop pool txs |
-| Work in xOneRS | bundle pool, simulation (`eth_callBundle` already simulates), a merge step in `select` | bid API, builder registry, background simulator, whole-block comparison, revocation | bid pool, two signature checks, an entry-point contract on XDC (a deployment, not a fork) |
+| Work in xOneRS | bundle pool, simulation (a new simulation entry point is needed), a merge step in `select` | bid API, builder registry, background simulator, whole-block comparison, revocation | bid pool, two signature checks, an entry-point contract on XDC (a deployment, not a fork) |
 
 ## Recommendation
 
@@ -63,8 +62,7 @@ operator and an entry-point contract, both governance decisions and not client w
 
 ## Acceptance tests for a follow-up implementation issue (bundles)
 
-1. With `--builder.bundles` off, `eth_sendBundle` still answers "this node does not relay
-   bundles".
+1. With `--builder.bundles` off, `eth_sendBundle` still answers `-32601`.
 2. With it on, a valid bundle for block N+1 is included in order, directly after the special
    transactions, when it pays more per gas than the pool transactions it displaces.
 3. A bundle whose transaction reverts, and which is not in `revertingTxHashes`, is not included,

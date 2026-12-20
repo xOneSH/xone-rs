@@ -135,7 +135,8 @@ pub fn register(reg: &mut Registry, dev: &Arc<DevControl>) {
         let who = p.address(0)?;
         let pool = d.pool().ok_or_else(|| RpcError::internal("no pool"))?;
         for raw in pool.raws_of(who) {
-            pool.dev_drop(keccak256(&raw)).map_err(RpcError::internal)?;
+            pool.dev_drop(xone_executor::tx::tx_hash(&raw))
+                .map_err(RpcError::internal)?;
         }
         Ok(Value::Null)
     });

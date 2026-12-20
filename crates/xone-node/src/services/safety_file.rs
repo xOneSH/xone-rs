@@ -22,6 +22,18 @@ pub fn dir(datadir: &Path) -> std::path::PathBuf {
     datadir.join("xone").join("safety")
 }
 
+/// The record of the newest valid frame of `<dir>/safety.rec`, read without the lock, so an admin
+/// check can look while the producer holds it. A frame torn by a write in progress fails its hash and
+/// the other slot is read. `None` when there is no file or no valid frame.
+pub fn peek_record(dir: &Path) -> Option<Vec<u8>> {
+    let b = std::fs::read(dir.join("safety.rec")).ok()?;
+    [b.get(..SLOT)?, b.get(SLOT..2 * SLOT)?]
+        .into_iter()
+        .filter_map(parse)
+        .max_by_key(|(seq, _)| *seq)
+        .map(|(_, l)| l.record)
+}
+
 pub struct FileSafety {
     file: File,
     /// The newest valid frame: its sequence and slot.

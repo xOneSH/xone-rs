@@ -45,6 +45,12 @@ pub struct Opts {
     /// Write the state of this block, as the runner holds it after verifying it, to this file (the
     /// format of the pivot cache, `pivot::start` reads it back).
     pub dump_state: Option<(u64, PathBuf)>,
+    /// Also run every transaction on revm and on evm2 through `xone_evm::api::run_tx` and compare
+    /// them ([`crate::shadow`]); needs the `evm2-backend` feature.
+    pub exec_diff: bool,
+    /// With `exec_diff`, also trace every transaction with the executor's `callTracer` on both
+    /// engines and compare the trees.
+    pub exec_trace: bool,
 }
 
 /// What one executed block produced: its receipts, state diff, deployed code and the V1 snapshot
@@ -109,6 +115,8 @@ pub struct Report {
     pub divergence: Option<Divergence>,
     /// With `Opts::keep`, every block executed in this run, in order.
     pub executed: Vec<Executed>,
+    /// With `Opts::exec_diff`, the revm and evm2 comparison of every replayed transaction.
+    pub shadow: crate::shadow::Shadow,
 }
 
 fn hex(v: impl std::fmt::LowerHex) -> String {
@@ -422,6 +430,12 @@ pub fn run_from(
     opts: &Opts,
 ) -> Result<Report, String> {
     let mut report = Report::default();
+    if opts.exec_diff {
+        #[cfg(not(feature = "evm2-backend"))]
+        return Err("--exec.diff needs a build with `--features evm2-backend`".into());
+        #[cfg(feature = "evm2-backend")]
+        xone_executor::set_tx_state_history(true);
+    }
     let start_opaque = start.opaque.clone();
     let first = blocks.first().ok_or("no blocks")?.n;
     let at = |n: u64| -> Result<&Block, String> {
@@ -542,7 +556,7 @@ pub fn run_from(
         };
         let derive = |q: &epoch_switch::SwitchQuery| {
             let s = chain.snapshot_for(q.number)?;
-            epoch_switch::expected(spec, &chain, q, &s)
+            epoch_switch::expected(spec, &chain, q, &s, None)
         };
         let result = {
             let view = provider.at(parent.hash).map_err(|e| e.to_string())?;
@@ -621,6 +635,19 @@ pub fn run_from(
             return Ok(report);
         }
         report.archive_hash_checks += u64::from(b.archive_hash.is_some());
+        #[cfg(feature = "evm2-backend")]
+        if opts.exec_diff {
+            let view = provider.at(parent_hash).map_err(|e| e.to_string())?;
+            crate::shadow::block(
+                spec,
+                &view,
+                &chain,
+                b,
+                &o,
+                opts.exec_trace,
+                &mut report.shadow,
+            )?;
+        }
         provider
             .commit_block(o.hash, parent_hash, &o.diff)
             .map_err(|e| e.to_string())?;

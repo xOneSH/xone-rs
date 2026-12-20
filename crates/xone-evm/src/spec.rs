@@ -8,8 +8,12 @@
 use alloy_primitives::{keccak256, B256, U256};
 use revm::{
     context::{context_interface::block::BlobExcessGasAndPrice, BlockEnv, CfgEnv},
-    primitives::{eip4844, hardfork::SpecId},
+    primitives::eip4844,
 };
+
+/// The fork of the EVM rules in [`XdcRules::spec_id`]: the engine's own name for an Ethereum fork,
+/// kept here so a caller that builds or mutates rules need not name the engine.
+pub use revm::primitives::hardfork::SpecId;
 use xone_chainspec::{ChainSpec, ForkBlock};
 
 use crate::gas;
@@ -68,16 +72,159 @@ pub struct XdcRules {
     /// EIP-7840 `baseFeeUpdateFraction` of the blob schedule in force (BPO forks change it).
     /// `None`: the Cancun or Prague constant by `spec_id`.
     pub blob_fee_fraction: Option<u64>,
-    /// Bogota (`bogotaTime`, Ethereum rules only): Amsterdam's `spec_id` plus the Bogota EIPs that
-    /// xone-evm adds on top. Never set on an XDC network.
+    /// Bogota (`bogotaTime`): Amsterdam's `spec_id` plus the Bogota EIPs that xone-evm adds on top.
+    /// Under XDC rules only from a custom genesis `bogotaTime`; never on a built-in network.
     pub bogota: bool,
+    /// The proof-frame family (no signature list, mode 3 is PROOF, claim-only verifier addresses,
+    /// `HASCLAIM`). Set with [`XdcRules::hegota0`], once Bogota is on.
+    pub proof_frames: bool,
+    /// EIP-8141 as `hegota-devnet-0` defines it ([`crate::frame::Profile::Hegota0`]); set from
+    /// `hegota0FramesTime` once Bogota is on. Implies `proof_frames`.
+    pub hegota0: bool,
     /// Canonical XDPoSChain v3: SELFDESTRUCT moves the whole wide balance
     /// (`ChainSpec::wide_balance_fix`, never on a built-in network).
     pub wide_balance_fix: bool,
+    /// XDC rules with Amsterdam active: the access-list entry is priced as geth-XDC does
+    /// (SLOTNUM is the block number under all XDC rules, see [`XdcRules::block_env`]).
+    /// Never under Ethereum rules.
+    pub amsterdam_port: bool,
+    /// Devnet only: the PQ transaction type `0x50` (modes 0 and 1) decodes and a type
+    /// `0x00`-`0x04` transaction from a `hybrid` account is refused, in an `xone-executor` built
+    /// with `pq-devnet`. [`rules`] sets it from the devnet row `ChainSpec::pq_tx_block` under XDC
+    /// rules only; no built-in network or shipped genesis schedules that row
+    /// (`docs/plans/decisions/3851.md`).
+    pub pq_tx: bool,
+    /// Devnet only: the fixed-layout verifiers 0x0026 and 0x0114 exist (0x0101 is reserved for generic PQ_VERIFY) and the type `0x50` verify of
+    /// ML-DSA-87 and ML-DSA-44 costs [`PqSchemeInfo::fixed_verify_gas`]. [`rules`] sets it from the
+    /// devnet row `ChainSpec::pq_fixed_verify_block` under XDC rules, on top of [`Self::pq_tx`]. Off, the
+    /// gas is the scheme table's `verify_base_gas` and the addresses are plain accounts.
+    pub pq_fixed_verify: bool,
+    /// Devnet only: generic `PQ_VERIFY` precompile at 0x0101 (`ChainSpec::pq_verify_block`).
+    /// False on every built-in network except QNet (`pq-devnet`).
+    pub pq_verify: bool,
+    /// Devnet only: extended `0x0101` `PQ_VERIFY` (`0x0009..=0x0015` and 64 KiB input cap),
+    /// active from `ChainSpec::pq_verify_extended_block`.
+    pub pq_verify_extended: bool,
+    /// The account scheme ids of the chain PQ policy (`ChainSpec::pq_policy`), one bit per id; a
+    /// type `0x50` naming another id is refused in the pool and in a block, from the policy's
+    /// `registration` height ([`pq_account_mask_at`]). `None` without a policy row and below that
+    /// height: the scheme table decides. Never set on a built-in network.
+    pub pq_account_mask: Option<u64>,
+    /// Devnet only (candidate rule P2): a type `0x00`-`0x04` transaction is refused from
+    /// every sender, in an `xone-executor` built with `pq-devnet`. [`rules`] never sets it, so no
+    /// chain spec row has it (`docs/plans/decisions/4225.md`).
+    pub ecdsa_freeze: bool,
+    /// Devnet only: EIP-8151 restricted ECRECOVER under XDC rules, from the row
+    /// `ChainSpec::restricted_ecrecover` (never on a built-in network). As on Bogota, but the
+    /// recovered account is priced with the EIP-2929 cold access (2,600), as XDC has no EIP-8038.
+    pub restricted_ecrecover: bool,
+    /// Devnet only: EIP-7851 (EIP master `3e077bf4`) under XDC rules, from the row
+    /// `ChainSpec::set_self_delegate` (never on a built-in network): `SETSELFDELEGATE` (0xA7)
+    /// records `0xef0101 || delegate` for the running account, written when the transaction ends
+    /// without failing; an `0xef0101` delegation runs its delegate's code as an `0xef0100` one
+    /// does; and a sender holding `0xef0101` is refused on every route (EIP-3607 on the EVM
+    /// route, [`crate::special::holds_retired_key`] on the 0x89 sign and 0x91 to 0x94 XDCx
+    /// routes). Never under Ethereum rules.
+    pub set_self_delegate: bool,
+    /// The fee rule of an EIP-8141 frame transaction (`ChainSpec::frame_fee_burn`): Ethereum's (the
+    /// base fee burned, the priority fee to the coinbase), always under Ethereum rules; else XDC's,
+    /// the whole fee to the coinbase owner as [`crate::fees::credit`] pays every other transaction.
+    pub frame_fee_burn: bool,
+    /// The leanSPHINCS set of the frame profile (`ChainSpec::lean_sphincs_160`): the 160-bit set
+    /// ([`crate::frame::Profile::Hegota0Lean160`]) when true, else devnet-0's.
+    pub lean_sphincs_160: bool,
+    /// Devnet only: the EIP-8151 ECRECOVER base is 2,800 (`ChainSpec::eip8151_base_2800_time`,
+    /// Ethereum rules with Bogota active; ethereum/EIPs#12854): 5,900 with a cold recovered account
+    /// and 3,000 with a warm one. Without it Bogota charges the 3,000 base `hegota-devnet-0` runs.
+    /// Never on a built-in network or under XDC rules.
+    pub eip8151_base_2800: bool,
+    /// Devnet only: EIP-8131 (`ChainSpec::eip8131_time`, Ethereum rules with Amsterdam active).
+    /// The calldata floor also counts 133 bytes per EIP-7702 authorization and 32 per blob
+    /// versioned hash at 64 gas a byte ([`crate::gas::eip8131_floor_extra`]); intrinsic gas is
+    /// unchanged. Frame transactions keep their own floor. Never on a built-in network.
+    pub eip8131: bool,
+    /// Devnet only: EIP-3298 (`ChainSpec::eip3298_time`, Ethereum rules with Amsterdam active). The
+    /// SSTORE storage-clear refund and its reversal are gone (`gas::gas_params` prices
+    /// `sstore_clearing_slot_refund` at 0) and the refund cap is removed: [`Self::max_refund_quotient`]
+    /// is 1, so the cap is the whole gas used before refunds, which the only refund left (the
+    /// EIP-8038 `STORAGE_WRITE` reversal, never more than the writes already paid) cannot exceed.
+    /// The frame transaction settlement applies the counter without a cap. Never on a built-in
+    /// network.
+    pub eip3298: bool,
+    /// Devnet only: EIP-7709 (`ChainSpec::eip7709_time`, Ethereum rules with Prague active). BLOCKHASH
+    /// reads slot `arg % 8191` of the EIP-2935 history contract at SLOAD prices and leaves the account
+    /// cold ([`crate::eip7709`]). Never on a built-in network.
+    pub eip7709: bool,
+    /// Devnet only: EIP-8116 (`ChainSpec::eip8116_time`, Ethereum rules with Amsterdam active).
+    /// The receipt gas field is that transaction's gas, not the running sum, and a JSON-RPC
+    /// `logIndex` is the index in the receipt. Never on a built-in network.
+    pub eip8116: bool,
 }
 
 fn active_after(f: ForkBlock, n: u64) -> bool {
     matches!(f, ForkBlock::At(at) if n > at)
+}
+
+/// The frame-transaction [`crate::frame::Profile`] a block is decoded under:
+/// [`crate::frame::Profile::Hegota0`], or [`crate::frame::Profile::Hegota0Lean160`] on a genesis that
+/// selects the 160-bit leanSPHINCS set ([`xone_chainspec::LEAN_SPHINCS_SET_KEY`]). Whether a type-6
+/// transaction is allowed at all is a rule of the caller (Bogota), not a profile.
+pub fn frame_profile(spec: &ChainSpec, _n: u64, _time: u64) -> crate::frame::Profile {
+    profile_of(spec.lean_sphincs_160)
+}
+
+fn profile_of(lean_sphincs_160: bool) -> crate::frame::Profile {
+    if lean_sphincs_160 {
+        crate::frame::Profile::Hegota0Lean160
+    } else {
+        crate::frame::Profile::Hegota0
+    }
+}
+
+impl XdcRules {
+    /// The frame-transaction [`crate::frame::Profile`] these rules decode and execute.
+    pub fn frame_profile(&self) -> crate::frame::Profile {
+        profile_of(self.lean_sphincs_160)
+    }
+
+    /// Whether a type `0x50` may name scheme `id` under the chain PQ policy
+    /// ([`Self::pq_account_mask`]); every id without a policy row.
+    pub fn pq_account_allowed(&self, id: u16) -> bool {
+        self.pq_account_mask
+            .is_none_or(|m| id < 64 && m >> id & 1 == 1)
+    }
+}
+
+/// The account scheme mask of the chain PQ policy ([`XdcRules::pq_account_mask`]) for a block at `n`:
+/// the row applies from its `registration` height, the height the datadir records it from, and
+/// not before it. `None` without a row and below that height.
+pub fn pq_account_mask_at(spec: &ChainSpec, n: u64) -> Option<u64> {
+    spec.pq_policy()
+        .filter(|p| n >= p.activation.registration)
+        .map(xone_chainspec::PqPolicy::account_mask)
+}
+
+/// Whether a block at `n` has the PQ transaction rules ([`XdcRules::pq_tx`]): XDC rules from the
+/// devnet row `pqTxBlock`. Block decoding reads it here as well as through [`rules`].
+pub fn pq_tx_at(spec: &ChainSpec, n: u64) -> bool {
+    !spec.ethereum_rules && spec.pq_tx_block.is_active(n)
+}
+
+/// Whether a block at `n` has the fixed-layout verifiers and the measured verify gas
+/// ([`XdcRules::pq_fixed_verify`]): the devnet row `pqFixedVerifyBlock` under XDC rules
+/// (independent of `pqTxBlock`, so 0x0026 and 0x0114 can activate without Type 0x50).
+pub fn pq_fixed_verify_at(spec: &ChainSpec, n: u64) -> bool {
+    !spec.ethereum_rules && spec.pq_fixed_verify_block.is_active(n)
+}
+
+/// Devnet-only generic `PQ_VERIFY` precompile at 0x0101 ([`XdcRules::pq_verify`]).
+pub fn pq_verify_at(spec: &ChainSpec, n: u64) -> bool {
+    !spec.ethereum_rules && spec.pq_verify_block.is_active(n)
+}
+
+/// Devnet-only extended `0x0101` `PQ_VERIFY` ([`XdcRules::pq_verify_extended`]).
+pub fn pq_verify_extended_at(spec: &ChainSpec, n: u64) -> bool {
+    !spec.ethereum_rules && spec.pq_verify_extended_block.is_active(n)
 }
 
 /// geth `Rules` plus `core/vm/evm.go:182-226` (instruction set choice), per block number.
@@ -96,7 +243,10 @@ pub fn rules_at(
     if spec.ethereum_rules {
         return Ok(ethereum_rules(spec, n, time, difficulty));
     }
-    let _ = (time, difficulty);
+    let _ = difficulty;
+    // a custom XDC devnet genesis with `bogotaTime`: EIP-8141 frame transactions and the
+    // rest of Bogota as on Ethereum; no built-in XDC network sets it
+    let bogota = spec.is_bogota_at(n, time);
     let bundle = spec.is_eip1559(n);
     let marker_era = spec.berlin.is_active(n) || spec.london.is_active(n);
     // geth `core/vm/evm.go:172-180`: Amsterdam, Osaka and Prague each have their own instruction set.
@@ -126,12 +276,18 @@ pub fn rules_at(
         SpecId::FRONTIER
     };
     let london = spec.london.is_active(n);
-    // geth `activePrecompiledContracts`: Byzantium to `TIPXDCXMinerDisable`, never with the
-    // EIP-1559 Berlin set, Cancun or Prague.
-    let xdcx_ended = spec.effective.tip_xdcx_miner_disable.is_active(n)
-        || (spec.berlin.is_active(n) && bundle)
-        || spec.cancun.is_active(n);
-    let xdcx = spec.byzantium.is_active(n) && !xdcx_ended;
+    // geth `activePrecompiledContracts` (`core/vm/contracts.go:240-285`, `contracts_xdc.go:92-105`):
+    // none in the XDC Cancun, Prague or Osaka sets, each checked on its own row (the pin does not order
+    // those block rows); none in the EIP-1559 Berlin set; otherwise the Byzantium and Istanbul sets
+    // (Istanbul includes `TIPXDCXCancellationFee`) hold them until `TIPXDCXMinerDisable`.
+    let xdcx = if spec.osaka.is_active(n) || spec.prague.is_active(n) || spec.cancun.is_active(n) {
+        false
+    } else if spec.berlin.is_active(n) {
+        !bundle && !spec.effective.tip_xdcx_miner_disable.is_active(n)
+    } else {
+        (spec.is_istanbul(n) || spec.byzantium.is_active(n))
+            && !spec.effective.tip_xdcx_miner_disable.is_active(n)
+    };
     Ok(XdcRules {
         chain_id: spec.chain_id,
         spec_id,
@@ -160,8 +316,31 @@ pub fn rules_at(
         omit_balance_mask: false,
         ethereum_rules: false,
         blob_fee_fraction: None,
-        bogota: false,
+        bogota,
+        // an Ethereum-rules devnet row; xone-chainspec refuses it on an XDC genesis
+        eip8151_base_2800: false,
+        proof_frames: bogota,
+        hegota0: bogota,
         wide_balance_fix: spec.wide_balance_fix.is_active(n),
+        amsterdam_port: spec.amsterdam.is_active(n),
+        pq_tx: pq_tx_at(spec, n),
+        pq_fixed_verify: pq_fixed_verify_at(spec, n),
+        pq_verify: pq_verify_at(spec, n),
+        pq_verify_extended: pq_verify_extended_at(spec, n),
+        pq_account_mask: pq_account_mask_at(spec, n),
+        ecdsa_freeze: false,
+        restricted_ecrecover: spec.restricted_ecrecover.is_active(n),
+        // Bogota's CALL runs the frame rules through the EIP-7851 wrappers (`handler.rs`)
+        set_self_delegate: spec.set_self_delegate.is_active(n) || bogota,
+        frame_fee_burn: spec.frame_fee_burn,
+        lean_sphincs_160: spec.lean_sphincs_160,
+        // an Ethereum-rules devnet row; xone-chainspec refuses it on an XDC genesis
+        eip8131: false,
+        // an Ethereum-rules devnet row; xone-chainspec refuses it on an XDC genesis
+        eip3298: false,
+        // an Ethereum-rules devnet row; xone-chainspec refuses it on an XDC genesis
+        eip7709: false,
+        eip8116: false,
     })
 }
 
@@ -200,12 +379,19 @@ fn ethereum_rules(spec: &ChainSpec, n: u64, time: u64, difficulty: U256) -> XdcR
     } else {
         SpecId::FRONTIER
     };
+    let eip3298 = eip3298_at(spec, spec_id, time);
     XdcRules {
         chain_id: spec.chain_id,
         spec_id,
         eip1559_bundle: spec.berlin.is_active(n),
         marker_opcodes: false,
-        max_refund_quotient: if spec.london.is_active(n) { 5 } else { 2 },
+        max_refund_quotient: if eip3298 {
+            1
+        } else if spec.london.is_active(n) {
+            5
+        } else {
+            2
+        },
         non_zero_calldata_gas: if spec.istanbul.is_active(n) { 16 } else { 68 },
         // upstream geth `StaticCall` touches the callee unconditionally (`AddBalance(addr, 0)`),
         // so EIP-161 deletes an empty callee from Byzantium on; only geth-XDC waits for Istanbul.
@@ -215,6 +401,9 @@ fn ethereum_rules(spec: &ChainSpec, n: u64, time: u64, difficulty: U256) -> XdcR
         xdcx_precompiles: false,
         prevrandao_is_number_hash: false,
         header_has_basefee: spec.london.is_active(n),
+        eip8151_base_2800: spec.ethereum_rules
+            && spec.is_bogota_at(n, time)
+            && spec.eip8151_base_2800_time.is_some_and(|t| time >= t),
         fee_to_owner: false,
         sign_tx_route: false,
         xdcx_empty_route: false,
@@ -226,8 +415,38 @@ fn ethereum_rules(spec: &ChainSpec, n: u64, time: u64, difficulty: U256) -> XdcR
             .and_then(|i| xone_chainspec::eip7910::active_blob_schedule(i, time))
             .map(|s| s.base_fee_update_fraction),
         bogota: spec.is_bogota_at(n, time),
+        proof_frames: spec.is_bogota_at(n, time),
+        hegota0: spec.is_bogota_at(n, time),
         wide_balance_fix: false,
+        amsterdam_port: false,
+        pq_tx: false,
+        pq_fixed_verify: false,
+        pq_verify: false,
+        pq_verify_extended: false,
+        pq_account_mask: None,
+        ecdsa_freeze: false,
+        restricted_ecrecover: false,
+        // EIP-7851: Bogota's 0xA7 is SETSELFDELEGATE (EELS 58942c65 `bogota/vm/instructions`)
+        set_self_delegate: spec.is_bogota_at(n, time),
+        frame_fee_burn: true,
+        lean_sphincs_160: spec.lean_sphincs_160,
+        eip8131: spec.ethereum_rules
+            && spec_id >= SpecId::AMSTERDAM
+            && spec.eip8131_time.is_some_and(|t| time >= t),
+        eip3298,
+        eip7709: spec.ethereum_rules
+            && spec_id >= SpecId::PRAGUE
+            && spec.eip7709_time.is_some_and(|t| time >= t),
+        eip8116: spec.is_eip8116_at(time),
     }
+}
+
+/// Whether EIP-3298 applies ([`XdcRules::eip3298`]): the devnet row `eip3298Time` has passed and
+/// the rules are Amsterdam or later (EIP-2780, 7778, 8037 and 8038, which it changes).
+fn eip3298_at(spec: &ChainSpec, spec_id: SpecId, time: u64) -> bool {
+    spec.ethereum_rules
+        && spec_id >= SpecId::AMSTERDAM
+        && spec.eip3298_time.is_some_and(|t| time >= t)
 }
 
 /// `keccak256` of the block number as a minimal big-endian integer. geth `core/evm.go:68-73`.
@@ -254,7 +473,9 @@ pub struct XdcBlock {
     /// When set, the EVM blob gas price (BLOBBASEFEE and blob-fee charging).
     /// geth `BlockOverrides.BlobBaseFee` applies this without changing `excessBlobGas`.
     pub blob_base_fee: Option<u128>,
-    /// EIP-7843 SLOTNUM (Amsterdam). `0` when the header has no slot number.
+    /// EIP-7843 SLOTNUM (Amsterdam) under Ethereum rules. `0` when the header has no slot number.
+    /// XDC rules ignore it and use the block number (geth-XDC ADR-0006, `core/evm.go`
+    /// `NewEVMBlockContext`).
     pub slot_num: u64,
 }
 
@@ -279,7 +500,14 @@ impl XdcRules {
                 b.prevrandao
             },
             blob_excess_gas_and_price: None,
-            slot_num: b.slot_num,
+            // geth-XDC ADR-0006: one block per slot, no header field. Only the SLOTNUM opcode
+            // reads this, and it exists only from the Amsterdam row (unscheduled on XDC mainnet
+            // and Apothem).
+            slot_num: if self.ethereum_rules {
+                b.slot_num
+            } else {
+                b.number
+            },
         };
         if self.spec_id >= SpecId::CANCUN {
             // XDC has no blobs and geth never sets a blob base fee; Ethereum fixtures supply
@@ -440,6 +668,142 @@ mod ethereum_rules_tests {
     }
 
     #[test]
+    fn the_eip8131_row_adds_authorizations_and_blob_hashes_to_the_floor() {
+        let genesis = |extra: &str| {
+            format!(
+                r#"{{"config":{{"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+                "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+                "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+                "terminalTotalDifficulty":0,"shanghaiTime":0,"cancunTime":0,"pragueTime":0,
+                "osakaTime":0,"amsterdamTime":10{extra}}},
+                "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+                "difficulty":"0x0","mixHash":"0x{z}","coinbase":"0x{a}","alloc":{{}},
+                "baseFeePerGas":"0x7"}}"#,
+                z = "0".repeat(64),
+                a = "0".repeat(40),
+            )
+        };
+        let spec =
+            xone_chainspec::ChainSpec::from_genesis_json(&genesis(r#","eip8131Time":20"#)).unwrap();
+        let plain = xone_chainspec::ChainSpec::from_genesis_json(&genesis("")).unwrap();
+        let before = rules_at(&spec, 1, 15, U256::ZERO).unwrap();
+        let on = rules_at(&spec, 1, 20, U256::ZERO).unwrap();
+        assert!(!before.eip8131 && on.eip8131);
+        assert_eq!(gas::eip8131_floor_extra(&before, 3, 2), 0);
+        // EIP-8131: 64 * (133 * authorizations + 32 * blob versioned hashes)
+        assert_eq!(gas::eip8131_floor_extra(&on, 3, 2), 64 * (133 * 3 + 32 * 2));
+        assert_eq!(gas::eip8131_floor_extra(&on, 0, 0), 0);
+        // the spec formula, term by term, against the tables: base + 64 * every content byte
+        let data = [0u8, 1, 0, 0xff, 7, 0, 0, 0x80, 0, 9];
+        let info = gas::eip2780(&on, U256::ZERO, false);
+        let (_, floor) = gas::IntrinsicTables::new(&on).of_auth(&data, false, 1, 2, 3, 2, info);
+        let (_, bare) = gas::IntrinsicTables::new(&on).of_auth(&[], false, 0, 0, 0, 0, info);
+        let content = 10 + 20 + 2 * 32 + 3 * 133 + 2 * 32; // 10 calldata bytes
+        assert_eq!(floor, bare + 64 * content);
+        // without the row the same transaction has no authorization or blob term
+        let (_, off) = gas::IntrinsicTables::new(&before).of_auth(&data, false, 1, 2, 3, 2, info);
+        assert_eq!(floor - off, 64 * (3 * 133 + 2 * 32));
+        // a chain without the row never has it; XDC rules never have it
+        assert!(!rules_at(&plain, 1, 1_000, U256::ZERO).unwrap().eip8131);
+        let apothem = xone_chainspec::Network::Apothem.spec();
+        assert!(!rules(&apothem, 10).unwrap().eip8131);
+    }
+
+    #[test]
+    fn the_eip3298_row_drops_the_clear_refund_and_the_cap() {
+        let genesis = |extra: &str| {
+            format!(
+                r#"{{"config":{{"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+                "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+                "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+                "terminalTotalDifficulty":0,"shanghaiTime":0,"cancunTime":0,"pragueTime":0,
+                "osakaTime":0,"amsterdamTime":10{extra}}},
+                "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+                "difficulty":"0x0","mixHash":"0x{z}","coinbase":"0x{a}","alloc":{{}},
+                "baseFeePerGas":"0x7"}}"#,
+                z = "0".repeat(64),
+                a = "0".repeat(40),
+            )
+        };
+        let spec =
+            xone_chainspec::ChainSpec::from_genesis_json(&genesis(r#","eip3298Time":20"#)).unwrap();
+        let plain = xone_chainspec::ChainSpec::from_genesis_json(&genesis("")).unwrap();
+        let clear = |r: &XdcRules| gas::gas_params(r).sstore_clearing_slot_refund();
+        // Amsterdam before the row: the EIP-8038 schedule and the EIP-3529 cap
+        let before = rules_at(&spec, 1, 15, U256::ZERO).unwrap();
+        assert!(!before.eip3298);
+        assert_eq!((before.max_refund_quotient, clear(&before)), (5, 11_616));
+        // from the row: no clear refund, and a quotient of 1 (the cap is all gas used)
+        let on = rules_at(&spec, 1, 20, U256::ZERO).unwrap();
+        assert!(on.eip3298);
+        assert_eq!((on.max_refund_quotient, clear(&on)), (1, 0));
+        // the other refund rows stay (the EIP-8038 STORAGE_WRITE reversal)
+        let p = gas::gas_params(&on);
+        assert_eq!(
+            p.sstore_reset_refund(),
+            gas::gas_params(&before).sstore_reset_refund()
+        );
+        assert_eq!(
+            p.sstore_set_refund(),
+            gas::gas_params(&before).sstore_set_refund()
+        );
+        // a chain without the row never has it
+        assert!(!rules_at(&plain, 1, 1_000, U256::ZERO).unwrap().eip3298);
+        // XDC rules never have it
+        let apothem = xone_chainspec::Network::Apothem.spec();
+        assert!(!rules(&apothem, 10).unwrap().eip3298);
+    }
+
+    #[test]
+    fn bogota_runs_the_hegota0_frame_profile() {
+        let genesis = |extra: &str| {
+            format!(
+                r#"{{"config":{{"chainId":1,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+                "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+                "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+                "terminalTotalDifficulty":0,"shanghaiTime":0,"cancunTime":0,"pragueTime":0,
+                "osakaTime":0,"amsterdamTime":0,"bogotaTime":0{extra}}},
+                "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+                "difficulty":"0x0","mixHash":"0x{z}","coinbase":"0x{a}","alloc":{{}},
+                "baseFeePerGas":"0x7"}}"#,
+                z = "0".repeat(64),
+                a = "0".repeat(40),
+            )
+        };
+        let bogota = xone_chainspec::ChainSpec::from_genesis_json(&genesis("")).unwrap();
+        let r = rules_at(&bogota, 1, 10, U256::ZERO).unwrap();
+        // an Ethereum-rules chain at the Bogota fork runs EIP-8141 as hegota-devnet-0 defines it
+        use crate::frame::Profile;
+        assert!(r.bogota && r.hegota0 && r.proof_frames);
+        assert_eq!(r.frame_profile(), Profile::Hegota0);
+        assert_eq!(frame_profile(&bogota, 1, 10), Profile::Hegota0);
+        // the 160-bit leanSPHINCS set is a genesis choice; the address table does not change
+        let next = xone_chainspec::ChainSpec::from_genesis_json(&genesis(
+            r#","xoneLeanSphincsSet":"160""#,
+        ))
+        .unwrap();
+        let r = rules_at(&next, 1, 10, U256::ZERO).unwrap();
+        assert_eq!(r.frame_profile(), Profile::Hegota0Lean160);
+        assert_eq!(frame_profile(&next, 1, 10), Profile::Hegota0Lean160);
+        assert_eq!(Profile::Hegota0Lean160.lean_sphincs().signature_len, 6_772);
+        assert_eq!(Profile::Hegota0.lean_sphincs().signature_len, 5_646);
+        let same = xone_chainspec::ChainSpec::from_genesis_json(&genesis(
+            r#","xoneLeanSphincsSet":"144""#,
+        ))
+        .unwrap();
+        assert_eq!(frame_profile(&same, 1, 10), Profile::Hegota0);
+        for bad in [
+            r#","xoneLeanSphincsSet":"192""#,
+            r#","xoneLeanSphincsSet":160"#,
+        ] {
+            assert!(
+                xone_chainspec::ChainSpec::from_genesis_json(&genesis(bad)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn hoodi_bpo_forks_set_the_blob_fee_fraction() {
         let hoodi = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
         let at = |t| {
@@ -532,5 +896,84 @@ mod ethereum_rules_tests {
         // A Hive time fork must not leak onto a built-in XDC spec (`eip7910` is None).
         assert!(!s.is_shanghai_at(1, u64::MAX));
         assert!(!s.is_cancun_at(1, u64::MAX));
+    }
+
+    /// EIP-7709 follows the devnet row `eip7709Time` on an Ethereum genesis, and is never on a
+    /// built-in network or under XDC rules.
+    #[test]
+    fn eip7709_follows_its_devnet_row() {
+        let genesis = |extra: &str| {
+            format!(
+                r#"{{"config":{{"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+                "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+                "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+                "terminalTotalDifficulty":0,"shanghaiTime":0,"cancunTime":0,"pragueTime":0{extra}}},
+                "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+                "difficulty":"0x0","mixHash":"0x{z}","coinbase":"0x{a}","alloc":{{}},
+                "baseFeePerGas":"0x7"}}"#,
+                z = "0".repeat(64),
+                a = "0".repeat(40),
+            )
+        };
+        let on = |g: &str, t| {
+            let s = xone_chainspec::ChainSpec::from_genesis_json(&genesis(g)).unwrap();
+            rules_at(&s, 1, t, U256::ZERO).unwrap().eip7709
+        };
+        assert!(!on("", 1 << 40));
+        assert!(!on(r#","eip7709Time":100"#, 99));
+        assert!(on(r#","eip7709Time":100"#, 100));
+        let hoodi = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
+        assert!(!rules_at(&hoodi, 1, u64::MAX, U256::ZERO).unwrap().eip7709);
+        let xdc = rules_at(&xone_chainspec::mainnet(), 1 << 40, u64::MAX, U256::ONE).unwrap();
+        assert!(!xdc.eip7709);
+    }
+
+    /// EIP-8116 follows the devnet row `eip8116Time` on an Ethereum genesis at Amsterdam, and is
+    /// never on a built-in network or under XDC rules.
+    #[test]
+    fn eip8116_follows_its_devnet_row() {
+        let genesis = |extra: &str| {
+            format!(
+                r#"{{"config":{{"chainId":1337,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,
+                "eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,
+                "istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,
+                "terminalTotalDifficulty":0,"shanghaiTime":0,"cancunTime":0,"pragueTime":0,
+                "osakaTime":0,"amsterdamTime":0{extra}}},
+                "nonce":"0x0","timestamp":"0x0","extraData":"0x","gasLimit":"0x1c9c380",
+                "difficulty":"0x0","mixHash":"0x{z}","coinbase":"0x{a}","alloc":{{}},
+                "baseFeePerGas":"0x7"}}"#,
+                z = "0".repeat(64),
+                a = "0".repeat(40),
+            )
+        };
+        let on = |g: &str, t| {
+            let s = xone_chainspec::ChainSpec::from_genesis_json(&genesis(g)).unwrap();
+            rules_at(&s, 1, t, U256::ZERO).unwrap().eip8116
+        };
+        assert!(!on("", 1 << 40));
+        assert!(!on(r#","eip8116Time":100"#, 99));
+        assert!(on(r#","eip8116Time":100"#, 100));
+        let hoodi = xone_chainspec::EthereumNetwork::Hoodi.spec().unwrap();
+        assert!(!rules_at(&hoodi, 1, u64::MAX, U256::ZERO).unwrap().eip8116);
+        let xdc = rules_at(&xone_chainspec::mainnet(), 1 << 40, u64::MAX, U256::ONE).unwrap();
+        assert!(!xdc.eip8116);
+    }
+
+    /// XDC rules run EIP-8141 and EIP-7851 from a custom genesis `bogotaTime`, and never on
+    /// a built-in XDC network.
+    #[test]
+    fn xdc_rules_follow_a_custom_bogota_time() {
+        let flags = |r: &XdcRules| (r.bogota, r.proof_frames, r.hegota0, r.set_self_delegate);
+        let r = rules_at(&xone_chainspec::mainnet(), 1 << 40, u64::MAX, U256::ONE).unwrap();
+        assert_eq!(flags(&r), (false, false, false, false));
+        let mut g: serde_json::Value =
+            serde_json::from_str(xone_chainspec::Network::Net2040.genesis_json()).unwrap();
+        g["config"]["bogotaTime"] = 1_000u64.into();
+        let s = xone_chainspec::ChainSpec::from_genesis_json(&g.to_string()).unwrap();
+        let before = rules_at(&s, 30_000, 999, U256::ONE).unwrap();
+        assert_eq!(flags(&before), (false, false, false, false));
+        let at = rules_at(&s, 30_000, 1_000, U256::ONE).unwrap();
+        assert!(!at.ethereum_rules);
+        assert_eq!(flags(&at), (true, true, true, true));
     }
 }

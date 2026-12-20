@@ -2,20 +2,37 @@
 //! protocol in its XDC versions 100 (bare framing) and 101 (request-id framing) without ForkID,
 //! BFT message gossip, peer scoring and trusted peers. Spec pages: `spec/net/`.
 //!
-//! Everything that can be pure is pure (codecs, discovery, gossip, admission, scoring); the
-//! only tasks are the per-peer sessions in [`peers`]. No global state: every clock reading is
-//! passed in or taken from the owning value.
+//! Everything that can be pure is pure (codecs, discovery, gossip, admission, scoring); among
+//! those parts the only tasks are the per-peer sessions in [`peers`], and every clock reading is
+//! passed in or taken from the owning value. Two parts are not pure: [`nat::probe`] and the
+//! [`enrtree`] DNS resolver do blocking network I/O with their own deadlines, so call them off
+//! the async runtime; `enrtree` also keeps one process-wide counter for DNS transaction ids.
 #![forbid(unsafe_code)]
 
 pub mod asmap;
 pub mod bft_gossip;
 pub mod disc_meter;
 pub mod discv4;
+#[cfg(feature = "rlpx-pq")]
+pub mod ecies_pq;
+pub mod enr_client;
 pub mod enrtree;
 pub mod eth;
 pub mod nat;
 pub mod netrestrict;
 pub mod peers;
+/// Devnet-only epoch proof messages (0xe6..=0xe8) and their relay rules.
+#[cfg(feature = "pq-devnet")]
+pub mod pq_epoch_proof;
+/// Devnet-only peer-session handling of the PQ consensus messages.
+#[cfg(feature = "pq-devnet")]
+pub mod pq_gossip;
+/// Devnet-only consensus sidecar (0xe5) codec and retention store.
+#[cfg(feature = "pq-devnet")]
+pub mod pq_sidecar;
+/// Devnet-only announce-and-fetch gossip state for PQ votes and timeouts.
+#[cfg(feature = "pq-devnet")]
+pub mod pq_vote_fetch;
 pub mod rlpx;
 pub mod socks5;
 

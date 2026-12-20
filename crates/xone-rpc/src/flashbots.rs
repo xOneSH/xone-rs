@@ -8,12 +8,19 @@
 //! ([`crate::api::StateApi::validate_block`]: parent, window, gas limit, header, execution, roots)
 //! and last the proposer payment. `--builder.disallow` is Reth's disallow list: a JSON array of
 //! addresses; a block whose fee recipient, sender or recipient is listed is refused.
+//!
+//! V6 is the Gloas (EIP-7732) submission: the V5 checks, plus the Gloas `ExecutionPayload` fields
+//! `block_access_list` (EIP-7928, its keccak is the header commitment) and `slot_number`
+//! (EIP-7843), and the EIP-8282 builder requests in `execution_requests`. V3 to V5 parse and
+//! answer exactly as before. Gloas names are read at ethereum/consensus-specs commit
+//! `4285d8aeeb2da9b19fa0eb2c80240671601be2ba`, `specs/gloas/beacon-chain.md` (line ranges at
+//! each definition below).
 
 use crate::api::{BlockCheckArgs, BlockChecked};
 use crate::engine::{decode_bloom, decode_bytes, encode_withdrawal, tx_root, withdrawals_root};
 use crate::server::{Cost, Ctx, Registry};
 use crate::types::{parse_hash, Params, RpcError};
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use xone_primitives::Header;
@@ -75,11 +82,8 @@ pub fn register(r: &mut Registry) {
     r.add("flashbots_validateBuilderSubmissionV5", Cost::C3, |c, p| {
         validate(c, p, 5)
     });
-    r.add("flashbots_validateBuilderSubmissionV6", Cost::C0, |_, _| {
-        Err(RpcError::internal(
-            "flashbots_validateBuilderSubmissionV6 is not served: the Gloas builder deposit and exit \
-             requests of ExecutionRequestsV5 have no final encoding yet",
-        ))
+    r.add("flashbots_validateBuilderSubmissionV6", Cost::C3, |c, p| {
+        validate(c, p, 6)
     });
 }
 
@@ -215,6 +219,33 @@ pub fn parse_payload(
     parent_beacon_root: B256,
     requests: Option<&[Bytes]>,
 ) -> Result<Payload, RpcError> {
+    parse_payload_at(o, parent_beacon_root, requests, false)
+}
+
+/// The Gloas `ExecutionPayload` fields (consensus-specs `4285d8ae`, `specs/gloas/beacon-chain.md`
+/// lines 1002-1032 `ExecutionPayload`, lines 466-475 `BlockAccessList`): `block_access_list` (EIP-7928, SSZ `ProgressiveList[Byte]`, hex in JSON)
+/// and `slot_number` (EIP-7843, `Uint64`, a quoted decimal). Both are required. Returns the
+/// header's `block_access_list_hash` (keccak of the list, as `engine_newPayload` computes it)
+/// and `slot_number`.
+pub fn gloas_fields(o: &Map<String, Value>) -> Result<(B256, u64), RpcError> {
+    let bal = decode_bytes(st(o, GLOAS_PAYLOAD_KEYS[0])?)?;
+    Ok((keccak256(&bal), dec(o, GLOAS_PAYLOAD_KEYS[1])?))
+}
+
+/// [`parse_payload`], and with `gloas` (V6 only) also the Gloas payload fields. Without `gloas`
+/// the payload is read exactly as V3 to V5 always read it.
+pub fn parse_payload_at(
+    o: &Map<String, Value>,
+    parent_beacon_root: B256,
+    requests: Option<&[Bytes]>,
+    gloas: bool,
+) -> Result<Payload, RpcError> {
+    let (block_access_list_hash, slot_number) = if gloas {
+        let (h, s) = gloas_fields(o)?;
+        (Some(h), Some(s))
+    } else {
+        (None, None)
+    };
     let transactions = hex_list(o, "transactions", 0)?;
     let mut withdrawals = Vec::new();
     let mut withdrawn = Vec::new();
@@ -250,17 +281,16 @@ pub fn parse_payload(
         validators: Bytes::new(),
         validator: Bytes::new(),
         penalties: Bytes::new(),
-        ethereum_layout: true,
+        layout: xone_primitives::HeaderLayout::Ethereum,
         base_fee: Some(dec_u256(o, "base_fee_per_gas")?),
         withdrawals_hash: Some(withdrawals_root(&withdrawals)),
         blob_gas_used: Some(dec(o, "blob_gas_used")?),
         excess_blob_gas: Some(dec(o, "excess_blob_gas")?),
         parent_beacon_root: Some(parent_beacon_root),
         requests_hash: requests.map(xone_executor::requests::requests_hash),
-        block_access_list_hash: None,
-        slot_number: None,
+        block_access_list_hash,
+        slot_number,
         next_validators: Bytes::new(),
-        subnet_layout: false,
     };
     Ok(Payload {
         header,
@@ -274,9 +304,26 @@ pub fn parse_payload(
     })
 }
 
+/// The Gloas `ExecutionPayload` keys V6 adds, in container order: consensus-specs
+/// `4285d8aeeb2da9b19fa0eb2c80240671601be2ba`, `specs/gloas/beacon-chain.md` lines 1002-1032
+/// (`ExecutionPayload`; `block_access_list` is the `BlockAccessList` of lines 466-475).
+pub const GLOAS_PAYLOAD_KEYS: [&str; 2] = ["block_access_list", "slot_number"];
+/// Electra `ExecutionRequests` keys, request types 0x00 to 0x02 (beacon-APIs
+/// `types/electra/execution_requests.yaml`, which builder-specs v0.6.1 references for its bid).
+pub const ELECTRA_REQUEST_KEYS: [&str; 3] = ["deposits", "withdrawals", "consolidations"];
+/// Gloas `ExecutionRequests` keys for EIP-8282, request types 0x03 and 0x04: consensus-specs
+/// `4285d8aeeb2da9b19fa0eb2c80240671601be2ba`, `specs/gloas/beacon-chain.md` lines 1034-1048
+/// (`ExecutionRequests`), 752-760 (`BuilderDepositRequest`), 762-768 (`BuilderExitRequest`) and
+/// 2159-2178 (`get_execution_requests_list`). builder-specs v0.6.1 has no Gloas types, so the
+/// consensus-specs container fixes the names.
+pub const GLOAS_REQUEST_KEYS: [&str; 2] = ["builder_deposits", "builder_exits"];
+
 /// Electra `ExecutionRequestsV4` as EIP-7685 requests: each non-empty list is its type byte and
 /// the concatenated SSZ containers (deposit 192 bytes, withdrawal 76, consolidation 116).
-pub fn encode_requests(o: &Map<String, Value>) -> Result<Vec<Bytes>, RpcError> {
+/// With `gloas` (V6 only), EIP-8282 adds type 0x03 builder deposits (184 bytes) and type 0x04
+/// builder exits (68 bytes) under [`GLOAS_REQUEST_KEYS`]; without it those keys are refused as
+/// unknown, as before.
+pub fn encode_requests(o: &Map<String, Value>, gloas: bool) -> Result<Vec<Bytes>, RpcError> {
     let list = |k: &str| -> Result<Vec<&Map<String, Value>>, RpcError> {
         match o.get(k) {
             None | Some(Value::Null) => Ok(vec![]),
@@ -290,10 +337,11 @@ pub fn encode_requests(o: &Map<String, Value>) -> Result<Vec<Bytes>, RpcError> {
             Some(_) => Err(RpcError::invalid_params(format!("{k}: expected an array"))),
         }
     };
-    if let Some(k) = o
-        .keys()
-        .find(|k| !["deposits", "withdrawals", "consolidations"].contains(&k.as_str()))
-    {
+    if let Some(k) = o.keys().find(|k| {
+        let ok = ELECTRA_REQUEST_KEYS.contains(&k.as_str())
+            || (gloas && GLOAS_REQUEST_KEYS.contains(&k.as_str()));
+        !ok
+    }) {
         return Err(RpcError::invalid_params(format!(
             "unknown field `{k}` in execution_requests"
         )));
@@ -334,6 +382,24 @@ pub fn encode_requests(o: &Map<String, Value>) -> Result<Vec<Bytes>, RpcError> {
         consolidations.push(b);
     }
     push(2, consolidations);
+    if gloas {
+        let mut bd = Vec::new();
+        for d in list(GLOAS_REQUEST_KEYS[0])? {
+            let mut b = fixed(d, "pubkey", 48)?.to_vec();
+            b.extend_from_slice(&fixed(d, "withdrawal_credentials", 32)?);
+            b.extend_from_slice(&dec(d, "amount")?.to_le_bytes());
+            b.extend_from_slice(&fixed(d, "signature", 96)?);
+            bd.push(b);
+        }
+        push(3, bd);
+        let mut be = Vec::new();
+        for e in list(GLOAS_REQUEST_KEYS[1])? {
+            let mut b = addr(e, "source_address")?.to_vec();
+            b.extend_from_slice(&fixed(e, "pubkey", 48)?);
+            be.push(b);
+        }
+        push(4, be);
+    }
     Ok(out)
 }
 
@@ -415,12 +481,15 @@ fn validate(c: &Ctx, p: &Params, version: u8) -> R {
     let registered_gas_limit = dec(req, "registered_gas_limit")?;
     let beacon_root = hash(req, "parent_beacon_block_root")?;
     let requests = if version >= 4 {
-        Some(encode_requests(obj(req, "execution_requests")?)?)
+        Some(encode_requests(
+            obj(req, "execution_requests")?,
+            version >= 6,
+        )?)
     } else {
         None
     };
     let ep = obj(req, "execution_payload")?;
-    let payload = parse_payload(ep, beacon_root, requests.as_deref())?;
+    let payload = parse_payload_at(ep, beacon_root, requests.as_deref(), version >= 6)?;
     let h = &payload.header;
     // V5: Reth `validate_message_against_payload`, before anything is decoded further
     let against = |claimed: B256| -> Result<(), RpcError> {
@@ -455,11 +524,12 @@ fn validate(c: &Ctx, p: &Params, version: u8) -> R {
         )));
     }
     let chain_id = spec.chain_id;
+    let profile = xone_evm::spec::frame_profile(spec, h.number, h.timestamp);
     let decoded: Vec<_> = payload
         .body
         .transactions
         .iter()
-        .map(|raw| xone_executor::tx::decode(raw, chain_id))
+        .map(|raw| xone_executor::tx::decode_in(raw, chain_id, None, true, profile))
         .collect::<Result<_, _>>()
         .map_err(|e| RpcError::invalid_params(format!("invalid transaction: {e}")))?;
     let in_block: Vec<B256> = decoded
@@ -507,6 +577,37 @@ fn validate(c: &Ctx, p: &Params, version: u8) -> R {
 
 #[cfg(test)]
 mod tests {
+    /// The names the V6 validation reads are the ones in conformance/epbs-pin.toml, and the commit
+    /// that the constants cite in their doc comments is the pinned one.
+    #[test]
+    fn epbs_names_match_the_conformance_pin() {
+        const PIN: &str = include_str!("../../../conformance/epbs-pin.toml");
+        let get = |key: &str| -> String {
+            let line = PIN
+                .lines()
+                .find(|l| l.split('=').next().is_some_and(|k| k.trim() == key))
+                .unwrap_or_else(|| panic!("{key} is not in conformance/epbs-pin.toml"));
+            line.split_once('=')
+                .unwrap()
+                .1
+                .trim()
+                .trim_matches('"')
+                .to_string()
+        };
+        let list = |keys: &[&str]| keys.join(",");
+        assert_eq!(get("gloas_payload_keys"), list(&GLOAS_PAYLOAD_KEYS));
+        assert_eq!(get("electra_request_keys"), list(&ELECTRA_REQUEST_KEYS));
+        assert_eq!(get("gloas_request_keys"), list(&GLOAS_REQUEST_KEYS));
+        let source = include_str!("flashbots.rs");
+        let commit = get("consensus_specs_commit");
+        assert_eq!(commit.len(), 40);
+        assert!(
+            source.contains(commit.as_str()),
+            "flashbots.rs cites another consensus-specs commit than the pin"
+        );
+        assert!(get("consensus_specs_file").ends_with("gloas/beacon-chain.md"));
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -531,14 +632,44 @@ mod tests {
             "consolidations": [{"source_address": format!("0x{}", "11".repeat(20)),
                 "source_pubkey": pk, "target_pubkey": pk}],
         });
-        let r = encode_requests(o.as_object().unwrap()).unwrap();
+        let r = encode_requests(o.as_object().unwrap(), false).unwrap();
         assert_eq!(r.len(), 2, "the empty withdrawal list is left out");
         assert_eq!((r[0][0], r[0].len()), (0, 1 + 192));
         assert_eq!(&r[0][1 + 80..1 + 88], &32_000_000_000u64.to_le_bytes());
         assert_eq!(&r[0][1 + 184..], &7u64.to_le_bytes());
         assert_eq!((r[1][0], r[1].len()), (2, 1 + 116));
         let bad = json!({"deposits": [], "builder_exits": []});
-        assert!(encode_requests(bad.as_object().unwrap()).is_err());
+        assert!(encode_requests(bad.as_object().unwrap(), false).is_err());
+    }
+
+    /// EIP-8282 (ethereum/EIPs master, see conformance/UPSTREAM.md): builder deposit request is
+    /// type 0x03 with 184-byte records (pubkey 48, credentials 32 with 0xB0 prefix, amount u64 LE
+    /// in the request data, signature 96); builder exit is type 0x04 with 68-byte records
+    /// (source address 20, pubkey 48). Maximums per block: 64 deposits, 16 exits.
+    #[test]
+    fn builder_requests_encode_as_eip8282() {
+        let pk = format!("0x{}", "aa".repeat(48));
+        let wc = format!("0xb0{}{}", "00".repeat(11), "22".repeat(20));
+        let o = json!({
+            "builder_deposits": [{"pubkey": pk, "withdrawal_credentials": wc,
+                "amount": "1000000000", "signature": format!("0x{}", "cc".repeat(96))}],
+            "builder_exits": [
+                {"source_address": format!("0x{}", "11".repeat(20)), "pubkey": pk},
+                {"source_address": format!("0x{}", "33".repeat(20)), "pubkey": pk}],
+        });
+        let r = encode_requests(o.as_object().unwrap(), true).unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0][0], r[0].len()), (3, 1 + 184));
+        assert_eq!(r[0][1 + 48], 0xb0);
+        assert_eq!(&r[0][1 + 80..1 + 88], &1_000_000_000u64.to_le_bytes());
+        assert_eq!(&r[0][1 + 88..], &[0xcc; 96][..]);
+        assert_eq!((r[1][0], r[1].len()), (4, 1 + 2 * 68));
+        assert_eq!(&r[1][1..21], &[0x11; 20][..]);
+        assert_eq!(&r[1][1 + 68..1 + 88], &[0x33; 20][..]);
+        // short pubkey is refused
+        let bad = json!({"builder_exits": [{"source_address": format!("0x{}", "11".repeat(20)),
+            "pubkey": "0xaa"}]});
+        assert!(encode_requests(bad.as_object().unwrap(), true).is_err());
     }
 
     #[test]
@@ -585,6 +716,7 @@ mod tests {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         }
     }
@@ -647,5 +779,172 @@ mod tests {
         let mut quoted = ep.clone();
         quoted["block_number"] = json!("0x14");
         assert!(parse_payload(quoted.as_object().unwrap(), B256::ZERO, None).is_err());
+    }
+
+    /// A Gloas beacon-JSON `ExecutionPayload`: the Electra fields plus `block_access_list` (an
+    /// empty RLP list here) and `slot_number`.
+    fn gloas_payload() -> Value {
+        let z = format!("0x{}", "00".repeat(32));
+        json!({"parent_hash": z, "fee_recipient": format!("0x{}", "fe".repeat(20)),
+            "state_root": z, "receipts_root": z, "logs_bloom": format!("0x{}", "00".repeat(256)),
+            "prev_randao": z, "block_number": "20", "gas_limit": "30000000", "gas_used": "0",
+            "timestamp": "1700000000", "extra_data": "0x", "base_fee_per_gas": "7",
+            "block_hash": z, "transactions": [], "blob_gas_used": "0", "excess_blob_gas": "0",
+            "withdrawals": [], "block_access_list": "0xc0", "slot_number": "42"})
+    }
+
+    #[test]
+    fn v6_payload_parses_gloas_fields_into_the_header() {
+        assert_eq!(GLOAS_PAYLOAD_KEYS, ["block_access_list", "slot_number"]);
+        let ep = gloas_payload();
+        let o = ep.as_object().unwrap();
+        let p = parse_payload_at(o, B256::ZERO, Some(&[]), true).unwrap();
+        assert_eq!(p.header.block_access_list_hash, Some(keccak256([0xc0])));
+        assert_eq!(p.header.slot_number, Some(42));
+        // both fields are header commitments, so they change the block hash
+        let pre = parse_payload_at(o, B256::ZERO, Some(&[]), false).unwrap();
+        assert_ne!(p.header.hash(), pre.header.hash());
+        for k in GLOAS_PAYLOAD_KEYS {
+            let mut m = o.clone();
+            m.remove(k);
+            let err = parse_payload_at(&m, B256::ZERO, Some(&[]), true).err();
+            assert_eq!(err.map(|e| e.code), Some(-32602), "{k}");
+        }
+        // beacon-API JSON: the slot is a quoted decimal, not a hex quantity
+        let mut hex_slot = o.clone();
+        hex_slot.insert("slot_number".into(), json!("0x2a"));
+        assert!(parse_payload_at(&hex_slot, B256::ZERO, Some(&[]), true).is_err());
+        let mut bad_bal = o.clone();
+        bad_bal.insert("block_access_list".into(), json!("0xzz"));
+        assert!(parse_payload_at(&bad_bal, B256::ZERO, Some(&[]), true).is_err());
+    }
+
+    #[test]
+    fn v3_to_v5_payload_and_requests_parse_as_before() {
+        let ep = gloas_payload();
+        let o = ep.as_object().unwrap();
+        let mut electra = o.clone();
+        for k in GLOAS_PAYLOAD_KEYS {
+            electra.remove(k);
+        }
+        // the V3-V5 reader ignores the Gloas keys, as it always did, and sets neither field
+        let a = parse_payload(o, B256::ZERO, Some(&[])).unwrap();
+        let b = parse_payload(&electra, B256::ZERO, Some(&[])).unwrap();
+        assert_eq!(a.header, b.header);
+        assert_eq!(a.header.hash(), b.header.hash());
+        assert_eq!(
+            (a.header.block_access_list_hash, a.header.slot_number),
+            (None, None)
+        );
+        let c = parse_payload_at(&electra, B256::ZERO, Some(&[]), false).unwrap();
+        assert_eq!(c.header, b.header);
+        // golden EIP-7685 bytes for the Electra requests (V4/V5)
+        let pk = format!("0x{}", "aa".repeat(48));
+        let reqs = json!({
+            "deposits": [{"pubkey": pk, "withdrawal_credentials": format!("0x{}", "bb".repeat(32)),
+                "amount": "32000000000", "signature": format!("0x{}", "cc".repeat(96)), "index": "7"}],
+            "withdrawals": [],
+            "consolidations": [{"source_address": format!("0x{}", "11".repeat(20)),
+                "source_pubkey": pk, "target_pubkey": pk}],
+        });
+        let hex =
+            |r: &[Bytes]| -> Vec<String> { r.iter().map(alloy_primitives::hex::encode).collect() };
+        let golden = vec![
+            format!(
+                "00{}{}0040597307000000{}0700000000000000",
+                "aa".repeat(48),
+                "bb".repeat(32),
+                "cc".repeat(96)
+            ),
+            format!("02{}{}", "11".repeat(20), "aa".repeat(96)),
+        ];
+        for gloas in [false, true] {
+            assert_eq!(
+                hex(&encode_requests(reqs.as_object().unwrap(), gloas).unwrap()),
+                golden,
+                "gloas {gloas}"
+            );
+        }
+        // V4/V5 still refuse the EIP-8282 keys, with the same message
+        for k in GLOAS_REQUEST_KEYS {
+            let mut m = Map::new();
+            m.insert(k.to_owned(), json!([]));
+            assert_eq!(
+                encode_requests(&m, false).unwrap_err().message,
+                format!("unknown field `{k}` in execution_requests")
+            );
+            assert!(encode_requests(&m, true).is_ok());
+        }
+    }
+
+    /// Reads EIP-7685 requests back into beacon-API `ExecutionRequests` JSON.
+    fn decode_requests(reqs: &[Bytes]) -> Value {
+        let h = |b: &[u8]| format!("0x{}", alloy_primitives::hex::encode(b));
+        let le = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap()).to_string();
+        let mut m = Map::new();
+        for r in reqs {
+            let (ty, body) = (r[0], &r[1..]);
+            let (key, size) = match ty {
+                0 => (ELECTRA_REQUEST_KEYS[0], 192),
+                1 => (ELECTRA_REQUEST_KEYS[1], 76),
+                2 => (ELECTRA_REQUEST_KEYS[2], 116),
+                3 => (GLOAS_REQUEST_KEYS[0], 184),
+                4 => (GLOAS_REQUEST_KEYS[1], 68),
+                _ => panic!("request type {ty}"),
+            };
+            assert_eq!(body.len() % size, 0, "{key}");
+            let items: Vec<Value> = body
+                .chunks(size)
+                .map(|c| match ty {
+                    0 => json!({"pubkey": h(&c[..48]), "withdrawal_credentials": h(&c[48..80]),
+                        "amount": le(&c[80..88]), "signature": h(&c[88..184]), "index": le(&c[184..])}),
+                    1 => json!({"source_address": h(&c[..20]), "validator_pubkey": h(&c[20..68]),
+                        "amount": le(&c[68..])}),
+                    2 => json!({"source_address": h(&c[..20]), "source_pubkey": h(&c[20..68]),
+                        "target_pubkey": h(&c[68..])}),
+                    3 => json!({"pubkey": h(&c[..48]), "withdrawal_credentials": h(&c[48..80]),
+                        "amount": le(&c[80..88]), "signature": h(&c[88..])}),
+                    _ => json!({"source_address": h(&c[..20]), "pubkey": h(&c[20..])}),
+                })
+                .collect();
+            m.insert(key.to_owned(), Value::Array(items));
+        }
+        Value::Object(m)
+    }
+
+    /// consensus-specs `4285d8ae` `specs/gloas/beacon-chain.md` (lines 1034-1048, 752-768,
+    /// 2159-2178): `ExecutionRequests` gains
+    /// `builder_deposits` (`BuilderDepositRequest`: pubkey, withdrawal_credentials, amount,
+    /// signature) and `builder_exits` (`BuilderExitRequest`: source_address, pubkey), listed as
+    /// request types 0x03 and 0x04 by `get_execution_requests_list`.
+    #[test]
+    fn builder_request_keys_round_trip_with_consensus_specs_names() {
+        assert_eq!(
+            ELECTRA_REQUEST_KEYS,
+            ["deposits", "withdrawals", "consolidations"]
+        );
+        assert_eq!(GLOAS_REQUEST_KEYS, ["builder_deposits", "builder_exits"]);
+        let pk = format!("0x{}", "aa".repeat(48));
+        let a = |b: &str| format!("0x{}", b.repeat(20));
+        let input = json!({
+            "deposits": [{"pubkey": pk, "withdrawal_credentials": format!("0x{}", "bb".repeat(32)),
+                "amount": "32000000000", "signature": format!("0x{}", "cc".repeat(96)), "index": "7"}],
+            "withdrawals": [{"source_address": a("12"), "validator_pubkey": pk, "amount": "5"}],
+            "consolidations": [{"source_address": a("11"), "source_pubkey": pk, "target_pubkey": pk}],
+            "builder_deposits": [{"pubkey": pk,
+                "withdrawal_credentials": format!("0xb0{}{}", "00".repeat(11), "22".repeat(20)),
+                "amount": "1000000000", "signature": format!("0x{}", "dd".repeat(96))}],
+            "builder_exits": [{"source_address": a("33"), "pubkey": pk},
+                {"source_address": a("44"), "pubkey": pk}],
+        });
+        let r = encode_requests(input.as_object().unwrap(), true).unwrap();
+        assert_eq!(r.iter().map(|b| b[0]).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+        assert_eq!(decode_requests(&r), input);
+        // and once more through the encoder
+        let again = decode_requests(&r);
+        assert_eq!(
+            encode_requests(again.as_object().unwrap(), true).unwrap(),
+            r
+        );
     }
 }

@@ -92,11 +92,28 @@ pub fn register(r: &mut Registry) {
     }
     r.add("xdc_getStateHealStatus", Cost::C0, heal_status);
     r.add("xdc_getBalanceChanges", Cost::C2, balance_changes);
+    r.add("xdc_pqPolicy", Cost::C0, pq_policy);
     r.add(
         "xdc_getBlockExecutionOutcomes",
         Cost::C3,
         execution_outcomes,
     );
+}
+
+/// `xdc_pqPolicy()` (an xOne extension): the chain PQ policy row of the genesis (`xonePqPolicy`)
+/// as the node checked it at start, with its `policyHash` and the current head; null when the chain
+/// has no row. Nothing is read from state.
+fn pq_policy(c: &Ctx, _: &Params) -> R {
+    let head = c.be.chain.head().0;
+    Ok(match c.be.chain.spec().pq_policy() {
+        None => Value::Null,
+        Some(p) => {
+            let mut v = p.to_json();
+            v["head"] = json!(head);
+            v["schedule"] = crate::pq_json::pq_schedule_view(c.be.chain.spec());
+            v
+        }
+    })
 }
 
 /// The most blocks one `xdc_getBlockExecutionOutcomes` answer covers.
@@ -189,7 +206,7 @@ fn execution_outcomes(c: &Ctx, p: &Params) -> R {
 pub(crate) type BalanceChange = (Address, Option<WideBalance>, Option<WideBalance>);
 
 /// The balance changes of block `hash` (number `n`) against its parent's state, from the block's
-/// state diff, with the header. Shared by `xdc_getBalanceChanges` and `reth_getBalanceChangesInBlock`.
+/// state diff, with the header. Shared by `xdc_getBalanceChanges` and `erigon_getBalanceChangesInBlock`.
 pub(crate) fn balance_diff(
     c: &Ctx,
     n: u64,

@@ -1,6 +1,6 @@
 # The `XDPoS` RPC namespace
 
-Oracle: geth-XDC at `conformance/PIN` (`6fc8e8c2`). Code: `crates/xone-rpc/src/xdpos.rs`. Vectors: `conformance/vectors/rpc/<network>/XDPoS_*.jsonl`, recorded from the archives by `conformance/vectors/rpc/build/build.py` and replayed by `conformance/rpc-parity`.
+Oracle: geth-XDC at `conformance/PIN` (`6fc8e8c2`). Code: `crates/xone-rpc/src/xdpos.rs`. Vectors: `conformance/vectors/rpc/<network>/XDPoS_*.jsonl`, recorded from the archives by `conformance/vectors/rpc/built/build.py` and replayed by `conformance/rpc-parity`.
 
 ## Names
 

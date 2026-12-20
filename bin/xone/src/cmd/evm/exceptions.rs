@@ -25,6 +25,10 @@ const MAP: &[(&str, &str)] = &[
         "TransactionException.GASLIMIT_PRICE_PRODUCT_OVERFLOW",
     ),
     (
+        "overflow payment",
+        "TransactionException.GASLIMIT_PRICE_PRODUCT_OVERFLOW",
+    ),
+    (
         "call gas cost",
         "TransactionException.INTRINSIC_GAS_TOO_LOW",
     ),
@@ -62,6 +66,10 @@ const MAP: &[(&str, &str)] = &[
     ("empty blobs", "TransactionException.TYPE_3_TX_ZERO_BLOBS"),
     (
         "priority fee is greater",
+        "TransactionException.PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS",
+    ),
+    (
+        "max priority fee per gas higher",
         "TransactionException.PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS",
     ),
     (
@@ -335,6 +343,16 @@ mod tests {
             "TransactionException.INSUFFICIENT_ACCOUNT_FUNDS|TransactionException.INTRINSIC_GAS_TOO_LOW"
         ));
         assert!(!matches(e, "BlockException.INVALID_STATE_ROOT"));
+        // the executor's tip-above-fee-cap text (geth `preCheck` wording)
+        assert!(matches(
+            "transaction 0: max priority fee per gas higher than max fee per gas: address 0x1, maxPriorityFeePerGas: 1001, maxFeePerGas: 1000",
+            "TransactionException.PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS"
+        ));
+        // revm's gas-limit times gas-price overflow text
+        assert!(matches(
+            "transaction 0: transaction validation error: overflow payment in transaction",
+            "TransactionException.INSUFFICIENT_ACCOUNT_FUNDS|TransactionException.GASLIMIT_PRICE_PRODUCT_OVERFLOW"
+        ));
         // a retesteth name takes any rejection, as geth's runner does
         assert!(matches(
             "block 1: body: transaction root: header 0x1, computed 0x2",

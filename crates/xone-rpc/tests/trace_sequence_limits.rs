@@ -3,95 +3,25 @@
 //! items before the executor runs, and stream results into a size-checked buffer
 //! the same way `debug_traceBlockByNumber` does.
 
-use alloy_primitives::{Address, Bytes, B256, U256};
+mod common;
+use common::{ask, header, req, Chain, Cons, Pool};
+use xone_state::testkit::MemState;
+
+use alloy_primitives::{Bytes, B256};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
 };
-use xone_chainspec::ChainSpec;
-use xone_consensus::v1::snapshot::Snapshot;
-use xone_primitives::Header;
 use xone_rpc::{
     api::{
-        Backend, BlockView, CallFrame, CallOutput, CallRequest, ChainApi, ConsensusApi, EpochInfo,
-        MissedRounds, NetApi, NodeInfo, PoolApi, StateApi, TraceOut, Tracer,
+        Backend, CallFrame, CallOutput, CallRequest, NetApi, NodeInfo, StateApi, TraceOut, Tracer,
     },
     server::{Limits, Rpc},
     types::RpcError,
 };
-use xone_state::{Account, StateRead};
-use xone_sync::bootstrap::retention::{Class, Missing};
-
-struct Chain {
-    spec: ChainSpec,
-}
-
-fn header(n: u64) -> Header {
-    Header {
-        number: n,
-        ..Header::default()
-    }
-}
-
-impl ChainApi for Chain {
-    fn spec(&self) -> &ChainSpec {
-        &self.spec
-    }
-    fn head(&self) -> (u64, B256) {
-        (1, header(1).hash())
-    }
-    fn hash_by_number(&self, n: u64) -> Option<B256> {
-        (n <= 1).then(|| header(n).hash())
-    }
-    fn block(&self, hash: B256) -> Option<BlockView> {
-        let header = (0..=1).map(header).find(|h| h.hash() == hash)?;
-        Some(BlockView {
-            hash,
-            header,
-            txs: Vec::new(),
-            uncles: vec![],
-            raw: Bytes::from_static(&[0xc0]),
-            td: None,
-            withdrawals: None,
-        })
-    }
-    fn header(&self, hash: B256) -> Option<Header> {
-        self.block(hash).map(|b| b.header)
-    }
-    fn receipts(&self, _: B256) -> Option<Vec<Bytes>> {
-        Some(Vec::new())
-    }
-    fn tx_location(&self, _: B256) -> Option<(B256, u64)> {
-        None
-    }
-    fn history(&self, _: Class, _: u64) -> Result<(), Missing> {
-        Ok(())
-    }
-    fn syncing(&self) -> Option<(u64, u64, u64)> {
-        None
-    }
-    fn mining_as(&self) -> Option<Address> {
-        None
-    }
-    fn finalized(&self) -> Option<u64> {
-        None
-    }
-}
-
-struct EmptyState;
-
-impl StateRead for EmptyState {
-    fn account(&self, _: Address) -> Option<Account> {
-        None
-    }
-    fn storage(&self, _: Address, _: B256) -> U256 {
-        U256::ZERO
-    }
-}
+use xone_state::StateRead;
+use xone_sync::bootstrap::retention::Missing;
 
 struct St {
     runs: AtomicUsize,
@@ -102,7 +32,7 @@ struct St {
 
 impl StateApi for St {
     fn state(&self, _: B256, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing> {
-        f(&EmptyState);
+        f(&MemState::default());
         Ok(())
     }
     fn code(&self, _: B256) -> Option<Bytes> {
@@ -151,26 +81,6 @@ impl StateApi for St {
     }
 }
 
-struct Pool;
-
-impl PoolApi for Pool {
-    fn status(&self) -> (usize, usize) {
-        (0, 0)
-    }
-    fn content(&self) -> (BTreeMap<Address, Vec<Bytes>>, BTreeMap<Address, Vec<Bytes>>) {
-        Default::default()
-    }
-    fn add_raw(&self, _: &[u8]) -> Result<B256, String> {
-        Err("nonce too low".into())
-    }
-    fn pending_nonce(&self, _: Address) -> Option<u64> {
-        None
-    }
-    fn gas_price(&self) -> U256 {
-        U256::from(1u64)
-    }
-}
-
 struct Net;
 
 impl NetApi for Net {
@@ -213,35 +123,6 @@ impl NetApi for Net {
     }
 }
 
-struct Cons;
-
-impl ConsensusApi for Cons {
-    fn snapshot(&self, hash: B256) -> Result<Snapshot, RpcError> {
-        Ok(Snapshot::new(1, hash, []))
-    }
-    fn masternodes(&self, _: B256) -> Result<Vec<Address>, RpcError> {
-        Ok(Vec::new())
-    }
-    fn round(&self, _: B256) -> Result<u64, RpcError> {
-        Ok(0)
-    }
-    fn penalties(&self, _: B256) -> Result<Vec<Address>, RpcError> {
-        Ok(Vec::new())
-    }
-    fn standbynodes(&self, _: B256) -> Result<Vec<Address>, RpcError> {
-        Ok(Vec::new())
-    }
-    fn epoch_info(&self, _: u64) -> Result<EpochInfo, RpcError> {
-        Err(RpcError::server("no epoch"))
-    }
-    fn epoch_switches_between(&self, _: B256, _: B256) -> Result<Vec<u64>, RpcError> {
-        Ok(Vec::new())
-    }
-    fn missed_rounds(&self, _: B256) -> Result<MissedRounds, RpcError> {
-        Ok(MissedRounds::default())
-    }
-}
-
 fn rpc_with(limits: Limits, output_len: usize) -> (Arc<Rpc>, Arc<St>) {
     let st = Arc::new(St {
         runs: AtomicUsize::new(0),
@@ -250,9 +131,7 @@ fn rpc_with(limits: Limits, output_len: usize) -> (Arc<Rpc>, Arc<St>) {
     });
     let r = Rpc::new(
         Backend {
-            chain: Arc::new(Chain {
-                spec: xone_chainspec::apothem(),
-            }),
+            chain: Arc::new(Chain::with_blocks(xone_chainspec::apothem(), 1, Vec::new())),
             state: st.clone(),
             pool: Arc::new(Pool),
             net: Arc::new(Net),
@@ -261,18 +140,6 @@ fn rpc_with(limits: Limits, output_len: usize) -> (Arc<Rpc>, Arc<St>) {
         limits,
     );
     (r, st)
-}
-
-fn ask(r: &Rpc, body: Value) -> Value {
-    serde_json::from_slice(
-        &r.handle_bytes(body.to_string().as_bytes())
-            .expect("a response"),
-    )
-    .expect("json")
-}
-
-fn req(id: u64, method: &str, params: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 }
 
 fn items(n: usize) -> Value {
@@ -477,4 +344,65 @@ fn the_item_cap_follows_the_configured_limit() {
 #[test]
 fn the_default_item_cap_is_one_thousand() {
     assert_eq!(Limits::default().trace_items, 1_000);
+}
+
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    const METHODS: [&str; 2] = ["debug_traceCallMany", "debug_traceSequence"];
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        /// For any configured item cap (0 is no cap) and any list length, a
+        /// list longer than the cap is refused with `too many items` before the executor runs;
+        /// any other list is traced item for item.
+        #[test]
+        fn a_generated_list_is_refused_exactly_above_the_item_cap(
+            cap in 0usize..40,
+            n in 1usize..60,
+            m in 0usize..2,
+        ) {
+            let (r, st) = rpc_with(Limits { trace_items: cap, ..Limits::default() }, 0);
+            let v = ask(&r, req(1, METHODS[m], json!([items(n), "latest", tracer()])));
+            if cap != 0 && n > cap {
+                prop_assert_eq!(&v["error"]["code"], -32602, "{}", v);
+                prop_assert_eq!(&v["error"]["message"], &json!(format!("too many items: {n} > {cap}")));
+                prop_assert_eq!(st.runs.load(Ordering::SeqCst), 0);
+            } else {
+                prop_assert_eq!(v["result"].as_array().map(Vec::len), Some(n), "{}", v);
+            }
+        }
+
+        /// Each item's trace is charged to `response_bytes` as it arrives (its
+        /// encoded length plus one separator). For any cap, trace size and list length, a list
+        /// whose charge passes the cap is refused with -32003 and the run stops at the item
+        /// that crosses it; any other list is traced in full.
+        #[test]
+        fn a_generated_sequence_stops_at_the_item_that_crosses_the_response_cap(
+            cap in 64usize..40_000,
+            output_len in 0usize..3_000,
+            n in 1usize..120,
+            m in 0usize..2,
+        ) {
+            let (free, _) = rpc_with(Limits::default(), output_len);
+            let one = ask(&free, req(1, METHODS[m], json!([items(1), "latest", tracer()])));
+            let item = serde_json::to_vec(&one["result"][0]).unwrap().len() + 1;
+            let (r, st) = rpc_with(Limits { response_bytes: cap, ..Limits::default() }, output_len);
+            let v = ask(&r, req(1, METHODS[m], json!([items(n), "latest", tracer()])));
+            let traced = st.traced.load(Ordering::SeqCst);
+            if n * item > cap {
+                prop_assert_eq!(&v["error"]["code"], -32003, "{}", v);
+                prop_assert_eq!(traced, (cap / item + 1).min(n), "item of {} bytes, cap {}", item, cap);
+            } else {
+                prop_assert_eq!(traced, n);
+                if v.get("error").is_some() {
+                    prop_assert_eq!(&v["error"]["code"], -32003, "{}", v);
+                } else {
+                    prop_assert_eq!(v["result"].as_array().map(Vec::len), Some(n), "{}", v);
+                }
+            }
+        }
+    }
 }

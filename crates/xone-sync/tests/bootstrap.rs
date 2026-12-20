@@ -27,10 +27,10 @@ use xone_consensus::v2::{
     gap_snapshot, Error as V2Error,
 };
 use xone_primitives::{BlockInfo, BlockNonce, ExtraFieldsV2, Header, QuorumCert};
-use xone_state::{Account, StateRead};
+use xone_state::testkit::MemState;
 use xone_sync::bootstrap::{
-    pivot_plan, plan_at, verify_anchor, Anchor, AnchorError, Class, Context, Error, Missing,
-    Provenance, Retention, Rule, FORMAT_VERSION,
+    pivot_plan, plan_at, verify_anchor, walk_pins, Anchor, AnchorError, Class, Context, Error,
+    Missing, PinChain, PinSource, PinWalk, Provenance, Retention, Rule, FORMAT_VERSION,
 };
 
 const E: u64 = 900;
@@ -90,8 +90,7 @@ fn header_from_json(v: &Value) -> Header {
         requests_hash: opt(v, "requestsHash", |v, k| get!(v, k)),
         block_access_list_hash: opt(v, "blockAccessListHash", |v, k| get!(v, k)),
         slot_number: opt(v, "slotNumber", qty),
-        ethereum_layout: false,
-        subnet_layout: false,
+        layout: xone_primitives::HeaderLayout::Xdc,
         next_validators: Bytes::new(),
     }
 }
@@ -651,6 +650,515 @@ fn an_attacker_chain_under_an_honest_pin_is_refused() {
         verify_anchor(&spec, &evil, &ctx(&pins)),
         Err(AnchorError::NotPinned)
     );
+}
+
+/// The pin of the `--snap.pin-chain` tests: an epoch switch 460 blocks below a multiple of the
+/// epoch, so the gap block of the next switch (`PN + 460`) is walked.
+const PN: u64 = 85_000_040;
+const MID: u64 = 460;
+
+fn list_of(ks: &[Address]) -> Bytes {
+    ks.iter().flat_map(|a| a.0).collect::<Vec<u8>>().into()
+}
+
+fn addrs(ks: &[SigningKey]) -> Vec<Address> {
+    ks.iter().map(address_of).collect()
+}
+
+/// Two Apothem V2 epochs: the switch at `PN` (listing `old`), `MID - 1` blocks mined by `miners` in turn,
+/// then the next switch (listing `new`, penalising `penalties`) whose QC of its parent is signed
+/// by `signers`. Each header's state root is its number.
+fn two_epochs(
+    old: &[SigningKey],
+    new: &[Address],
+    penalties: &[Address],
+    signers: &[SigningKey],
+    miners: &[Address],
+) -> Vec<Header> {
+    let mut headers: Vec<Header> = Vec::new();
+    for i in 0..=MID {
+        let round = if i == MID { R0 + E } else { R0 + i };
+        let mut h = Header {
+            number: PN + i,
+            difficulty: U256::from(1),
+            coinbase: miners[usize::try_from(i).unwrap() % miners.len()],
+            state_root: B256::from(U256::from(PN + i)),
+            ..Header::default()
+        };
+        let mut qc = QuorumCert {
+            proposed_block_info: BlockInfo {
+                hash: B256::repeat_byte(1),
+                round: round - 1,
+                number: PN - 1,
+            },
+            signatures: vec![],
+            gap_number: 0,
+        };
+        if let Some(prev) = headers.last() {
+            h.parent_hash = prev.hash();
+            qc.proposed_block_info = BlockInfo {
+                hash: prev.hash(),
+                round: R0 + i - 1,
+                number: prev.number,
+            };
+            qc.gap_number = gap_snapshot::gap_number(PN, E, G).unwrap();
+        }
+        if i == MID {
+            let d = qc_digest(&qc);
+            qc.signatures = signers.iter().map(|k| sign(k, &d)).collect();
+            h.validators = list_of(new);
+            h.penalties = list_of(penalties);
+        }
+        if i == 0 {
+            h.validators = list_of(&addrs(old));
+        }
+        h.extra_data = ExtraFieldsV2 {
+            round,
+            quorum_cert: qc,
+        }
+        .encode_extra()
+        .into();
+        headers.push(h);
+    }
+    headers
+}
+
+/// Walks `headers` from the first; the gap block's pool is `pool`, and the root asked must be the
+/// gap header's.
+fn walk(headers: &[Header], pool: &[Address]) -> Result<(u64, B256), AnchorError> {
+    walk_in(&Network::Apothem.spec(), headers, pool)
+}
+
+fn walk_in(
+    spec: &ChainSpec,
+    headers: &[Header],
+    pool: &[Address],
+) -> Result<(u64, B256), AnchorError> {
+    let pin = (headers[0].number, headers[0].hash());
+    let mut c = PinChain::new(spec, pin, &headers[..1])?;
+    for h in &headers[1..] {
+        c.push(h, |g, root| {
+            assert_eq!(g, PN + MID - G);
+            assert_eq!(root, B256::from(U256::from(g)));
+            Ok(pool.to_vec())
+        })?;
+    }
+    Ok(c.switch())
+}
+
+/// `--snap.pin-chain`: an old pin authenticates a newer switch header through the linked
+/// run, as long as each switch on the way is certified by the list before it and names the list
+/// the proven 0x88 pool of its gap block seats.
+#[test]
+fn a_pin_authenticates_a_later_switch_through_a_certified_chain() {
+    let old = masters();
+    let new = addrs(&(10..19).map(key).collect::<Vec<_>>());
+    let miners = addrs(&old);
+    let good = two_epochs(&old, &new, &[], &old[..7], &miners);
+    let last = good.last().unwrap();
+    assert_eq!(walk(&good, &new), Ok((last.number, last.hash())));
+    // the next switch signed by another list, not by the pinned one: refused
+    let others: Vec<SigningKey> = (10..19).map(key).collect();
+    assert!(matches!(
+        walk(&two_epochs(&old, &new, &[], &others[..7], &miners), &new),
+        Err(AnchorError::ForgedCertificate(_))
+    ));
+    // too few of the pinned list
+    assert!(matches!(
+        walk(&two_epochs(&old, &new, &[], &old[..5], &miners), &new),
+        Err(AnchorError::ForgedCertificate(_))
+    ));
+    // a header that does not link
+    let mut broken = good.clone();
+    broken[2].parent_hash = B256::repeat_byte(5);
+    assert_eq!(walk(&broken, &new), Err(AnchorError::BrokenChain(PN + 2)));
+    // a pin that is not the first header
+    let spec = Network::Apothem.spec();
+    assert!(matches!(
+        PinChain::new(&spec, (PN, B256::repeat_byte(4)), &good[..1]),
+        Err(AnchorError::ProvenanceHeader { .. })
+    ));
+    // a pin that is not an epoch switch
+    assert_eq!(
+        PinChain::new(&spec, (PN + 1, good[1].hash()), &good[1..2]).err(),
+        Some(AnchorError::NotEpochSwitch(PN + 1))
+    );
+}
+
+/// Review finding: the QC of a switch header covers only its parent, so a peer can keep the real
+/// parent and QC and write its own list. The list must be the one the proven pool seats.
+#[test]
+fn a_pin_chain_refuses_a_switch_list_the_proven_pool_does_not_seat() {
+    let old = masters();
+    let new = addrs(&(10..19).map(key).collect::<Vec<_>>());
+    let attacker = addrs(&(20..29).map(key).collect::<Vec<_>>());
+    let miners = addrs(&old);
+    let miner = miners[0];
+    let list_err = |r: Result<(u64, B256), AnchorError>| matches!(r, Err(AnchorError::PinChainList { number, .. }) if number == PN + MID);
+    // the real parent and its real QC, the attacker's list
+    let forged = two_epochs(&old, &attacker, &[], &old[..7], &miners);
+    assert!(list_err(walk(&forged, &new)));
+    // a list cut short, or in another order
+    assert!(list_err(walk(
+        &two_epochs(&old, &new[..3], &[], &old[..7], &miners),
+        &new
+    )));
+    let mut turned = new.clone();
+    turned.swap(0, 1);
+    assert!(list_err(walk(
+        &two_epochs(&old, &turned, &[], &old[..7], &miners),
+        &new
+    )));
+    // penalties that drop the active miner to seat the attacker are refused
+    let mut pool = vec![miner];
+    pool.extend(&attacker);
+    assert!(list_err(walk(
+        &two_epochs(&old, &attacker, &[miner], &old[..7], &miners),
+        &pool
+    )));
+    // a penalty of an address that mined nothing is taken, the rest of the pool seated
+    let idle = address_of(&old[1]);
+    let mut pool = vec![idle];
+    pool.extend(&new);
+    let busy: Vec<Address> = miners.iter().copied().filter(|a| *a != idle).collect();
+    let ok = two_epochs(&old, &new, &[idle], &old[..7], &busy);
+    let last = ok.last().unwrap();
+    assert_eq!(walk(&ok, &pool), Ok((last.number, last.hash())));
+    // no proven pool: refused
+    let spec = Network::Apothem.spec();
+    let mut c = PinChain::new(&spec, (PN, ok[0].hash()), &ok[..1]).unwrap();
+    let mut r = Ok(());
+    for h in &ok[1..] {
+        r = c.push(h, |_, _| Err("no state source".into()));
+    }
+    assert!(matches!(r, Err(AnchorError::PinChainList { .. })));
+}
+
+/// Review finding: a switch must name every penalty of geth `HookPenalty` the headers show. One
+/// that leaves out the penalty of an idle masternode keeps it seated: refused.
+#[test]
+fn a_pin_chain_refuses_a_switch_that_leaves_out_a_penalty() {
+    let old = masters();
+    let new = addrs(&(10..19).map(key).collect::<Vec<_>>());
+    let idle = address_of(&old[1]);
+    let busy: Vec<Address> = addrs(&old).into_iter().filter(|a| *a != idle).collect();
+    let mut pool = vec![idle];
+    pool.extend(&new);
+    let r = walk(&two_epochs(&old, &pool, &[], &old[..7], &busy), &pool);
+    assert!(
+        matches!(r, Err(AnchorError::PinChainList { number, .. }) if number == PN + MID),
+        "{r:?}"
+    );
+}
+
+/// Review finding: geth `HookPenalty` reads the epoch minimum from the config of the parent's
+/// round. With a config at the switch's own round that lowers the minimum from 5 to 3, a masternode
+/// that mined 4 blocks must still be penalised.
+#[test]
+fn a_pin_chain_reads_the_penalty_minimum_at_the_parent_round() {
+    let mut spec = Network::Apothem.spec();
+    let v2 = spec.xdpos.v2.as_mut().unwrap();
+    let mut lower = v2.config_at_round(R0 + MID - 1).unwrap().clone();
+    assert_eq!(lower.minimum_miner_block_per_epoch, 5);
+    lower.minimum_miner_block_per_epoch = 3;
+    // the switch of `two_epochs` is at round R0 + E, its parent at R0 + MID - 1
+    v2.configs.insert(R0 + E, lower);
+    let old = masters();
+    let new = addrs(&(10..19).map(key).collect::<Vec<_>>());
+    let all = addrs(&old);
+    let four = all[1];
+    let busy: Vec<Address> = all.iter().copied().filter(|a| *a != four).collect();
+    // header i is mined by miners[i]; `four` mines four blocks of the epoch
+    let mut miners: Vec<Address> = (0..=MID)
+        .map(|i| busy[usize::try_from(i).unwrap() % busy.len()])
+        .collect();
+    for i in [1, 2, 3, 4] {
+        miners[i] = four;
+    }
+    let mut pool = vec![four];
+    pool.extend(&new);
+    let chain = two_epochs(&old, &new, &[four], &old[..7], &miners);
+    let last = chain.last().unwrap();
+    assert_eq!(
+        walk_in(&spec, &chain, &pool),
+        Ok((last.number, last.hash()))
+    );
+}
+
+/// Real Apothem V2 epoch switches. V2 switch numbers are not epoch multiples, so the gap block of
+/// each (`N - N%900 - gap`) lies below the switch before it.
+const APOTHEM_SWITCHES: [u64; 3] = [86_178_486, 86_179_380, 86_180_279];
+
+/// An epoch switch of [`switch_run`]: its number, its list and its penalties, as key indices.
+type Sw<'a> = (u64, &'a [u8], &'a [u8]);
+
+fn keys_of(ix: &[u8]) -> Vec<SigningKey> {
+    ix.iter().map(|i| key(*i)).collect()
+}
+
+/// A linked Apothem V2 run from `from` to the last switch of `sw`, the switch `k` at round
+/// `R0 + 900 k`, its parent's QC signed by every key of the list before it. The blocks of an epoch
+/// are mined by its list in turn. A header's state root is its number.
+fn switch_run(from: u64, sw: &[Sw<'_>]) -> Vec<Header> {
+    let spec = Network::Apothem.spec();
+    let (e, g) = (spec.xdpos.epoch, spec.xdpos.gap);
+    let mut headers: Vec<Header> = Vec::new();
+    for n in from..=sw.last().unwrap().0 {
+        let k = sw.iter().rposition(|s| s.0 <= n);
+        let round = k.map_or_else(
+            || R0 - (sw[0].0 - n),
+            |k| R0 + E * u64::try_from(k).unwrap() + n - sw[k].0,
+        );
+        let miners = addrs(&keys_of(sw[k.unwrap_or(0)].1));
+        let mut h = Header {
+            number: n,
+            difficulty: U256::from(1),
+            coinbase: miners[usize::try_from(n).unwrap() % miners.len()],
+            state_root: B256::from(U256::from(n)),
+            ..Header::default()
+        };
+        let mut qc = QuorumCert {
+            proposed_block_info: BlockInfo {
+                hash: B256::repeat_byte(1),
+                round: round - 1,
+                number: n - 1,
+            },
+            signatures: vec![],
+            gap_number: 0,
+        };
+        if let Some(prev) = headers.last() {
+            h.parent_hash = prev.hash();
+            qc.proposed_block_info.hash = prev.hash();
+        }
+        if let Some(k) = k.filter(|k| sw[*k].0 == n) {
+            h.validators = list_of(&addrs(&keys_of(sw[k].1)));
+            h.penalties = list_of(&addrs(&keys_of(sw[k].2)));
+            if k > 0 {
+                qc.proposed_block_info.round =
+                    headers.last().unwrap().extra_fields_v2().unwrap().round;
+                qc.gap_number = gap_snapshot::gap_number(sw[k - 1].0, e, g).unwrap();
+                let d = qc_digest(&qc);
+                qc.signatures = keys_of(sw[k - 1].1).iter().map(|m| sign(m, &d)).collect();
+            }
+        }
+        h.extra_data = ExtraFieldsV2 {
+            round,
+            quorum_cert: qc,
+        }
+        .encode_extra()
+        .into();
+        headers.push(h);
+    }
+    headers
+}
+
+/// Walks `--snap.pin-chain` from the first switch of `sw` (given the run from its gap block) to the
+/// last; every gap block asked is answered with `pool`, after checking its root.
+fn walk_switches(sw: &[Sw<'_>], pool: &[u8]) -> Result<(u64, B256), AnchorError> {
+    let spec = Network::Apothem.spec();
+    let from = gap_snapshot::gap_number(sw[0].0, spec.xdpos.epoch, spec.xdpos.gap).unwrap();
+    let run = switch_run(from, sw);
+    let at = usize::try_from(sw[0].0 - from).unwrap();
+    let mut c = PinChain::new(&spec, (sw[0].0, run[at].hash()), &run[..=at])?;
+    for h in &run[at + 1..] {
+        c.push(h, |gb, root| {
+            assert_eq!(root, B256::from(U256::from(gb)));
+            Ok(addrs(&keys_of(pool)))
+        })?;
+    }
+    Ok(c.switch())
+}
+
+const L: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
+const M: &[u8] = &[10, 11, 12, 13, 14, 15, 16, 17, 18];
+const LM: &[u8] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+];
+
+/// Review finding: geth's gap block of switch `N` is `N - N%epoch - gap`, so on live Apothem the
+/// gap block of 86180279 (86179050) is below the switch before it (86179380). The walk must have
+/// the roots from the pin's gap block up.
+#[test]
+fn a_pin_chain_finds_a_gap_block_below_the_previous_switch() {
+    let spec = Network::Apothem.spec();
+    let (e, g) = (spec.xdpos.epoch, spec.xdpos.gap);
+    assert_eq!((e, g), (900, 450));
+    let [a, b, c] = APOTHEM_SWITCHES;
+    assert_eq!(gap_snapshot::gap_number(b, e, g), Ok(86_178_150));
+    assert_eq!(gap_snapshot::gap_number(c, e, g), Ok(86_179_050));
+    assert!(gap_snapshot::gap_number(b, e, g).unwrap() < a);
+    assert!(gap_snapshot::gap_number(c, e, g).unwrap() < b);
+    let r = walk_switches(&[(a, L, &[]), (b, L, &[]), (c, L, &[])], L);
+    assert_eq!(r.map(|s| s.0), Ok(c));
+}
+
+/// Review finding: two switches in one window of `epoch` numbers share a gap block, so the root
+/// of a gap block must outlive the first switch that uses it.
+#[test]
+fn a_pin_chain_keeps_a_gap_block_two_switches_share() {
+    let spec = Network::Apothem.spec();
+    let (e, g) = (spec.xdpos.epoch, spec.xdpos.gap);
+    let [_, b, c] = APOTHEM_SWITCHES;
+    // a switch 120 blocks (900 rounds) after 86180279 shares its gap block 86179050
+    let d = 86_180_399;
+    assert_eq!(gap_snapshot::gap_number(d, e, g), Ok(86_179_050));
+    let r = walk_switches(&[(b, L, &[]), (c, L, &[]), (d, L, &[])], L);
+    assert_eq!(r.map(|s| s.0), Ok(d));
+}
+
+/// Review finding: a switch with `N % 900 == 450` is itself the gap block of the next switch, so
+/// its root must be kept; and a switch right after a switch (an epoch of no blocks) penalises the
+/// whole old list and seats the rest of the pool.
+#[test]
+fn a_pin_chain_keeps_the_root_of_a_switch_that_is_a_gap_block() {
+    let spec = Network::Apothem.spec();
+    let (e, g) = (spec.xdpos.epoch, spec.xdpos.gap);
+    let (b, s, t) = (86_179_380, 86_179_950, 86_180_849);
+    assert_eq!(gap_snapshot::gap_number(t, e, g), Ok(s));
+    let r = walk_switches(&[(b, L, &[]), (s, L, &[]), (t, L, &[])], L);
+    assert_eq!(r.map(|x| x.0), Ok(t));
+    // the switch right after a switch, then a full epoch in which the penalised come back
+    let r = walk_switches(
+        &[(b, L, &[]), (b + 1, M, L), (APOTHEM_SWITCHES[2], LM, &[])],
+        LM,
+    );
+    assert_eq!(r.map(|x| x.0), Ok(APOTHEM_SWITCHES[2]));
+}
+
+/// Review finding: at a switch right after a switch nothing was mined, so every address of the old
+/// list may be penalised. A forged one that also penalises candidates the old list did not hold,
+/// to seat one attacker key, is refused.
+#[test]
+fn a_pin_chain_refuses_a_next_block_switch_that_penalises_outside_the_old_list() {
+    let b = APOTHEM_SWITCHES[1];
+    let pool: Vec<u8> = LM.iter().copied().chain([20]).collect();
+    let r = walk_switches(&[(b, L, &[]), (b + 1, &[20], LM)], &pool);
+    assert!(
+        matches!(r, Err(AnchorError::PinChainList { number, .. }) if number == b + 1),
+        "{r:?}"
+    );
+}
+
+/// A peer that serves `run` by hash and by number (it hides the hashes in `hide`), and the proven
+/// pool of every gap block (`pool`: the root asked is checked, `Err` is a forged proof).
+struct FakePeer {
+    run: Vec<Header>,
+    hide: Vec<B256>,
+    pool: Result<Vec<Address>, String>,
+    by_hash_asked: Vec<B256>,
+}
+
+impl PinSource for FakePeer {
+    type Err = String;
+    fn by_hash(&mut self, hash: B256) -> Result<Vec<Header>, String> {
+        self.by_hash_asked.push(hash);
+        Ok(self
+            .run
+            .iter()
+            .filter(|h| h.hash() == hash && !self.hide.contains(&hash))
+            .cloned()
+            .collect())
+    }
+    fn by_number(&mut self, from: u64, amount: u64) -> Result<Vec<Header>, String> {
+        Ok(self
+            .run
+            .iter()
+            .filter(|h| h.number >= from)
+            .take(usize::try_from(amount).unwrap())
+            .cloned()
+            .collect())
+    }
+    fn pool(&mut self, gap: u64, root: B256) -> Result<Vec<Address>, String> {
+        assert_eq!(root, B256::from(U256::from(gap)));
+        self.pool.clone()
+    }
+}
+
+fn peer_of(sw: &[Sw<'_>], pool: Result<&[u8], &str>) -> FakePeer {
+    let spec = Network::Apothem.spec();
+    FakePeer {
+        run: switch_run(
+            gap_snapshot::gap_number(sw[0].0, spec.xdpos.epoch, spec.xdpos.gap).unwrap(),
+            sw,
+        ),
+        hide: vec![],
+        pool: pool
+            .map(|p| addrs(&keys_of(p)))
+            .map_err(ToString::to_string),
+        by_hash_asked: vec![],
+    }
+}
+
+fn pin_of(p: &FakePeer, n: u64) -> (u64, B256) {
+    (n, p.run.iter().find(|h| h.number == n).unwrap().hash())
+}
+
+/// One anchor (pin) crosses three epoch switches, each list bound to the pool proven at its
+/// gap block. A pool that seats other keys than the header lists (a forged list) is refused and the
+/// peer is blamed; a proof that fails is the source's error, not the peer's.
+#[test]
+fn one_pin_crosses_three_switches_and_refuses_a_forged_list_or_proof() {
+    let spec = Network::Apothem.spec();
+    let [a, b, c] = APOTHEM_SWITCHES;
+    let d = 86_180_399;
+    let sw: [Sw<'_>; 4] = [(a, L, &[]), (b, L, &[]), (c, L, &[]), (d, L, &[])];
+    let mut p = peer_of(&sw, Ok(L));
+    let (pin, top) = (pin_of(&p, a), pin_of(&p, d));
+    let r = walk_pins(&spec, &mut p, &[pin], top, 192);
+    assert!(
+        matches!(r, Ok(Some(w)) if w.pin == pin && w.epochs == 3),
+        "{r:?}"
+    );
+    // the header lists L; the proven pool seats M
+    let mut p = peer_of(&sw, Ok(M));
+    let r = walk_pins(&spec, &mut p, &[pin], top, 192);
+    assert!(
+        matches!(&r, Err(PinWalk::Peer(e)) if e.contains("masternodes")),
+        "{r:?}"
+    );
+    // a forged proof: the source fails, nothing is blamed on the peer
+    let mut p = peer_of(&sw, Err("proof does not match the state root"));
+    let r = walk_pins(&spec, &mut p, &[pin], top, 192);
+    assert!(
+        matches!(&r, Err(PinWalk::Source(e)) if e.contains("state root")),
+        "{r:?}"
+    );
+}
+
+/// A peer that does not serve the newest pin is refused, and the older pin is tried; with no
+/// usable pin left the peer is blamed. A pin that is not a switch is skipped, not blamed.
+#[test]
+fn the_pin_loop_refuses_a_pin_the_peer_hides_then_tries_the_older_one() {
+    let spec = Network::Apothem.spec();
+    let [a, b, c] = APOTHEM_SWITCHES;
+    let sw: [Sw<'_>; 3] = [(a, L, &[]), (b, L, &[]), (c, L, &[])];
+    let mut p = peer_of(&sw, Ok(L));
+    let (old, new, top) = (pin_of(&p, a), pin_of(&p, b), pin_of(&p, c));
+    p.hide = vec![new.1];
+    let r = walk_pins(&spec, &mut p, &[old, new], top, 192);
+    assert!(
+        matches!(r, Ok(Some(w)) if w.pin == old && w.epochs == 2),
+        "{r:?}"
+    );
+    assert_eq!(p.by_hash_asked, [new.1, old.1], "the newest pin first");
+    // only the hidden pin: no pin walks, the peer is blamed
+    let r = walk_pins(&spec, &mut p, &[new], top, 192);
+    assert!(
+        matches!(&r, Err(PinWalk::Peer(e)) if e.contains("does not serve the pinned header")),
+        "{r:?}"
+    );
+    // a pin that is no switch (a plain block): the operator's matter, `Ok(None)`
+    p.hide.clear();
+    let plain = pin_of(&p, a + 5);
+    assert!(matches!(
+        walk_pins(&spec, &mut p, &[plain], top, 192),
+        Ok(None)
+    ));
+    // a pin above the switch is not used at all
+    assert!(matches!(
+        walk_pins(&spec, &mut p, &[top], top, 192),
+        Ok(None)
+    ));
 }
 
 #[test]
@@ -1455,16 +1963,6 @@ fn v1_penalty_engine_and_the_comeback_header_follow_the_table() {
     ));
 }
 
-struct NoState;
-impl StateRead for NoState {
-    fn account(&self, _: Address) -> Option<Account> {
-        None
-    }
-    fn storage(&self, _: Address, _: B256) -> U256 {
-        U256::ZERO
-    }
-}
-
 struct Links(BTreeMap<B256, Link>);
 impl Headers for Links {
     fn link(&self, hash: B256) -> Option<Link> {
@@ -1476,7 +1974,7 @@ impl Headers for Links {
 fn gap_snapshot_and_three_chain_refuse_what_is_absent() {
     // a gap block whose state the node does not hold: the pool is Missing, not an empty pool
     assert!(matches!(
-        gap_snapshot::build(&NoState, 84_999_550),
+        gap_snapshot::build(&MemState::default(), 84_999_550),
         Err(V2Error::Missing {
             what: "0x88 candidates",
             number: 84_999_550
@@ -1520,4 +2018,72 @@ fn gap_snapshot_and_three_chain_refuse_what_is_absent() {
         commit_blocks(&none, sw, None, &link(0)),
         Err(V2Error::Missing { what: "parent", .. })
     ));
+}
+
+/// The headers between two switches claim round 0, and the next switch is "certified" by a
+/// QC on that round-0 parent with no signatures (`verify_qc` exempts round 0, geth's V2 switch
+/// block). geth refuses `round <= qc.round`, so rounds rise: the first round-0 header is refused.
+#[test]
+fn a_pin_chain_refuses_a_round_that_does_not_rise() {
+    let old = masters();
+    let new = addrs(&(10..19).map(key).collect::<Vec<_>>());
+    let miners = addrs(&old);
+    let mut headers: Vec<Header> = Vec::new();
+    let mut prev_round = 0u64;
+    for i in 0..=MID {
+        let round = if i == 0 {
+            R0
+        } else if i == MID {
+            R0 + E
+        } else {
+            0
+        };
+        let mut h = Header {
+            number: PN + i,
+            difficulty: U256::from(1),
+            coinbase: miners[usize::try_from(i).unwrap() % miners.len()],
+            state_root: B256::from(U256::from(PN + i)),
+            ..Header::default()
+        };
+        let mut qc = QuorumCert {
+            proposed_block_info: BlockInfo {
+                hash: B256::repeat_byte(1),
+                round: R0 - 1,
+                number: PN - 1,
+            },
+            signatures: vec![],
+            gap_number: 0,
+        };
+        if let Some(p) = headers.last() {
+            h.parent_hash = p.hash();
+            qc.proposed_block_info = BlockInfo {
+                hash: p.hash(),
+                round: prev_round,
+                number: p.number,
+            };
+            qc.gap_number = gap_snapshot::gap_number(PN, E, G).unwrap();
+        }
+        if i == 0 {
+            h.validators = list_of(&addrs(&old));
+        }
+        if i == MID {
+            h.validators = list_of(&new);
+        }
+        h.extra_data = ExtraFieldsV2 {
+            round,
+            quorum_cert: qc,
+        }
+        .encode_extra()
+        .into();
+        prev_round = round;
+        headers.push(h);
+    }
+    assert_eq!(
+        walk(&headers, &new),
+        Err(AnchorError::RoundNotRising {
+            number: PN + 1,
+            round: 0,
+            parent: R0
+        })
+    );
 }

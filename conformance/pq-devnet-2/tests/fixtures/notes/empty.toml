@@ -1,0 +1,2 @@
+# No [[note]] rows. The notes-watch tests point NOTES_MANIFEST here so they do not fetch the
+# real manifest's slugs.

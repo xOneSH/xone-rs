@@ -3,15 +3,15 @@
 
 use super::*;
 use alloy_rlp::Encodable;
-use secp256k1::{Message, SecretKey, SECP256K1};
+use secp256k1::{Message, SecretKey};
 use xone_rpc::api::PoolApi;
 
 const CHAIN: u64 = 1337;
 const GWEI: u64 = 1_000_000_000;
 
 fn key(i: u8) -> (SecretKey, Address) {
-    let k = SecretKey::from_slice(&[i; 32]).unwrap();
-    let pk = k.public_key(SECP256K1).serialize_uncompressed();
+    let k = SecretKey::from_secret_bytes([i; 32]).unwrap();
+    let pk = k.public_key().serialize_uncompressed();
     (k, Address::from_slice(&keccak256(&pk[1..])[12..]))
 }
 
@@ -65,9 +65,12 @@ fn blob_tx_at(k: &SecretKey, version: Option<u8>, bad: u8, nonce: u64, bump: u64
     let mut pre = vec![3u8];
     pre.extend(body(None));
     let digest = keccak256(&pre);
-    let sig = SECP256K1.sign_ecdsa_recoverable(&Message::from_digest(digest.0), k);
+    let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+        Message::from_digest(digest.0),
+        k,
+    );
     let (id, rs) = sig.serialize_compact();
-    let y = u8::try_from(i32::from(id)).unwrap();
+    let y = u8::from(id);
     let payload = body(Some((
         y,
         U256::from_be_slice(&rs[..32]),
@@ -297,9 +300,12 @@ fn dyn_tx(k: &SecretKey, nonce: u64, to: Option<Address>, gas: u64, data: Vec<u8
     };
     let mut pre = vec![2u8];
     pre.extend(body(None));
-    let sig = SECP256K1.sign_ecdsa_recoverable(&Message::from_digest(keccak256(&pre).0), k);
+    let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+        Message::from_digest(keccak256(&pre).0),
+        k,
+    );
     let (id, rs) = sig.serialize_compact();
-    let y = u8::try_from(i32::from(id)).unwrap();
+    let y = u8::from(id);
     let mut out = vec![2u8];
     out.extend(body(Some((
         y,
@@ -475,11 +481,14 @@ fn transfer(k: &SecretKey, to: Address) -> Vec<u8> {
     };
     let mut pre = vec![2u8];
     pre.extend(body(None));
-    let sig = SECP256K1.sign_ecdsa_recoverable(&Message::from_digest(keccak256(&pre).0), k);
+    let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+        Message::from_digest(keccak256(&pre).0),
+        k,
+    );
     let (id, rs) = sig.serialize_compact();
     let mut out = vec![2u8];
     out.extend(body(Some((
-        u8::try_from(i32::from(id)).unwrap(),
+        u8::from(id),
         U256::from_be_slice(&rs[..32]),
         U256::from_be_slice(&rs[32..]),
     ))));
@@ -569,4 +578,77 @@ fn a_candidate_without_its_encoding_is_not_offered() {
         .flatten()
         .all(|c| raws.contains_key(&c.tx.hash)));
     assert!(pending.is_empty());
+}
+
+/// Over any run of blob transactions per sender and any set of lost encodings, every
+/// candidate has its encoding and a sender's candidates are the nonces before its first lost one (a later
+/// nonce of that sender is no candidate either), so a body index is a candidate index.
+#[test]
+fn candidates_are_the_nonces_before_the_first_lost_encoding() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+    let mut runner = TestRunner::new(Config::with_cases(12));
+    runner
+        .run(
+            &(0u8..4, 0u8..4, any::<u8>(), any::<u8>()),
+            |(n0, n1, lost0, lost1)| {
+                let senders = [(key(20), n0, lost0), (key(21), n1, lost1)];
+                let p = pool("prop-noraw", key(8).1, false);
+                let dir = p.core.dir.join("blobpool");
+                p.set_blob_store(&dir).unwrap();
+                let mut want: std::collections::BTreeMap<Address, Vec<u64>> = Default::default();
+                for ((k, a), n, lost) in &senders {
+                    let mut live = true;
+                    for nonce in 0..u64::from(*n) {
+                        let raw = blob_tx_at(k, Some(0), 0, nonce, 1);
+                        p.add_raws(&[&raw]).remove(0).unwrap();
+                        if lost >> nonce & 1 == 1 {
+                            let h = keccak256(xone_executor::tx::consensus_encoding(&raw).unwrap());
+                            std::fs::remove_file(dir.join(format!("{h:x}.blob"))).unwrap();
+                            live = false;
+                        }
+                        if live {
+                            want.entry(*a).or_default().push(nonce);
+                        }
+                    }
+                }
+                let (pending, raws) = p.pending_raws(0, false);
+                prop_assert!(pending
+                    .values()
+                    .flatten()
+                    .all(|c| raws.contains_key(&c.tx.hash)));
+                let got: std::collections::BTreeMap<Address, Vec<u64>> = pending
+                    .iter()
+                    .map(|(a, v)| (*a, v.iter().map(|c| c.tx.tx.nonce).collect()))
+                    .collect();
+                prop_assert_eq!(got, want);
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+/// The pool decodes a PROOF-frame transaction under the profile of its head. With
+/// `proofFramesTime` it is a transaction the pool then judges by its own rules; with `bogotaTime`
+/// alone mode 3 is ASSERT and the payload is not one.
+#[test]
+fn pool_ingress_decodes_frame_transactions_from_the_bogota_fork() {
+    use super::super::proof_fixtures::{genesis_json, proof_tx};
+    let pool = |proof: bool, tag: &str| {
+        let json = genesis_json(proof);
+        let spec = xone_chainspec::ChainSpec::from_genesis_json(&json).unwrap();
+        let g = xone_chainspec::Genesis::from_json(&json).unwrap();
+        let dir = std::env::temp_dir().join(format!("xone-proofpool-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Arc::new(Core::open(spec, &g, &dir.join("xone"), 0).unwrap());
+        PoolShared::new(core).unwrap()
+    };
+    let raw = proof_tx(vec![]);
+    // before Bogota a type-6 transaction is not a known type
+    pool(false, "off").add_raws(&[&raw]).remove(0).unwrap_err();
+    let on = pool(true, "on").add_raws(&[&raw]).remove(0).unwrap_err();
+    assert!(
+        on.contains("validation prefix not recognized"),
+        "Bogota: {on}"
+    );
 }

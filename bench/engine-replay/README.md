@@ -50,8 +50,6 @@ Build xOneRS yourself, for example:
 
 ```bash
 cargo build --release --bin xone
-# On x86_64 Linux/macOS, .cargo/config.toml wraps CC so libsecp256k1 builds
-# with USE_ASM_X86_64. Field mul stays on the int128 C path.
 # or ci/build-maxperf.sh / ci/build-maxperf.sh --cpu-v3 for the interpreter-gap A/B
 ```
 

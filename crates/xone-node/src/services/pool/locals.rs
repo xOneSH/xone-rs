@@ -6,6 +6,11 @@
 //! The journal has the format of [`super::super::pool_backup`]: each local submission is appended,
 //! and the file is rewritten to the transactions still tracked every `--txpool.rejournal` and at
 //! shutdown. At start its transactions are added back through normal admission.
+//!
+//! An append is not synced on the submission path (geth's journal is not synced either): one
+//! `fdatasync` per `eth_sendRawTransaction` cost about 9 ms each on a loaded host. The
+//! appends since the last sync are put on the device once per new head ([`PoolShared::sync_journal`]),
+//! so a process crash loses nothing and a power loss loses at most the submissions of one block.
 
 use super::PoolShared;
 use alloy_primitives::{Address, Bytes, B256};
@@ -32,6 +37,8 @@ pub(super) struct Locals {
     tracker: LocalTracker,
     journal: Option<PathBuf>,
     rejournal: Duration,
+    /// appends not synced yet
+    unsynced: bool,
 }
 
 impl PoolShared {
@@ -42,6 +49,7 @@ impl PoolShared {
             tracker: LocalTracker::default(),
             journal: cfg.journal,
             rejournal: Duration::from_secs(cfg.rejournal_secs.max(1)),
+            unsynced: false,
         });
     }
 
@@ -74,9 +82,10 @@ impl PoolShared {
 
     /// Track a transaction the local RPC admitted as `hash`, and append it to the journal.
     pub(super) fn track_local(&self, hash: B256, raw: &[u8]) {
+        let profile = self.frame_profile();
         let mut g = self.locals_lock();
         let Some(l) = g.as_mut() else { return };
-        let Ok(t) = PoolTx::decode(raw, self.core.spec.chain_id) else {
+        let Ok(t) = PoolTx::decode_in(raw, self.core.spec.chain_id, profile) else {
             return;
         };
         let raw = Bytes::copy_from_slice(raw);
@@ -89,10 +98,35 @@ impl PoolShared {
             return;
         }
         if let Some(j) = &l.journal {
-            if let Err(e) = pool_backup::append(j, &raw, now()) {
-                tracing::warn!(target: "xone_node::pool", "local journal append failed: {e}");
+            match pool_backup::append(j, &raw, now()) {
+                Ok(()) => l.unsynced = true,
+                Err(e) => {
+                    tracing::warn!(target: "xone_node::pool", "local journal append failed: {e}")
+                }
             }
         }
+    }
+
+    /// Put the journal appends since the last sync on the device (called once per new head).
+    /// None when there is nothing to sync. The sync runs outside the locals lock, so a
+    /// submission does not wait for it.
+    pub fn sync_journal(&self) -> Option<std::io::Result<()>> {
+        let j = {
+            let mut g = self.locals_lock();
+            let l = g.as_mut()?;
+            if !l.unsynced {
+                return None;
+            }
+            l.unsynced = false;
+            l.journal.clone()?
+        };
+        let r = pool_backup::sync(&j);
+        if r.is_err() {
+            if let Some(l) = self.locals_lock().as_mut() {
+                l.unsynced = true;
+            }
+        }
+        Some(r)
     }
 
     /// On a new head: drop the tracked transactions whose nonce is spent and add back the ones the
@@ -112,7 +146,7 @@ impl PoolShared {
         }
         let refs: Vec<&[u8]> = missing.iter().map(|r| r.as_ref()).collect();
         let n = self
-            .add_local_raws(&refs)
+            .add_journal_raws(&refs)
             .iter()
             .filter(|r| r.is_ok())
             .count();
@@ -141,7 +175,7 @@ impl PoolShared {
         };
         let mut ok = 0;
         for raw in &raws {
-            if let Ok(h) = self.add_local_raws(&[raw.as_ref()]).remove(0) {
+            if let Ok(h) = self.add_journal_raws(&[raw.as_ref()]).remove(0) {
                 self.track_local(h, raw);
                 ok += 1;
             }

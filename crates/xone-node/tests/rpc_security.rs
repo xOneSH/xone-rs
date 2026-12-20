@@ -13,6 +13,7 @@ use std::{
 };
 
 use common::{free_port, scratch};
+use serde_json::{json, Value};
 use xone_node::{datadir, services, Config};
 
 const STAMP: &str = "xOne/v0.0.0-test/linux-x86_64/rustc1";
@@ -38,7 +39,14 @@ fn cfg(dir: &std::path::Path, http: u16, ws: u16) -> Config {
 }
 
 fn post(port: u16, extra: &str) -> String {
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#;
+    post_json(
+        port,
+        extra,
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#,
+    )
+}
+
+fn post_json(port: u16, extra: &str, body: &str) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(
         s,
@@ -49,6 +57,64 @@ fn post(port: u16, extra: &str) -> String {
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     out
+}
+
+#[test]
+fn simulate_returns_invalid_params_for_factory_owned_overrides() {
+    let dir = scratch("rpc-factory-override");
+    let port = free_port();
+    let mut cfg = cfg(&dir, port, free_port());
+    cfg.http.api = vec!["eth".into()];
+    cfg.ws.enabled = false;
+    cfg.ipc.disabled = true;
+    let (marker, mut spec, genesis) = datadir::prepare_chain(&cfg).unwrap();
+    spec.prague = xone_chainspec::ForkBlock::At(1);
+    spec.eip7997_factory = Some(xone_chainspec::ForkBlock::At(1));
+    let mut built = services::build(&cfg, &marker, spec, &genesis, STAMP).unwrap();
+    built.node.start().unwrap();
+
+    let simulate = |account: Value| -> Value {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_simulateV1",
+            "params": [{
+                "blockStateCalls": [{
+                    "calls": [],
+                    "stateOverrides": {
+                        "0x4e59b44847b379578588920ca78fbf26c0b4956c": account
+                    }
+                }]
+            }, "latest"]
+        });
+        let response = post_json(port, "", &body.to_string());
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    for (account, field) in [
+        (json!({"code": "0x"}), "code"),
+        (json!({"nonce": "0x0"}), "the nonce"),
+    ] {
+        let response = simulate(account);
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(
+                    "sets {field}, which the EIP-7997 factory install owns at block 1"
+                )),
+            "{response}"
+        );
+    }
+    let response = simulate(json!({"nonce": "0x2", "balance": "0x1"}));
+    assert_eq!(
+        response["result"].as_array().map(Vec::len),
+        Some(1),
+        "{response}"
+    );
+    built.node.stop().unwrap();
+    drop(built);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -426,5 +492,213 @@ fn engine_ipc_is_refused_on_an_xdc_chain_without_check_values() {
         .expect("XDC chain with --authrpc.ipc must not build");
     assert!(e.to_string().contains("Ethereum-rules"), "{e}");
     assert!(!dir.join("engine.ipc").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One JSON-RPC call over the IPC socket at `ipc`; the parsed reply.
+fn ipc_call(ipc: &std::path::Path, method: &str, params: Value) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    serde_json::from_str(&ipc_once(ipc, &body.to_string()).expect("an IPC reply")).unwrap()
+}
+
+/// Waits for the IPC socket of a started node.
+fn wait_ipc(dir: &std::path::Path) -> std::path::PathBuf {
+    let ipc = dir.join("xone.ipc");
+    for _ in 0..250 {
+        if ipc.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    ipc
+}
+
+/// `admin_quit` over IPC answers `"stopping"` and then ends the run the way SIGTERM does:
+/// `run_with` (the loop `xone` waits in) returns `Ok`, so the process exits 0, and the unclean-stop
+/// record is popped, so the next start finds nothing to recover. A second call answers the same.
+/// The default HTTP namespaces do not serve it.
+#[test]
+fn admin_quit_over_ipc_stops_the_node_cleanly() {
+    let dir = scratch("admin-quit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let http = free_port();
+    let mut c = cfg(&dir, http, free_port());
+    c.ws.enabled = false;
+    let (marker, spec, genesis) = datadir::prepare_chain(&c).unwrap();
+    let mut built = services::build(&c, &marker, spec, &genesis, STAMP).unwrap();
+    // never requested: only admin_quit can end this run
+    let signal = xone_node::Shutdown::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = std::thread::spawn(move || {
+        let r = built.node.run_with(&signal, || {});
+        drop(built);
+        let _ = tx.send(r);
+    });
+    let ipc = wait_ipc(&dir);
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "admin_quit", "params": []});
+    let out = post_json(http, "", &body.to_string());
+    assert!(
+        out.contains("-32601"),
+        "admin_quit over default HTTP: {out}"
+    );
+    assert_eq!(
+        ipc_call(&ipc, "admin_quit", json!([]))["result"],
+        "stopping"
+    );
+    let again = ipc_once(
+        &ipc,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "admin_quit", "params": []}).to_string(),
+    );
+    if let Some(line) = again {
+        // the listener may already be closing; when it answers, it answers the same
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["result"], "stopping", "{v}");
+    }
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("admin_quit ended the run");
+    assert!(r.is_ok(), "a clean stop (exit 0): {r:?}");
+    run.join().unwrap();
+    let record = std::fs::read_to_string(dir.join(xone_node::unclean::FILE)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<u64>>(&record).unwrap(),
+        Vec::<u64>::new(),
+        "no unclean-stop entry left"
+    );
+
+    // the next start opens the same datadir at once
+    let (marker, spec, genesis) = datadir::prepare_chain(&c).unwrap();
+    let mut built = services::build(&c, &marker, spec, &genesis, STAMP).unwrap();
+    built.node.start().unwrap();
+    built.node.stop().unwrap();
+    drop(built);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The stop `admin_quit` starts waits until its reply has been written. An IPC
+/// client queues about 1.8 MB of answers ahead of `admin_quit` and reads nothing for 1.5 s: the
+/// node is still running then (a timer-based stop would have closed the socket and lost the
+/// reply). Once the client reads, it receives "stopping" whole, and only then does `run_with` end,
+/// cleanly.
+#[test]
+fn admin_quit_reply_reaches_a_slow_reader_before_the_node_stops() {
+    use std::io::BufRead;
+    let dir = scratch("admin-quit-slow");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut c = cfg(&dir, free_port(), free_port());
+    c.http.enabled = false;
+    c.ws.enabled = false;
+    let (marker, spec, genesis) = datadir::prepare_chain(&c).unwrap();
+    let mut built = services::build(&c, &marker, spec, &genesis, STAMP).unwrap();
+    let signal = xone_node::Shutdown::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = std::thread::spawn(move || {
+        let r = built.node.run_with(&signal, || {});
+        drop(built);
+        let _ = tx.send(r);
+    });
+    let ipc = wait_ipc(&dir);
+    let s = std::os::unix::net::UnixStream::connect(&ipc).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let mut w = s.try_clone().unwrap();
+    let batch: Vec<Value> = (0..100)
+        .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "web3_clientVersion", "params": []}))
+        .collect();
+    let batch = Value::Array(batch).to_string();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..400 {
+            if writeln!(w, "{batch}").is_err() {
+                return;
+            }
+        }
+        let quit = json!({"jsonrpc": "2.0", "id": 7002, "method": "admin_quit", "params": []});
+        let _ = writeln!(w, "{quit}");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "the node stopped before the admin_quit reply was written"
+    );
+    let mut got = None;
+    for line in std::io::BufReader::new(&s).lines() {
+        let Ok(line) = line else { break };
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["id"] == 7002 {
+            got = Some(v);
+            break;
+        }
+    }
+    let got = got.expect("the admin_quit reply reached the client");
+    assert_eq!(got["result"], "stopping", "{got}");
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("admin_quit ended the run");
+    assert!(r.is_ok(), "a clean stop (exit 0): {r:?}");
+    run.join().unwrap();
+    let _ = writer.join();
+    let record = std::fs::read_to_string(dir.join(xone_node::unclean::FILE)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<u64>>(&record).unwrap(),
+        Vec::<u64>::new()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A client that calls `admin_quit`, stays connected and never reads does not keep the
+/// node up. Its IPC writer blocks behind about 0.75 MB of replies (more than the socket
+/// buffers hold, less than the output queue cap, so admin_quit is read and answered); after `--http.writetimeout` (1 s
+/// here) without progress the session is closed, which releases the pending stop, and the node
+/// stops cleanly within the deadline plus a margin while the client is still connected.
+#[test]
+fn admin_quit_stops_the_node_when_the_client_never_reads() {
+    let dir = scratch("aq-stuck");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut c = cfg(&dir, free_port(), free_port());
+    c.http.enabled = false;
+    c.ws.enabled = false;
+    c.set("http.writetimeout", "1s").unwrap();
+    let (marker, spec, genesis) = datadir::prepare_chain(&c).unwrap();
+    let mut built = services::build(&c, &marker, spec, &genesis, STAMP).unwrap();
+    let signal = xone_node::Shutdown::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = std::thread::spawn(move || {
+        let r = built.node.run_with(&signal, || {});
+        drop(built);
+        let _ = tx.send(r);
+    });
+    let ipc = wait_ipc(&dir);
+    // connected for the whole test, never read
+    let s = std::os::unix::net::UnixStream::connect(&ipc).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let batch: Vec<Value> = (0..100)
+        .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "web3_clientVersion", "params": []}))
+        .collect();
+    let batch = Value::Array(batch).to_string();
+    let quit = json!({"jsonrpc": "2.0", "id": 7002, "method": "admin_quit", "params": []});
+    let t0 = std::time::Instant::now();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..100 {
+            if writeln!(w, "{batch}").is_err() {
+                return;
+            }
+        }
+        let _ = writeln!(w, "{quit}");
+    });
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the node stops though the client never reads");
+    assert!(r.is_ok(), "a clean stop (exit 0): {r:?}");
+    let took = t0.elapsed();
+    // the 1 s write timeout plus a margin for a loaded test host
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    run.join().unwrap();
+    drop(s);
+    let _ = writer.join();
+    let record = std::fs::read_to_string(dir.join(xone_node::unclean::FILE)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<u64>>(&record).unwrap(),
+        Vec::<u64>::new()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -11,6 +11,10 @@
 //! XDC or Ethereum layout (`Header::decode`). Official Ethereum `lastblockhash`
 //! values are compared to `Header::hash()` of that layout. Fixtures that still do not
 //! decode are skipped with their reason, never counted as a pass.
+//!
+//! A `dhat-heap` build (no jemalloc) runs the files once without the profiler,
+//! then again under dhat and prints per-block and per-transaction allocation
+//! counts on stderr. The default build does not.
 
 use std::{collections::BTreeMap, process::ExitCode};
 
@@ -41,11 +45,60 @@ pub fn blocktest(m: &ArgMatches) -> ExitCode {
 }
 
 fn go(m: &ArgMatches) -> Result<bool, Fail> {
+    #[cfg(feature = "dhat-heap")]
+    {
+        // One pass with the profiler off, so lazy tables are not in the sample.
+        let warm = run_blocktests(m, false)?;
+        if !warm {
+            return Ok(false);
+        }
+        let backend = arg(m, "exec.backend", "revm");
+        let path =
+            std::env::temp_dir().join(format!("xone-dhat-{}-{backend}.json", std::process::id()));
+        let profiler = dhat::Profiler::builder()
+            .trim_backtraces(Some(usize::MAX))
+            .file_name(&path)
+            .build();
+        xone_executor::alloc_profile::arm();
+        let ok = run_blocktests(m, true)?;
+        let heap = xone_executor::alloc_profile::heap_now();
+        drop(profiler);
+        eprintln!("{}", xone_executor::alloc_profile::report());
+        if let Some((total_blocks, total_bytes, peak, live)) = heap {
+            eprintln!(
+                "dhat-alloc: profiled-pass total allocs {total_blocks}, total bytes {total_bytes}, peak live bytes {peak}, live bytes at end {live}"
+            );
+        }
+        if let Err(e) = print_dhat_sites(&path) {
+            eprintln!("dhat-alloc: top sites: {e}");
+        }
+        if std::fs::remove_file(&path).is_err() {
+            eprintln!("dhat-alloc: left {}", path.display());
+        }
+        Ok(ok)
+    }
+    #[cfg(not(feature = "dhat-heap"))]
+    {
+        run_blocktests(m, true)
+    }
+}
+
+fn run_blocktests(m: &ArgMatches, speak: bool) -> Result<bool, Fail> {
     let path = arg(m, "file", "");
     let chain_id: u64 = num(&Value::String(arg(m, "state.chainid", "1").into()))
         .ok_or_else(|| Fail(ERR_CONFIG, "--state.chainid: not a number".into()))?;
     // run each Amsterdam block on the BAL-scheduled path, with the fixture's list
     xone_executor::set_parallel_execution(m.get_flag("exec.parallel"));
+    let engine = xone_evm::api::Engine::select(arg(m, "exec.backend", "revm"))
+        .map_err(|e| Fail(ERR_CONFIG, e))?;
+    xone_executor::set_exec_backend(engine).map_err(|e| Fail(ERR_CONFIG, e))?;
+    let diff = m.get_flag("exec.diff");
+    if diff {
+        // every case runs on revm and on evm2; fail early when this build lacks evm2
+        xone_executor::set_exec_backend(xone_evm::api::Engine::Evm2)
+            .map_err(|e| Fail(ERR_CONFIG, e))?;
+        xone_executor::set_exec_backend(engine).map_err(|e| Fail(ERR_CONFIG, e))?;
+    }
     let mut files = vec![];
     collect(std::path::Path::new(path), &mut files)
         .map_err(|e| Fail(ERR_IO, format!("{path}: {e}")))?;
@@ -63,15 +116,16 @@ fn go(m: &ArgMatches) -> Result<bool, Fail> {
                 continue;
             }
         };
-        let (rows, pass) = match check_with(&doc, chain_id, m.get_flag("state.eth"), &mut skips) {
-            Ok(r) => r,
-            Err(Fail(_, why)) => {
-                *skips
-                    .entry(format!("fixture failed to load or run: {why}"))
-                    .or_default() += 1;
-                continue;
-            }
-        };
+        let (rows, pass) =
+            match check_with(&doc, chain_id, m.get_flag("state.eth"), diff, &mut skips) {
+                Ok(r) => r,
+                Err(Fail(_, why)) => {
+                    *skips
+                        .entry(format!("fixture failed to load or run: {why}"))
+                        .or_default() += 1;
+                    continue;
+                }
+            };
         ran += rows.len();
         failed += rows.iter().filter(|r| r.contains("\"pass\":false")).count();
         ok &= pass || rows.is_empty();
@@ -80,20 +134,29 @@ fn go(m: &ArgMatches) -> Result<bool, Fail> {
                 .filter(|r| files.len() == 1 || r.contains("\"pass\":false")),
         );
     }
-    println!("[{}]", all.join(","));
-    eprintln!(
-        "blocktest: {} file(s), {ran} case(s) run, {} passed, {failed} failed, {unreadable} unreadable file(s)",
-        files.len(),
-        ran - failed
-    );
-    for (why, n) in &skips {
-        eprintln!("blocktest: skipped {n} x {why}");
-    }
-    if m.get_flag("exec.parallel") {
+    if speak {
+        println!("[{}]", all.join(","));
         eprintln!(
-            "blocktest: {} block(s) ran on the BAL-scheduled path",
-            xone_executor::bal_parallel_blocks()
+            "blocktest: {} file(s), {ran} case(s) run, {} passed, {failed} failed, {unreadable} unreadable file(s)",
+            files.len(),
+            ran - failed
         );
+        for (why, n) in &skips {
+            eprintln!("blocktest: skipped {n} x {why}");
+        }
+        if engine == xone_evm::api::Engine::Evm2 {
+            eprintln!("{}", xone_executor::evm2_counts());
+            #[cfg(feature = "dhat-heap")]
+            eprintln!(
+                "blocktest: evm2 counts include the unmeasured warmup pass of the same files"
+            );
+        }
+        if m.get_flag("exec.parallel") {
+            eprintln!(
+                "blocktest: {} block(s) ran on the BAL-scheduled path",
+                xone_executor::bal_parallel_blocks()
+            );
+        }
     }
     Ok(ok && ran > 0)
 }
@@ -112,13 +175,14 @@ fn collect(p: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::R
 /// Runs every supported case of a fixture document.
 #[cfg(test)]
 pub fn check(doc: &Value, chain_id: u64) -> Result<(Vec<String>, bool), Fail> {
-    check_with(doc, chain_id, false, &mut BTreeMap::new())
+    check_with(doc, chain_id, false, false, &mut BTreeMap::new())
 }
 
 fn check_with(
     doc: &Value,
     chain_id: u64,
     eth: bool,
+    diff: bool,
     skips: &mut BTreeMap<String, usize>,
 ) -> Result<(Vec<String>, bool), Fail> {
     let tests = doc
@@ -170,12 +234,12 @@ fn check_with(
                 .or_default() += 1;
             continue;
         }
-        match run_one(t, &spec, eth) {
+        #[cfg(feature = "dhat-heap")]
+        xone_executor::alloc_profile::set_case(name);
+        match run_diffed(t, &spec, eth, diff) {
             Ok(()) => {
                 ran += 1;
-                rows.push(format!(
-                    "{{\"name\":\"{name}\",\"pass\":true,\"fork\":\"{fork}\"}}"
-                ));
+                rows.push(row(name, true, fork));
             }
             Err(Fail(code, why))
                 if code == ERR_RLP
@@ -195,13 +259,126 @@ fn check_with(
                 ran += 1;
                 ok = false;
                 eprintln!("blocktest: {name} ({fork}): {why}");
-                rows.push(format!(
-                    "{{\"name\":\"{name}\",\"pass\":false,\"fork\":\"{fork}\"}}"
-                ));
+                // the geth row stays {name,pass,fork}; tests read the DIVERGENCE text here
+                #[cfg(test)]
+                if why.contains("DIVERGENCE") {
+                    DIFF_DIVERGENCES.with(|d| d.borrow_mut().push(why.clone()));
+                }
+                rows.push(row(name, false, fork));
             }
         }
     }
     Ok((rows, ok && ran > 0))
+}
+
+/// One geth row `{name,pass,fork}`. The name and fork are written as JSON strings: an EEST case id can
+/// hold a backslash or a quote (`high_bits_b'\xff..'` in the Bogota fixtures), which a bare format
+/// wrote as invalid JSON.
+fn row(name: &str, pass: bool, fork: &str) -> String {
+    format!(
+        "{{\"name\":{},\"pass\":{pass},\"fork\":{}}}",
+        Value::String(name.to_owned()),
+        Value::String(fork.to_owned())
+    )
+}
+
+/// [`run_one`]; with `diff`, on revm and then on evm2, and a case whose outcome differs between
+/// the two engines (one passes, or the failure text differs) is a failure that names both.
+/// The engine selected before the call is restored when this returns, including on a panic.
+fn run_diffed(
+    t: &Value,
+    spec: &xone_chainspec::ChainSpec,
+    eth: bool,
+    diff: bool,
+) -> Result<(), Fail> {
+    struct Restore(xone_evm::api::Engine);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = xone_executor::set_exec_backend(self.0);
+        }
+    }
+    if !diff {
+        return run_one(t, spec, eth);
+    }
+    let _restore = Restore(xone_executor::exec_backend());
+    let on = |e| -> Result<(), Fail> {
+        xone_executor::set_exec_backend(e).map_err(|m| Fail(ERR_CONFIG, m))?;
+        let result = run_one(t, spec, eth);
+        // the flag the executor read for this leg; recorded only after the case returned,
+        // so a leg that does not run leaves no id
+        #[cfg(test)]
+        let result = {
+            let selected = xone_executor::exec_backend();
+            DIFF_LEGS.with(|l| l.borrow_mut().push(selected));
+            perturb_leg(selected, result)
+        };
+        result
+    };
+    let a = on(xone_evm::api::Engine::Revm);
+    let b = on(xone_evm::api::Engine::Evm2);
+    combine(a, b)
+}
+
+/// Both legs pass, or both fail with the same text. Any other pair is a `DIVERGENCE`.
+fn combine(a: Result<(), Fail>, b: Result<(), Fail>) -> Result<(), Fail> {
+    match (a, b) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(Fail(c, x)), Err(Fail(_, y))) if x == y => Err(Fail(c, x)),
+        (a, b) => {
+            let text = |r: Result<(), Fail>| r.err().map_or("pass".to_owned(), |Fail(_, w)| w);
+            Err(Fail(
+                ERR_JSON,
+                format!("DIVERGENCE revm: {}; evm2: {}", text(a), text(b)),
+            ))
+        }
+    }
+}
+
+// Engines `run_diffed` ran, and the DIVERGENCE texts `check_with` reported.
+// The cargo test harness reuses threads, so each test clears the trace first.
+#[cfg(test)]
+thread_local! {
+    static DIFF_LEGS: std::cell::RefCell<Vec<xone_evm::api::Engine>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static DIFF_DIVERGENCES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static DIFF_PERTURB: std::cell::Cell<Option<xone_evm::api::Engine>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "evm2-backend"))]
+fn clear_diff_trace() {
+    DIFF_LEGS.with(|l| l.borrow_mut().clear());
+    DIFF_DIVERGENCES.with(|d| d.borrow_mut().clear());
+    DIFF_PERTURB.with(|p| p.set(None));
+}
+
+#[cfg(all(test, feature = "evm2-backend"))]
+fn diff_legs() -> Vec<xone_evm::api::Engine> {
+    DIFF_LEGS.with(|l| l.borrow().clone())
+}
+
+#[cfg(all(test, feature = "evm2-backend"))]
+fn diff_divergences() -> Vec<String> {
+    DIFF_DIVERGENCES.with(|d| d.borrow().clone())
+}
+
+/// Test-only. `Some(engine)` rewrites that engine's result after the case has run, so the
+/// two legs disagree. `None` compares the real results.
+#[cfg(all(test, feature = "evm2-backend"))]
+fn perturb_diff_engine(engine: Option<xone_evm::api::Engine>) {
+    DIFF_PERTURB.with(|p| p.set(engine));
+}
+
+#[cfg(test)]
+fn perturb_leg(engine: xone_evm::api::Engine, result: Result<(), Fail>) -> Result<(), Fail> {
+    if DIFF_PERTURB.with(|p| p.get()) != Some(engine) {
+        return result;
+    }
+    match result {
+        Ok(()) => Err(Fail(ERR_JSON, "injected divergence".into())),
+        Err(Fail(c, w)) => Err(Fail(c, format!("{w}; injected divergence"))),
+    }
 }
 
 fn run_one(t: &Value, spec: &xone_chainspec::ChainSpec, eth: bool) -> Result<(), Fail> {
@@ -654,6 +831,14 @@ fn check_requests_hash(header: &Header, requests: Option<&[Bytes]>) -> Result<()
     Ok(())
 }
 
+fn layout_of(ethereum: bool) -> xone_primitives::HeaderLayout {
+    if ethereum {
+        xone_primitives::HeaderLayout::Ethereum
+    } else {
+        xone_primitives::HeaderLayout::Xdc
+    }
+}
+
 fn decode_block(
     raw: &[u8],
     ethereum_layout: bool,
@@ -664,7 +849,7 @@ fn decode_block(
     if !list.list {
         return Err(Fail(ERR_RLP, "block: not an RLP list".into()));
     }
-    let header = Header::decode_with_layout(&mut buf, ethereum_layout).map_err(rlp)?;
+    let header = Header::decode_as(&mut buf, layout_of(ethereum_layout)).map_err(rlp)?;
     let txs_h = alloy_rlp::Header::decode(&mut buf).map_err(rlp)?;
     if !txs_h.list {
         return Err(Fail(ERR_RLP, "block: transactions are not a list".into()));
@@ -695,7 +880,7 @@ fn decode_block(
         .get(..uh.payload_length)
         .ok_or_else(|| Fail(ERR_RLP, "block: truncated uncles".into()))?;
     while !u.is_empty() {
-        uncles.push(Header::decode_with_layout(&mut u, ethereum_layout).map_err(rlp)?);
+        uncles.push(Header::decode_as(&mut u, layout_of(ethereum_layout)).map_err(rlp)?);
     }
     let withdrawals = block_withdrawals(raw);
     let body = xone_consensus::verify::Body {
@@ -798,14 +983,110 @@ fn header_from_json(v: &Value, ethereum_layout: bool) -> Result<Header, Fail> {
         requests_hash: opt_hash("requestsHash"),
         block_access_list_hash: opt_hash("blockAccessListHash"),
         slot_number: v.get("slotNumber").and_then(num),
-        ethereum_layout,
+        layout: layout_of(ethereum_layout),
         next_validators: Bytes::new(),
-        subnet_layout: false,
     })
 }
 
 fn empty_list_hash() -> B256 {
     keccak256([alloy_rlp::EMPTY_LIST_CODE])
+}
+
+#[cfg(feature = "dhat-heap")]
+fn print_dhat_sites(path: &std::path::Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let doc: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let ftbl = doc
+        .get("ftbl")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "dhat json has no ftbl".to_string())?;
+    let pps = doc
+        .get("pps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "dhat json has no pps".to_string())?;
+    let mut sites = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut total_blocks = 0u64;
+    for pp in pps {
+        let bytes = pp.get("tb").and_then(Value::as_u64).unwrap_or(0);
+        let blocks = pp.get("tbk").and_then(Value::as_u64).unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(bytes);
+        total_blocks = total_blocks.saturating_add(blocks);
+        let mut label = String::new();
+        if let Some(frames) = pp.get("fs").and_then(Value::as_array) {
+            let mut n = 0usize;
+            for fr in frames {
+                if n == 40 {
+                    break;
+                }
+                let Some(i) = fr.as_u64() else {
+                    continue;
+                };
+                let Some(idx) = usize::try_from(i).ok() else {
+                    continue;
+                };
+                let Some(s) = ftbl.get(idx).and_then(Value::as_str) else {
+                    continue;
+                };
+                if !label.is_empty() {
+                    label.push_str(" <- ");
+                }
+                label.push_str(s);
+                n += 1;
+            }
+        }
+        sites.push((bytes, blocks, label));
+    }
+    sites.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    eprintln!(
+        "dhat-alloc: top sites by bytes (file sum allocs {total_blocks}, bytes {total_bytes}, sites {})",
+        sites.len()
+    );
+    for (i, (bytes, blocks, label)) in sites.iter().take(25).enumerate() {
+        eprintln!("dhat-site {i}\t{bytes}\t{blocks}\t{label}");
+    }
+    // First match wins. The substrings are function paths, not type names:
+    // `TxEnvelope` appears in unrelated frames and is not used.
+    let buckets: &[(&str, &[&str])] = &[
+        (
+            "tx-conversion",
+            &["evm2_engine::envelope", "evm2_engine::access_list"],
+        ),
+        ("changes-of", &["evm2_engine::changes_of"]),
+        ("commit-changes", &["commit_changes"]),
+        (
+            "interpreter-instance",
+            &[
+                "evm2::interpreter::stack::StackBacking",
+                "evm2::interpreter::memory::Memory",
+            ],
+        ),
+    ];
+    let mut counted = vec![0u64; buckets.len()];
+    let mut counted_blocks = vec![0u64; buckets.len()];
+    let mut other_bytes = 0u64;
+    let mut other_blocks = 0u64;
+    for (bytes, blocks, label) in &sites {
+        let mut hit = None;
+        for (i, (_, keys)) in buckets.iter().enumerate() {
+            if keys.iter().any(|k| label.contains(k)) {
+                hit = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = hit {
+            counted[i] = counted[i].saturating_add(*bytes);
+            counted_blocks[i] = counted_blocks[i].saturating_add(*blocks);
+        } else {
+            other_bytes = other_bytes.saturating_add(*bytes);
+            other_blocks = other_blocks.saturating_add(*blocks);
+        }
+    }
+    for (i, (name, _)) in buckets.iter().enumerate() {
+        eprintln!("dhat-bucket {name}\t{}\t{}", counted[i], counted_blocks[i]);
+    }
+    eprintln!("dhat-bucket other\t{other_bytes}\t{other_blocks}");
+    Ok(())
 }
 
 fn b256_of(s: Option<&str>) -> Option<B256> {
@@ -913,8 +1194,40 @@ mod tests {
         Value::Object(m)
     }
 
+    /// The block executor's engine is one process-global flag, and these tests share it.
+    fn lock_exec_backend() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Puts revm back and clears the test-only divergence injection, including on a panic.
+    #[cfg(feature = "evm2-backend")]
+    struct RestoreRevm;
+    #[cfg(feature = "evm2-backend")]
+    impl Drop for RestoreRevm {
+        fn drop(&mut self) {
+            clear_diff_trace();
+            let _ = xone_executor::set_exec_backend(xone_evm::api::Engine::Revm);
+        }
+    }
+
+    #[test]
+    fn a_case_name_with_a_backslash_or_quote_is_a_valid_json_row() {
+        let name = r#"test_disables_ecdsa[fork_Bogota-high_bits_b'\xff\xff'-"q"]"#;
+        for pass in [true, false] {
+            let r = row(name, pass, "Bogota");
+            let v: Value = serde_json::from_str(&r).unwrap_or_else(|e| panic!("{r}: {e}"));
+            assert_eq!(v["name"], name);
+            assert_eq!(v["pass"], pass);
+            assert_eq!(v["fork"], "Bogota");
+            assert_eq!(r.contains("\"pass\":false"), !pass, "{r}");
+        }
+    }
+
     #[test]
     fn genesis_only_fixture_passes() {
+        let _engine = lock_exec_backend();
         let alloc = alloc();
         let g = genesis(&alloc);
         let doc = serde_json::json!({
@@ -933,6 +1246,7 @@ mod tests {
 
     #[test]
     fn empty_block_fixture_passes() {
+        let _engine = lock_exec_backend();
         let alloc = alloc();
         let g = genesis(&alloc);
         let spec = super::super::spec("Byzantium", 1, false).unwrap();
@@ -983,6 +1297,7 @@ mod tests {
     /// not, and a branch that grows past it takes it back.
     #[test]
     fn the_head_follows_the_heaviest_branch() {
+        let _engine = lock_exec_backend();
         let alloc = alloc();
         let g = genesis(&alloc);
         let spec = super::super::spec("Byzantium", 1, false).unwrap();
@@ -1041,6 +1356,7 @@ mod tests {
 
     #[test]
     fn pinned_vector_files_pass() {
+        let _engine = lock_exec_backend();
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../conformance/vectors/blocktest");
         for name in ["genesis-only.json", "empty-block.json"] {
@@ -1055,11 +1371,165 @@ mod tests {
     /// starts with no storage, so the post state and the block that runs on it match.
     #[test]
     fn a_recreated_contract_carries_no_old_storage() {
+        let _engine = lock_exec_backend();
         let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../conformance/vectors/blocktest/recreate.json");
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
-        let (rows, ok) =
-            check_with(&doc, 1, true, &mut BTreeMap::new()).unwrap_or_else(|f| panic!("{}", f.1));
+        let (rows, ok) = check_with(&doc, 1, true, false, &mut BTreeMap::new())
+            .unwrap_or_else(|f| panic!("{}", f.1));
         assert!(ok && rows.len() == 2, "{rows:?}");
+    }
+
+    /// The fork-boundary control: EEST `test_protocol_verifier_address_across_the_fork` for
+    /// `0x81a3` from `tests-hegota-devnet@v0.1.0` (Amsterdam to Bogota at time 15,000), unchanged. The
+    /// last block before the fork sends value to `0x81a3` as an ordinary account; the activation block
+    /// holds a frame transaction whose PROOF frame carries a leanSPHINCS proof for `0x81a3` (5,746 bytes,
+    /// gas limit 21,300) and a CALL to that address that halts. Both blocks import, the post state matches.
+    #[test]
+    fn leansphincs_verifier_across_the_bogota_fork() {
+        let _engine = lock_exec_backend();
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/vectors/blocktest/hegota-leansphincs-fork-boundary.json");
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let (_, t) = doc.as_object().unwrap().iter().next().unwrap();
+        assert_eq!(t["network"], "AmsterdamToBogotaAtTime15k");
+        let blocks = t["blocks"].as_array().unwrap();
+        let stamps: Vec<&str> = blocks
+            .iter()
+            .map(|b| b["blockHeader"]["timestamp"].as_str().unwrap())
+            .collect();
+        assert_eq!(stamps, ["0x3a97", "0x3a98"]);
+        let proof = &blocks[1]["transactions"][0]["frames"][1];
+        assert_eq!(
+            proof["target"],
+            "0x00000000000000000000000000000000000081a3"
+        );
+        assert_eq!(proof["gasLimit"], "0x5334");
+        assert_eq!(proof["data"].as_str().unwrap().len(), 2 + 2 * 5746);
+        let mut skips = BTreeMap::new();
+        let (rows, ok) =
+            check_with(&doc, 1, true, false, &mut skips).unwrap_or_else(|f| panic!("{}", f.1));
+        assert!(
+            skips.is_empty() && ok && rows.len() == 1,
+            "{rows:?} {skips:?}"
+        );
+    }
+
+    #[cfg(feature = "evm2-backend")]
+    fn recreate() -> Value {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/vectors/blocktest/recreate.json");
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    /// revm, then evm2, once per case that ran.
+    #[cfg(feature = "evm2-backend")]
+    fn both_engines(cases: usize) -> Vec<xone_evm::api::Engine> {
+        (0..cases)
+            .flat_map(|_| [xone_evm::api::Engine::Revm, xone_evm::api::Engine::Evm2])
+            .collect()
+    }
+
+    /// `--exec.diff`: each case of the recreate fixture runs on revm and then on evm2.
+    /// The leg list is what `run_diffed` recorded after each run.
+    #[cfg(feature = "evm2-backend")]
+    #[test]
+    fn exec_diff_runs_both_engines() {
+        let _engine = lock_exec_backend();
+        let _restore = RestoreRevm;
+        clear_diff_trace();
+        let (rows, ok) = check_with(&recreate(), 1, true, true, &mut BTreeMap::new())
+            .unwrap_or_else(|f| panic!("{}", f.1));
+        assert!(ok && rows.len() == 2, "{rows:?}");
+        assert!(
+            diff_divergences().is_empty(),
+            "unexpected divergence: {:?}",
+            diff_divergences()
+        );
+        assert_eq!(
+            diff_legs(),
+            both_engines(rows.len()),
+            "run_diffed did not run revm then evm2 on every case"
+        );
+    }
+
+    /// Rewriting the evm2 leg makes the engines disagree. The run is not ok, and the
+    /// failure text is the DIVERGENCE `run_diffed` reports.
+    #[cfg(feature = "evm2-backend")]
+    #[test]
+    fn exec_diff_reports_an_injected_divergence() {
+        let _engine = lock_exec_backend();
+        let _restore = RestoreRevm;
+        clear_diff_trace();
+        perturb_diff_engine(Some(xone_evm::api::Engine::Evm2));
+        let (rows, ok) = check_with(&recreate(), 1, true, true, &mut BTreeMap::new())
+            .unwrap_or_else(|f| panic!("{}", f.1));
+        assert!(!ok, "an injected divergence must fail the run: {rows:?}");
+        assert!(
+            rows.iter().all(|r| r.contains("\"pass\":false")),
+            "{rows:?}"
+        );
+        let found = diff_divergences();
+        assert!(
+            !found.is_empty()
+                && found.iter().all(|d| {
+                    d.contains("DIVERGENCE")
+                        && d.contains("revm: pass")
+                        && d.contains("evm2: injected divergence")
+                }),
+            "{found:?}"
+        );
+        assert_eq!(
+            diff_legs(),
+            both_engines(rows.len()),
+            "both engines must still run when one result is perturbed"
+        );
+    }
+
+    #[test]
+    fn exec_diff_combine_passes_only_when_both_pass() {
+        assert!(combine(Ok(()), Ok(())).is_ok());
+    }
+
+    #[test]
+    fn exec_diff_combine_names_a_one_sided_failure() {
+        let evm2 = combine(Ok(()), Err(Fail(ERR_JSON, "injected divergence".into()))).unwrap_err();
+        assert!(
+            evm2.1.contains("DIVERGENCE")
+                && evm2.1.contains("revm: pass")
+                && evm2.1.contains("evm2: injected divergence"),
+            "{}",
+            evm2.1
+        );
+        let revm = combine(Err(Fail(ERR_JSON, "boom".into())), Ok(())).unwrap_err();
+        assert!(
+            revm.1.contains("DIVERGENCE")
+                && revm.1.contains("revm: boom")
+                && revm.1.contains("evm2: pass"),
+            "{}",
+            revm.1
+        );
+    }
+
+    #[test]
+    fn exec_diff_combine_shared_failure_is_not_a_divergence() {
+        let same = combine(
+            Err(Fail(ERR_JSON, "same".into())),
+            Err(Fail(ERR_RLP, "same".into())),
+        )
+        .unwrap_err();
+        assert_eq!((same.0, same.1.as_str()), (ERR_JSON, "same"));
+        let split = combine(
+            Err(Fail(ERR_JSON, "left".into())),
+            Err(Fail(ERR_JSON, "right".into())),
+        )
+        .unwrap_err();
+        assert!(
+            split.1.contains("DIVERGENCE")
+                && split.1.contains("revm: left")
+                && split.1.contains("evm2: right"),
+            "{}",
+            split.1
+        );
     }
 }

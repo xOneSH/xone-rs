@@ -24,3 +24,8 @@ path = "src/main.rs"
 [[bin]]
 name = "xone-negative-gen-v1"
 path = "src/bin/v1.rs"
+
+# Not a rule crate: it keeps the default rustc and clippy lints rather than the workspace set
+# (see the `[workspace.lints]` comment in the root Cargo.toml). Silences cargo's reminder.
+[lints.cargo]
+missing_lints_inheritance = "allow"

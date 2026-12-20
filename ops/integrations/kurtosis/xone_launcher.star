@@ -21,11 +21,9 @@ METRICS_PORT_NUM = 6060
 METRICS_PATH = "/metrics"
 EXECUTION_DATA_DIRPATH_ON_CLIENT_CONTAINER = "/data/xone/execution-data"
 XONE_BINARY_PATH = "/opt/xone/xone"
-MAPPED_GENESIS_MOUNTPOINT = "/xone-genesis"
-# The geth-shaped devnet genesis is mapped into the shape xone accepts (missing header fields and fork
-# rows filled, alloc and extraData unchanged, so the genesis hash is the same as geth's). The mapper
-# is the one the Hive adapter uses: conformance/hive/xoners/mapper.py, copied next to this file.
-MAPPER_PATH = "./mapper.py"
+JWT_PRIVATE_PATH = "/tmp/jwtsecret"
+# A devnet genesis is the package's geth genesis as is: xone loads a post-Merge Ethereum genesis
+# (TTD or time forks, no XDPoS table) on the Ethereum rules path, as on pq-devnet-1.
 
 
 def get_used_ports(discovery_port):
@@ -54,19 +52,6 @@ VERBOSITY_LEVELS = {
     constants.GLOBAL_LOG_LEVEL.debug: "4",
     constants.GLOBAL_LOG_LEVEL.trace: "5",
 }
-
-
-def map_genesis(plan, launcher):
-    # A public network uses the built-in --chain; a devnet genesis is mapped once per launcher.
-    mapper = plan.upload_files(src=MAPPER_PATH, name="xone-genesis-mapper")
-    result = plan.run_sh(
-        name="xone-map-genesis",
-        image="python:3.12-slim",
-        files={"/mapper": mapper, "/genesis": launcher.el_cl_genesis_data.files_artifact_uuid},
-        run="python3 /mapper/mapper.py < /genesis/genesis.json > /tmp/genesis.json",
-        store=[StoreSpec(src="/tmp/genesis.json", name="xone-mapped-genesis")],
-    )
-    return result.files_artifacts[0]
 
 
 def get_config(
@@ -128,7 +113,7 @@ def get_config(
         chain_args = ["--chain", network_params.network]
         init = ""
     else:
-        genesis = MAPPED_GENESIS_MOUNTPOINT + "/genesis.json"
+        genesis = constants.GENESIS_DATA_MOUNTPOINT_ON_CLIENTS + "/genesis.json"
         chain_args = ["--override.genesis", genesis]
         init = "{0} --datadir {1} --override.genesis {2} init {2} && ".format(
             XONE_BINARY_PATH, EXECUTION_DATA_DIRPATH_ON_CLIENT_CONTAINER, genesis
@@ -149,7 +134,7 @@ def get_config(
         "--authrpc.addr=0.0.0.0",
         "--authrpc.port={0}".format(ENGINE_RPC_PORT_NUM),
         "--authrpc.vhosts=*",
-        "--authrpc.jwtsecret=" + constants.JWT_MOUNT_PATH_ON_CONTAINER,
+        "--authrpc.jwtsecret=" + JWT_PRIVATE_PATH,
         "--port={0}".format(discovery_port_tcp),
         "--discovery.port={0}".format(discovery_port_udp),
         "--discovery.v4.standard",
@@ -179,12 +164,16 @@ def get_config(
         # this is a repeated<proto type>, we convert it into Starlark
         cmd.extend([param for param in participant.el_extra_params])
 
+    # xone v0.2.20 and earlier refuse a JWT secret that other users can read; the package mounts it 0644.
+    # Later releases load it with a warning; the private copy keeps the older images working.
+    jwt_copy = "install -m 600 {0} {1} && ".format(
+        constants.JWT_MOUNT_PATH_ON_CONTAINER, JWT_PRIVATE_PATH
+    )
+
     files = {
         constants.GENESIS_DATA_MOUNTPOINT_ON_CLIENTS: launcher.el_cl_genesis_data.files_artifact_uuid,
         constants.JWT_MOUNTPOINT_ON_CLIENTS: launcher.jwt_file,
     }
-    if not public_network:
-        files[MAPPED_GENESIS_MOUNTPOINT] = map_genesis(plan, launcher)
 
     if persistent:
         files[
@@ -211,7 +200,7 @@ def get_config(
         "public_ports": public_ports,
         "publish_udp": port_publisher.el_enabled,
         "entrypoint": ["sh", "-c"],
-        "cmd": [init + "exec " + XONE_BINARY_PATH + " " + " ".join(cmd)],
+        "cmd": [jwt_copy + init + "exec " + XONE_BINARY_PATH + " " + " ".join(cmd)],
         "files": files,
         "private_ip_address_placeholder": constants.PRIVATE_IP_ADDRESS_PLACEHOLDER,
         "env_vars": shared_utils.with_otel_env_vars(

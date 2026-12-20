@@ -4,9 +4,15 @@
 //! (handshake timeout, snappy from p2p version 5), `p2p/rlpx/rlpx.go:146-160` (decompressed
 //! size check before allocation), `p2p/peer_error.go:60-75` (disconnect reasons).
 
+#[cfg(feature = "rlpx-pq")]
+use crate::ecies_pq::{
+    kem::{counters::Armed, PqOpts},
+    stream::ECIESStream,
+};
 use alloy_primitives::B512;
 use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 use futures::{SinkExt, StreamExt};
+#[cfg(not(feature = "rlpx-pq"))]
 use reth_ecies::stream::ECIESStream;
 use secp256k1::{PublicKey, SecretKey};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -31,7 +37,7 @@ pub const PONG: u64 = 0x03;
 
 /// The node id of a secret key.
 pub fn peer_id(key: &SecretKey) -> PeerId {
-    reth_network_peers::pk2id(&PublicKey::from_secret_key_global(key))
+    reth_network_peers::pk2id(&PublicKey::from_secret_key(key))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
@@ -53,8 +59,6 @@ impl Cap {
 /// (`matchProtocols`, `p2p/peer.go:438-459`: sorted by name, each gets the next `Length` codes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sub {
-    /// les/2, official length 22 (`les/protocol.go`). xOne serves GetProofsV2 / ProofsV2.
-    Les,
     /// snap/1, 8 messages (`eth/protocols/snap/protocol.go:45`).
     Snap,
     /// snap/2 (EIP-8189), 10 messages: snap/1 plus GetAccessLists / AccessLists.
@@ -62,26 +66,21 @@ pub enum Sub {
     /// xpre/1, xOne's preimage extension (`spec/snap/preimages.md`): 2 messages. Not in geth;
     /// a peer that does not offer it never sees its codes.
     Xpre,
-    /// xpre/2: xpre/1 plus GetBlockWitnessHashes / BlockWitnessHashes. 4 messages.
-    Xpre2,
 }
 
 impl Sub {
     /// In name order, which is the order of their codes.
     pub const ALL: [Sub; 2] = [Sub::Snap, Sub::Xpre];
-    /// Subprotocols in capability name order, including les/2 (not in [`Sub::ALL`] by default).
-    pub const NAMED: [Sub; 3] = [Sub::Les, Sub::Snap, Sub::Xpre];
 
     pub fn cap(self) -> Cap {
         let name = match self {
-            Sub::Les => "les",
             Sub::Snap | Sub::Snap2 => "snap",
-            Sub::Xpre | Sub::Xpre2 => "xpre",
+            Sub::Xpre => "xpre",
         };
         Cap {
             name: name.into(),
             version: match self {
-                Sub::Xpre2 | Sub::Les | Sub::Snap2 => 2,
+                Sub::Snap2 => 2,
                 _ => 1,
             },
         }
@@ -90,8 +89,6 @@ impl Sub {
     /// Capabilities advertised for this subprotocol (highest version first).
     pub fn offer(self) -> Vec<Cap> {
         match self {
-            Sub::Xpre => vec![Sub::Xpre2.cap(), self.cap()],
-            Sub::Xpre2 => vec![self.cap(), Sub::Xpre.cap()],
             Sub::Snap2 => vec![self.cap(), Sub::Snap.cap()],
             // snap/1 only by default: two xOne nodes must keep snap/1 so GetTrieNodes
             // healing still works. Hive / Ethereum testers opt in via Config.offer_snap2.
@@ -100,53 +97,163 @@ impl Sub {
     }
 
     pub fn is_xpre(self) -> bool {
-        matches!(self, Sub::Xpre | Sub::Xpre2)
+        matches!(self, Sub::Xpre)
     }
 
     /// Number of message codes.
     pub fn codes(self) -> u64 {
         match self {
-            Sub::Les => 22,
             Sub::Snap => 8,
             Sub::Snap2 => 10,
             Sub::Xpre => 2,
-            Sub::Xpre2 => 4,
         }
     }
 
     /// Even codes are requests, odd codes their answers (snap/1 and xpre/1 alike).
     pub fn is_request(self, code: u64) -> bool {
+        let _ = self;
+        code.is_multiple_of(2)
+    }
+}
+
+/// `--rlpx.pq` (BEP-708 section 7, `docs/pq/hybrid-kem.md` section 3): `off` is v4 only (the default),
+/// `compat` offers v5 to peers whose verified ENR has `pqkex >= 1` and answers v5 when offered, `on`
+/// always offers v5, `strict` aborts anything that is not v5.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PqMode {
+    #[default]
+    Off,
+    Compat,
+    On,
+    Strict,
+}
+
+impl PqMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "off" => Self::Off,
+            "compat" => Self::Compat,
+            "on" => Self::On,
+            "strict" => Self::Strict,
+            _ => return None,
+        })
+    }
+
+    pub const fn as_str(self) -> &'static str {
         match self {
-            // GetProofsV2 is 0x0f (odd); the snap/xpre convention does not apply.
-            Sub::Les => code == 0x0f,
-            _ => code.is_multiple_of(2),
+            Self::Off => "off",
+            Self::Compat => "compat",
+            Self::On => "on",
+            Self::Strict => "strict",
         }
     }
 }
 
+static PQ_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Set once at startup from `--rlpx.pq`, after [`validate_pq`]. Without the `rlpx-pq` feature the
+/// handshake ignores it.
+pub fn set_pq_mode(m: PqMode) {
+    PQ_MODE.store(
+        match m {
+            PqMode::Off => 0,
+            PqMode::Compat => 1,
+            PqMode::On => 2,
+            PqMode::Strict => 3,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn pq_mode() -> PqMode {
+    match PQ_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => PqMode::Compat,
+        2 => PqMode::On,
+        3 => PqMode::Strict,
+        _ => PqMode::Off,
+    }
+}
+
+/// Whether `--rlpx.pq` may run on this chain: devnets 551 and 2040, QNet (5051), or an id no built-in network (Ephemery included) uses.
+/// An allowlist: a new built-in network is refused until the owner decides.
+fn pq_chain_allowed(chain_id: u64) -> bool {
+    use xone_chainspec::{EthereumNetwork, Network};
+    if matches!(chain_id, 551 | 2040 | xone_chainspec::QNET_CHAIN_ID) {
+        return true;
+    }
+    let builtin = Network::ALL.iter().any(|n| n.spec().chain_id == chain_id)
+        || EthereumNetwork::ALL
+            .iter()
+            .any(|n| n.chain_id() == chain_id);
+    // Ephemery is built in too, but its id moves with each reset (base + iteration).
+    let ephemery = (xone_chainspec::ephemery::CHAIN_ID_BASE..).contains(&chain_id)
+        && chain_id - xone_chainspec::ephemery::CHAIN_ID_BASE < 100_000;
+    !builtin && !ephemery
+}
+
+/// Whether this crate was built with `rlpx-pq`. Cargo unifies features per build, so a crate that
+/// depends on this one can be built without the feature while the transport has it (for example
+/// `cargo test --workspace`, where the fuzz package turns it on); ask here what the transport does.
+pub const PQ_BUILT: bool = cfg!(feature = "rlpx-pq");
+
+/// Startup check for `--rlpx.pq`: anything but `off` needs the `rlpx-pq` feature and is refused on
+/// every built-in network except devnets 551 and 2040 and QNet 5051.
+pub fn validate_pq(mode: PqMode, chain_id: u64) -> Result<(), String> {
+    if mode == PqMode::Off {
+        return Ok(());
+    }
+    if !pq_chain_allowed(chain_id) {
+        return Err(format!(
+            "--rlpx.pq {} is refused on chain {chain_id}: the hybrid RLPx handshake is devnet-only",
+            mode.as_str()
+        ));
+    }
+    if !cfg!(feature = "rlpx-pq") {
+        return Err(format!(
+            "--rlpx.pq {} needs a binary built with the rlpx-pq feature",
+            mode.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether this process runs a hybrid (secp256k1 ECDH plus X25519MLKEM768) RLPx handshake: only in a
+/// build with the default-off `rlpx-pq` feature and with `--rlpx.pq` other than `off`. The format is
+/// BEP-708 RLPx v5, experimental and devnet-only (`docs/pq/hybrid-kem.md`).
+pub fn pq_hybrid_enabled() -> bool {
+    cfg!(feature = "rlpx-pq") && pq_mode() != PqMode::Off
+}
+
+/// Name of the capability whose version is the chain's PQ signature profile tag
+/// (`ChainSpec::pq_profile_tag`). It has no messages: [`shared_subs`] never matches it, and a
+/// peer that does not know it ignores it.
+pub const PROFILE_CAP: &str = "xprof";
+
+/// The `xprof` capability for profile tag `tag`.
+pub fn profile_cap(tag: u32) -> Cap {
+    Cap {
+        name: PROFILE_CAP.into(),
+        version: u64::from(tag),
+    }
+}
+
+/// Whether the two Hello capability lists carry the same profile tag: both none (no profile row on
+/// either side), or both the same. A peer on another profile, or without one while we have one,
+/// would only fail every vote; it is refused at Hello instead.
+pub fn profile_matches(local: &[Cap], remote: &[Cap]) -> bool {
+    let tag = |caps: &[Cap]| {
+        caps.iter()
+            .find(|c| c.name == PROFILE_CAP)
+            .map(|c| c.version)
+    };
+    tag(local) == tag(remote)
+}
+
 /// The eth-relative first code of each capability both sides offer, after the eth codes.
-/// Hybrid PQ handshake groundwork: the Hello capability that would announce hybrid key establishment
-/// (secp256k1 ECDH AND ML-KEM-768, `docs/pq/hybrid-kem.md`). Not advertised by this build on any
-/// network, and the session key is always today's ECIES one.
-pub const PQ_HYBRID_CAP: &str = "xpq";
-
-/// The activation rule of this build for [`PQ_HYBRID_CAP`]: off. Turning it on is the Apothem
-/// plan of the PQ hard fork, not a flag an operator can set.
-pub const fn pq_hybrid_enabled() -> bool {
-    false
-}
-
-/// Whether a session would use the hybrid key: only when the build enables it and both Hellos
-/// carry the capability. A peer that sends it to this build gets today's handshake.
-pub fn pq_hybrid_negotiated(local: &[Cap], remote: &[Cap]) -> bool {
-    let has = |caps: &[Cap]| caps.iter().any(|c| c.name == PQ_HYBRID_CAP);
-    pq_hybrid_enabled() && has(local) && has(remote)
-}
-
 pub fn shared_subs(local: &[Cap], remote: &[Cap]) -> Vec<(Sub, u64)> {
     let mut base = eth::codes::message_count(shared_eth(local, remote).unwrap_or(101));
     let mut out = Vec::new();
-    for s in Sub::NAMED {
+    for s in Sub::ALL {
         if s == Sub::Snap {
             let v2 = Sub::Snap2.cap();
             let v1 = Sub::Snap.cap();
@@ -158,20 +265,6 @@ pub fn shared_subs(local: &[Cap], remote: &[Cap]) -> Vec<(Sub, u64)> {
             if local.contains(&v1) && remote.contains(&v1) {
                 out.push((Sub::Snap, base));
                 base += Sub::Snap.codes();
-            }
-            continue;
-        }
-        if s == Sub::Xpre {
-            let v2 = Sub::Xpre2.cap();
-            let v1 = Sub::Xpre.cap();
-            if local.contains(&v2) && remote.contains(&v2) {
-                out.push((Sub::Xpre2, base));
-                base += Sub::Xpre2.codes();
-                continue;
-            }
-            if local.contains(&v1) && remote.contains(&v1) {
-                out.push((Sub::Xpre, base));
-                base += Sub::Xpre.codes();
             }
             continue;
         }
@@ -347,6 +440,48 @@ pub fn decode_frame(
     Ok((code, body))
 }
 
+/// The trailing `pq-capable` Hello element (`docs/pq/hybrid-kem.md` section 5). Peers that do not
+/// know it ignore every element after `id` (geth `p2p/peer.go`).
+#[cfg(feature = "rlpx-pq")]
+mod pq_hello {
+    use alloy_rlp::{Buf, Decodable, Header};
+
+    pub fn with_capable(enc: Vec<u8>) -> Vec<u8> {
+        let mut b = &enc[..];
+        let Ok(h) = Header::decode(&mut b) else {
+            return enc;
+        };
+        let mut out = Vec::with_capacity(enc.len() + 1);
+        Header {
+            list: true,
+            payload_length: h.payload_length + 1,
+        }
+        .encode(&mut out);
+        out.extend_from_slice(b);
+        out.push(1);
+        out
+    }
+
+    /// True when the element after `id` is an integer >= 1.
+    pub fn capable(body: &[u8]) -> bool {
+        let mut b = body;
+        let Ok(h) = Header::decode(&mut b) else {
+            return false;
+        };
+        if !h.list || b.len() < h.payload_length {
+            return false;
+        }
+        let p = &mut &b[..h.payload_length];
+        for _ in 0..5 {
+            match Header::decode(p) {
+                Ok(h) if p.len() >= h.payload_length => p.advance(h.payload_length),
+                _ => return false,
+            }
+        }
+        u64::decode(p).is_ok_and(|v| v >= 1)
+    }
+}
+
 /// What we put in our Hello.
 #[derive(Debug, Clone)]
 pub struct LocalHello {
@@ -363,6 +498,9 @@ pub struct Conn<Io> {
     pub hello: Hello,
     /// The shared eth version: 100 or 101.
     pub eth_version: u64,
+    /// Whether the session runs on the BEP-708 v5 (hybrid) key schedule. Always false in a build
+    /// without the `rlpx-pq` feature.
+    pub pq: bool,
     /// The other shared capabilities and their first eth-relative code.
     pub subs: Vec<(Sub, u64)>,
     /// When the last frame of any kind (base or eth) arrived.
@@ -381,21 +519,79 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Conn<Io> {
         remote: PeerId,
         local: &LocalHello,
     ) -> Result<Self, NetError> {
-        let stream = ECIESStream::connect(io, key, remote).await?;
-        Self::hello(stream, &key, local).await
+        #[cfg(feature = "rlpx-pq")]
+        return Self::connect_pq(io, key, remote, local, PqOpts::new(pq_mode())).await;
+        #[cfg(not(feature = "rlpx-pq"))]
+        {
+            let stream = ECIESStream::connect(io, key, remote).await?;
+            Self::hello(stream, &key, local, false, None).await
+        }
+    }
+
+    /// [`Conn::connect`] with explicit BEP-708 options, for a caller that knows the peer's ENR
+    /// `pqkex` or that the last attempt was v5 (`rlpx-pq` builds).
+    #[cfg(feature = "rlpx-pq")]
+    pub async fn connect_pq(
+        io: Io,
+        key: SecretKey,
+        remote: PeerId,
+        local: &LocalHello,
+        opts: PqOpts,
+    ) -> Result<Self, NetError> {
+        let armed = Armed::failed();
+        let stream = ECIESStream::connect(io, key, remote, opts).await?;
+        armed.disarm();
+        Self::hello_counted(stream, &key, local, opts).await
     }
 
     /// Listen side: ECIES handshake from an unknown dialer, then Hello. Bound it with a timeout.
     pub async fn accept(io: Io, key: SecretKey, local: &LocalHello) -> Result<Self, NetError> {
-        let stream = ECIESStream::incoming(io, key).await?;
-        Self::hello(stream, &key, local).await
+        #[cfg(feature = "rlpx-pq")]
+        return Self::accept_pq(io, key, local, PqOpts::new(pq_mode())).await;
+        #[cfg(not(feature = "rlpx-pq"))]
+        {
+            let stream = ECIESStream::incoming(io, key).await?;
+            Self::hello(stream, &key, local, false, None).await
+        }
+    }
+
+    /// [`Conn::accept`] with explicit BEP-708 options (`rlpx-pq` builds).
+    #[cfg(feature = "rlpx-pq")]
+    pub async fn accept_pq(
+        io: Io,
+        key: SecretKey,
+        local: &LocalHello,
+        opts: PqOpts,
+    ) -> Result<Self, NetError> {
+        let armed = Armed::failed();
+        let stream = ECIESStream::incoming(io, key, opts).await?;
+        armed.disarm();
+        Self::hello_counted(stream, &key, local, opts).await
+    }
+
+    /// [`Conn::hello`] that counts a failed or abandoned Hello exchange (`p2p/rlpx/hello/failed`).
+    #[cfg(feature = "rlpx-pq")]
+    async fn hello_counted(
+        stream: ECIESStream<Io>,
+        key: &SecretKey,
+        local: &LocalHello,
+        opts: PqOpts,
+    ) -> Result<Self, NetError> {
+        let armed = Armed::hello();
+        let conn =
+            Self::hello(stream, key, local, opts.mode != PqMode::Off, opts.enr_pqkex).await?;
+        armed.disarm();
+        Ok(conn)
     }
 
     async fn hello(
         mut io: ECIESStream<Io>,
         key: &SecretKey,
         local: &LocalHello,
+        pq_on: bool,
+        enr_pqkex: Option<u64>,
     ) -> Result<Self, NetError> {
+        let _ = (pq_on, enr_pqkex);
         let remote = io.remote_id();
         let ours = Hello {
             version: P2P_VERSION,
@@ -404,8 +600,13 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Conn<Io> {
             port: 0,
             id: peer_id(key),
         };
-        io.send(encode_frame(HELLO, &alloy_rlp::encode(&ours), false)?)
-            .await?;
+        #[allow(unused_mut)]
+        let mut hello_body = alloy_rlp::encode(&ours);
+        #[cfg(feature = "rlpx-pq")]
+        if pq_on {
+            hello_body = pq_hello::with_capable(hello_body);
+        }
+        io.send(encode_frame(HELLO, &hello_body, false)?).await?;
         let raw = io.next().await.ok_or(NetError::Closed)??;
         let (code, body) = decode_frame(&raw, false, |_| BASE_MAX)?;
         match code {
@@ -419,7 +620,26 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Conn<Io> {
         }
         let eth_version = shared_eth(&local.caps, &hello.caps)
             .ok_or_else(|| NetError::NoSharedEth(hello.caps.clone()))?;
+        if !profile_matches(&local.caps, &hello.caps) {
+            return Err(NetError::Rejected(DisconnectReason::UselessPeer));
+        }
+        #[cfg(not(feature = "rlpx-pq"))]
+        let pq = false;
+        #[cfg(feature = "rlpx-pq")]
+        let pq = {
+            let pq = io.is_pq();
+            // BEP-708 section 6.3, stage 0: a v4 session with a peer that says it speaks v5 is
+            // counted and logged, not dropped.
+            let both = pq_on && pq_hello::capable(&body);
+            if pq_on && crate::ecies_pq::kem::downgrade_event(pq, enr_pqkex, both) {
+                crate::ecies_pq::kem::counters::DOWNGRADE
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(peer = %remote, "rlpx-pq: v4 session with a peer that offers v5");
+            }
+            pq
+        };
         Ok(Self {
+            pq,
             io,
             snappy: hello.version >= P2P_VERSION,
             remote,
@@ -473,7 +693,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Conn<Io> {
             self.last_rx = Instant::now();
             let (code, body) =
                 decode_frame(&raw, self.snappy, |c| match c.checked_sub(BASE_LEN) {
-                    Some(eth_code) => eth::codes::max_size(eth_code),
+                    Some(eth_code) => eth::codes::max_size_for(self.eth_version, eth_code),
                     None => BASE_MAX,
                 })?;
             if let Some(m) = &self.meter {
@@ -507,6 +727,42 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> Conn<Io> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--rlpx.pq`: off always passes; anything else is refused on chains 50 and 51, and in a
+    /// build without the `rlpx-pq` feature elsewhere. Nothing turns it on by itself.
+    #[test]
+    fn rlpx_pq_flag_rules() {
+        assert_eq!(PqMode::parse("strict"), Some(PqMode::Strict));
+        assert_eq!(PqMode::parse("yes"), None);
+        assert_eq!(validate_pq(PqMode::Off, 50), Ok(()));
+        for chain in [50, 51] {
+            assert!(validate_pq(PqMode::On, chain).is_err());
+        }
+        // Allowlist: every built-in network except 551, 2040 and QNet 5051 refuses, whatever its id.
+        use xone_chainspec::{EthereumNetwork, Network};
+        let mut ids: Vec<u64> = Network::ALL.iter().map(|n| n.spec().chain_id).collect();
+        ids.extend(EthereumNetwork::ALL.iter().map(|n| n.chain_id()));
+        // Ephemery (built in, id moves with each reset): an old, the current and a later iteration.
+        ids.extend([39_438_000, 39_438_167, 39_438_300]);
+        for id in ids {
+            let allowed = matches!(id, 551 | 2040 | 5051);
+            assert_eq!(
+                validate_pq(PqMode::On, id).is_ok(),
+                allowed && cfg!(feature = "rlpx-pq"),
+                "chain {id}"
+            );
+        }
+        assert_eq!(
+            validate_pq(PqMode::On, 551).is_ok(),
+            cfg!(feature = "rlpx-pq")
+        );
+        assert_eq!(
+            validate_pq(PqMode::On, 987_654).is_ok(),
+            cfg!(feature = "rlpx-pq")
+        );
+        assert_eq!(pq_mode(), PqMode::Off);
+        assert!(!pq_hybrid_enabled());
+    }
 
     /// Pins the advertised eth list and the XDPoSChain `main` interop: that client
     /// offers XDC 166/165/164/100 and no 101, so the shared version is 100. xOne offers no
@@ -613,23 +869,39 @@ mod tests {
         assert_eq!(shared_eth(&h.caps, &[Cap::eth(63)]), None);
     }
 
-    /// a peer that advertises the hybrid capability still negotiates eth and the same
-    /// sub-protocols as without it, and no hybrid session is used while the build disables it.
+    /// the default build never enables a hybrid handshake, and an unknown `xpq` capability from a
+    /// peer changes nothing about what is negotiated.
     #[test]
-    fn pq_hybrid_capability_is_ignored_while_disabled() {
+    fn hybrid_handshake_is_off_and_xpq_is_just_an_unknown_cap() {
         let local = [Cap::eth(101), Cap::eth(100), Sub::Snap.cap()];
+        let plain = [Cap::eth(100), Sub::Snap.cap()];
         let xpq = Cap {
-            name: PQ_HYBRID_CAP.into(),
+            name: "xpq".into(),
             version: 1,
         };
-        let plain = [Cap::eth(100), Sub::Snap.cap()];
-        let with = [Cap::eth(100), Sub::Snap.cap(), xpq.clone()];
+        let with = [Cap::eth(100), Sub::Snap.cap(), xpq];
         assert_eq!(shared_eth(&local, &with), shared_eth(&local, &plain));
         assert_eq!(shared_subs(&local, &with), shared_subs(&local, &plain));
         assert!(!pq_hybrid_enabled());
-        assert!(!pq_hybrid_negotiated(&with, &with));
-        let only = std::slice::from_ref(&xpq);
-        assert!(!pq_hybrid_negotiated(only, only));
+    }
+
+    /// `xprof`: equal tags or none on both sides match; a different tag, or a tag on one side
+    /// only, does not. It never takes a message code.
+    #[test]
+    fn profile_tag_must_match_and_takes_no_codes() {
+        let base = [Cap::eth(100), Sub::Snap.cap()];
+        let with = |t: u32| {
+            let mut c = base.to_vec();
+            c.push(profile_cap(t));
+            c
+        };
+        assert!(profile_matches(&base, &base));
+        assert!(profile_matches(&with(7), &with(7)));
+        assert!(!profile_matches(&with(7), &with(8)));
+        assert!(!profile_matches(&with(7), &base));
+        assert!(!profile_matches(&base, &with(7)));
+        assert_eq!(shared_subs(&with(7), &with(7)), shared_subs(&base, &base));
+        assert_eq!(shared_eth(&with(7), &base), shared_eth(&base, &base));
     }
 
     #[test]
@@ -648,34 +920,45 @@ mod tests {
             vec![(Sub::Xpre, 229)]
         );
         assert!(shared_subs(&[Cap::eth(101)], &ours).is_empty());
-        let ours2 = [
+        // an older xOne node that still offers xpre/2 and xpre/1 shares xpre/1, and eth
+        // and snap keep their codes
+        let older = [
             Cap::eth(101),
+            Cap::eth(100),
             Sub::Snap.cap(),
-            Sub::Xpre2.cap(),
+            Cap {
+                name: "xpre".into(),
+                version: 2,
+            },
             Sub::Xpre.cap(),
         ];
         assert_eq!(
-            shared_subs(&ours2, &ours2),
-            vec![(Sub::Snap, 229), (Sub::Xpre2, 237)]
-        );
-        // a v1-only peer still negotiates xpre/1
-        assert_eq!(
-            shared_subs(&ours2, &ours),
+            shared_subs(&ours, &older),
             vec![(Sub::Snap, 229), (Sub::Xpre, 237)]
         );
+        assert_eq!(shared_eth(&ours, &older), Some(101));
+        // and one that offers only xpre/2 shares no xpre at all
+        let v2_only = [
+            Cap::eth(101),
+            Sub::Snap.cap(),
+            Cap {
+                name: "xpre".into(),
+                version: 2,
+            },
+        ];
+        assert_eq!(shared_subs(&ours, &v2_only), vec![(Sub::Snap, 229)]);
+        // a peer that still offers les/2 (no longer ours) shares snap at 229
         let with_les = [
             Cap::eth(101),
-            Sub::Les.cap(),
+            Cap {
+                name: "les".into(),
+                version: 2,
+            },
             Sub::Snap.cap(),
             Sub::Xpre.cap(),
         ];
         assert_eq!(
-            shared_subs(&with_les, &with_les),
-            vec![(Sub::Les, 229), (Sub::Snap, 251), (Sub::Xpre, 259)]
-        );
-        // a peer without les keeps snap at 229
-        assert_eq!(
-            shared_subs(&with_les, &ours),
+            shared_subs(&ours, &with_les),
             vec![(Sub::Snap, 229), (Sub::Xpre, 237)]
         );
     }

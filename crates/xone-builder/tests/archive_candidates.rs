@@ -8,11 +8,11 @@
 //! XDC special-transaction admission against the Apothem and net2040 archives: the candidate pool read from the
 //! 0x88 words of a recent epoch's gap block equals the three lists the node reports (masternodes, penalised,
 //! standby); real sign transactions of masternodes and of penalised candidates are admitted and promoted; the
-//! same transactions without their sender in the pool are refused. Built by `build/special.py`.
+//! same transactions without their sender in the pool are refused. Built by `built/special.py`.
 mod common;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
-use common::{account, vectors, MapState};
+use common::{account, vectors};
 use serde::Deserialize;
 use std::{collections::BTreeSet, sync::Arc};
 use xone_builder::txpool::{
@@ -22,7 +22,7 @@ use xone_builder::txpool::{
 use xone_chainspec::{load_named, ChainSpec, Network};
 use xone_consensus::v2::gap_snapshot;
 use xone_executor::tx::Tx;
-use xone_state::{Account, StateRead};
+use xone_state::testkit::MemState;
 
 #[derive(Deserialize)]
 struct Lists {
@@ -53,16 +53,6 @@ struct Vec_ {
     words: Vec<(B256, B256)>,
     lists: Lists,
     sign_txs: Vec<Sign>,
-}
-
-struct Words(std::collections::BTreeMap<B256, U256>);
-impl StateRead for Words {
-    fn account(&self, _: Address) -> Option<Account> {
-        None
-    }
-    fn storage(&self, _: Address, slot: B256) -> U256 {
-        self.0.get(&slot).copied().unwrap_or_default()
-    }
 }
 
 fn spec(net: &str) -> ChainSpec {
@@ -104,8 +94,10 @@ fn synthetic_sign(from: Address, block: u64) -> Arc<PoolTx> {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         },
+        pq: None,
     })
 }
 
@@ -118,12 +110,7 @@ fn check(file: &str) -> (usize, usize, usize) {
         gap_snapshot::gap_number(v.head, v.epoch, spec.xdpos.gap).unwrap(),
         v.gap
     );
-    let words = Words(
-        v.words
-            .iter()
-            .map(|(k, w)| (*k, U256::from_be_bytes(w.0)))
-            .collect(),
-    );
+    let words = MemState::words(v.words.iter().map(|(k, w)| (*k, U256::from_be_bytes(w.0))));
     let snap = gap_snapshot::build(&words, v.gap).unwrap();
     let pool: BTreeSet<Address> = snap.candidates.iter().copied().collect();
     let rpc: BTreeSet<Address> = v
@@ -145,13 +132,13 @@ fn check(file: &str) -> (usize, usize, usize) {
         v.network
     );
     let auth = Authority::candidates(snap.candidates.iter().copied());
-    let free = |a: Address| MapState([(a, account(0, U256::from(1u64), &[]))].into());
+    let free = |a: Address| MemState::accounts([(a, account(0, U256::from(1u64), &[]))]);
     let cfg = Config::default();
     let (mut real, mut penalised_real) = (0, 0);
     // 2. Real sign transactions: admitted and promoted; refused once the sender is not a candidate.
     for t in &v.sign_txs {
-        let mut st = MapState::default();
-        st.0.insert(
+        let mut st = MemState::default();
+        st.accounts.insert(
             t.from,
             account(t.nonce, U256::from_str_radix(&t.balance, 10).unwrap(), &[]),
         );
@@ -206,9 +193,9 @@ fn check(file: &str) -> (usize, usize, usize) {
     }
     // 3. Every penalised candidate is authorised, every address outside the pool is not.
     let mut p = Pool::new(spec.clone(), &cfg, auth, v.head, 50_000_000).unwrap();
-    let mut st = MapState::default();
+    let mut st = MemState::default();
     for a in &v.lists.penalised {
-        st.0 = free(*a).0;
+        st.accounts = free(*a).accounts;
         let t = synthetic_sign(*a, v.head - 5);
         assert_eq!(
             p.add_batch(&st, 1_700_000_000, std::slice::from_ref(&t))
@@ -221,7 +208,7 @@ fn check(file: &str) -> (usize, usize, usize) {
     for i in 0..20u8 {
         let a = Address::repeat_byte(0xe0 + i % 16);
         assert!(!pool.contains(&a));
-        st.0 = free(a).0;
+        st.accounts = free(a).accounts;
         let r = p
             .add_batch(&st, 1_700_000_000, &[synthetic_sign(a, v.head - 5)])
             .remove(0);

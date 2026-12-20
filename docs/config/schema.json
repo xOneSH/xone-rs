@@ -67,7 +67,7 @@
         },
         "balance": {
           "default": null,
-          "description": "Wei per funded account, decimal or 0x hex; unset: 1,000,000,000 XDC.",
+          "description": "Wei per funded account, decimal or 0x hex; unset: 1,000,000 XDC, the most one test account gets\n(10,000,000 XDC for all of them together; more is refused).",
           "type": [
             "string",
             "null"
@@ -84,24 +84,6 @@
         "enabled": {
           "default": false,
           "type": "boolean"
-        },
-        "explorer": {
-          "default": false,
-          "description": "`--dev.explorer`: serve a loopback block explorer UI.",
-          "type": "boolean"
-        },
-        "explorer_addr": {
-          "default": "127.0.0.1",
-          "description": "`--dev.explorer.addr`.",
-          "type": "string"
-        },
-        "explorer_port": {
-          "default": 3000,
-          "description": "`--dev.explorer.port`.",
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0,
-          "type": "integer"
         },
         "fork": {
           "default": null,
@@ -350,34 +332,6 @@
       },
       "type": "object"
     },
-    "KafkaCfg": {
-      "additionalProperties": false,
-      "description": "Chain-data export to a Kafka broker. Off unless `brokers` is set.",
-      "properties": {
-        "brokers": {
-          "default": null,
-          "description": "Comma-separated `host:port` list. Credentials and URL userinfo are refused.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "checkpoint": {
-          "default": null,
-          "description": "Checkpoint of the last acknowledged record key. Unset: `<datadir>/xone/kafka-checkpoint`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "topic": {
-          "default": "xone.chain",
-          "description": "Topic the producer writes records to.",
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
     "Limits": {
       "additionalProperties": false,
       "description": "ADR-007 proposals. TOML only, except the RPC caps that geth also has as flags:\n`rpc_gas_cap` (`--rpc.gascap`), `rpc_tx_fee_cap` (`--rpc.txfeecap`),\n`rpc_allow_unprotected_txs` (`--rpc.allow-unprotected-txs`), `rpc_evm_timeout_ms`\n(`--rpc.evmtimeout`), `rpc_batch_items` (`--rpc.batch-request-limit`) and\n`rpc_response_bytes` (`--rpc.batch-response-max-size`). A flag wins over the file.",
@@ -487,6 +441,13 @@
           ],
           "type": "string"
         },
+        "rpc_call_memory_bytes": {
+          "default": 0,
+          "description": "`--rpc.evm-memory-limit`: most bytes of EVM memory one `eth_call`, `eth_estimateGas` or trace\nmay use; 0 adds no cap.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "rpc_class_concurrency": {
           "default": [
             32,
@@ -508,6 +469,14 @@
           "description": "Deadline of `eth_call`; 0 keeps the RPC class deadline.",
           "format": "uint64",
           "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_filters_max": {
+          "default": 1024,
+          "description": "`--rpc.max-filters`: most polling filters (`eth_newFilter` and kin) per transport.",
+          "format": "uint64",
+          "maximum": 1000000,
+          "minimum": 1,
           "type": "integer"
         },
         "rpc_gas_cap": {
@@ -559,10 +528,31 @@
           "minimum": 1,
           "type": "integer"
         },
+        "rpc_http_read_header_timeout_ms": {
+          "default": 30000,
+          "description": "`--http.readheadertimeout`: time to receive the head of an HTTP request.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rpc_http_read_timeout_ms": {
+          "default": 30000,
+          "description": "`--http.readtimeout`: time to receive the whole body of an HTTP request.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
         "rpc_http_waiting": {
           "default": 128,
           "format": "uint32",
           "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_http_write_timeout_ms": {
+          "default": 30000,
+          "description": "`--http.writetimeout`: longest time an RPC write (HTTP, WebSocket or IPC) may make no progress.",
+          "format": "uint64",
+          "minimum": 1,
           "type": "integer"
         },
         "rpc_ipc_connections": {
@@ -571,9 +561,28 @@
           "minimum": 1,
           "type": "integer"
         },
+        "rpc_log_query_limit": {
+          "default": 1000,
+          "description": "`--rpc.logquerylimit`: most addresses, and alternatives per topic position, of one log filter; 0 is no cap.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "rpc_logs_max_results": {
           "default": 10000,
           "description": "`--rpc.logs.maxresults`: max logs a query may return; 0 is no limit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_pending_block": {
+          "$ref": "#/$defs/PendingBlock",
+          "default": "full",
+          "description": "What the `pending` tag returns (`--rpc.pending-block`): `full`, `empty` or `none`."
+        },
+        "rpc_proof_views_mb": {
+          "default": 0,
+          "description": "`--rpc.proof-views-mb`: memory the state views of `eth_getProof` and snap serving may use\ntogether, so proofs at several blocks each keep their view; 0 keeps one view.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -596,6 +605,14 @@
           "description": "`--rpc.slow`: log each RPC request that runs at least this long; 0 is off.",
           "format": "uint64",
           "minimum": 0,
+          "type": "integer"
+        },
+        "rpc_subs_per_conn": {
+          "default": 128,
+          "description": "`--rpc.max-subscriptions-per-connection`: most `eth_subscribe` subscriptions on one connection.",
+          "format": "uint64",
+          "maximum": 1000000,
+          "minimum": 1,
           "type": "integer"
         },
         "rpc_trace_max_items": {
@@ -739,6 +756,11 @@
           "description": "`--debug.logslowblock` as a Go duration: log each imported block slower than this; 0 logs\nevery block, a negative value is off (geth-XDC semantics and default).",
           "type": "string"
         },
+        "slow_tx": {
+          "default": "-1ns",
+          "description": "`--debug.logslowblock.tx` as a Go duration: a logged block lists each transaction that took\nat least this long (`slow_txs`, at most 16); a negative value is off (the default).",
+          "type": "string"
+        },
         "stdout_verbosity": {
           "default": 0,
           "description": "`--log.stdout.verbosity`: with `--log.file`, also log to stdout at this level\n(0 off, the default); `--verbosity` and `--log.vmodule` then filter the file.",
@@ -772,6 +794,11 @@
       "additionalProperties": false,
       "description": "Metrics push to a Prometheus Pushgateway. Off unless `url` is set.",
       "properties": {
+        "influx_allow_plaintext": {
+          "default": false,
+          "description": "`--metrics.influxdb.allow-plaintext`: send the Influx password or token over `http://`\nto a non-loopback host (with a WARN). Off by default: such a start is refused;\n`https://` and loopback are never refused.",
+          "type": "boolean"
+        },
         "influx_bucket": {
           "default": "",
           "type": "string"
@@ -857,6 +884,21 @@
             "null"
           ]
         },
+        "builder_max_blobs": {
+          "default": null,
+          "description": "`--builder.max-blobs` (alias `--miner.maxblobs`): the most blobs an Engine API payload this\nnode builds may carry. Unset is the active fork's maximum (the blob schedule, BPO forks\nincluded). A value above that maximum is clamped to it; 0 builds payloads without blobs.\nEthereum rules only.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cold_start": {
+          "default": false,
+          "description": "`--miner.coldstart` (ADR-010 section 16): private networks only. Until a valid vote or timeout is heard,\nconnected time with enough peers counts toward the quiet window, so a network whose signers were all\nstopped at once can start again. Ignored and refused on chain ids 50 and 51. `xone network init` sets it.",
+          "type": "boolean"
+        },
         "etherbase": {
           "default": null,
           "type": [
@@ -904,6 +946,11 @@
             "null"
           ]
         },
+        "mainnet": {
+          "default": false,
+          "description": "`--mine.mainnet`: acknowledge real block production on XDC mainnet (chain id 50). `--mine` there\nis refused without it; every other producer check still applies.",
+          "type": "boolean"
+        },
         "mine": {
           "default": false,
           "type": "boolean"
@@ -911,6 +958,14 @@
         "password_file": {
           "default": null,
           "description": "File with the account password. The password itself is never a flag or a key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pq_key": {
+          "default": null,
+          "description": "`--mine.pq-key`: devnet only, the ML-DSA-65 seal keystore `<prefix>-seal.json`; its\n`-vote.json` and `-timeout.json` siblings are read too. Refused on chain ids 50 and 51, without the\n`pq-devnet` build feature and on a chain spec without `pqDevnet`.",
           "type": [
             "string",
             "null"
@@ -1004,6 +1059,17 @@
             "null"
           ]
         },
+        "signer_tls_policy": {
+          "default": "compatible",
+          "description": "`--signer.tls.policy`: TLS policy for the remote-signer client.",
+          "enum": [
+            "compatible",
+            "tls13",
+            "pq-only",
+            "mlkem1024"
+          ],
+          "type": "string"
+        },
         "signer_token_file": {
           "default": null,
           "description": "`--signer.token-file`: file (mode 0600) holding the bearer token for the remote signer\n(never the token itself).",
@@ -1043,11 +1109,29 @@
         },
         "bootnodes": {
           "default": [],
-          "description": "Empty: mainnet, Apothem, devnet and net2040 seed from the built-in list, `seed.xdc.dev`\nfirst (`crate::bootnodes`) unless `--nodiscover` or `--maxpeers 0`; other\nchains get none.",
+          "description": "Empty: mainnet, Apothem, devnet, net2040 and QNet seed from the built-in list, `seed.xdc.dev`\nfirst (`crate::bootnodes`) unless `--nodiscover` (QNet dials its list even then) or\n`--maxpeers 0`; other chains get none.",
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "client_enr": {
+          "default": false,
+          "description": "`--p2p.client-enr`: put the EIP-7636 `client` entry (client name and version, no build\nor commit) in the discv4 and discv5 node records of an Ethereum-rules network. Default off\nbecause the EIP is Withdrawn (ethereum/EIPs 637db1d1). XDC records are the same either way.\nReading peers' entries is always on.",
+          "type": "boolean"
+        },
+        "denylist": {
+          "default": null,
+          "description": "`--peers-denylist`: a file of node ids/enodes (one per line) or a comma list, banned at start.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "denylist_persist": {
+          "default": false,
+          "description": "`--peers-denylist.persist`: write `admin_banPeer` and `admin_unbanPeer` back to that file.",
+          "type": "boolean"
         },
         "discovery_dns": {
           "default": [],
@@ -1078,6 +1162,16 @@
           "description": "`--discovery.v5`: listen for discv5 on the same UDP port as discv4. Default is off for\nXDC networks (discv4 only) and on for Ethereum networks, seeded with their boot ENRs.\nHive sets this when `HIVE_DISCV5=1`.",
           "type": "boolean"
         },
+        "eth73": {
+          "default": false,
+          "description": "`--net.eth73`: offer eth/73 (EIP-8408 indexed cell requests, Draft) above eth/72. Implies\n`serve_cells`. Default off: the offered eth versions do not change.",
+          "type": "boolean"
+        },
+        "eth_tx_sender_announce": {
+          "default": false,
+          "description": "`--net.eth-tx-sender-announce`: offer the EIP-8077 local-devnet eth version\n(`xone_net::eth::sender_announce::VERSION`, an unassigned number) above eth/72, whose\n`NewPooledTransactionHashes` carry each transaction's source and nonce. Default off: the\noffered eth versions do not change.",
+          "type": "boolean"
+        },
         "inbound_per_prefix": {
           "default": 5,
           "description": "`--p2p.inbound-per-prefix`: ordinary inbound sessions one public IPv4 /24 or IPv6 /48 may\nhold; 0 is no cap.",
@@ -1091,9 +1185,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "max_pending_peers": {
+          "default": 64,
+          "description": "`--maxpendpeers`: inbound handshakes in progress at once; a further inbound connection is\nrefused before the handshake. Our own dials keep a separate pool. 0 is the default, 64.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_upload_bytes": {
           "default": 0,
-          "description": "the same budget in bytes, which the flag sets ([`parse_upload`]: GiB, or a size with\na K, M, G or T suffix); when not 0 it wins over `max_upload_gib`.",
+          "description": "the same budget in bytes, which the flag sets ([`parse_size`]: GiB, or a size with\na K, M, G or T suffix); when not 0 it wins over `max_upload_gib`.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -1128,6 +1229,22 @@
           "default": false,
           "description": "`--p2p.nodrop`: never drop a random peer at full slots. Without it, Ethereum rules\nnetworks drop one every 3 to 7 minutes (geth); XDC networks never do (masternode peers).",
           "type": "boolean"
+        },
+        "nodekey": {
+          "default": null,
+          "description": "`--nodekey`: a node key file (64 hex digits, mode 0600) used instead of `<datadir>/nodekey`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nodekeyhex": {
+          "default": null,
+          "description": "`--nodekeyhex`: the node key as 64 hex digits. A secret: redacted in dumps, never logged.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "offer_snap2": {
           "default": false,
@@ -1190,6 +1307,16 @@
           },
           "type": "array"
         },
+        "rlpx_pq": {
+          "default": "",
+          "description": "`--rlpx.pq`: `off` (the default, also empty), `compat`, `on` or `strict`. BEP-708 RLPx v5,\ndevnet-only, needs a build with the `rlpx-pq` feature, refused on chains 50 and 51.",
+          "type": "string"
+        },
+        "serve_cells": {
+          "default": false,
+          "description": "`--net.serve-cells`: answer inbound `GetCells` from the verified custody cells this node\nholds. Default off: inbound `GetCells` get no answer, and eth/72 announcements offer no\ncolumn (an all-zero cell mask). The default and its reason: `docs/decisions/net-serve-cells-default-off.md`.",
+          "type": "boolean"
+        },
         "standard_ping": {
           "default": false,
           "description": "`--discovery.v4.standard`: send public discv4 type-1 pings (Hive / Ethereum testers).\nDefault is XDC type 5. Incoming type 1 is always accepted.",
@@ -1198,10 +1325,24 @@
       },
       "type": "object"
     },
+    "PendingBlock": {
+      "description": "`--rpc.pending-block`: what the `pending` tag returns. `full` builds and runs the pool's block\n(the default), `empty` is a header on the head with no transactions and no run, `none` answers\n`pending` as `latest` (a null block).",
+      "enum": [
+        "full",
+        "empty",
+        "none"
+      ],
+      "type": "string"
+    },
     "PprofPush": {
       "additionalProperties": false,
       "description": "`--pprof.push.*`: push a CPU profile (and the heap profile when sampling is on) every\n`interval_secs` to a Pyroscope-compatible server. Off unless `url` is set; the\n`Authorization` value comes only from `XONE_PPROF_PUSH_AUTH`.",
       "properties": {
+        "allow_plaintext": {
+          "default": false,
+          "description": "`--pprof.push.allow-plaintext`: send `XONE_PPROF_PUSH_AUTH` over `http://` to a\nnon-loopback host (with a WARN). Off by default: such a start is refused.",
+          "type": "boolean"
+        },
         "interval_secs": {
           "default": 60,
           "format": "uint64",
@@ -1219,18 +1360,26 @@
       "type": "object"
     },
     "Profile": {
-      "description": "Built-in network selected by `--xdcmainnet`, `--apothem`, `--xdcdevnet`, `--net2040` or `--network`.",
+      "description": "Built-in network selected by `--xdcmainnet`, `--apothem`, `--xdcdevnet`, `--net2040` or `--network`\n(`--network qnet` only).",
       "enum": [
         "mainnet",
         "apothem",
         "devnet",
-        "net2040"
+        "net2040",
+        "qnet"
       ],
       "type": "string"
     },
     "SyncCfg": {
       "additionalProperties": false,
       "properties": {
+        "batch_blocks": {
+          "default": 0,
+          "description": "`--sync.batch-blocks`: during catch-up, up to this many blocks share one MDBX write\ntransaction on a node that does not sign; 0 or 1 is one transaction per block.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "beacon_api_headers": {
           "default": [],
           "description": "`--beacon.api.header`: `Name: value` headers sent on every `--beacon.light` request\n(comma-separated). Secret: redacted in dumps, never logged.",
@@ -1299,6 +1448,11 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "commit_per_run": {
+          "default": false,
+          "description": "Deprecated and ignored: the commit journal is gone. Kept so a config file that sets\n`sync.commit-per-run` still loads; the node warns at start (`--sync.commit-per-run` is the\nsame, an ignored flag).",
+          "type": "boolean"
         },
         "cpu_cores": {
           "default": null,
@@ -1393,6 +1547,11 @@
             "null"
           ]
         },
+        "keccak_lanes": {
+          "default": false,
+          "description": "`--state.keccak-lanes`: hash the children of one trie branch together during the state-root\ncommit, with four-lane Keccak when the CPU has AVX2 and the one-lane hash otherwise. The\nroot is the same either way. Default off.",
+          "type": "boolean"
+        },
         "light_checkpoint": {
           "default": null,
           "description": "`--light.checkpoint`: the pinned header hash light-follow starts from.",
@@ -1483,13 +1642,30 @@
             "null"
           ]
         },
+        "snap_builtin_root": {
+          "default": false,
+          "description": "`--snap.builtin-root` (default off, XDC mainnet only): with no `--snap.pins` entry, the\nrelease's built-in epoch-switch root is the pin, and the `--snap.pin-chain` walk (QC and\ngap-pool checks) carries it to each pivot. `--snap.pins` overrides the built-in root.",
+          "type": "boolean"
+        },
+        "snap_fallback_full_after": {
+          "default": 0,
+          "description": "`--snap.fallback-full-after` (default 0, off): a snap sync on an empty datadir goes on in\nfull sync after this many waits in a row (counted across restarts) end without a usable\nsnap/1 pivot, while no state was downloaded on the datadir.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "snap_gap_rpc": {
           "default": null,
-          "description": "`--snap.gap-rpc`: URL of any archive RPC that serves `eth_getProof`. A snap sync from geth-XDC\npeers reads the 0x88 state of the gap blocks below the pivot from it; every proof is verified\nagainst the header, so the RPC is not trusted (`spec/snap/pivot.md`).",
+          "description": "`--snap.gap-rpc`: optional when a snap/1 peer from an xOne node serves the gap-block state\nfrom its window. Otherwise (geth-XDC peers, or xOne peers whose window no longer holds that\nstate) the URL of any archive RPC that serves `eth_getProof`, from which the snap sync reads\nthe 0x88 state of the gap blocks below the pivot; every proof is verified against the\nheader, so the RPC is not trusted (`spec/snap/pivot.md`).",
           "type": [
             "string",
             "null"
           ]
+        },
+        "snap_pin_chain": {
+          "default": false,
+          "description": "`--snap.pin-chain` (not on XDC mainnet): a pin of an older epoch-switch header also covers a\nnewer one when the headers between them link, each switch on the way is certified by the list\nbefore it, and its list is the one the proven 0x88 pool of its gap block seats.",
+          "type": "boolean"
         },
         "snap_pins": {
           "default": null,
@@ -1506,7 +1682,7 @@
         },
         "state_disk": {
           "default": null,
-          "description": "`--state.disk`: read the head state from the MDBX tables behind bounded caches instead of\nholding every row in memory (`docs/ops/disk-state.md`). Unset: on for the official\nEthereum networks (`--chain mainnet|sepolia|hoodi`), whose state does not fit in memory\n(a Hoodi full sync reached 6.8 GB RSS by block 31,000); off otherwise, so XDC and custom\ngenesis chains keep the memory state. Read it with [`Config::state_disk`].",
+          "description": "`--state.disk`: read the head state from the MDBX tables behind bounded caches instead of\nholding every row in memory (`docs/ops/disk-state.md`). Unset: on for the official\nEthereum networks (`--chain mainnet|sepolia|hoodi`), whose state does not fit in memory\n(a Hoodi full sync reached 6.8 GB RSS by block 31,000), and for a new XDC mainnet or\nApothem datadir ([`Config::resolve_state_disk`]); off for `--dev`, devnet and custom\ngenesis chains. Read it with [`Config::state_disk`].",
           "type": [
             "boolean",
             "null"
@@ -1530,12 +1706,24 @@
             "null"
           ]
         },
+        "trie_cache_mb": {
+          "default": 0,
+          "description": "`--state.trie-cache`: megabytes of storage tries kept across flushes on disk state; 0 is off.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "tx_history": {
           "default": 2350000,
           "description": "Blocks of transaction index kept; 0 is the whole chain.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "warm_start": {
+          "default": false,
+          "description": "`--state.warm-start`: keep the keys (never the values) of the disk-state caches, the revm\ncode cache and the kept-trie cache across a clean restart and fill them at start. The\ndefault engine's code cache is not written or warmed. Default off.",
+          "type": "boolean"
         },
         "witness_keep": {
           "default": 0,
@@ -1654,6 +1842,21 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "max_tx_gas": {
+          "default": 0,
+          "description": "`--txpool.max-tx-gas`: refuse a pool transaction above this gas; 0 keeps the protocol cap only.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_tx_size": {
+          "default": 131072,
+          "description": "`--txpool.max-tx-size`: refuse a pool transaction above this many bytes; at most 131072\n(the default).",
+          "format": "uint64",
+          "maximum": 131072,
+          "minimum": 1,
+          "type": "integer"
         },
         "no_local_gossip": {
           "default": false,
@@ -1822,6 +2025,11 @@
         "null"
       ]
     },
+    "chainspec_strict": {
+      "default": false,
+      "description": "Refuse a chain whose reward schedule has a gap (`--chainspec.strict`,\n[`xone_chainspec::reward_schedule_gaps`]); without it each gap is a warning.",
+      "type": "boolean"
+    },
     "chainspec_update": {
       "default": false,
       "description": "Record a changed consensus schedule whose changes all lie ahead of the head\n(`--chainspec.update`); a change at an active rule is refused regardless.",
@@ -1841,7 +2049,7 @@
     },
     "datadir_staging": {
       "default": null,
-      "description": "Bulk-download and snapshot-import staging volume (`--datadir.staging`).",
+      "description": "Deprecated and ignored: nothing reads it. Kept so a config file that sets it still loads;\nthe node warns at start (`--datadir.staging` is the same, an ignored flag).",
       "type": [
         "string",
         "null"
@@ -1855,6 +2063,38 @@
     "db_autocompact_interval": {
       "default": 86400,
       "description": "`--db.autocompact.interval`: minimum seconds between automatic compactions (default 86400).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "debug_engine_record": {
+      "default": false,
+      "description": "`--debug.engine-record`: write each Engine API call and response to\n`<datadir>/engine-record/engine-record.jsonl` (bounded, rotated). Off by default.",
+      "type": "boolean"
+    },
+    "debug_engine_reorg_depth": {
+      "default": 0,
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "debug_engine_reorg_every": {
+      "default": 0,
+      "description": "`--debug.engine.reorg-every <n>` with `--debug.engine.reorg-depth <d>`: every n-th\nforkchoiceUpdated is preceded by one that rewinds the head d blocks. Same refusals as the skips.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "debug_engine_skip_fcu": {
+      "default": 0,
+      "description": "`--debug.engine.skip-fcu <n>`: answer the first n forkchoiceUpdated calls SYNCING without\nrunning them. Devnet and test chains only; refused on XDC mainnet, Apothem and Ethereum mainnet.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "debug_engine_skip_new_payload": {
+      "default": 0,
+      "description": "`--debug.engine.skip-new-payload <n>`: the same for newPayload.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
@@ -1875,9 +2115,6 @@
         "balance": null,
         "connection_file": null,
         "enabled": false,
-        "explorer": false,
-        "explorer_addr": "127.0.0.1",
-        "explorer_port": 3000,
         "fork": null,
         "fork_block": null,
         "fork_cache": null,
@@ -1889,6 +2126,11 @@
         "period": 2,
         "seed": null
       }
+    },
+    "engine_vops_profiles": {
+      "default": false,
+      "description": "`--engine.vops-profiles`: `engine_getInclusionListV1` offers only what the EIP-8369 VOPS\nProfile 1 covers (decision record 5953). Devnet only: refused on Ethereum mainnet, Sepolia,\nHoodi and XDC networks. Default off: the offered list does not change.",
+      "type": "boolean"
     },
     "ethstats": {
       "default": null,
@@ -1903,10 +2145,28 @@
       "description": "`--ethstats.allow-plaintext`: accept a `ws://` stats URL (private devnets only).",
       "type": "boolean"
     },
+    "exec_backend": {
+      "default": null,
+      "description": "`--exec.backend`: engine of the block executor's transactions, `revm` or `evm2` (needs a\nbuild with `--features evm2-backend`). `None` takes the network's default,\n[`Config::exec_engine`].",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "exec_parallel": {
       "default": false,
       "description": "`--exec.parallel`: opt-in parallel transaction execution with serial fallback.",
       "type": "boolean"
+    },
+    "fork_overrides": {
+      "additionalProperties": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "default": {},
+      "description": "Time forks of an Ethereum chain set from the command line (`--override.osaka`,\n`--override.bpo1` .. `--override.bpo5`, `--override.amsterdam`): fork name to unix seconds.\nRefused on an XDC chain.",
+      "type": "object"
     },
     "graphql": {
       "default": false,
@@ -1971,15 +2231,6 @@
         "path": null
       }
     },
-    "kafka": {
-      "$ref": "#/$defs/KafkaCfg",
-      "default": {
-        "brokers": null,
-        "checkpoint": null,
-        "topic": "xone.chain"
-      },
-      "description": "Chain-data export to Kafka. Off unless `brokers` is set."
-    },
     "limits": {
       "$ref": "#/$defs/Limits",
       "default": {
@@ -1998,12 +2249,14 @@
         "rpc_bucket_global_rate": 2000,
         "rpc_bucket_rate": 200,
         "rpc_bucket_scope": "client",
+        "rpc_call_memory_bytes": 0,
         "rpc_class_concurrency": [
           32,
           8,
           2
         ],
         "rpc_evm_timeout_ms": 5000,
+        "rpc_filters_max": 1024,
         "rpc_gas_cap": 50000000,
         "rpc_gpo_blocks": 20,
         "rpc_gpo_ignore_price": 2,
@@ -2011,12 +2264,19 @@
         "rpc_gpo_percentile": 60,
         "rpc_http_connections": 256,
         "rpc_http_in_flight": 64,
+        "rpc_http_read_header_timeout_ms": 30000,
+        "rpc_http_read_timeout_ms": 30000,
         "rpc_http_waiting": 128,
+        "rpc_http_write_timeout_ms": 30000,
         "rpc_ipc_connections": 16,
+        "rpc_log_query_limit": 1000,
         "rpc_logs_max_results": 10000,
+        "rpc_pending_block": "full",
+        "rpc_proof_views_mb": 0,
         "rpc_range_limit": 10000,
         "rpc_response_bytes": 20971520,
         "rpc_slow_ms": 0,
+        "rpc_subs_per_conn": 128,
         "rpc_trace_max_items": 1000,
         "rpc_tx_fee_cap": 1.0,
         "rpc_ws_connections": 128,
@@ -2040,20 +2300,12 @@
         "otlp": null,
         "otlp_queue": 1024,
         "slow_block": "-1ns",
+        "slow_tx": "-1ns",
         "stdout_verbosity": 0,
         "stdout_vmodule": "",
         "verbosity": 3,
         "vmodule": ""
       }
-    },
-    "mcp": {
-      "$ref": "#/$defs/Listen",
-      "default": {
-        "addr": "127.0.0.1",
-        "enabled": false,
-        "port": 8755
-      },
-      "description": "`--mcp`: disabled-by-default read-only MCP diagnosis interface."
     },
     "metrics": {
       "$ref": "#/$defs/Listen",
@@ -2082,6 +2334,7 @@
     "metrics_push": {
       "$ref": "#/$defs/MetricsPush",
       "default": {
+        "influx_allow_plaintext": false,
         "influx_bucket": "",
         "influx_database": "xone",
         "influx_endpoint": null,
@@ -2100,13 +2353,17 @@
       "$ref": "#/$defs/Mining",
       "default": {
         "builder_extradata": null,
+        "builder_max_blobs": null,
+        "cold_start": false,
         "etherbase": null,
         "gas_floor": null,
         "gas_limit": null,
         "handover": null,
         "keystore": null,
+        "mainnet": false,
         "mine": false,
         "password_file": null,
+        "pq_key": null,
         "quiet_window": null,
         "shadow": false,
         "signer_address": null,
@@ -2118,6 +2375,7 @@
         "signer_tls_cert": null,
         "signer_tls_key": null,
         "signer_tls_key_password": null,
+        "signer_tls_policy": "compatible",
         "signer_token_file": null,
         "unlock": []
       }
@@ -2154,18 +2412,26 @@
         "addr": null,
         "asmap": null,
         "bootnodes": [],
+        "client_enr": false,
+        "denylist": null,
+        "denylist_persist": false,
         "discovery_dns": [],
         "discovery_port": null,
         "discv4": true,
         "discv5": false,
+        "eth73": false,
+        "eth_tx_sender_announce": false,
         "inbound_per_prefix": 5,
         "max_peers": 50,
+        "max_pending_peers": 64,
         "max_upload_bytes": 0,
         "max_upload_gib": 0,
         "nat": null,
         "netrestrict": null,
         "no_discover": false,
         "no_drop": false,
+        "nodekey": null,
+        "nodekeyhex": null,
         "offer_snap2": false,
         "onlynet": "",
         "outbound_per_group": 0,
@@ -2175,6 +2441,8 @@
         "port": 30303,
         "proxy": null,
         "required_blocks": [],
+        "rlpx_pq": "",
+        "serve_cells": false,
         "standard_ping": false
       }
     },
@@ -2205,6 +2473,7 @@
     "pprof_push": {
       "$ref": "#/$defs/PprofPush",
       "default": {
+        "allow_plaintext": false,
         "interval_secs": 60,
         "url": null
       },
@@ -2275,6 +2544,27 @@
         "null"
       ]
     },
+    "rpc_send_policy": {
+      "default": null,
+      "description": "`--rpc.send-policy <file>`: send rules for guarded senders of `eth_sendRawTransaction`. Off when None.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rpc_send_policy_journal": {
+      "default": null,
+      "description": "`--rpc.send-policy.journal <file>`: rolling-cap journal. None: `<rule-file>.journal` beside the rule file.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rpc_send_policy_warn_only": {
+      "default": false,
+      "description": "`--rpc.send-policy.warn-only`: log a broken rule and still submit. An unusable rule file still refuses guarded senders.",
+      "type": "boolean"
+    },
     "rpc_state_service": {
       "default": null,
       "description": "`--rpc.state-service`: listen address or Unix socket for the read-only pinned state service.",
@@ -2291,6 +2581,34 @@
         "null"
       ]
     },
+    "rpc_tls_policy": {
+      "default": "compatible",
+      "description": "`--rpc.tls.policy`: TLS policy for the HTTP and WebSocket listeners.",
+      "enum": [
+        "compatible",
+        "tls13",
+        "pq-only",
+        "mlkem1024"
+      ],
+      "type": "string"
+    },
+    "rpc_trace_parallel_min_txs": {
+      "default": 8,
+      "description": "`--rpc.trace-parallel-min-txs`: deprecated, ignored (the JS tracer was removed); accepted with a WARN for one release.",
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "rpc_trace_workers": {
+      "default": null,
+      "description": "`--rpc.trace-workers`: deprecated, ignored (the JS tracer was removed); accepted with a WARN for one release.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "rpc_txforward": {
       "default": null,
       "description": "`--rpc.txforward`: a trusted JSON-RPC URL (same rule) that also gets each raw\ntransaction the local pool accepts.",
@@ -2302,6 +2620,11 @@
     "rpc_txforward_local": {
       "default": true,
       "description": "`--rpc.txforward.local`: false is forward-only (validate, forward, keep nothing).",
+      "type": "boolean"
+    },
+    "rpc_validator": {
+      "default": false,
+      "description": "`--rpc.validator`: the validator role; no transaction submission on any RPC listener.",
       "type": "boolean"
     },
     "shadow_replay": {
@@ -2327,7 +2650,7 @@
     },
     "snapshot_checkpoint": {
       "default": null,
-      "description": "`--snapshot.checkpoint`: pinned checkpoint hash.",
+      "description": "`--snapshot.checkpoint`: deprecated, refused at startup (the node never read it); use `xone snapshot checkpoint --checkpoint`.",
       "type": [
         "string",
         "null"
@@ -2335,7 +2658,7 @@
     },
     "snapshot_checkpoint_quorum": {
       "default": 0,
-      "description": "`--snapshot.checkpoint-quorum`: 0 means a majority of the allowlist.",
+      "description": "`--snapshot.checkpoint-quorum`: deprecated, refused at startup; use `xone snapshot checkpoint --quorum`.",
       "format": "uint32",
       "minimum": 0,
       "type": "integer"
@@ -2350,12 +2673,12 @@
     },
     "snapshot_discover": {
       "default": false,
-      "description": "`--snapshot.discover`: follow extra provider URLs (off by default).",
+      "description": "`--snapshot.discover`: deprecated, refused at startup; use `xone snapshot checkpoint --discover`.",
       "type": "boolean"
     },
     "snapshot_fallback_providers": {
       "default": [],
-      "description": "`--snapshot.fallback-providers`: allowlisted HTTPS checkpoint providers.",
+      "description": "`--snapshot.fallback-providers`: deprecated, refused at startup; use `xone snapshot checkpoint --fallback-providers`.",
       "items": {
         "type": "string"
       },
@@ -2454,6 +2777,7 @@
     "sync": {
       "$ref": "#/$defs/SyncCfg",
       "default": {
+        "batch_blocks": 0,
         "beacon_api_headers": [],
         "beacon_checkpoint": null,
         "beacon_light": null,
@@ -2464,6 +2788,7 @@
         "cache_nocap": false,
         "cache_prewarm_pool": false,
         "chunk_bytes": 2147483648,
+        "commit_per_run": false,
         "cpu_cores": null,
         "db_growth_step": 67108864,
         "db_max_size": 1099511627776,
@@ -2476,6 +2801,7 @@
         "gcmode": "full",
         "halt_block": null,
         "halt_time": null,
+        "keccak_lanes": false,
         "light_checkpoint": null,
         "light_upstream": null,
         "log_history": 0,
@@ -2489,13 +2815,18 @@
         "receipts_from": null,
         "retain_logs": "",
         "snap_beacon": null,
+        "snap_builtin_root": false,
+        "snap_fallback_full_after": 0,
         "snap_gap_rpc": null,
+        "snap_pin_chain": false,
         "snap_pins": null,
         "snap_v2": "auto",
         "state_disk": null,
         "state_history": null,
         "target": null,
+        "trie_cache_mb": 0,
         "tx_history": 2350000,
+        "warm_start": false,
         "witness_keep": 0,
         "witness_precompute": 0
       }
@@ -2536,6 +2867,8 @@
         "journal": "txpool-locals.bin",
         "lifetime_secs": 10800,
         "locals": [],
+        "max_tx_gas": 0,
+        "max_tx_size": 131072,
         "no_local_gossip": false,
         "nolocals": false,
         "price_bump": 10,

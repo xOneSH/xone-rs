@@ -60,6 +60,9 @@ Options:
       --follow
           Keep going: when the run reaches the head, poll it (--poll) and verify new blocks as they come. Stops with exit 1 at the first block that is not ok, with the progress file at the last ok block. A reorg below the last block checked is found by hash; the run goes back to the last block both chains share (within 256 blocks), checks the new blocks and lowers the progress pointer.
 
+      --follow.derive-pool
+          Check a V2 epoch switch past the anchor's epoch instead of stopping there: its list must be the 0x88 candidate pool at its gap block (eth_getProof of the first --rpc, every proof checked against that block's state root) without the penalties the switch header lists, cut to maxMasternodes. The penalties are the header's own, not recomputed: they must name every member of the old list and every miner below the epoch minimum, no one at or above it, and no one outside the old list and the previous switch's penalties (the sign-tx comeback is not checked). Off by default.
+
       --poll <secs>
           With --follow: seconds between looks at the head (default 2).
 

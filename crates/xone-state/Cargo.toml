@@ -11,8 +11,12 @@ workspace = true
 
 [dependencies]
 alloy-primitives.workspace = true
+xone-keccak.workspace = true
 alloy-rlp.workspace = true
 alloy-trie.workspace = true
+# EIP-7864 research tree (bintrie.rs): BLAKE3 is the hash of the EIP's reference code. Pure Rust.
+blake3 = { version = "=1.8.2", default-features = false, features = ["std", "pure"] }
+imbl.workspace = true
 thiserror.workspace = true
 xone-chainspec.workspace = true
 xone-primitives.workspace = true
@@ -21,3 +25,9 @@ xone-primitives.workspace = true
 proptest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# the shared test fake testkit::MemState
+xone-state = { path = ".", features = ["testkit"] }
+
+[features]
+# The shared in-memory StateRead of the tests (testkit::MemState). Not for a release artifact.
+testkit = []

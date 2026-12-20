@@ -1,0 +1,35 @@
+# B0 lab: one shared XDPoS fixture contract (G1, G6) run against the two parallel consensus
+# candidates, leanXMSS and ML-DSA-65. Neither is a default; ML-DSA-44 is not a candidate.
+# Its own workspace: leanVM needs a newer toolchain than xOneRS, and nothing in the xOneRS
+# workspace may depend on it. Lab and test code only. Nothing ships from here.
+# Run: cd labs/pq/b0 && RUSTUP_TOOLCHAIN=stable cargo test --release -- --nocapture
+[package]
+name = "pq-lab-b0"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+sha3 = { version = "=0.10.9", default-features = false }
+# ECDSA half of each hybrid signature (secp256k1, as XDPoS today).
+k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "std"] }
+
+# The two candidates: test binaries only.
+[dev-dependencies]
+# leanXMSS: leanVM release tag `bindings-v0.23.0-beta.3`, the hegota-devnet-0 pin.
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "c61a17c4349fc810cb3715cf6d7ae71a871da365" }
+# ML-DSA-65: the same exact versions the pq-lab crate pins. fips204 signs; ml-dsa cross-verifies.
+fips204 = { version = "=0.5.1", default-features = false, features = ["default-rng", "ml-dsa-65"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
+tempfile = "3" # per-test scratch directories
+
+[profile.release]
+debug = false
+
+# The tests build 108 pruned leanXMSS keys and sign and verify with them. Unoptimised, that is
+# about four minutes; dependencies at opt-level 3 cut it while debug assertions and overflow
+# checks stay on for this crate and its dependencies, so the verdicts do not change.
+[profile.dev.package."*"]
+opt-level = 3

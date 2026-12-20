@@ -164,20 +164,6 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_codeByHash","params":["<arg0>"]}'
 ```
 
-## `debug_config`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: none
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_config","params":[]}'
-```
-
 ## `debug_cpuProfile`
 
 - Class: C0 (1 units, 2 s)
@@ -237,22 +223,6 @@ Example:
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_dbGet","params":["<arg0>"]}'
-```
-
-## `debug_deleteChainSlice`
-
-- Class: C1 (5 units, 10 s)
-- Parameters: 1 required, at most 2 (positional)
-  - `arg0` (required)
-  - `arg1` (optional)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_deleteChainSlice","params":["<arg0>"]}'
 ```
 
 ## `debug_discoveryV4Table`
@@ -387,21 +357,6 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_getBlockRlp","params":["<arg0>"]}'
 ```
 
-## `debug_getChainLevel`
-
-- Class: C1 (5 units, 10 s)
-- Parameters: 1 required, at most 1 (positional)
-  - `arg0` (required)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_getChainLevel","params":["<arg0>"]}'
-```
-
 ## `debug_getConfigValue`
 
 - Class: C0 (1 units, 2 s)
@@ -416,22 +371,6 @@ Example:
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_getConfigValue","params":["<arg0>"]}'
-```
-
-## `debug_getFromDb`
-
-- Class: C1 (5 units, 10 s)
-- Parameters: 2 required, at most 2 (positional)
-  - `arg0` (required)
-  - `arg1` (required)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_getFromDb","params":["<arg0>", "<arg1>"]}'
 ```
 
 ## `debug_getModifiedAccountsByHash`
@@ -628,20 +567,6 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_goTrace","params":["<arg0>", "<arg1>"]}'
 ```
 
-## `debug_insertReceipts`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_insertReceipts","params":[]}'
-```
-
 ## `debug_intermediateRoots`
 
 - Class: C3 (100 units, 30 s)
@@ -684,20 +609,6 @@ Example:
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_metrics","params":[]}'
-```
-
-## `debug_migrateReceipts`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_migrateReceipts","params":[]}'
 ```
 
 ## `debug_mutexProfile`
@@ -746,34 +657,6 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_printBlock","params":["<arg0>"]}'
 ```
 
-## `debug_replayBadBlock`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_replayBadBlock","params":[]}'
-```
-
-## `debug_replayBlock`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_replayBlock","params":[]}'
-```
-
 ## `debug_resetHead`
 
 - Class: C0 (1 units, 2 s)
@@ -787,20 +670,6 @@ Example:
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_resetHead","params":["<arg0>"]}'
-```
-
-## `debug_resyncWorldState`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_resyncWorldState","params":[]}'
 ```
 
 ## `debug_seedHash`
@@ -1018,6 +887,21 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_stateRootWithUpdates","params":["<arg0>"]}'
 ```
 
+## `debug_stateSize`
+
+- Class: C3 (100 units, 30 s)
+- Parameters: 1 required, at most 1 (positional)
+  - `arg0` (required)
+- Result: JSON-RPC result for this method (shape is method-specific)
+- Errors: the common set above; `-32000` when the block or state is outside the retained window
+
+Example:
+
+```sh
+curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"debug_stateSize","params":["<arg0>"]}'
+```
+
 ## `debug_stopCPUProfile`
 
 - Class: C0 (1 units, 2 s)
@@ -1063,20 +947,6 @@ Example:
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"debug_storageRangeAt","params":["<arg0>", "<arg1>", "<arg2>", "<arg3>", "<arg4>"]}'
-```
-
-## `debug_sync`
-
-- Class: C0 (1 units, 2 s)
-- Parameters: not arity-checked (see the method handler)
-- Result: JSON-RPC result for this method (shape is method-specific)
-- Errors: the common set above; `-32000` when the block or state is outside the retained window
-
-Example:
-
-```sh
-curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_sync","params":[]}'
 ```
 
 ## `debug_traceBadBlock`
@@ -1158,9 +1028,9 @@ curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
 ## `debug_traceCall`
 
 - Class: C3 (100 units, 30 s)
-- Parameters: 2 required, at most 3 (positional)
+- Parameters: 1 required, at most 3 (positional)
   - `arg0` (required)
-  - `arg1` (required)
+  - `arg1` (optional)
   - `arg2` (optional)
 - Result: JSON-RPC result for this method (shape is method-specific)
 - Errors: the common set above; `-32000` when the block or state is outside the retained window
@@ -1169,7 +1039,7 @@ Example:
 
 ```sh
 curl -sS -X POST "$XONE_RPC" -H 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"debug_traceCall","params":["<arg0>", "<arg1>"]}'
+  --data '{"jsonrpc":"2.0","id":1,"method":"debug_traceCall","params":["<arg0>"]}'
 ```
 
 ## `debug_traceCallMany`

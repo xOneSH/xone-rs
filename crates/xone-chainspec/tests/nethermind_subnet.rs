@@ -71,7 +71,7 @@ fn a_nethermind_63473_chainspec_loads_as_a_subnet() {
     assert_eq!(cfg0.mine_period, 1);
     assert_eq!(cfg0.max_masternodes, 108);
     let h = genesis.to_header(&spec).unwrap();
-    assert!(h.subnet_layout);
+    assert!(h.is_subnet_layout());
     assert_eq!(h.hash(), spec.genesis_hash);
 }
 
@@ -96,7 +96,7 @@ fn official_geth_genesis_and_built_in_networks_are_unchanged() {
         assert!(!spec.xdpos.subnet, "{}", net.name());
         let g = net.genesis().unwrap();
         assert_eq!(g.hash(&spec).unwrap(), spec.genesis_hash, "{}", net.name());
-        assert!(!g.to_header(&spec).unwrap().subnet_layout);
+        assert!(!g.to_header(&spec).unwrap().is_subnet_layout());
     }
 }
 

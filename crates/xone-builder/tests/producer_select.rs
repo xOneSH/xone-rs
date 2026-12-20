@@ -20,7 +20,7 @@ use xone_builder::{
         build::{select, Cand, Commit, Params},
         signtx,
     },
-    txpool::PoolTx,
+    txpool::{PoolTx, Trc21Fees},
 };
 use xone_chainspec::Network;
 use xone_evm::route::BLOCK_SIGNERS;
@@ -462,4 +462,72 @@ fn priority_senders_go_first_after_the_special_transactions() {
         ..params(10_000_000)
     };
     assert!(select(low, &prio, declared).is_empty());
+}
+
+/// the producer keeps a running TRC21 capacity, so a call to a registered token the
+/// capacity left cannot pay (`gas * price`, the executor's check) is skipped at selection, not
+/// refused by an execution of the whole body. Capacity for two calls takes two of three; a
+/// zero-capacity token takes none; a plain transfer is taken.
+#[test]
+fn token_calls_the_capacity_left_cannot_pay_are_skipped() {
+    let (a, b, c, d, e) = (
+        TestKey::new(1),
+        TestKey::new(2),
+        TestKey::new(3),
+        TestKey::new(4),
+        TestKey::new(5),
+    );
+    let (token, empty, to) = (
+        Address::repeat_byte(0x77),
+        Address::repeat_byte(0x78),
+        Address::repeat_byte(0xee),
+    );
+    let price = 250 * GWEI;
+    let gas = 50_000u64;
+    let p = pending(vec![
+        (
+            a.address(),
+            vec![(a.tx(CHAIN, 0, 900 * GWEI, gas, token, &[1, 2, 3, 4]), 1)],
+        ),
+        (
+            b.address(),
+            vec![(b.tx(CHAIN, 0, 800 * GWEI, gas, token, &[1, 2, 3, 4]), 2)],
+        ),
+        (
+            c.address(),
+            vec![(c.tx(CHAIN, 0, 700 * GWEI, gas, token, &[1, 2, 3, 4]), 3)],
+        ),
+        (
+            d.address(),
+            vec![(d.tx(CHAIN, 0, 600 * GWEI, gas, empty, &[1, 2, 3, 4]), 4)],
+        ),
+        (
+            e.address(),
+            vec![(e.tx(CHAIN, 0, 500 * GWEI, 21_000, to, &[]), 5)],
+        ),
+    ]);
+    let mut fees = Trc21Fees {
+        caps: [
+            (
+                token,
+                alloy_primitives::U256::from(2 * price * u128::from(gas)),
+            ),
+            (empty, alloy_primitives::U256::ZERO),
+        ]
+        .into(),
+        price,
+        at: Some(99),
+    };
+    let out = select(p, &params(30_000_000), |t| {
+        if fees.charge(t, t.tx.gas) {
+            Commit::Used(t.tx.gas)
+        } else {
+            Commit::Invalid
+        }
+    });
+    assert_eq!(
+        order(&out),
+        vec![(a.address(), 0), (b.address(), 0), (e.address(), 0)]
+    );
+    assert_eq!(fees.caps[&token], alloy_primitives::U256::ZERO);
 }

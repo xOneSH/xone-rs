@@ -86,9 +86,9 @@ pub fn sample_at(proc: &Path, cgroup_root: &Path) -> ProcessStats {
             let dir = cgroup_root.join(rel.trim_start_matches('/'));
             s.cgroup_memory_bytes =
                 read(&dir.join("memory.current")).and_then(|v| v.trim().parse().ok());
-            s.cgroup_memory_limit_bytes =
-                read(&dir.join("memory.max")).and_then(|v| v.trim().parse().ok());
         }
+        // the same walk as `--cache` sizing: a parent slice may hold the limit, and v1 hosts
+        s.cgroup_memory_limit_bytes = crate::doctor::cgroup_limit(&cg, cgroup_root).map(|(n, _)| n);
     }
     s
 }
@@ -151,6 +151,9 @@ mod tests {
         assert_eq!(s.cgroup_memory_bytes, Some(1000));
         // `max` is no limit: omitted rather than a fake number
         assert_eq!(s.cgroup_memory_limit_bytes, None);
+        // a limit on the parent slice is the limit `--cache` sizing uses, so the metric shows it
+        std::fs::write(cg.join("system.slice/memory.max"), "5000\n").unwrap();
+        assert_eq!(sample_at(&p, &cg).cgroup_memory_limit_bytes, Some(5000));
         // a host without procfs: every field unavailable
         assert_eq!(sample_at(&d.join("none"), &cg), ProcessStats::default());
         let _ = std::fs::remove_dir_all(&d);

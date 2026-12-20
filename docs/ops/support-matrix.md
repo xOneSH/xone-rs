@@ -4,23 +4,36 @@
 Versioned (registry version 1). A cell reads `working` only when its evidence page records a run;
 `not-qualified` means nothing on `main` proves it yet; `refused` means the node refuses it; `owner-approval` means
 the node allows it and a public run needs the owner's approval first. Mainnet (chain 50) is not qualified for any role.
+net2040 was retired on 2026-12-01: its cells record the runs made before then, and it has no public peers now.
 
 | Network | follow | sync-modes | archive | rpc | signing |
 |---|---|---|---|---|---|
-| mainnet | not-qualified ([evidence](../../README.md)) | not-qualified ([evidence](../../README.md)) | not-qualified ([evidence](../../docs/ops/archive.md)) | not-qualified ([evidence](../../docs/rpc/methods.md)) | refused ([evidence](../../docs/ops/first-mint-local.md)) |
+| mainnet | not-qualified ([evidence](../../README.md)) | not-qualified ([evidence](../../README.md)) | not-qualified ([evidence](../../docs/ops/archive.md)) | not-qualified ([evidence](../../docs/rpc/methods.md)) | not-qualified ([evidence](../../docs/ops/mainnet-signing-ladder.md)) |
 | apothem | working ([evidence](../../docs/ops/apothem-follow.md)) | not-qualified ([evidence](../../docs/ops/net2040-sync-modes.md)) | not-qualified ([evidence](../../docs/ops/archive.md)) | working ([evidence](../../docs/rpc/methods.md)) | owner-approval ([evidence](../../docs/ops/first-mint-local.md)) |
-| net2040 | working ([evidence](../../docs/ops/net2040-follow.md)) | working ([evidence](../../docs/ops/net2040-sync-modes.md)) | working ([evidence](../../docs/ops/archive.md)) | working ([evidence](../../docs/rpc/methods.md)) | owner-approval ([evidence](../../docs/ops/first-mint-local.md)) |
+| net2040 | not-qualified ([evidence](../../docs/ops/net2040-follow.md)) | working ([evidence](../../docs/ops/net2040-sync-modes.md)) | working ([evidence](../../docs/ops/archive.md)) | working ([evidence](../../docs/rpc/methods.md)) | owner-approval ([evidence](../../docs/ops/first-mint-local.md)) |
 | private | working ([evidence](../../docs/ops/first-follow.md)) | working ([evidence](../../docs/ops/snapshot.md)) | working ([evidence](../../docs/ops/archive.md)) | working ([evidence](../../docs/rpc/methods.md)) | working ([evidence](../../docs/ops/first-mint-local.md)) |
+
+## Ethereum (`--chain hoodi|sepolia|mainnet`)
+
+Same cell words. `validate-attest` and `validate-propose` are for a validator client paired with a consensus client
+that uses xone as its execution client; both read `working` only after a recorded run with no missed duty caused by the
+execution client. Until then do not use xone as the execution client of a validator.
+
+| Network | follow | sync | validate-attest | validate-propose |
+|---|---|---|---|---|
+| hoodi | not-qualified ([evidence](../../docs/ops/hoodi-follow.md)) | not-qualified ([evidence](../../docs/ops/hoodi-follow.md)) | not-qualified ([evidence](../../docs/ops/ethereum.md)) | not-qualified ([evidence](../../docs/ops/ethereum.md)) |
+| sepolia | not-qualified ([evidence](../../docs/ops/ethereum.md)) | not-qualified ([evidence](../../docs/ops/ethereum.md)) | not-qualified ([evidence](../../docs/ops/ethereum.md)) | not-qualified ([evidence](../../docs/ops/ethereum.md)) |
+| mainnet | not-qualified ([evidence](../../docs/ops/ethereum.md)) | not-qualified ([evidence](../../docs/ops/ethereum.md)) | not-qualified ([evidence](../../docs/ops/ethereum.md)) | not-qualified ([evidence](../../docs/ops/ethereum.md)) |
 
 Capabilities and their guides:
 
 | Capability | Status | Command | Guide |
 |---|---|---|---|
 | follow-apothem | working | `xone --network` | [docs/ops/apothem-follow.md](../../docs/ops/apothem-follow.md) |
-| follow-net2040 | working | `xone --network` | [docs/ops/net2040-follow.md](../../docs/ops/net2040-follow.md) |
-| snap-sync | working | `xone --syncmode` | [docs/ops/net2040-sync-modes.md](../../docs/ops/net2040-sync-modes.md) |
+| follow-net2040 | not-qualified | `xone --net2040` | [docs/ops/net2040-follow.md](../../docs/ops/net2040-follow.md) |
+| snap-sync | not-qualified | `xone --syncmode` | [docs/ops/net2040-sync-modes.md](../../docs/ops/net2040-sync-modes.md) |
 | snapshot | working | `xone snapshot` | [docs/ops/snapshot.md](../../docs/ops/snapshot.md) |
 | archive | working | `xone --gcmode` | [docs/ops/archive.md](../../docs/ops/archive.md) |
 | host-check | working | `xone doctor` | [docs/ops/first-node.md](../../docs/ops/first-node.md) |
 | follow-mainnet | not-qualified | `xone --network mainnet` | [docs/ops/first-node.md](../../docs/ops/first-node.md) |
-| guided-setup | planned | `xone setup` | [docs/ops/first-node.md](../../docs/ops/first-node.md) |
+| guided-setup | not-qualified | `xone setup` | [docs/ops/first-node.md](../../docs/ops/first-node.md) |

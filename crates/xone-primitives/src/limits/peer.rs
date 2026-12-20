@@ -9,6 +9,9 @@ pub enum Offence {
     Oversized,
     /// Above its queue or rate budget.
     RateExceeded,
+    /// Sends again, within a few seconds, a message the node could not judge (a light score: an honest
+    /// peer sends a message once, so only a replaying peer adds up).
+    Useless,
 }
 
 /// Typed reason to drop a peer. The ban lasts until `ban_until_ms`.
@@ -25,6 +28,7 @@ pub struct PeerLimits {
     pub invalid: u32,
     pub oversized: u32,
     pub rate_exceeded: u32,
+    pub useless: u32,
     /// Score at which the peer is disconnected and banned.
     pub threshold: u32,
     /// Points forgiven per minute of good behaviour.
@@ -41,6 +45,7 @@ impl Default for PeerLimits {
             invalid: 25,
             oversized: 100,
             rate_exceeded: 5,
+            useless: 2,
             threshold: 100,
             decay_per_min: 10,
             ban_ms: 30 * 60 * 1000,
@@ -76,7 +81,7 @@ impl PeerBudget {
     pub fn decayed_score(&self, now_ms: u64) -> u64 {
         let dt = now_ms.saturating_sub(self.last_ms);
         self.score
-            .saturating_sub(dt.saturating_mul(self.limits.decay_per_min as u64))
+            .saturating_sub(dt.saturating_mul(u64::from(self.limits.decay_per_min)))
     }
 
     /// Records one offence. `Some` means: disconnect now and ban.
@@ -85,16 +90,17 @@ impl PeerBudget {
         self.last_ms = self.last_ms.max(now_ms);
         self.score = self
             .score
-            .saturating_sub(dt.saturating_mul(self.limits.decay_per_min as u64));
+            .saturating_sub(dt.saturating_mul(u64::from(self.limits.decay_per_min)));
         let l = &self.limits;
         let pts = match offence {
             Offence::Malformed => l.malformed,
             Offence::Invalid => l.invalid,
             Offence::Oversized => l.oversized,
             Offence::RateExceeded => l.rate_exceeded,
+            Offence::Useless => l.useless,
         };
-        self.score = self.score.saturating_add(pts as u64 * SCALE);
-        (self.score >= l.threshold as u64 * SCALE).then(|| Disconnect {
+        self.score = self.score.saturating_add(u64::from(pts) * SCALE);
+        (self.score >= u64::from(l.threshold) * SCALE).then(|| Disconnect {
             reason: offence,
             ban_until_ms: self.last_ms.saturating_add(l.ban_ms),
         })
@@ -133,6 +139,19 @@ mod tests {
         for i in 0..1_000u64 {
             assert_eq!(p.record(i * 120_000, Offence::Malformed), None);
         }
+    }
+
+    /// `Useless` is the lightest offence: 50 in a short window end the session, 49 do not.
+    #[test]
+    fn fifty_useless_messages_ban() {
+        let mut p = PeerBudget::new(PeerLimits::default(), 0);
+        for _ in 0..49 {
+            assert_eq!(p.record(0, Offence::Useless), None);
+        }
+        assert_eq!(
+            p.record(0, Offence::Useless).unwrap().reason,
+            Offence::Useless
+        );
     }
 
     #[test]

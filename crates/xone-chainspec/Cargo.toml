@@ -17,3 +17,11 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 xone-primitives.workspace = true
+xone-pq-profile = { path = "../xone-pq-profile", optional = true }
+
+[features]
+# A genesis may schedule `pqBlock` / `pqConsensusBlock` only in a `pq-devnet` build (xone-node enables it).
+pq-devnet = []
+# Lab only, off by default: a genesis `config` may carry one PQ signature profile row ([`PQ_PROFILE_KEY`]).
+# Every key row must carry a leaf-0 proof of possession, checked at load. Nothing else reads the row yet. Never on together with `pq-devnet`.
+pq-profiles-lab = ["dep:xone-pq-profile"]

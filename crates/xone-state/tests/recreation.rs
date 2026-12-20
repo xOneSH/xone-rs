@@ -112,9 +112,7 @@ fn an_account_recreated_in_two_blocks_keeps_nothing_of_its_old_incarnations() {
 
     // a side view over a diff that recreates A reads none of the head's slots
     let d4 = diff(&[(A, Some(acc(3)))], &[(A, 6, 66)], &[A]);
-    let side = B256::repeat_byte(9);
-    p.insert_side(side, parent, d4).unwrap();
-    let v = p.at(side).unwrap();
+    let v = p.at(parent).unwrap().child(&d4);
     assert_eq!(v.storage(A, s(5)), U256::ZERO);
     assert_eq!(v.storage(A, s(6)), U256::from(66u64));
     assert_eq!(v.storage(B, s(1)), U256::from(5u64));

@@ -20,6 +20,64 @@ pub const BUCKETS_US: [u64; 10] = [
     1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 1_000_000, 5_000_000, 30_000_000,
 ];
 
+/// Upper bounds of the `eth_getLogs` block-range buckets, in blocks (`+Inf` is the count).
+pub const LOGS_RANGE_BUCKETS: [u64; 8] = [1, 10, 100, 1_000, 5_000, 10_000, 100_000, 1_000_000];
+
+/// The block span of every `eth_getLogs`-style range query, as asked (before the range limit),
+/// in a fixed-bucket histogram.
+#[derive(Debug)]
+pub struct RangeHistogram {
+    buckets: [AtomicU64; 8],
+    count: AtomicU64,
+    sum: AtomicU64,
+}
+
+/// Counts of a [`RangeHistogram`]: cumulative buckets, count and sum.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RangeCounts {
+    pub buckets: [u64; 8],
+    pub count: u64,
+    pub sum: u64,
+}
+
+impl RangeHistogram {
+    pub const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicU64::new(0) }; 8],
+            count: AtomicU64::new(0),
+            sum: AtomicU64::new(0),
+        }
+    }
+
+    pub fn observe(&self, blocks: u64) {
+        for (b, n) in LOGS_RANGE_BUCKETS.iter().zip(&self.buckets) {
+            if blocks <= *b {
+                n.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .sum
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+                Some(s.saturating_add(blocks))
+            });
+    }
+
+    pub fn snapshot(&self) -> RangeCounts {
+        RangeCounts {
+            buckets: std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
+            count: self.count.load(Ordering::Relaxed),
+            sum: self.sum.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Default for RangeHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What one method did since the start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stat {
@@ -29,6 +87,8 @@ pub struct Stat {
     /// Calls at or below each bound of [`BUCKETS_US`] (cumulative, as Prometheus).
     pub buckets: [u64; 10],
     pub sum_us: u64,
+    /// Bytes of the encoded JSON-RPC responses sent for this method (envelope included).
+    pub response_bytes: u64,
 }
 
 impl Stat {
@@ -53,6 +113,8 @@ pub struct MethodStats {
     in_flight: [AtomicU64; 4],
     /// HTTP requests waiting for an in-flight slot now.
     http_waiting: AtomicU64,
+    /// Block spans of `eth_getLogs` queries (a `blockHash` query is one block).
+    logs_range: RangeHistogram,
 }
 
 /// Counts one live item of a gauge until it is dropped (success, error, panic or cancellation).
@@ -111,6 +173,27 @@ impl MethodStats {
         }
     }
 
+    /// Adds `n` response bytes to a method that already has a row; an unserved method adds
+    /// nothing, so the label set stays the registered methods.
+    pub fn response_bytes(&self, method: &str, n: u64) {
+        let mut m = self
+            .by_method
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = m.get_mut(method) {
+            s.response_bytes = s.response_bytes.saturating_add(n);
+        }
+    }
+
+    /// One `eth_getLogs` query spanning `blocks` blocks, as asked.
+    pub fn logs_range(&self, blocks: u64) {
+        self.logs_range.observe(blocks);
+    }
+
+    pub fn logs_range_snapshot(&self) -> RangeCounts {
+        self.logs_range.snapshot()
+    }
+
     pub fn unknown_method(&self) {
         self.unknown.fetch_add(1, Ordering::Relaxed);
     }
@@ -133,6 +216,29 @@ impl MethodStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_range_buckets_are_cumulative() {
+        let h = RangeHistogram::new();
+        for n in [1, 50, 5_000, 2_000_000] {
+            h.observe(n);
+        }
+        let c = h.snapshot();
+        assert_eq!(c.buckets, [1, 1, 2, 2, 3, 3, 3, 3]);
+        assert_eq!(c.count, 4);
+        assert_eq!(c.sum, 2_005_051);
+    }
+
+    #[test]
+    fn response_bytes_only_for_served_methods() {
+        let m = MethodStats::default();
+        m.response_bytes("eth_call", 10);
+        assert!(m.snapshot().is_empty());
+        m.record("eth_call", Duration::from_millis(1), Outcome::Ok);
+        m.response_bytes("eth_call", 10);
+        m.response_bytes("eth_call", 32);
+        assert_eq!(m.snapshot()[0].1.response_bytes, 42);
+    }
 
     #[test]
     fn buckets_are_cumulative_and_outcomes_counted() {

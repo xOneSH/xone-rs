@@ -1,31 +1,28 @@
-//! A typed, blocking JSON-RPC client for xOneRS and other XDC nodes.
+//! A blocking JSON-RPC client for xOneRS and other XDC nodes.
 //!
-//! Standard `eth_*` reads and submission and the XDC `XDPoS_*` methods, over HTTP/1.1 with only
-//! the standard library; `https://` URLs go through rustls (ring provider, webpki roots, an extra
-//! CA by [`Client::with_ca_pem`]). Every failure is a typed [`Error`]: the transport, an HTTP status, the
-//! node's JSON-RPC error with its code and data, a response that does not decode as the method's
-//! documented type, a response over the size limit, or a cancellation. Balances are
-//! [`WideBalance`]: XDC accounts can hold more than 2^256 - 1 wei, so a quantity is decoded at
-//! full width, never truncated to a `U256`.
+//! [`Client::raw`] and [`Client::batch`] return the `result` as JSON, over HTTP/1.1 with only the
+//! standard library; `https://` URLs go through rustls (aws-lc-rs provider, webpki roots, an extra
+//! CA by [`Client::with_ca_pem`]). Every failure is a typed [`Error`]: the transport, an HTTP
+//! status, the node's JSON-RPC error with its code and data, a response that does not decode, a
+//! response over the size limit, or a timeout. The caller decodes the result: XDC accounts
+//! can hold more than 2^256 - 1 wei, so a balance is not a `U256`.
 
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
+pub use xone_tls::Policy;
 
-use alloy_primitives::{Address, Bytes, B256};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, ServerName},
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
 };
-use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use xone_primitives::WideBalance;
 
 /// A failed call.
 #[derive(Debug, thiserror::Error)]
@@ -44,58 +41,20 @@ pub enum Error {
     Decode { method: String, detail: String },
     #[error("response over {limit} bytes")]
     TooLarge { limit: usize },
-    #[error("cancelled")]
-    Cancelled,
     #[error("timed out")]
     Timeout,
 }
 
-/// A block selector: `latest`, `pending`, `earliest`, `finalized`, `safe` or a number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockId {
-    Latest,
-    Pending,
-    Earliest,
-    Finalized,
-    Safe,
-    Number(u64),
-}
-
-impl BlockId {
-    fn json(self) -> Value {
-        match self {
-            Self::Latest => json!("latest"),
-            Self::Pending => json!("pending"),
-            Self::Earliest => json!("earliest"),
-            Self::Finalized => json!("finalized"),
-            Self::Safe => json!("safe"),
-            Self::Number(n) => json!(format!("{n:#x}")),
-        }
-    }
-}
-
-/// `XDPoS_networkInformation`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkInformation {
-    pub network_id: u64,
-    pub xdc_validators: Address,
-    pub epoch: u64,
-    #[serde(default)]
-    pub v2_switch_block: Option<u64>,
-}
-
-/// A cancellation flag shared with the code that may cancel; it is read while waiting for the
-/// node, at least every [`Client::POLL`].
-#[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
-
-impl Cancel {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+/// The JSON-RPC `error` object as an [`Error::Rpc`]; a missing field is `0`, empty or `None`.
+fn rpc_error(e: &Value) -> Error {
+    Error::Rpc {
+        code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
+        message: e
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        data: e.get("data").cloned(),
     }
 }
 
@@ -104,6 +63,9 @@ impl Cancel {
 struct Tls {
     name: ServerName<'static>,
     config: Arc<ClientConfig>,
+    /// Extra trusted CAs and the policy `config` was built from, so either can change alone.
+    extra: Vec<CertificateDer<'static>>,
+    policy: Policy,
 }
 
 impl std::fmt::Debug for Tls {
@@ -112,7 +74,21 @@ impl std::fmt::Debug for Tls {
     }
 }
 
-fn tls_config(extra: &[CertificateDer<'static>]) -> Result<Arc<ClientConfig>, Error> {
+fn resolve(host: &str) -> Result<Vec<SocketAddr>, Error> {
+    let addrs: Vec<_> = host
+        .to_socket_addrs()
+        .map_err(|e| Error::Transport(format!("{host}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Error::Transport(format!("{host}: no address")));
+    }
+    Ok(addrs)
+}
+
+fn tls_config(
+    extra: &[CertificateDer<'static>],
+    policy: Policy,
+) -> Result<Arc<ClientConfig>, Error> {
     let mut roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -121,32 +97,26 @@ fn tls_config(extra: &[CertificateDer<'static>]) -> Result<Arc<ClientConfig>, Er
             .add(c.clone())
             .map_err(|e| Error::Transport(format!("cannot trust the CA: {e}")))?;
     }
-    let cfg =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| Error::Transport(format!("unsupported TLS versions: {e}")))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let cfg = xone_tls::client_builder(policy)
+        .map_err(|e| Error::Transport(format!("unsupported TLS versions: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
-/// The socket of one call: each read waits at most [`Client::POLL`] at a time, fails with
-/// `TimedOut` once the call deadline has passed and with `Other` once cancelled.
+/// The socket of one call: each read waits at most [`Client::POLL`] at a time and fails with
+/// `TimedOut` once the call deadline has passed.
 /// rustls loops inside one `complete_io` or record read while bytes keep arriving, so the
 /// deadline has to live here, under TLS, and not in the caller's loop.
-struct Bounded<'a> {
+struct Bounded {
     tcp: TcpStream,
     end: Instant,
-    cancel: &'a Cancel,
 }
 
-impl Read for Bounded<'_> {
+impl Read for Bounded {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::io::{Error as IoError, ErrorKind};
+        use std::io::ErrorKind;
         loop {
-            if self.cancel.is_cancelled() {
-                return Err(IoError::other("cancelled"));
-            }
             let left = self.end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(ErrorKind::TimedOut.into());
@@ -160,7 +130,7 @@ impl Read for Bounded<'_> {
     }
 }
 
-impl Write for Bounded<'_> {
+impl Write for Bounded {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.tcp.write(buf)
     }
@@ -174,17 +144,17 @@ impl Write for Bounded<'_> {
 pub struct Client {
     host: String,
     tls: Option<Tls>,
-    addr: SocketAddr,
+    /// Every address `host` resolved to, in resolver order; refreshed after a full connect failure.
+    addrs: Mutex<Vec<SocketAddr>>,
     path: String,
     timeout: Duration,
     max_response: usize,
-    cancel: Cancel,
     id: AtomicU64,
 }
 
 impl Client {
-    /// How often a waiting call looks at its [`Cancel`].
-    pub const POLL: Duration = Duration::from_millis(50);
+    /// The longest a single socket read waits before the call deadline is checked again.
+    const POLL: Duration = Duration::from_millis(50);
 
     /// `url` is `http[s]://host[:port][/path]`; the port defaults to 80, or 443 for https. The
     /// certificate of an https host is checked against the webpki roots (and [`Self::with_ca_pem`]).
@@ -216,24 +186,21 @@ impl Client {
                 .map_err(|e| Error::Transport(format!("{bare}: not a valid TLS name: {e}")))?;
             Some(Tls {
                 name,
-                config: tls_config(&[])?,
+                config: tls_config(&[], Policy::default())?,
+                extra: Vec::new(),
+                policy: Policy::default(),
             })
         } else {
             None
         };
-        let addr = host
-            .to_socket_addrs()
-            .map_err(|e| Error::Transport(format!("{host}: {e}")))?
-            .next()
-            .ok_or_else(|| Error::Transport(format!("{host}: no address")))?;
+        let addrs = resolve(&host)?;
         Ok(Self {
             host,
             tls,
-            addr,
+            addrs: Mutex::new(addrs),
             path: path.to_owned(),
             timeout: Duration::from_secs(30),
             max_response: 64 << 20,
-            cancel: Cancel::default(),
             id: AtomicU64::new(1),
         })
     }
@@ -252,7 +219,23 @@ impl Client {
         if certs.is_empty() {
             return Err(Error::Transport("the CA file has no certificate".into()));
         }
-        tls.config = tls_config(&certs)?;
+        tls.config = tls_config(&certs, tls.policy)?;
+        tls.extra = certs;
+        Ok(self)
+    }
+
+    /// Offer only the TLS versions and key exchange groups of `policy` (default
+    /// [`Policy::Compatible`]: TLS 1.3 and 1.2, hybrid group first, classical groups kept).
+    /// `Policy::PqOnly` makes a server without `X25519MLKEM768` fail the call instead of
+    /// falling back to X25519 or P-256. Refused for an http:// endpoint.
+    pub fn with_tls_policy(mut self, policy: Policy) -> Result<Self, Error> {
+        let Some(tls) = self.tls.as_mut() else {
+            return Err(Error::Transport(
+                "a TLS policy needs an https:// endpoint".into(),
+            ));
+        };
+        tls.config = tls_config(&tls.extra, policy)?;
+        tls.policy = policy;
         Ok(self)
     }
 
@@ -261,34 +244,12 @@ impl Client {
         self
     }
 
-    pub fn with_max_response(mut self, bytes: usize) -> Self {
-        self.max_response = bytes;
-        self
-    }
-
-    pub fn with_cancel(mut self, c: Cancel) -> Self {
-        self.cancel = c;
-        self
-    }
-
-    /// Any method: the `result` decoded as `T`.
-    pub fn request<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, Error> {
-        let v = self.raw(method, params)?;
-        serde_json::from_value(v).map_err(|e| Error::Decode {
-            method: method.to_owned(),
-            detail: e.to_string(),
-        })
-    }
-
     /// Any method: the `result` as JSON.
     pub fn raw(&self, method: &str, params: Value) -> Result<Value, Error> {
-        if self.cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
         let id = self.id.fetch_add(1, Ordering::Relaxed);
         let body =
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
-        let (status, resp) = self.post(&body)?;
+        let (status, resp) = self.send("POST", Some(&body))?;
         if status != 200 {
             return Err(Error::Http { status });
         }
@@ -297,15 +258,7 @@ impl Client {
             detail: e.to_string(),
         })?;
         if let Some(e) = v.get("error") {
-            return Err(Error::Rpc {
-                code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                message: e
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                data: e.get("data").cloned(),
-            });
+            return Err(rpc_error(e));
         }
         if v.get("id") != Some(&json!(id)) {
             return Err(Error::Decode {
@@ -319,9 +272,6 @@ impl Client {
     /// Several calls in one JSON-RPC batch. The answers come back in the order of `calls`; a call
     /// that failed is an `Err` at its place. The whole batch fails on a transport or HTTP error.
     pub fn batch(&self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value, Error>>, Error> {
-        if self.cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
         if calls.is_empty() {
             return Ok(Vec::new());
         }
@@ -337,7 +287,7 @@ impl Client {
                 .collect(),
         )
         .to_string();
-        let (status, resp) = self.post(&body)?;
+        let (status, resp) = self.send("POST", Some(&body))?;
         if status != 200 {
             return Err(Error::Http { status });
         }
@@ -350,15 +300,7 @@ impl Client {
             // a server that refuses batches answers with one error object
             other => {
                 return Err(match other.get("error") {
-                    Some(e) => Error::Rpc {
-                        code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                        message: e
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        data: e.get("data").cloned(),
-                    },
+                    Some(e) => rpc_error(e),
                     None => Error::Decode {
                         method: "batch".to_owned(),
                         detail: "the answer is not a list".into(),
@@ -378,38 +320,40 @@ impl Client {
                     });
                 };
                 if let Some(e) = item.get("error") {
-                    return Err(Error::Rpc {
-                        code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                        message: e
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        data: e.get("data").cloned(),
-                    });
+                    return Err(rpc_error(e));
                 }
                 Ok(item.get("result").cloned().unwrap_or(Value::Null))
             })
             .collect())
     }
 
-    fn post(&self, body: &str) -> Result<(u16, Vec<u8>), Error> {
+    /// The HTTP status of a plain `GET` of the endpoint path (a readiness URL), whatever the body.
+    pub fn get_status(&self) -> Result<u16, Error> {
+        self.send("GET", None).map(|(status, _)| status)
+    }
+
+    fn send(&self, verb: &str, body: Option<&str>) -> Result<(u16, Vec<u8>), Error> {
         let start = Instant::now();
         let t = |e: std::io::Error| Error::Transport(e.to_string());
-        let tcp = TcpStream::connect_timeout(&self.addr, self.timeout).map_err(t)?;
+        let tcp = self.connect(start)?;
         tcp.set_write_timeout(Some(self.timeout)).map_err(t)?;
-        let req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            self.path,
-            self.host,
-            body.len()
-        );
+        let req = match body {
+            Some(b) => format!(
+                "{verb} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                self.path,
+                self.host,
+                b.len()
+            ),
+            None => format!(
+                "{verb} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                self.path, self.host
+            ),
+        };
         // Every read of the plain body, the TLS handshake and each TLS record goes through this
         // stream, so a server dripping bytes cannot hold the call past the deadline.
         let io = Bounded {
             tcp,
             end: start + self.timeout,
-            cancel: &self.cancel,
         };
         let buf = match &self.tls {
             None => self.exchange(io, req.as_bytes())?,
@@ -422,17 +366,47 @@ impl Client {
                         self.io_error(e, |e| format!("TLS handshake with {}: {e}", self.host))
                     })?;
                 }
+                static CLASSICAL: xone_tls::WarnOnce = xone_tls::WarnOnce::new(false);
+                xone_tls::report("rpc client", &CLASSICAL, &conn);
                 self.exchange(StreamOwned::new(conn, io), req.as_bytes())?
             }
         };
         parse_http(&buf, self.max_response)
     }
 
-    /// An I/O error, as `Cancelled` or `Timeout` when [`Bounded`] stopped the read.
+    /// Connects to the first cached address that answers, within the call deadline. When none
+    /// does, resolves the host again (the endpoint may have moved), keeps the new list and tries it
+    /// once.
+    fn connect(&self, start: Instant) -> Result<TcpStream, Error> {
+        let try_all = |addrs: &[SocketAddr]| {
+            let mut last = Error::Transport(format!("{}: no address", self.host));
+            for a in addrs {
+                let left = (start + self.timeout).saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Error::Timeout);
+                }
+                match TcpStream::connect_timeout(a, left) {
+                    Ok(tcp) => return Ok(tcp),
+                    Err(e) => last = Error::Transport(e.to_string()),
+                }
+            }
+            Err(last)
+        };
+        let cached = self.addrs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match try_all(&cached) {
+            Err(Error::Transport(_)) => {
+                let fresh = resolve(&self.host)?;
+                let r = try_all(&fresh);
+                *self.addrs.lock().unwrap_or_else(|p| p.into_inner()) = fresh;
+                r
+            }
+            r => r,
+        }
+    }
+
+    /// An I/O error, as `Timeout` when [`Bounded`] stopped the read.
     fn io_error(&self, e: std::io::Error, msg: impl Fn(&std::io::Error) -> String) -> Error {
-        if self.cancel.is_cancelled() {
-            Error::Cancelled
-        } else if e.kind() == std::io::ErrorKind::TimedOut {
+        if e.kind() == std::io::ErrorKind::TimedOut {
             Error::Timeout
         } else {
             Error::Transport(msg(&e))
@@ -465,87 +439,19 @@ impl Client {
         }
         Ok(buf)
     }
-
-    pub fn chain_id(&self) -> Result<u64, Error> {
-        self.quantity("eth_chainId", json!([]))
-    }
-
-    pub fn block_number(&self) -> Result<u64, Error> {
-        self.quantity("eth_blockNumber", json!([]))
-    }
-
-    /// The exact balance, wide balances included.
-    pub fn balance(&self, a: Address, at: BlockId) -> Result<WideBalance, Error> {
-        let m = "eth_getBalance";
-        let s: String = self.request(m, json!([a, at.json()]))?;
-        wide(&s).ok_or_else(|| Error::Decode {
-            method: m.into(),
-            detail: format!("not a quantity: {s}"),
-        })
-    }
-
-    pub fn transaction_count(&self, a: Address, at: BlockId) -> Result<u64, Error> {
-        self.quantity("eth_getTransactionCount", json!([a, at.json()]))
-    }
-
-    pub fn code(&self, a: Address, at: BlockId) -> Result<Bytes, Error> {
-        self.request("eth_getCode", json!([a, at.json()]))
-    }
-
-    pub fn storage_at(&self, a: Address, slot: B256, at: BlockId) -> Result<B256, Error> {
-        self.request("eth_getStorageAt", json!([a, slot, at.json()]))
-    }
-
-    /// `eth_call` with a call object as JSON (`{"to": .., "data": ..}`).
-    pub fn call(&self, call: Value, at: BlockId) -> Result<Bytes, Error> {
-        self.request("eth_call", json!([call, at.json()]))
-    }
-
-    pub fn send_raw_transaction(&self, raw: &[u8]) -> Result<B256, Error> {
-        self.request(
-            "eth_sendRawTransaction",
-            json!([Bytes::copy_from_slice(raw)]),
-        )
-    }
-
-    /// `XDPoS_getSigners`: the snapshot signers at a block.
-    pub fn xdpos_signers(&self, at: BlockId) -> Result<Vec<Address>, Error> {
-        self.request("XDPoS_getSigners", json!([at.json()]))
-    }
-
-    /// `XDPoS_getMasternodesByNumber` as JSON (its shape differs between V1 and V2 blocks).
-    pub fn xdpos_masternodes_by_number(&self, at: BlockId) -> Result<Value, Error> {
-        self.raw("XDPoS_getMasternodesByNumber", json!([at.json()]))
-    }
-
-    pub fn xdpos_network_information(&self) -> Result<NetworkInformation, Error> {
-        self.request("XDPoS_networkInformation", json!([]))
-    }
-
-    fn quantity(&self, m: &str, params: Value) -> Result<u64, Error> {
-        let s: String = self.request(m, params)?;
-        s.strip_prefix("0x")
-            .and_then(|h| u64::from_str_radix(h, 16).ok())
-            .ok_or_else(|| Error::Decode {
-                method: m.into(),
-                detail: format!("not a u64 quantity: {s}"),
-            })
-    }
 }
 
-/// A `0x` hex quantity at any width.
-pub fn wide(s: &str) -> Option<WideBalance> {
-    let h = s.strip_prefix("0x")?;
-    if h.is_empty() || h.len() > 128 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let padded = if h.len() % 2 == 1 {
-        format!("0{h}")
-    } else {
-        h.to_owned()
-    };
-    let bytes = alloy_primitives::hex::decode(padded).ok()?;
-    Some(WideBalance::from_be_bytes(&bytes))
+/// Whether a header block has `Transfer-Encoding` with `chunked` as the last coding (RFC 9112
+/// 6.1): the name in any case, any spacing, a list such as `gzip, chunked`.
+fn is_chunked(head: &str) -> bool {
+    head.lines().skip(1).any(|l| {
+        l.split_once(':').is_some_and(|(n, v)| {
+            n.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.rsplit(',')
+                    .next()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
 }
 
 /// Status and body of an HTTP/1.1 response (Content-Length or chunked).
@@ -562,7 +468,7 @@ fn parse_http(buf: &[u8], limit: usize) -> Result<(u16, Vec<u8>), Error> {
         .and_then(|c| c.parse().ok())
         .ok_or_else(|| bad("no status"))?;
     let mut body = buf[end + 4..].to_vec();
-    if head.contains("transfer-encoding: chunked") {
+    if is_chunked(&head) {
         let mut out = Vec::new();
         let mut rest = &body[..];
         loop {
@@ -605,8 +511,88 @@ fn parse_http(buf: &[u8], limit: usize) -> Result<(u16, Vec<u8>), Error> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)] // a panic is the failure report
 mod tests {
     use super::*;
+
+    /// A local address nothing listens on.
+    fn dead_addr() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    fn serve_once() -> SocketAddr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x33"}"#;
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        addr
+    }
+
+    #[test]
+    fn a_dead_first_address_falls_through_to_the_next() {
+        let live = serve_once();
+        let c = Client::new(&format!("http://{live}/")).unwrap();
+        *c.addrs.lock().unwrap() = vec![dead_addr(), live];
+        assert_eq!(c.raw("eth_chainId", json!([])).unwrap(), json!("0x33"));
+    }
+
+    #[test]
+    fn when_every_cached_address_fails_the_host_is_resolved_again_once() {
+        let live = serve_once();
+        let c = Client::new(&format!("http://{live}/")).unwrap();
+        *c.addrs.lock().unwrap() = vec![dead_addr(), dead_addr()];
+        assert_eq!(c.raw("eth_chainId", json!([])).unwrap(), json!("0x33"));
+        assert_eq!(*c.addrs.lock().unwrap(), vec![live]);
+    }
+
+    #[test]
+    fn a_full_failure_after_the_re_resolve_is_a_transport_error() {
+        let dead = dead_addr();
+        let c = Client::new(&format!("http://{dead}/")).unwrap();
+        *c.addrs.lock().unwrap() = vec![dead_addr()];
+        assert!(matches!(
+            c.raw("eth_chainId", json!([])),
+            Err(Error::Transport(_))
+        ));
+        assert_eq!(*c.addrs.lock().unwrap(), vec![dead]);
+    }
+
+    #[test]
+    fn rpc_error_decodes_each_field_and_defaults_the_missing_ones() {
+        let full = json!({"code": -32005, "message": "busy", "data": [1]});
+        assert!(
+            matches!(rpc_error(&full), Error::Rpc { code: -32005, message, data: Some(d) }
+            if message == "busy" && d == json!([1]))
+        );
+        assert!(matches!(
+            rpc_error(&json!({"message": "m"})),
+            Error::Rpc {
+                code: 0,
+                data: None,
+                ..
+            }
+        ));
+        assert!(
+            matches!(rpc_error(&json!({"code": 3})), Error::Rpc { code: 3, message, data: None }
+            if message.is_empty())
+        );
+        assert!(matches!(
+            rpc_error(&json!({"code": "x"})),
+            Error::Rpc { code: 0, .. }
+        ));
+    }
 
     #[test]
     fn a_chunked_body_with_a_huge_declared_size_is_refused() {
@@ -633,6 +619,28 @@ mod tests {
     }
 
     #[test]
+    fn the_chunked_header_may_be_spaced_cased_or_listed() {
+        for h in [
+            "Transfer-Encoding:chunked",
+            "TRANSFER-ENCODING :  Chunked ",
+            "Transfer-Encoding: gzip, chunked",
+        ] {
+            let buf = format!("HTTP/1.1 200 OK\r\n{h}\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+            match parse_http(buf.as_bytes(), 1 << 20) {
+                Ok((200, body)) if body == b"hello" => {}
+                other => panic!("{h}: {other:?}"),
+            }
+        }
+        // a header that only mentions chunked is not chunked
+        assert!(!is_chunked(
+            "HTTP/1.1 200 OK\r\nX-Note: transfer-encoding: chunked"
+        ));
+        assert!(!is_chunked(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip"
+        ));
+    }
+
+    #[test]
     fn a_well_formed_chunked_body_is_decoded() {
         let buf = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         match parse_http(buf, 1 << 20) {
@@ -647,6 +655,73 @@ mod tests {
         match parse_http(buf, 15) {
             Err(Error::TooLarge { limit: 15 }) => {}
             other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
+
+    /// P6: for any declared chunk size (including usize-wrapping ones) and any remaining
+    /// bytes, `parse_http` never panics, and a body it returns fits the response and the limit.
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+
+            #[test]
+            fn chunked_bodies_stay_within_the_input_and_limit(
+                size in prop_oneof![any::<u64>(), 0..64u64, (u64::MAX - 8)..=u64::MAX],
+                tail in proptest::collection::vec(any::<u8>(), 0..80),
+                limit in prop_oneof![Just(usize::MAX), 0..100usize],
+            ) {
+                let mut buf = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+                buf.extend(format!("{size:x}\r\n").bytes());
+                buf.extend(&tail);
+                if let Ok((_, body)) = parse_http(&buf, limit) {
+                    prop_assert!(body.len() <= buf.len() && body.len() <= limit);
+                }
+            }
+
+            /// Model check: any body split into any chunks (sizes in either hex case, optional
+            /// chunk extensions) decodes to the body when it fits the limit and is refused with
+            /// `TooLarge` when it does not; the plain (unchunked) body follows the same rule.
+            /// Generalises an earlier fix: the chunk walk must neither panic nor wrap.
+            #[test]
+            fn chunked_and_plain_bodies_decode_to_the_sent_body_or_too_large(
+                status in 100u16..600,
+                chunks in proptest::collection::vec(
+                    proptest::collection::vec(any::<u8>(), 1..40), 0..6),
+                upper in any::<bool>(),
+                ext in any::<bool>(),
+                limit in prop_oneof![Just(usize::MAX), 0..200usize],
+            ) {
+                let body: Vec<u8> = chunks.concat();
+                let mut chunked = format!("HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n").into_bytes();
+                for c in &chunks {
+                    let size = if upper { format!("{:X}", c.len()) } else { format!("{:x}", c.len()) };
+                    chunked.extend(size.bytes());
+                    if ext { chunked.extend(b";name=value"); }
+                    chunked.extend(b"\r\n");
+                    chunked.extend(c);
+                    chunked.extend(b"\r\n");
+                }
+                chunked.extend(b"0\r\n\r\n");
+                let mut plain = format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n", body.len()).into_bytes();
+                plain.extend(&body);
+                for buf in [chunked, plain] {
+                    match parse_http(&buf, limit) {
+                        Ok((s, b)) => {
+                            prop_assert!(body.len() <= limit);
+                            prop_assert_eq!(s, status);
+                            prop_assert_eq!(&b, &body);
+                        }
+                        Err(Error::TooLarge { limit: l }) => {
+                            prop_assert!(body.len() > limit);
+                            prop_assert_eq!(l, limit);
+                        }
+                        Err(e) => prop_assert!(false, "well-formed response refused: {e:?}"),
+                    }
+                }
+            }
         }
     }
 }

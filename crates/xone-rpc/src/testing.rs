@@ -5,25 +5,15 @@ use crate::{
     api::{TestingAttrs, TestingBuilt},
     json::{addr, h256, hex, q, qu},
     server::{Cost, Ctx, Registry},
-    types::RpcError,
+    types::{parse_address, parse_hash, RpcError},
 };
 use alloy_primitives::{Address, Bytes, B256, U256};
 use serde_json::{json, Map, Value};
 
-fn parse_hash(v: &Value, name: &str) -> Result<B256, RpcError> {
-    let s = v
-        .as_str()
-        .ok_or_else(|| RpcError::invalid_params(format!("{name} must be a hash")))?;
-    s.parse::<B256>()
-        .map_err(|_| RpcError::invalid_params(format!("invalid {name}")))
-}
-
-fn parse_addr(v: &Value, name: &str) -> Result<Address, RpcError> {
-    let s = v
-        .as_str()
-        .ok_or_else(|| RpcError::invalid_params(format!("{name} must be an address")))?;
-    s.parse::<Address>()
-        .map_err(|_| RpcError::invalid_params(format!("invalid {name}")))
+/// A JSON string field, for the shared [`parse_hash`] and [`parse_address`].
+fn str_field<'a>(v: &'a Value, name: &str) -> Result<&'a str, RpcError> {
+    v.as_str()
+        .ok_or_else(|| RpcError::invalid_params(format!("{name} must be a string")))
 }
 
 fn parse_u64(v: &Value, name: &str) -> Result<u64, RpcError> {
@@ -34,7 +24,7 @@ fn parse_u64(v: &Value, name: &str) -> Result<u64, RpcError> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
-    u64::from_str_radix(s, 16).map_err(|_| RpcError::invalid_params(format!("invalid {name}")))
+    crate::types::hex_u64(s).ok_or_else(|| RpcError::invalid_params(format!("invalid {name}")))
 }
 
 fn parse_bytes(v: &Value, name: &str) -> Result<Bytes, RpcError> {
@@ -47,6 +37,9 @@ fn parse_bytes(v: &Value, name: &str) -> Result<Bytes, RpcError> {
         .unwrap_or(s);
     if raw.is_empty() {
         return Ok(Bytes::new());
+    }
+    if !crate::types::all_hex(raw) {
+        return Err(RpcError::invalid_params(format!("invalid {name}")));
     }
     alloy_primitives::hex::decode(raw)
         .map(Bytes::from)
@@ -61,11 +54,11 @@ pub fn parse_attrs(v: &Value) -> Result<TestingAttrs, RpcError> {
     Ok(TestingAttrs {
         parent_beacon_root: get("parentBeaconBlockRoot")
             .or_else(|| get("beaconRoot"))
-            .map(|v| parse_hash(v, "parentBeaconBlockRoot"))
+            .map(|v| parse_hash(str_field(v, "parentBeaconBlockRoot")?))
             .transpose()?
             .unwrap_or(B256::ZERO),
         prev_randao: get("prevRandao")
-            .map(|v| parse_hash(v, "prevRandao"))
+            .map(|v| parse_hash(str_field(v, "prevRandao")?))
             .transpose()?
             .unwrap_or(B256::ZERO),
         slot_number: get("slotNumber")
@@ -73,7 +66,7 @@ pub fn parse_attrs(v: &Value) -> Result<TestingAttrs, RpcError> {
             .transpose()?,
         fee_recipient: get("suggestedFeeRecipient")
             .or_else(|| get("feeRecipient"))
-            .map(|v| parse_addr(v, "suggestedFeeRecipient"))
+            .map(|v| parse_address(str_field(v, "suggestedFeeRecipient")?))
             .transpose()?
             .unwrap_or(Address::ZERO),
         gas_limit: get("targetGasLimit")
@@ -165,11 +158,11 @@ fn require_eth(c: &Ctx) -> Result<(), RpcError> {
 pub fn register(r: &mut Registry) {
     r.add("testing_buildBlockV1", Cost::C3, |c, p| {
         require_eth(c)?;
-        let parent = parse_hash(
+        let parent = parse_hash(str_field(
             p.opt(0)
                 .ok_or_else(|| RpcError::invalid_params("missing value for required argument 0"))?,
             "parentHash",
-        )?;
+        )?)?;
         let attrs =
             parse_attrs(p.opt(1).ok_or_else(|| {
                 RpcError::invalid_params("missing value for required argument 1")

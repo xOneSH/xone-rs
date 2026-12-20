@@ -29,6 +29,8 @@ fn replay(spec: &ChainSpec, to: u64) -> Report {
         progress: 0,
         gap_offset: 0,
         dump_state: None,
+        exec_diff: false,
+        exec_trace: false,
     };
     run(Network::Apothem, spec, &blocks(to), &opts).unwrap()
 }

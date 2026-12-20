@@ -81,8 +81,6 @@ pub enum HeaderError {
     MissingMasternodes,
     #[error("missing input: the creator of the parent block")]
     MissingParentCreator,
-    #[error("missing input: the snapshot has no signers")]
-    MissingSigners,
     #[error("missing input: no candidates in the validator contract state")]
     MissingCandidates,
     #[error("missing input: the penalties of checkpoint header {0}")]
@@ -140,6 +138,24 @@ pub enum HeaderError {
     QcSwitchRound(u64),
     #[error("QC: round {got} is not the parent's round {want}")]
     QcRound { want: u64, got: u64 },
+    /// Devnet only: a QC vote without a valid PQ part for the signer's registered vote key
+    /// (V-B2, V-B3; the SLH-DSA backup after the kill switch), or a hybrid vote from a signer without one.
+    #[cfg(feature = "pq-devnet")]
+    #[error("QC: signature of {0} has no valid PQ part for its registered key")]
+    QcPqSignature(Address),
+    /// Devnet only, V-B7: refused before any QC signature is recovered.
+    #[cfg(feature = "pq-devnet")]
+    #[error("QC: {bytes} signature bytes, a hybrid certificate holds at most {cap}")]
+    QcSignatureBytes { bytes: usize, cap: usize },
+    /// Devnet only: the seal of a proposer with a registered seal key is not a valid
+    /// hybrid seal, or a hybrid seal comes from a proposer without one.
+    #[cfg(feature = "pq-devnet")]
+    #[error("seal of {0} has no valid ML-DSA-65 part for its registered key")]
+    SealPqSignature(Address),
+    /// Devnet only: the hybrid scheme was asked for on a chain spec without `pq_devnet`.
+    #[cfg(feature = "pq-devnet")]
+    #[error("the hybrid PQ scheme is off: the chain spec does not set pq_devnet")]
+    PqDevnetOff,
     #[error("timestamp {time} is not above parent {parent}")]
     EthTimestamp { time: u64, parent: u64 },
     #[error("difficulty is not zero after the Merge")]

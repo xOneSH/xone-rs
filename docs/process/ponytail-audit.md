@@ -49,13 +49,13 @@ Rules for this audit: nothing is proposed that a consensus rule, the gate DAG or
 ## Not filed (covered elsewhere or not shippable now)
 
 - **Snap pre-pivot completeness is not wired.** `finish`, `History`, `Need` and `Incomplete` (`crates/xone-snap/src/client.rs:978-1066`, about 100 lines) are used only by `crates/xone-snap/tests/sync.rs` and `conformance/snap`. This is the acceptance of the snap/1 client and server issue: wire it there, do not delete it.
-- **Two copies of libsecp256k1.** `secp256k1` 0.30 comes from the `reth-ecies` pin (`crates/xone-net/Cargo.toml:19-21`) and 0.31 from `alloy-primitives` 1.7. Both are upstream pins. Revisit when the reth pin moves (`docs/adr/ADR-002.md` decision item 4).
+- **Two copies of libsecp256k1.** `secp256k1` 0.33 is the workspace version and the one `reth-ecies` v2.11.0 and `enr` 0.14 use (root `Cargo.toml` `[workspace.dependencies]`); 0.31 comes from `alloy-primitives` 1.7. The third copy, 0.30, left with the reth move to `v2.11.0` (`docs/adr/ADR-002.md` decision item 4). Revisit when alloy moves.
 
 ## Kept on purpose
 
 | Item | Why it stays |
 |---|---|
-| `Verifier`, `Secp256k1Verifier`, one implementation (`crates/xone-primitives/src/crypto.rs:151`) | The PQ track A crypto inventory and interfaces issue acceptance asks for an interface with an algorithm id and domain tag (`docs/pq/README.md:25`). |
+| `Verifier`, `Secp256k1Verifier`, one implementation (`crates/xone-primitives/src/crypto.rs:151`) | The PQ track A crypto inventory and interfaces issue acceptance asks for an interface with an algorithm id and domain tag ([How the work items connect](../pq/README.md#how-the-work-items-connect)). |
 | `RemoteSigner` and `Fenced<R>`, one test implementation (`crates/xone-signer/src/remote.rs:36`, `crates/xone-consensus/src/unit.rs:91`) | the keystore and remote-signer issue and `docs/adr/ADR-010-signer-safety.md` require the fenced remote-signer interface. |
 | `WideBalance` on `num-bigint` (`crates/xone-primitives/src/wide_balance.rs:30`) | Consensus: geth-XDC balances can pass 2^256 (`spikes/wide-balance/REPORT.md`); `U256` cannot hold them. |
 | `signal-hook` (`crates/xone-node/src/lifecycle.rs:59`) | `tokio::signal` needs the runtime in the lifecycle thread and pulls `signal-hook-registry` anyway. No net cut. |

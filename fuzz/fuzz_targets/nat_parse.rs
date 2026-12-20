@@ -33,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(s.contains(&ip.to_string()));
     }
     for base in ["http://192.168.1.1:1900/rootDesc.xml", "x", ""] {
-        if let Some(url) = nat::parse_control_url(s, base) {
+        if let Some((url, _)) = nat::parse_control_url(s, base) {
             assert!(!url.is_empty());
         }
     }

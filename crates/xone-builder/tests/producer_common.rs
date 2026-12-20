@@ -75,7 +75,12 @@ pub fn replay(file: &str, from: u64, to: u64) -> Vec<Block> {
 }
 
 pub fn addrs(b: &[u8]) -> Vec<Address> {
-    b.chunks_exact(20).map(Address::from_slice).collect()
+    b.as_chunks::<20>()
+        .0
+        .iter()
+        .copied()
+        .map(Address::from)
+        .collect()
 }
 
 /// A sealer that returns a recorded signature and first checks that it is the signature of `who` over the

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::rlpx::{DisconnectReason, Sub};
 
 /// Traffic is counted per protocol: the base protocol, eth and each sub-protocol.
-pub const PROTOCOLS: [&str; 5] = ["p2p", "eth", "snap", "xpre", "les"];
+pub const PROTOCOLS: [&str; 4] = ["p2p", "eth", "snap", "xpre"];
 
 /// Handshake outcomes; `busy` is overload (no handshake slot), the rest are per-cause failures.
 pub const HANDSHAKES: [&str; 6] = ["ok", "busy", "timeout", "rejected", "protocol", "network"];
@@ -94,6 +94,8 @@ pub struct Meter {
     out_queue_full: AtomicU64,
     /// Inbound messages the per-peer queue shed or refused.
     in_queue_full: AtomicU64,
+    /// The configured inbound handshake pool (`--maxpendpeers`).
+    max_handshakes: u64,
 }
 
 /// A copy of the counters with their labels, for the metrics endpoint.
@@ -107,6 +109,10 @@ pub struct MeterSnapshot {
     pub disconnects: Vec<(&'static str, &'static str, &'static str, u64)>,
     pub out_queue_full: u64,
     pub in_queue_full: u64,
+    /// Inbound handshakes allowed at once (`--maxpendpeers`); a gauge.
+    pub max_handshakes: u64,
+    /// Inbound handshakes in progress when the snapshot was taken; a gauge.
+    pub pending_handshakes: u64,
 }
 
 pub fn reason_label(r: DisconnectReason) -> &'static str {
@@ -136,8 +142,7 @@ pub(crate) fn protocol_of(code: u64, base_len: u64, subs: &[(Sub, u64)]) -> usiz
         if (*first..first + s.codes()).contains(&c) {
             return match s {
                 Sub::Snap | Sub::Snap2 => 2,
-                Sub::Xpre | Sub::Xpre2 => 3,
-                Sub::Les => 4,
+                Sub::Xpre => 3,
             };
         }
     }
@@ -145,6 +150,14 @@ pub(crate) fn protocol_of(code: u64, base_len: u64, subs: &[(Sub, u64)]) -> usiz
 }
 
 impl Meter {
+    /// Counters for a peer set whose inbound handshake pool holds `max_handshakes`.
+    pub fn new(max_handshakes: usize) -> Self {
+        Self {
+            max_handshakes: u64::try_from(max_handshakes).unwrap_or(u64::MAX),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn rx(&self, proto: usize, bytes: usize) {
         self.ingress.bytes[proto].fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Relaxed);
         self.ingress.msgs[proto].fetch_add(1, Relaxed);
@@ -210,6 +223,8 @@ impl Meter {
             disconnects,
             out_queue_full: l(&self.out_queue_full),
             in_queue_full: l(&self.in_queue_full),
+            max_handshakes: self.max_handshakes,
+            pending_handshakes: 0,
         }
     }
 }
@@ -239,7 +254,7 @@ mod tests {
         }
         let snap = meter.snapshot();
         assert_eq!(snap.traffic.len(), PROTOCOLS.len());
-        assert_eq!(snap.traffic[4].0, "les");
+        assert_eq!(snap.traffic[3].0, "xpre");
     }
 
     #[test]

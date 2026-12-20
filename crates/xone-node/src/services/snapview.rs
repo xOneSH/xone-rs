@@ -60,6 +60,8 @@ impl Handle {
             tx_hashes: vec![],
             tx_root: h.tx_root.0,
             state_root: h.state_root.0,
+            // snap sync sees headers only, not bodies, so the block size is unknown: 0
+            size: 0,
         });
     }
 
@@ -139,5 +141,7 @@ mod tests {
         // A second board sharing the handle sees the same head; nothing is process-global.
         let other = Snap::new(view);
         assert_eq!(other.head().unwrap().number, 7);
+        // headers only during snap sync: the size is unknown and reported as 0
+        assert_eq!(snap.head().unwrap().size, 0);
     }
 }

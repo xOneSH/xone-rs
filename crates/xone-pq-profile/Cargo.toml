@@ -1,0 +1,57 @@
+[package]
+name = "xone-pq-profile"
+description = "Post-quantum signature profile library for the XDPoS consensus lab. Off by default: no shipping crate depends on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Only this crate may hold the pinned leanVM git dependency. The revision is the one of
+# labs/pq/b0/Cargo.toml (leanVM release tag `bindings-v0.23.0-beta.3`). It is not a default
+# member of the workspace and no shipping crate reaches it except by the `pq-profiles-lab` feature.
+[dependencies]
+alloy-primitives.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# the ML-DSA-65 sizes of the PQ scheme table (no PQ library; rank 0)
+xone-primitives.workspace = true
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "c61a17c4349fc810cb3715cf6d7ae71a871da365" }
+# The 160-bit leanXMSS (n = 20, v = 80, w = 4, T = 160, h = 32, 40-byte message): leanEthereum/leanVM#1182 at 54f18e6c
+# (branch 160b-signatures) plus one commit on a fork branch (AnilChinchawaleXDC/leanVM xmss-parallel-keygen, 0f4c99b4):
+# a parallel, resumable key build, LeanXmssExpandedSecretKey::pruned_parallel, the key of pruned byte for byte.
+# Verification, the signature and the cache are those of 54f18e6c. leanEthereum/leanVM#1182 merged upstream on 15 Dec 2026 as f8e8dad1
+# (head 1c463adf); its lean_xmss diff from 54f18e6c is secret wiping and a hash_secret refactor, and its known-answer
+# and test files are byte-identical to this pin's (tests/leanxmss160_upstream_kat.rs runs them here). The pin stays on
+# the fork because upstream has no pruned_parallel; move to leanEthereum/leanVM once the build change or its successor
+# merges there. Lab only, beside the 144-bit pin above.
+lean_xmss_160 = { package = "lean_xmss", git = "https://github.com/AnilChinchawaleXDC/leanVM", rev = "0f4c99b4d19dfaec289f8710a3f31c48d5b82474" }
+# ML-DSA-65: the exact version the lab pins. Signs hedged with a context string (`rand_core`) and verifies.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+# Operating-system randomness for the hedged signature; the version already in Cargo.lock under ml-dsa's tests.
+getrandom = { version = "0.4", default-features = false, features = ["sys_rng"] }
+# Falcon-512 keygen, signing and verify (pure Rust, Thomas Pornin; constant-time by design, integer-only keygen
+# and verify). The lab pairs use this pre-FIPS 206 encoding and hash-to-point. The round-3 EVM
+# verifier uses a different encoding and hash-to-point, even where sizes and header bytes agree.
+# Keep the exact pin because later versions may change key derivation or the format.
+fn-dsa = { version = "=0.4.0", default-features = false }
+
+[dev-dependencies]
+# benches/verify_gas.rs: the leanSPHINCS frame verifier, the ECRECOVER reference (libsecp256k1, as 0x01) and SLH-DSA-SHA2-128s.
+xone-evm.workspace = true
+secp256k1.workspace = true
+fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
+# The second ML-DSA-65 implementation, test only, as in the lab: it cross-checks every verdict.
+fips204 = { version = "=0.5.1", default-features = false, features = ["default-rng", "ml-dsa-65"] }
+# Scratch directories of the leaf log tests (removed on drop).
+tempfile = "3"
+# NIST ACVP ML-DSA-65 vector files (conformance/pq-sig/acvp), test only.
+serde_json.workspace = true
+
+# Verify-only timing, run by hand (docs/pq/verify-gas-bench-2026-12-15.md).
+[[bench]]
+name = "verify_gas"
+harness = false

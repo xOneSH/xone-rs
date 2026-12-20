@@ -456,7 +456,8 @@ fn encoders_refuse_oversize_messages() {
 #[test]
 fn discv4_packets_equal_oracle_bytes() {
     use xone_net::discv4::{self, Endpoint, Packet, WireNode};
-    let key = secp256k1::SecretKey::from_slice(&vec_bytes("discv4_key")).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes(vec_bytes("discv4_key").try_into().unwrap())
+        .unwrap();
     let sender = B512::from_slice(&vec_bytes("discv4_pubkey"));
     assert_eq!(xone_net::rlpx::peer_id(&key), sender);
     let ep = |ip: &[u8], udp, tcp| Endpoint {
@@ -743,6 +744,8 @@ fn pooled_hashes_are_capped_by_item_count() {
         sizes: vec![1; MAX_ITEMS],
         hashes: vec![B256::ZERO; MAX_ITEMS],
         mask: None,
+        sources: None,
+        nonces: None,
     };
     let back = NewPooledHashes::decode(&at_cap.encode()).unwrap();
     assert_eq!(back, at_cap);

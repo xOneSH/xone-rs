@@ -141,6 +141,7 @@ fn go(m: &ArgMatches) -> Result<(), Fail> {
         disable_stack: false,
         disable_storage: true,
         enable_return_data: false,
+        xdc_fault_marking: false,
     });
     let once = || {
         call_traced(&spec, &pre, &header, &pre, &msg, kind)

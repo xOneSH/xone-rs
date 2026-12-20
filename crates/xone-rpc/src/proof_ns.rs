@@ -13,7 +13,6 @@ use crate::{
     types::{Params, RpcError, R},
 };
 use alloy_primitives::{Bytes, B256};
-use alloy_trie::{proof::ProofRetainer, HashBuilder, Nibbles, EMPTY_ROOT_HASH};
 use serde_json::{Map, Value};
 use xone_sync::bootstrap::retention::Class;
 
@@ -28,25 +27,8 @@ pub fn register(r: &mut Registry) {
 
 /// The root of the ordered trie of `items` (keys `rlp(index)`) and the proof of item `at`.
 pub(crate) fn ordered_proof(items: &[Bytes], at: usize) -> (B256, Vec<Bytes>) {
-    if items.is_empty() {
-        return (EMPTY_ROOT_HASH, Vec::new());
-    }
-    let key = |i: usize| alloy_rlp::encode(u64::try_from(i).unwrap_or(u64::MAX));
-    let mut leaves: Vec<(Vec<u8>, &Bytes)> =
-        items.iter().enumerate().map(|(i, v)| (key(i), v)).collect();
-    leaves.sort_by(|a, b| a.0.cmp(&b.0));
-    let target = Nibbles::unpack(key(at));
-    let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(vec![target]));
-    for (k, v) in &leaves {
-        hb.add_leaf(Nibbles::unpack(k), v);
-    }
-    let root = hb.root();
-    let nodes: std::collections::BTreeMap<Nibbles, Bytes> =
-        hb.take_proof_nodes().into_inner().into_iter().collect();
-    let proof = (0..=target.len())
-        .filter_map(|n| nodes.get(&target.slice(..n)).cloned())
-        .collect();
-    (root, proof)
+    let (root, p) = crate::proof::prove(items, at);
+    (root, p.into_iter().map(|(_, n)| n).collect())
 }
 
 fn proof_json(nodes: &[Bytes]) -> Value {
@@ -105,6 +87,7 @@ fn with_proof(c: &Ctx, p: &Params, receipt: bool) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_trie::EMPTY_ROOT_HASH;
 
     #[test]
     fn ordered_proof_root_matches_the_trie_root() {
@@ -121,5 +104,47 @@ mod tests {
             assert_eq!(alloy_primitives::keccak256(&proof[0]), root);
         }
         assert_eq!(ordered_proof(&[], 0).0, EMPTY_ROOT_HASH);
+    }
+
+    /// The body `ordered_proof` had before it called `proof::prove`.
+    fn old(items: &[Bytes], at: usize) -> (B256, Vec<Bytes>) {
+        use alloy_trie::{proof::ProofRetainer, HashBuilder, Nibbles};
+        if items.is_empty() {
+            return (EMPTY_ROOT_HASH, Vec::new());
+        }
+        let key = |i: usize| alloy_rlp::encode(u64::try_from(i).unwrap_or(u64::MAX));
+        let mut leaves: Vec<(Vec<u8>, &Bytes)> =
+            items.iter().enumerate().map(|(i, v)| (key(i), v)).collect();
+        leaves.sort_by(|a, b| a.0.cmp(&b.0));
+        let target = Nibbles::unpack(key(at));
+        let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(vec![target]));
+        for (k, v) in &leaves {
+            hb.add_leaf(Nibbles::unpack(k), v);
+        }
+        let root = hb.root();
+        let nodes: std::collections::BTreeMap<Nibbles, Bytes> =
+            hb.take_proof_nodes().into_inner().into_iter().collect();
+        let proof = (0..=target.len())
+            .filter_map(|n| nodes.get(&target.slice(..n)).cloned())
+            .collect();
+        (root, proof)
+    }
+
+    #[test]
+    fn ordered_proof_equals_the_old_algorithm_on_realistic_items() {
+        for n in [1usize, 2, 3, 16, 17, 127, 128, 129, 300] {
+            for len in [33usize, 100, 300] {
+                let items: Vec<Bytes> = (0..n)
+                    .map(|i| Bytes::from(vec![u8::try_from(i % 251).unwrap_or(0); len]))
+                    .collect();
+                for at in [0, 1, n / 2, n - 1].into_iter().filter(|a| *a < n) {
+                    assert_eq!(
+                        ordered_proof(&items, at),
+                        old(&items, at),
+                        "n={n} len={len} at={at}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -5,15 +5,14 @@
     clippy::disallowed_methods,
     reason = "test code: a panic is the failure signal"
 )]
-//! Announce, broadcast and fetch as pure functions: constants and behaviour of geth's `BroadcastTransactions`,
-//! `syncTransactions` and `TxFetcher`, driven by a fixed clock.
+//! Announce and broadcast as pure functions: constants and behaviour of geth's `BroadcastTransactions`,
+//! `syncTransactions`.
 use alloy_primitives::{Address, Bytes, B256, U256};
 use std::sync::Arc;
 use xone_builder::txpool::{
     propagate::{
-        broadcast, sync_new_peer, Announced, Delivered, Effect, Fetcher, PeerState, Wire,
-        MAX_ANNOUNCE_HASHES, MAX_QUEUED_TXS, MAX_TX_ANNOUNCES, MAX_TX_BROADCAST_SIZE,
-        MAX_TX_RETRIEVALS, MAX_TX_RETRIEVAL_SIZE, TX_ARRIVE_TIMEOUT_MS, TX_FETCH_TIMEOUT_MS,
+        broadcast, sync_new_peer, Effect, PeerState, Wire, MAX_ANNOUNCE_HASHES, MAX_QUEUED_TXS,
+        MAX_TX_BROADCAST_SIZE,
     },
     PoolTx,
 };
@@ -48,8 +47,10 @@ fn typed(n: u64, size: u64, ty: u8) -> Arc<PoolTx> {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         },
+        pq: None,
     })
 }
 
@@ -203,181 +204,6 @@ fn a_new_peer_is_sent_the_pending_pool() {
     );
 }
 
-fn ann(n: u64, size: u32) -> Announced {
-    Announced {
-        hash: h(n),
-        kind: 0,
-        size,
-    }
-}
-
-#[test]
-fn an_announced_hash_waits_for_the_broadcast_then_is_fetched_from_one_peer() {
-    let mut f = Fetcher::new();
-    assert!(f
-        .notify(0, 1, &[ann(1, 100), ann(2, 100)], |_| false)
-        .is_empty());
-    assert!(
-        f.tick(TX_ARRIVE_TIMEOUT_MS - 101).is_empty(),
-        "still inside the arrival window"
-    );
-    // hash 2 arrives by broadcast meanwhile
-    let (more, bad) = f.delivered(
-        300,
-        7,
-        &[Delivered {
-            hash: h(2),
-            kind: 0,
-            size: 100,
-        }],
-        false,
-    );
-    assert!(more.is_empty() && bad.is_empty());
-    let fx = f.tick(TX_ARRIVE_TIMEOUT_MS);
-    assert_eq!(
-        fx,
-        vec![Effect::Fetch {
-            peer: 1,
-            hashes: vec![h(1)]
-        }]
-    );
-    // one request per peer: a second announcement from the same peer waits
-    assert!(f
-        .notify(TX_ARRIVE_TIMEOUT_MS, 1, &[ann(3, 100)], |_| false)
-        .is_empty());
-    assert!(
-        f.tick(2 * TX_ARRIVE_TIMEOUT_MS + 1).is_empty(),
-        "peer 1 has a request out"
-    );
-    // a known hash is not tracked at all
-    let mut g = Fetcher::new();
-    g.notify(0, 1, &[ann(9, 1)], |hh| *hh == h(9));
-    assert_eq!(g.tracked(), 0);
-}
-
-#[test]
-fn a_request_holds_at_most_256_hashes_and_128_kib_of_announced_bytes() {
-    let mut f = Fetcher::new();
-    let all: Vec<_> = (0..1000).map(|i| ann(i, 10)).collect();
-    f.notify(0, 1, &all, |_| false);
-    let Effect::Fetch { hashes, .. } = &f.tick(TX_ARRIVE_TIMEOUT_MS)[0] else {
-        panic!()
-    };
-    assert_eq!(hashes.len(), MAX_TX_RETRIEVALS);
-    assert_eq!(hashes[0], h(0), "in the order announced");
-    let mut f = Fetcher::new();
-    let fat: Vec<_> = (0..10).map(|i| ann(i, 60_000)).collect();
-    f.notify(0, 1, &fat, |_| false);
-    let Effect::Fetch { hashes, .. } = &f.tick(TX_ARRIVE_TIMEOUT_MS)[0] else {
-        panic!()
-    };
-    assert_eq!(
-        hashes.len(),
-        3,
-        "the third announced tx takes the total past {MAX_TX_RETRIEVAL_SIZE} bytes"
-    );
-}
-
-#[test]
-fn one_peer_cannot_have_more_than_4096_hashes_outstanding() {
-    let mut f = Fetcher::new();
-    let all: Vec<_> = (0..(MAX_TX_ANNOUNCES as u64 + 100))
-        .map(|i| ann(i, 1))
-        .collect();
-    f.notify(0, 1, &all, |_| false);
-    assert_eq!(f.tracked(), MAX_TX_ANNOUNCES);
-    f.notify(0, 1, &[ann(99_999, 1)], |_| false);
-    assert_eq!(f.tracked(), MAX_TX_ANNOUNCES, "over the cap: dropped");
-}
-
-#[test]
-fn an_unanswered_request_moves_to_the_other_announcer_after_five_seconds() {
-    let mut f = Fetcher::new();
-    f.notify(0, 1, &[ann(1, 100)], |_| false);
-    f.notify(10, 2, &[ann(1, 100)], |_| false);
-    let fx = f.tick(TX_ARRIVE_TIMEOUT_MS);
-    assert_eq!(fx.len(), 1);
-    let Effect::Fetch { peer: first, .. } = fx[0].clone() else {
-        panic!()
-    };
-    assert!(f
-        .tick(TX_ARRIVE_TIMEOUT_MS + TX_FETCH_TIMEOUT_MS - 200)
-        .is_empty());
-    let fx = f.tick(TX_ARRIVE_TIMEOUT_MS + TX_FETCH_TIMEOUT_MS);
-    let [Effect::Fetch {
-        peer: second,
-        hashes,
-    }] = &fx[..]
-    else {
-        panic!("{fx:?}")
-    };
-    assert_ne!(*second, first);
-    assert_eq!(hashes, &vec![h(1)]);
-    assert!(f.next_deadline().is_some());
-}
-
-#[test]
-fn a_delivery_that_contradicts_its_announcement_names_the_peer() {
-    let mut f = Fetcher::new();
-    f.notify(0, 1, &[ann(1, 100)], |_| false);
-    f.tick(TX_ARRIVE_TIMEOUT_MS);
-    let (_, bad) = f.delivered(
-        600,
-        1,
-        &[Delivered {
-            hash: h(1),
-            kind: 0,
-            size: 109,
-        }],
-        true,
-    );
-    assert_eq!(bad, vec![1], "9 bytes off");
-    let mut f = Fetcher::new();
-    f.notify(0, 1, &[ann(1, 100)], |_| false);
-    f.tick(TX_ARRIVE_TIMEOUT_MS);
-    let (_, bad) = f.delivered(
-        600,
-        1,
-        &[Delivered {
-            hash: h(1),
-            kind: 0,
-            size: 108,
-        }],
-        true,
-    );
-    assert!(bad.is_empty(), "8 bytes off is allowed");
-    let mut f = Fetcher::new();
-    f.notify(0, 1, &[ann(1, 100)], |_| false);
-    f.tick(TX_ARRIVE_TIMEOUT_MS);
-    let (_, bad) = f.delivered(
-        600,
-        1,
-        &[Delivered {
-            hash: h(1),
-            kind: 2,
-            size: 100,
-        }],
-        true,
-    );
-    assert_eq!(bad, vec![1], "wrong type");
-}
-
-#[test]
-fn dropping_a_peer_gives_its_hashes_to_the_others() {
-    let mut f = Fetcher::new();
-    f.notify(0, 1, &[ann(1, 100)], |_| false);
-    f.notify(5, 2, &[ann(1, 100)], |_| false);
-    let fx = f.tick(TX_ARRIVE_TIMEOUT_MS);
-    let Effect::Fetch { peer, .. } = fx[0].clone() else {
-        panic!()
-    };
-    let fx = f.drop_peer(TX_ARRIVE_TIMEOUT_MS + 1, peer);
-    assert!(matches!(&fx[..], [Effect::Fetch { peer: p, .. }] if *p != peer));
-}
-
-/// a blob transaction is announced to every peer and never pushed whole, also to a new
-/// peer; fails on main (its consensus size is small, so ceil(sqrt(n)) peers got it whole). An XDC
-/// (legacy) transaction of the same size still goes whole.
 #[test]
 fn a_blob_tx_is_only_announced() {
     let mut ps = peers(9, Wire::Announce);
@@ -396,42 +222,4 @@ fn a_blob_tx_is_only_announced() {
     let mut full = PeerState::new(1, Wire::Full);
     assert!(sync_new_peer(&mut full, &[typed(3, 200, 3)]).is_empty());
     assert_eq!(whole(&sync_new_peer(&mut full, &[tx(4, 200)])), 1);
-}
-
-/// CertiK XDC-32: the cap on the hashes one peer has announced and not delivered holds through request
-/// expiry. The count is the length of the peer's two maps, so an expiry cannot take it down twice: over 40
-/// rounds of 4,300 fresh hashes and a tick past the fetch timeout, the fetcher never tracks more than 4,096
-/// of one peer's hashes, and a peer that has a dangling request keeps its other hashes counted.
-#[test]
-fn audit_xdc32_expiry_cycles_keep_one_peer_within_its_cap() {
-    let mut f = Fetcher::new();
-    let mut now = 0u64;
-    let mut next = 0u64;
-    for round in 0..40 {
-        let wave: Vec<_> = (next..next + 4300).map(|i| ann(i, 1)).collect();
-        next += 4300;
-        f.notify(now, 1, &wave, |_| false);
-        assert!(
-            f.tracked() <= MAX_TX_ANNOUNCES,
-            "round {round}: {}",
-            f.tracked()
-        );
-        now += TX_ARRIVE_TIMEOUT_MS;
-        f.tick(now);
-        assert!(
-            f.tracked() <= MAX_TX_ANNOUNCES,
-            "round {round}: {}",
-            f.tracked()
-        );
-        now += TX_FETCH_TIMEOUT_MS;
-        f.tick(now);
-        assert!(
-            f.tracked() <= MAX_TX_ANNOUNCES,
-            "round {round}: {}",
-            f.tracked()
-        );
-    }
-    // the peer never answered: it still holds a full table, and one more hash is refused
-    f.notify(now, 1, &[ann(u64::MAX, 1)], |_| false);
-    assert!(f.tracked() <= MAX_TX_ANNOUNCES);
 }

@@ -137,7 +137,7 @@ impl Pkcs11Key {
     ) -> Result<Self, String> {
         let uid = super::current_uid().map_err(|e| format!("current user: {e}"))?;
         check_module_path(module, uid)?;
-        let raw = crate::secure_file::read_secret_file(pin_file, None, 256)
+        let raw = crate::secure_file::read_secret_file(pin_file, 256)
             .map_err(|e| format!("PIN file: {e}"))?;
         // borrowed from the zeroizing buffer: no plain String copy of the PIN is made
         let pin_str = std::str::from_utf8(&raw).map_err(|_| "PIN file is not UTF-8")?;

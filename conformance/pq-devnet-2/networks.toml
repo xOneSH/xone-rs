@@ -1,0 +1,94 @@
+# pq-devnet-2: one manifest entry per network. Same validators, keys and node layout on all three;
+# only the aggregate-proof transport changes. `null` is written as the key being absent
+# (TOML has no null): an absent key means "not published".
+# Source of record: https://notes.ethereum.org/@ethpandaops/pq-devnet-2 (target genesis 8 Dec 2026).
+# Heads and digests read 9 Dec 2026 18:10 IST. head-watch.sh compares them and records moves.
+# Do not pin values from draft network-config PRs: they are placeholders.
+# Published network config: config_dir is the directory under configs_dir (defaults to the network name);
+# configs_commit, chain_id, genesis_time and genesis_sha256 pin its metadata/genesis.json. head-watch.sh
+# downloads genesis.json from the configs repo default branch and checks the sha256, chainId and timestamp.
+# Key intake: ERC-8517 seeds use the path m/5326/3600/<chain_id>/<role>/<i>, where that chain_id is the
+# config's DEPOSIT_CHAIN_ID, recorded here as deposit_chain_id. Use deposit_chain_id, not chain_id (the EL
+# chainId), in pq-keys --chain-id. They are equal for pq-devnet-2; head-watch.sh and `manifest.py check` fail
+# when they differ. Keys made for another chain id do not apply.
+
+[meta]
+lighthouse_repo = "https://github.com/sigp/lighthouse.git"
+lighthouse_image_repo = "ethpandaops/lighthouse"
+configs_repo = "ethpandaops/pq-devnets"
+configs_dir = "network-configs"
+package = "github.com/ethpandaops/ethereum-package"
+package_ref = "pq"
+package_head = "a2ad4ea0558ef2b8912333d8f09b3579c264c205"
+# EL-facing diff baseline: the gossipsub head every other head is compared against.
+diff_base = "pq-devnet-2"
+max_validators = 1000
+
+[[network]]
+name = "pq-devnet-2"
+transport = "gossipsub"
+cl_branch = "pq-devnet-2"
+head_sha = "522d299c046f0d74447a1ddf09c6d860944a42e8"
+image_tag = "pq-devnet-2"
+image_digest = "sha256:838ce0d04cf22a3d3fdd181e04fbc8eb8ebeba0007019ee971a98c922b278a15"
+config_dir = "devnet-2"
+configs_commit = "9b016f623457c193ee09f855b671e1bb83df08c0"
+config_url = "https://raw.githubusercontent.com/ethpandaops/pq-devnets/9b016f623457c193ee09f855b671e1bb83df08c0/network-configs/devnet-2/metadata"
+chain_id = 708091750
+deposit_chain_id = 708091750
+# MIN_GENESIS_TIME in config.yaml, 8 Dec 2026 16:00 IST; equal to the genesis.json timestamp
+genesis_time = 1796725800
+genesis_sha256 = "490b11fd93258705f650c01ba1c770d707fe3279fdadd618b82c9d41b5ae1756"
+
+[[network]]
+name = "pq-devnet-2-waggle"
+transport = "woof over waggle"
+cl_branch = "pq-devnet-2-waggle"
+head_sha = "28aca1f75b768b5a4ff441eb31398f30c5c7451b"
+image_tag = "pq-devnet-2-waggle"
+image_digest = "sha256:c6f83374577d65bdd7ad0602b3f04fb9846d46dbb532c23420acd71f4c2c21b6"
+config_dir = "devnet-2-waggle"
+# config_url, chain_id, deposit_chain_id, genesis_time: not published (not launched on 8 Dec)
+
+[[network]]
+# The spec renamed this network and its branch from pq-devnet-2-waggle-announce-pull; records written
+# before 9 Dec use the old name.
+name = "pq-devnet-2-wap"
+transport = "woof over waggle with announce-and-pull"
+cl_branch = "pq-devnet-2-wap"
+head_sha = "9c95aa86bd27150045a694c5c8a6bff32231dcd9"
+image_tag = "pq-devnet-2-wap"
+image_digest = "sha256:a37a867d16d3c9e6a554c52bca7332f192bb47ed9f3e3a4567deabb4d66230d9"
+config_dir = "devnet-2-wap"
+# config_url, chain_id, deposit_chain_id, genesis_time: not published (not launched on 8 Dec)
+
+# Notes the watch scripts read. Not pairing networks: no Lighthouse branch and no published
+# genesis, so `manifest.py names` does not list them and head-watch.sh does not require a branch.
+# pins are commit prefixes the note text contained on 16 Dec 2026. They are tentative.
+# notes-watch.sh fetches each slug. A download that no longer contains a pin is a pin move.
+# sha256 is the note body that day, so a later edit is visible before the first state file exists.
+
+[[note]]
+name = "pq-devnet-5"
+slug = "pq-devnet-5"
+url = "https://notes.ethereum.org/@ethpandaops/pq-devnet-5"
+status = "tentative"
+sha256 = "810c8f56c53b70a99d4f5ecc95d652b7ae4bc8e35feaf954c52da5b1cd0c53ad"
+pins = ["bc5fa024", "4aa9b2e5", "8b49ee6b", "e935ae67", "0e218a5d"]
+
+[[note]]
+name = "orb-devnet-1"
+slug = "orb-devnet-1"
+url = "https://notes.ethereum.org/@ethpandaops/orb-devnet-1"
+status = "tentative"
+sha256 = "5fea1b13cc70fa356b4d48c03f6110f2b0331eaffaf7cf47bbf21d87e3c6dbab"
+pins = ["bc5fa024", "eda0e51e", "8b49ee6b"]
+
+[[note]]
+name = "hegota-devnet-1"
+# The permalink hegota-devnet-1 returned HTTP 404 on 16 Dec 2026. The published note is this draft.
+slug = "hegota-devnet-1-draft"
+url = "https://notes.ethereum.org/@ethpandaops/hegota-devnet-1-draft"
+status = "tentative"
+sha256 = "bd7e8a6647767dcaff53decf2f712a5c0deaa767c1c7cea330190dc0ec77ed3d"
+pins = ["2b0cdb69", "d3e98c67"]

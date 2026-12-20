@@ -169,6 +169,10 @@ def apply_time_forks(cfg: dict, genesis_ts: int) -> None:
         if genesis_ts >= t:
             cfg[block_key] = 0
             continue
+        # The client activates a fork by timestamp from `<fork>Time` (is_<fork>_at). Without it,
+        # and with no /chain.rlp (the Engine API simulators), the fork never activated: a payload
+        # past the fork time got -38005, or -32602 for withdrawals before Shanghai.
+        cfg[time_key] = t
         hit = next((n for n, ts in headers if ts >= t), None)
         if hit is not None:
             cfg[block_key] = hit

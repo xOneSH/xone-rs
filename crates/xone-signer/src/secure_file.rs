@@ -9,11 +9,6 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-/// Explicit override for the 0600 rule. Passing it is logged at `warn` whenever it is
-/// actually needed. There is no flag or environment variable that does the same.
-#[derive(Debug, Clone, Copy)]
-pub struct AllowInsecurePermissions;
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FileError {
     #[error("{}: mode {mode:o} is wider than 0600", .path.display())]
@@ -25,12 +20,8 @@ pub enum FileError {
 }
 
 /// Reads `path` (at most `max` bytes), refusing anything but a regular file of mode 0600 or
-/// narrower unless `allow` is passed.
-pub fn read_secret_file(
-    path: &Path,
-    allow: Option<AllowInsecurePermissions>,
-    max: u64,
-) -> Result<Zeroizing<Vec<u8>>, FileError> {
+/// narrower. There is no override.
+pub fn read_secret_file(path: &Path, max: u64) -> Result<Zeroizing<Vec<u8>>, FileError> {
     let io_err = |e: io::Error| FileError::Io {
         path: path.to_owned(),
         kind: e.kind(),
@@ -45,17 +36,10 @@ pub fn read_secret_file(
     }
     let mode = md.permissions().mode() & 0o7777;
     if mode & 0o177 != 0 {
-        if allow.is_none() {
-            return Err(FileError::Permissions {
-                path: path.to_owned(),
-                mode,
-            });
-        }
-        tracing::warn!(
-            path = %path.display(),
-            mode = format_args!("{mode:o}"),
-            "AllowInsecurePermissions override: loading a key file wider than 0600"
-        );
+        return Err(FileError::Permissions {
+            path: path.to_owned(),
+            mode,
+        });
     }
     let mut buf = Zeroizing::new(Vec::new());
     file.take(max + 1).read_to_end(&mut buf).map_err(io_err)?;
@@ -82,7 +66,31 @@ mod tests {
         let mut f = File::create(&path).unwrap();
         f.write_all(&[7u8; 64]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(read_secret_file(&path, None, 64).unwrap().len(), 64);
-        assert!(read_secret_file(&path, None, 63).is_err());
+        assert_eq!(read_secret_file(&path, 64).unwrap().len(), 64);
+        assert!(read_secret_file(&path, 63).is_err());
+    }
+
+    /// any group or other bit refuses the file, whatever else the mode holds; 0600 and 0400 pass.
+    #[test]
+    fn any_bit_outside_0600_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        std::fs::write(&path, [7u8; 8]).unwrap();
+        for mode in [
+            0o601, 0o602, 0o604, 0o610, 0o620, 0o640, 0o644, 0o660, 0o700, 0o666,
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    read_secret_file(&path, 64),
+                    Err(FileError::Permissions { .. })
+                ),
+                "{mode:o}"
+            );
+        }
+        for mode in [0o600, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(read_secret_file(&path, 64).is_ok(), "{mode:o}");
+        }
     }
 }

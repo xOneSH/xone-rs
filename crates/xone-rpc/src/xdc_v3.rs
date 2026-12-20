@@ -70,8 +70,14 @@ fn header_from_json(v: &Map<String, Value>) -> Result<xone_primitives::Header, R
     };
     let opt = |k: &str| v.get(k).and_then(Value::as_str);
     let big = |s: &str| {
-        let h = s.strip_prefix("0x").unwrap_or(s);
-        U256::from_str_radix(h, 16).map_err(|_| RpcError::invalid_params("invalid quantity"))
+        // hexutil.Big: 0x required, hex digits only, no leading zero
+        let h = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .filter(|h| !h.is_empty() && (h.len() == 1 || !h.starts_with('0')))
+            .filter(|h| crate::types::all_hex(h));
+        h.and_then(|h| U256::from_str_radix(h, 16).ok())
+            .ok_or_else(|| RpcError::invalid_params("invalid quantity"))
     };
     let bytes = |k: &str| -> Result<alloy_primitives::Bytes, RpcError> {
         Ok(opt(k)
@@ -217,7 +223,7 @@ fn signed_hash(raw: &[u8], chain_id: u64) -> Option<(Address, B256)> {
     if !raw.windows(4).any(|w| w == SIGN_METHOD) {
         return None;
     }
-    let t = xone_executor::tx::decode(raw, chain_id).ok()?;
+    let t = xone_executor::tx::decode_stored(raw, chain_id, None).ok()?;
     if t.to != Some(signer_0x89::ADDRESS) || t.data.len() != 68 || t.data[..4] != SIGN_METHOD {
         return None;
     }
@@ -292,11 +298,7 @@ fn epoch_number(p: &Params) -> Result<Option<u64>, RpcError> {
     match p.opt(0) {
         Some(Value::String(s)) if s == "latest" => Ok(None),
         Some(Value::String(s)) => {
-            let h = s
-                .strip_prefix("0x")
-                .or_else(|| s.strip_prefix("0X"))
-                .ok_or_else(bad)?;
-            let v = u64::from_str_radix(h, 16).map_err(|_| bad())?;
+            let v = crate::types::parse_quantity(s).map_err(|_| bad())?;
             if i64::try_from(v).is_err() {
                 return Err(RpcError::invalid_params("EpochNumber too high"));
             }
@@ -382,5 +384,35 @@ mod tests {
         assert_eq!(data.len(), 68);
         // Not a decodable transaction: refused after the pre-filter.
         assert!(signed_hash(&data, 50).is_none());
+    }
+
+    /// header JSON difficulty and baseFeePerGas take hexutil.Big only.
+    #[test]
+    fn header_json_difficulty_takes_hexutil_big_only() {
+        let z32 = format!("0x{}", "00".repeat(32));
+        let mut v = Map::new();
+        for k in [
+            "parentHash",
+            "sha3Uncles",
+            "stateRoot",
+            "transactionsRoot",
+            "receiptsRoot",
+        ] {
+            v.insert(k.into(), json!(z32));
+        }
+        v.insert("logsBloom".into(), json!(format!("0x{}", "00".repeat(256))));
+        for k in ["number", "gasLimit", "gasUsed", "timestamp", "difficulty"] {
+            v.insert(k.into(), json!("0x1"));
+        }
+        v.insert("extraData".into(), json!("0x"));
+        assert!(header_from_json(&v).is_ok(), "baseline header refused");
+        for k in ["difficulty", "baseFeePerGas"] {
+            for d in ["10", "0x+1", "0x1_0", "0x01", "0x"] {
+                v.insert(k.into(), json!(d));
+                assert!(header_from_json(&v).is_err(), "{k}={d} accepted");
+            }
+            v.insert(k.into(), json!("0x10"));
+            assert!(header_from_json(&v).is_ok(), "{k}=0x10 refused");
+        }
     }
 }

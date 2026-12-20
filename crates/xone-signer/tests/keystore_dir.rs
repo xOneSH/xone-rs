@@ -42,7 +42,7 @@ fn new_import_list_and_update() {
     let kf = tmp.path().join("key.hex");
     std::fs::write(&kf, format!("{KEY}\n")).unwrap();
     std::fs::set_permissions(&kf, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let b = keystore_dir::import(&dir, &kf, &pw("k"), Kdf::Light, None).unwrap();
+    let b = keystore_dir::import(&dir, &kf, &pw("k"), Kdf::Light).unwrap();
     let want: Address = "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23"
         .parse()
         .unwrap();
@@ -50,7 +50,7 @@ fn new_import_list_and_update() {
     let stored = std::fs::read_to_string(&b.path).unwrap();
     assert!(!stored.contains(KEY));
     // the same key twice is refused
-    let again = keystore_dir::import(&dir, &kf, &pw("k"), Kdf::Light, None);
+    let again = keystore_dir::import(&dir, &kf, &pw("k"), Kdf::Light);
     assert_eq!(again.err(), Some(KeystoreError::AccountExists(want)));
 
     let all = keystore_dir::list(&dir).unwrap();

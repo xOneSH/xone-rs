@@ -10,8 +10,9 @@ publish.workspace = true
 workspace = true
 
 # snap/1: the message codec, range proofs over alloy-trie, the server over a state snapshot
-# and the client state-sync driver. No I/O, no clock, no threads: the transport (RLPx) and the
-# peer set are behind `client::PeerSource`, and every clock reading is an argument.
+# and the client state-sync driver. No I/O, no threads: the transport (RLPx) and the
+# peer set are behind `client::PeerSource`. Except `gauge` (one process-global progress gauge that
+# reads the wall clock), every clock reading is an argument.
 # Rank: 5, below xone-sync (ci/layering.py): sync depends on snap, snap depends on neither sync nor net.
 [dependencies]
 alloy-primitives.workspace = true

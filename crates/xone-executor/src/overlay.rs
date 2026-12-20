@@ -5,16 +5,17 @@
 use crate::Env;
 use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_trie::EMPTY_ROOT_HASH;
-use revm::{
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
+use xone_evm::backend::{
     database_interface::DBErrorMarker,
     primitives::KECCAK_EMPTY,
     state::{AccountInfo, Bytecode, EvmState},
     Database,
 };
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-};
+use xone_evm::engine::{Changed, CommitState};
 use xone_primitives::{WideBalance, WideBalanceError};
 use xone_state::{Account, StateDiff, StateRead};
 
@@ -48,6 +49,10 @@ pub struct Overlay<'a, S, E> {
     /// BLOCKHASH of this number or above is zero (geth `GetHashFn` with the un-overridden header
     /// as reference, under `blockOverrides.number`).
     pub(crate) hash_limit: u64,
+    /// The fork runs before Prague: an EIP-7702 designator is plain code
+    /// ([`xone_evm::code::Code::before_prague`]). Applied on the way out, so the shared code cache
+    /// keeps one analysis per hash.
+    pub(crate) pre_prague: bool,
 }
 
 /// What one transaction read, with the value before it ran.
@@ -68,6 +73,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
             codes: BTreeMap::new(),
             rec: RefCell::new(None),
             hash_limit: u64::MAX,
+            pre_prague: false,
         }
     }
 
@@ -83,6 +89,7 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
             codes: self.codes.clone(),
             rec: RefCell::new(None),
             hash_limit: self.hash_limit,
+            pre_prague: self.pre_prague,
         }
     }
 
@@ -276,57 +283,23 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
         self.set(a, acc, true).map(|_| ())
     }
 
-    /// Take over what one transaction changed (revm `DatabaseCommit`, with geth's `Finalise`): an
-    /// untouched account is skipped, a self-destructed one is deleted, and with `eip158` a touched
-    /// account that ends empty is deleted too.
-    /// `true_balance` gives the full balance of an account (the journal's side map holds it when it
-    /// is above 2^256, `xone_evm::journal::account_true_balance`).
+    /// Take over what one transaction changed, as revm's state of it. `true_balance` gives the
+    /// full balance of an account (the journal's side map holds it when it is above 2^256,
+    /// `xone_evm::journal::account_true_balance`). The block loop commits through
+    /// [`xone_evm::engine::BlockEvm::commit_tx`] instead; this stays for the callers that still
+    /// hold revm's state.
     pub fn commit(
         &mut self,
         state: EvmState,
-        true_balance: impl Fn(&Address, &revm::state::Account) -> WideBalance,
+        true_balance: impl Fn(&Address, &xone_evm::backend::state::Account) -> WideBalance,
         eip158: bool,
     ) -> Result<(), OverlayError> {
-        for (a, acct) in state {
-            // EIP-7928: a slot the transaction loaded or wrote, even in a reverted frame or on an
-            // account it created, is an access; revm does not read those from this overlay.
-            if let Some(r) = self.rec.get_mut().as_mut() {
-                for (k, s) in &acct.storage {
-                    r.slots
-                        .entry((a, B256::from(k.to_be_bytes::<32>())))
-                        .or_insert(s.original_value);
-                }
-            }
-            if !acct.is_touched() {
-                continue;
-            }
-            if acct.is_selfdestructed() {
-                self.delete(a);
-                continue;
-            }
-            let old = self.account(a);
-            let new = Account {
-                nonce: acct.info.nonce,
-                balance: true_balance(&a, &acct),
-                storage_root: old.as_ref().map_or(EMPTY_ROOT_HASH, |o| o.storage_root),
-                code_hash: acct.info.code_hash,
-            };
-            let slots: Vec<_> = acct
-                .storage
+        self.commit_changes(
+            state
                 .iter()
-                .filter(|(_, s)| s.is_changed())
-                .map(|(k, s)| (B256::from(k.to_be_bytes::<32>()), s.present_value))
-                .collect();
-            if let (true, Some(code)) = (new.code_hash != KECCAK_EMPTY, &acct.info.code) {
-                self.codes.insert(new.code_hash, code.original_bytes());
-            }
-            if self.set(a, new, eip158)? {
-                for (k, v) in slots {
-                    self.storage.insert((a, k), v);
-                }
-            }
-        }
-        Ok(())
+                .map(|(a, acct)| (*a, Changed::from_revm(acct, true_balance(a, acct)))),
+            eip158,
+        )
     }
 
     /// Merge a committed per-transaction diff into this overlay.
@@ -413,6 +386,68 @@ impl<'a, S: StateRead, E: Env> Overlay<'a, S, E> {
     }
 }
 
+/// Take over what one transaction changed (revm `DatabaseCommit`, with geth's `Finalise`): an
+/// untouched account is skipped, a self-destructed one is deleted, and with `eip158` a touched
+/// account that ends empty is deleted too.
+impl<S: StateRead, E: Env> CommitState for Overlay<'_, S, E> {
+    type Error = OverlayError;
+
+    fn commit_changes<'c>(
+        &mut self,
+        changes: impl Iterator<Item = (Address, Changed<'c>)>,
+        eip158: bool,
+    ) -> Result<(), OverlayError> {
+        for (a, acct) in changes {
+            // EIP-7928: a slot the transaction loaded or wrote, even in a reverted frame or on an
+            // account it created, is an access; revm does not read those from this overlay.
+            if let Some(r) = self.rec.get_mut().as_mut() {
+                for (k, s) in acct.slots() {
+                    r.slots.entry((a, k)).or_insert(s.original);
+                }
+            }
+            if !acct.touched() {
+                continue;
+            }
+            if acct.selfdestructed() {
+                self.delete(a);
+                continue;
+            }
+            // a recreation over storage the account had before (an engine that reports it apart
+            // from a self-destruct, evm2): the old slots go, the new ones follow
+            if acct.wiped() {
+                self.delete(a);
+            }
+            let old = self.account(a);
+            let new = Account {
+                nonce: acct.nonce(),
+                balance: acct.balance().clone(),
+                storage_root: old.as_ref().map_or(EMPTY_ROOT_HASH, |o| o.storage_root),
+                code_hash: acct.code_hash(),
+            };
+            let slots: Vec<_> = acct
+                .slots()
+                .filter(|(_, s)| s.changed)
+                .map(|(k, s)| (k, s.present))
+                .collect();
+            if new.code_hash != KECCAK_EMPTY {
+                if let Some(code) = acct.code() {
+                    self.codes.insert(new.code_hash, code);
+                }
+            }
+            if self.set(a, new, eip158)? {
+                for (k, v) in slots {
+                    self.storage.insert((a, k), v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn exists(&self, a: Address) -> bool {
+        self.account(a).is_some()
+    }
+}
+
 fn blank() -> Account {
     Account::default()
 }
@@ -442,6 +477,29 @@ impl<S: StateRead, E: Env> xone_evm::journal::StorageProbe for Overlay<'_, S, E>
     }
 }
 
+impl<S: StateRead, E: Env> Overlay<'_, S, E> {
+    /// The analysed code of hash `h`, as every fork from Prague runs it.
+    fn analysed(&mut self, h: B256) -> Result<Bytecode, OverlayError> {
+        if h == KECCAK_EMPTY {
+            return Ok(Bytecode::default());
+        }
+        // code deployed by this block: not in the shared cache until the block commits
+        if let Some(c) = self.codes.get(&h) {
+            return Ok(xone_evm::code::Code::analyse(c.clone()).into_revm());
+        }
+        let cache = self.env.code_cache();
+        if let Some(b) = cache.and_then(|c| c.get(&h)) {
+            return Ok(b.into_revm());
+        }
+        let code = self.env.code(h).ok_or(OverlayError::MissingCode(h))?;
+        Ok(match cache {
+            Some(c) => c.analyse(h, code),
+            None => xone_evm::code::Code::analyse(code),
+        }
+        .into_revm())
+    }
+}
+
 impl<S: StateRead, E: Env> Database for Overlay<'_, S, E> {
     type Error = OverlayError;
 
@@ -461,22 +519,11 @@ impl<S: StateRead, E: Env> Database for Overlay<'_, S, E> {
     }
 
     fn code_by_hash(&mut self, h: B256) -> Result<Bytecode, OverlayError> {
-        if h == KECCAK_EMPTY {
-            return Ok(Bytecode::default());
-        }
-        // code deployed by this block: not in the shared cache until the block commits
-        if let Some(c) = self.codes.get(&h) {
-            return Ok(crate::analysis::raw_code(c.clone()));
-        }
-        let cache = self.env.code_cache();
-        if let Some(b) = cache.and_then(|c| c.get(&h)) {
-            return Ok(b);
-        }
-        let code = self.env.code(h).ok_or(OverlayError::MissingCode(h))?;
-        let rec = self.env.analysis(h);
-        Ok(match cache {
-            Some(c) => c.analyse_recorded(h, code, rec.as_ref().map(|b| b.as_ref())),
-            None => crate::analysis::bytecode_for(&h, &code, rec.as_ref().map(|b| b.as_ref())).0,
+        let b = self.analysed(h)?;
+        Ok(if self.pre_prague {
+            xone_evm::code::Code::before_prague(b)
+        } else {
+            b
         })
     }
 
@@ -495,64 +542,24 @@ impl<S: StateRead, E: Env> Database for Overlay<'_, S, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_env::MemEnv as Mem;
     use alloy_primitives::address;
-    use xone_consensus::chain::{BlockReader, SignTx};
-    use xone_state::{FlatRead, FlatWrite, MemFlat, StateRead};
-
-    #[derive(Clone)]
-    struct Base(MemFlat);
-    impl StateRead for Base {
-        fn account(&self, a: Address) -> Option<Account> {
-            FlatRead::account(&self.0, a)
-        }
-        fn storage(&self, a: Address, k: B256) -> U256 {
-            FlatRead::storage(&self.0, a, k)
-        }
-    }
-    impl BlockReader for Base {
-        fn header(&self, _: B256, _: u64) -> Option<xone_consensus::chain::HeaderView> {
-            None
-        }
-        fn sign_txs(&self, _: B256, _: u64) -> Option<Vec<SignTx>> {
-            None
-        }
-    }
-    impl Env for Base {
-        fn hash_of(&self, _: u64) -> Option<B256> {
-            None
-        }
-        fn masternodes_at(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn wide_balances(&self) -> Vec<(Address, WideBalance)> {
-            vec![]
-        }
-        fn code(&self, _: B256) -> Option<Bytes> {
-            None
-        }
-        fn standby_pool(&self, _: u64) -> Option<Vec<Address>> {
-            None
-        }
-        fn burn(&self, _: u64) -> Option<U256> {
-            None
-        }
-    }
+    use xone_state::{FlatRead, FlatWrite, MemFlat};
 
     /// geth `ApplyDAOHardFork`: a drain account's balance moves to the refund contract; before
     /// EIP-161 a missing drain account is created empty, as geth's `SubBalance` does.
     #[test]
     fn the_dao_drain_moves_every_balance_to_the_refund_contract() {
         use xone_chainspec::dao::{DAO_DRAIN, DAO_REFUND};
-        let mut flat = MemFlat::default();
-        flat.set_account(
+        let mut base = Mem::default();
+        base.accounts.insert(
             DAO_DRAIN[0],
-            Some(Account {
+            Account {
                 nonce: 1,
                 balance: WideBalance::from(U256::from(9u64)),
                 ..Default::default()
-            }),
+            },
         );
-        let base = Base(flat);
         let mut ov = Overlay::new(&base, &base);
         ov.dao_drain(false).unwrap();
         assert_eq!(
@@ -576,17 +583,17 @@ mod tests {
     #[test]
     fn delete_then_credit_in_the_same_block_recreates_the_account() {
         let a = address!("0x00000000000000000000000000000000000000aa");
-        let mut flat = MemFlat::default();
-        flat.set_account(
+        let mut base = Mem::default();
+        base.accounts.insert(
             a,
-            Some(Account {
+            Account {
                 nonce: 7,
                 balance: WideBalance::from(U256::from(9u64)),
                 ..Default::default()
-            }),
+            },
         );
-        flat.set_slot(a, B256::from([1u8; 32]), U256::from(42u64));
-        let base = Base(flat);
+        base.slots
+            .insert((a, B256::from([1u8; 32])), U256::from(42u64));
         let mut ov = Overlay::new(&base, &base);
         ov.delete(a);
         assert!(ov.account(a).is_none());
@@ -614,7 +621,7 @@ mod tests {
     /// state root equal to a state built from the new incarnation alone; the revert restores the
     #[test]
     fn selfdestruct_then_create2_in_one_block_replaces_the_old_incarnation() {
-        use revm::state::{
+        use xone_evm::backend::state::{
             Account as RAccount, AccountInfo as RInfo, AccountStatus, EvmStorageSlot,
         };
         use xone_state::trie::flat_root;
@@ -639,7 +646,11 @@ mod tests {
         let bal = |_: &Address, acc: &RAccount| WideBalance::from(acc.info.balance);
         let key = |k: B256| U256::from_be_bytes(k.0);
 
-        let base = Base(flat.clone());
+        let mut base = Mem::default();
+        base.accounts
+            .insert(a, FlatRead::account(&flat, a).unwrap());
+        base.slots.insert((a, s1), U256::from(11u64));
+        base.slots.insert((a, s2), U256::from(22u64));
         let mut ov = Overlay::new(&base, &base);
         // tx 1: SELFDESTRUCT (touched and self-destructed)
         let mut dead = RAccount::from(RInfo {
@@ -697,10 +708,10 @@ mod tests {
     #[test]
     fn a_recreated_account_equal_to_the_parents_stays_listed() {
         let a = address!("0x00000000000000000000000000000000000000cc");
-        let mut flat = MemFlat::default();
-        flat.set_account(a, Some(Account::default()));
-        flat.set_slot(a, B256::from([1u8; 32]), U256::from(42u64));
-        let base = Base(flat);
+        let mut base = Mem::default();
+        base.accounts.insert(a, Account::default());
+        base.slots
+            .insert((a, B256::from([1u8; 32])), U256::from(42u64));
         let mut ov = Overlay::new(&base, &base);
         ov.delete(a);
         // back to the very record the parent holds
@@ -729,14 +740,17 @@ mod tests {
         );
         let slot = B256::from([3u8; 32]);
         flat.set_slot(a, slot, U256::from(11u64));
-        let base = Base(flat.clone());
+        let mut base = Mem::default();
+        base.accounts
+            .insert(a, FlatRead::account(&flat, a).unwrap());
+        base.slots.insert((a, slot), U256::from(11u64));
         let mut ov = Overlay::new(&base, &base);
         ov.delete(a);
         ov.credit(a, U256::from(1u64), false).unwrap();
         ov.set_slot(a, B256::from([4u8; 32]), U256::from(9u64));
         let (diff, _) = ov.take();
         drop(ov);
-        let mut live = base.0;
+        let mut live = flat;
         let cs = diff.apply(&mut live).unwrap();
         assert!(FlatRead::account(&live, a).is_some());
         assert_eq!(FlatRead::storage(&live, a, slot), U256::ZERO);
@@ -750,13 +764,18 @@ mod tests {
     #[test]
     fn commit_records_slots_revm_never_loaded() {
         let a = address!("0x00000000000000000000000000000000000000cc");
-        let base = Base(MemFlat::default());
+        let base = Mem::default();
         let mut ov = Overlay::new(&base, &base);
         ov.record();
-        let mut acct = revm::state::Account::new_not_existing(revm::state::TransactionId::ZERO);
+        let mut acct = xone_evm::backend::state::Account::new_not_existing(
+            xone_evm::backend::state::TransactionId::ZERO,
+        );
         acct.storage.insert(
             U256::from(7u64),
-            revm::state::EvmStorageSlot::new(U256::ZERO, revm::state::TransactionId::ZERO),
+            xone_evm::backend::state::EvmStorageSlot::new(
+                U256::ZERO,
+                xone_evm::backend::state::TransactionId::ZERO,
+            ),
         );
         let mut state = EvmState::default();
         state.insert(a, acct);

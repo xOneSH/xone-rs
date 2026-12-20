@@ -36,8 +36,13 @@ fn shadowfork(
 /// A contract that stores 0x2a at slot 5 on a dev chain: (node, contract address).
 fn source(name: &str) -> (DevNode, String) {
     let n = DevNode::start(name, SEED).unwrap();
-    let key =
-        secp256k1::SecretKey::from_slice(&alloy_primitives::hex::decode(KEY).unwrap()).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes(
+        alloy_primitives::hex::decode(KEY)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    )
+    .unwrap();
     let price = u128::from(hexnum(&n.rpc("eth_gasPrice", "[]"))) * 2;
     // PUSH1 0x2a PUSH1 5 SSTORE, then RETURN(0, 1) of one zero byte: the account keeps code
     let init = alloy_primitives::Bytes::from(

@@ -5,7 +5,7 @@ Whole blocks from two geth-XDC archive nodes, and the invalid blocks made from t
 | path | what | written by |
 | --- | --- | --- |
 | `valid/apothem.jsonl` | 300 Apothem (chain 51) blocks | `conformance/exporter blocks` |
-| `valid/net2040.jsonl` | 100 net2040 (chain 2040) blocks | `conformance/exporter blocks` |
+| `valid/net2040.jsonl` | 46 net2040 (chain 2040) blocks below its `amsterdamBlock` (21,600); the 54 above it carried Amsterdam header fields geth-XDC v3.0.0-testnet-2 does not have and were dropped | `conformance/exporter blocks` |
 | `net2040.forks.json` | the fork table of net2040, in the format of `crates/xone-chainspec/generated/forks.json` | `conformance/exporter blocks -forks-out` |
 | `negative/<rule>.jsonl` | the mutations of valid vectors, one file per rule | `cargo run -p xone-negative-gen` |
 

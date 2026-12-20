@@ -11,11 +11,12 @@
 mod common;
 
 use alloy_primitives::{Address, Bytes, B256, U256};
-use common::{account, MapState};
+use common::account;
 use std::sync::Arc;
 use xone_builder::txpool::{special::Authority, Config, Pool, PoolTx, Status};
 use xone_chainspec::Network;
 use xone_executor::tx::Tx;
+use xone_state::testkit::MemState;
 
 const HEAD: u64 = 85_000_000; // Apothem: one fee tier
 const TIER: u128 = 625_000_000_000;
@@ -44,8 +45,10 @@ fn tx(from: Address, nonce: u64) -> Arc<PoolTx> {
             blob_fee_cap: None,
             blob_hashes: vec![],
             authorizations: vec![],
+            authorities: vec![],
             frame: None,
         },
+        pq: None,
     })
 }
 
@@ -65,8 +68,9 @@ fn audit_xdc31_a_promoted_transaction_cut_by_the_pending_cap_is_not_announced() 
     )
     .unwrap();
     let a = Address::repeat_byte(1);
-    let mut s = MapState::default();
-    s.0.insert(a, account(5, U256::from(10u64).pow(U256::from(24)), &[]));
+    let mut s = MemState::default();
+    s.accounts
+        .insert(a, account(5, U256::from(10u64).pow(U256::from(24)), &[]));
     pool.reset(&s, NOW, HEAD, GAS_LIMIT).unwrap();
     let txs: Vec<_> = (6..=8).map(|n| tx(a, n)).collect();
     for t in &txs {
@@ -75,7 +79,7 @@ fn audit_xdc31_a_promoted_transaction_cut_by_the_pending_cap_is_not_announced() 
     }
     assert!(txs.iter().all(|t| pool.status(&t.hash) == Status::Queued));
     // a block fills the gap: the three become executable, the cap of 2 cuts the last
-    s.0.get_mut(&a).unwrap().nonce = 6;
+    s.accounts.get_mut(&a).unwrap().nonce = 6;
     pool.reset(&s, NOW + 12, HEAD + 1, GAS_LIMIT).unwrap();
     let (pending, _) = pool.stats();
     assert_eq!(pending, 2, "the cap leaves two");

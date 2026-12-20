@@ -31,8 +31,6 @@ pub const TRACE_TARGET: &str = "xone_trace";
 use super::wire;
 use crate::lifecycle::{Service, ServiceError};
 
-/// Default bounded queue. A slow collector drops rather than grows.
-pub const DEFAULT_QUEUE: usize = 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH: usize = 32;
 
@@ -259,20 +257,19 @@ impl Service for Otlp {
         self.th = Some(
             thread::Builder::new()
                 .name("otlp-export".into())
-                .spawn(move || loop {
-                    let Ok(first) = rx.recv() else {
-                        break;
-                    };
-                    let mut batch = vec![first];
-                    while batch.len() < BATCH {
-                        match rx.try_recv() {
-                            Ok(s) => batch.push(s),
-                            Err(_) => break,
+                .spawn(move || {
+                    while let Ok(first) = rx.recv() {
+                        let mut batch = vec![first];
+                        while batch.len() < BATCH {
+                            match rx.try_recv() {
+                                Ok(s) => batch.push(s),
+                                Err(_) => break,
+                            }
                         }
-                    }
-                    let body = batch_body(&batch);
-                    if let Err(e) = post(&target, &body) {
-                        eprintln!("otlp: {e}");
+                        let body = batch_body(&batch);
+                        if let Err(e) = post(&target, &body) {
+                            eprintln!("otlp: {e}");
+                        }
                     }
                 })
                 .map_err(|e| ServiceError(e.to_string()))?,

@@ -4,8 +4,8 @@
 use libfuzzer_sys::fuzz_target;
 use xone_db::segments::{next_frame, xseg_header};
 use xone_sync::mdbx::codec::{
-    dec_account, dec_block, dec_body, dec_diff, dec_header, dec_link, dec_receipts, dec_record,
-    enc_block, enc_diff, enc_link, enc_record, header_rlp, body_rlp, receipts_rlp,
+    body_rlp, dec_account, dec_block, dec_body, dec_diff, dec_header, dec_link, dec_receipts,
+    dec_record, enc_block, enc_diff, enc_link, enc_record, header_rlp, receipts_rlp,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -37,10 +37,16 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(dec_link(&enc_link(&l)), Some(l));
     }
     if let Some(b) = dec_block(data) {
-        assert_eq!(dec_block(&enc_block(&b)).as_ref().map(|x| enc_block(x)), Some(enc_block(&b)));
+        assert_eq!(
+            dec_block(&enc_block(&b)).as_ref().map(enc_block),
+            Some(enc_block(&b))
+        );
     }
     if let Some(r) = dec_record(data) {
-        assert_eq!(dec_record(&enc_record(&r)).as_ref().map(|x| enc_record(x)), Some(enc_record(&r)));
+        assert_eq!(
+            dec_record(&enc_record(&r)).as_ref().map(enc_record),
+            Some(enc_record(&r))
+        );
     }
     // walk a concatenated stream of frames; stop at the first invalid prefix
     let mut rest = data;

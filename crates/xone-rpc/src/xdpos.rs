@@ -7,6 +7,7 @@ use crate::{
     types::{Params, RpcError, R},
 };
 use alloy_primitives::{Address, B256, U256};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
 use xone_primitives::Header;
 
@@ -183,11 +184,11 @@ fn duties(c: &Ctx, p: &Params) -> R {
         None | Some(Value::Null) => DEFAULT,
         Some(Value::String(s)) => {
             let n = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                u64::from_str_radix(h, 16)
+                crate::types::hex_u64(h)
             } else {
-                s.parse::<u64>()
+                crate::types::dec_u64(s)
             }
-            .map_err(|_| RpcError::invalid_params("invalid argument 1: expected count"))?;
+            .ok_or_else(|| RpcError::invalid_params("invalid argument 1: expected count"))?;
             usize::try_from(n).unwrap_or(MAX)
         }
         Some(Value::Number(n)) => usize::try_from(n.as_u64().unwrap_or(0)).unwrap_or(MAX),
@@ -293,7 +294,7 @@ fn evidence(c: &Ctx, p: &Params) -> R {
         Some(Value::Number(n)) => n
             .as_u64()
             .ok_or_else(|| RpcError::invalid_params("invalid argument 0: expected round"))?,
-        Some(Value::String(s)) => u64::from_str_radix(s.trim_start_matches("0x"), 16)
+        Some(Value::String(s)) => crate::types::parse_quantity(s)
             .map_err(|_| RpcError::invalid_params("invalid argument 0: expected round"))?,
         Some(_) => {
             return Err(RpcError::invalid_params(
@@ -441,12 +442,7 @@ fn masternodes(c: &Ctx, p: &Params) -> R {
 }
 
 fn is_v2(c: &Ctx, number: u64) -> bool {
-    c.be.chain
-        .spec()
-        .xdpos
-        .v2
-        .as_ref()
-        .is_some_and(|v| number > v.switch_block)
+    c.be.chain.spec().xdpos.is_v2(number)
 }
 
 fn v2_block(c: &Ctx, p: &Params) -> R {
@@ -467,7 +463,7 @@ pub(crate) fn v2_header_info(c: &Ctx, h: Header) -> R {
             m["round"] = json!(x.round);
             let mut enc = Vec::new();
             alloy_rlp::Encodable::encode(&x.quorum_cert, &mut enc);
-            m["encodedQC"] = json!(crate::json::base64(&enc));
+            m["encodedQC"] = json!(STANDARD.encode(&enc));
         }
         if let Ok(mn) = c.be.consensus.masternodes(h.parent_hash) {
             m["masternodes"] = addrs(&mn);
@@ -492,7 +488,7 @@ fn v2_info(c: &Ctx, found: Option<(Header, B256)>) -> R {
         if let Ok(x) = h.extra_fields_v2() {
             let mut enc = Vec::new();
             alloy_rlp::Encodable::encode(&x.quorum_cert, &mut enc);
-            m["encodedQC"] = json!(crate::json::base64(&enc));
+            m["encodedQC"] = json!(STANDARD.encode(&enc));
         }
     }
     Ok(m)
@@ -625,7 +621,7 @@ fn missed_rounds(c: &Ctx, p: &Params) -> R {
         return Err(RpcError::server("invalid block number -1"));
     }
     let Some((h, hash)) = header_at(c, p, 0)? else {
-        let n = if tag == Some("finalized") {
+        let n = if matches!(tag, Some("finalized" | "committed")) {
             "-3".to_string()
         } else {
             p.number_or_latest(0)?.to_string()
@@ -686,5 +682,57 @@ mod epoch_range_tests {
             epoch_range_error(100, 50),
             Some("illegal begin and end block number, begin > end")
         );
+    }
+}
+
+#[cfg(test)]
+mod eligibility_tests {
+    use super::eligibility;
+
+    use alloy_primitives::Address;
+
+    #[test]
+    fn every_reason_and_its_order_is_pinned() {
+        let a = Address::repeat_byte(1);
+        let b = Address::repeat_byte(2);
+        let outsider = Address::repeat_byte(3);
+        let list = [a, b];
+        assert_eq!(
+            eligibility(None, &list, &[], None),
+            (false, vec!["notConfigured"])
+        );
+        assert_eq!(
+            eligibility(Some(outsider), &list, &[], None),
+            (false, vec!["notMasternode"])
+        );
+        assert_eq!(
+            eligibility(Some(a), &list, &[], Some(b)),
+            (true, vec!["eligibleToVote"])
+        );
+        assert_eq!(
+            eligibility(Some(a), &list, &[], Some(a)),
+            (true, vec!["eligibleToVote", "eligibleToPropose"])
+        );
+        assert_eq!(
+            eligibility(Some(a), &list, &[a], None),
+            (true, vec!["penalised", "eligibleToVote"])
+        );
+        assert_eq!(
+            eligibility(Some(outsider), &list, &[outsider], None),
+            (false, vec!["penalised", "notMasternode"])
+        );
+    }
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::STANDARD;
+    use base64::Engine;
+
+    /// `encodedQC` uses the padded standard alphabet.
+    #[test]
+    fn std_base64_vector() {
+        assert_eq!(STANDARD.encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(STANDARD.encode(b"fo"), "Zm8=");
     }
 }

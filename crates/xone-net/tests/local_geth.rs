@@ -44,7 +44,7 @@ fn genesis() -> B256 {
 
 fn key() -> SecretKey {
     // a throwaway identity for this run only
-    SecretKey::from_slice(B256::random().as_slice()).unwrap()
+    SecretKey::from_secret_bytes(B256::random().0).unwrap()
 }
 
 async fn connect(versions: Vec<u64>) -> (Peers, Receiver<Event>, PeerId, u64) {
@@ -270,7 +270,7 @@ async fn hold_genesis_peer() {
     let hold = Duration::from_secs(900);
     let _ = timeout(hold, async {
         while let Some(ev) = rx.recv().await {
-            if let Event::Message { peer, msg } = ev {
+            if let Event::Message { peer, msg, .. } = ev {
                 let reply = match msg {
                     Message::GetBlockHeaders { id, .. } => Message::BlockHeaders {
                         id,

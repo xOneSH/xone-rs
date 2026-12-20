@@ -4,6 +4,9 @@
 #![no_main]
 use alloy_rlp::{Decodable, Encodable};
 use libfuzzer_sys::fuzz_target;
+#[path = "../../crates/xone-primitives/tests/common/bounded_canonical.rs"]
+mod bounded_canonical;
+use bounded_canonical::assert_bounded_canonical;
 use xone_primitives::{ExtraFieldsV2, Header, QuorumCert, SyncInfo, Timeout, TimeoutCert, Vote};
 
 fn canonical<T: Decodable + Encodable>(data: &[u8]) {
@@ -16,7 +19,27 @@ fn canonical<T: Decodable + Encodable>(data: &[u8]) {
     }
 }
 
+/// Whole-input decode: trailing bytes are an error, so the helper sees one value per input.
+fn whole<T: Decodable>(b: &[u8]) -> alloy_rlp::Result<T> {
+    let mut s = b;
+    let v = T::decode(&mut s)?;
+    if s.is_empty() {
+        Ok(v)
+    } else {
+        Err(alloy_rlp::Error::UnexpectedLength)
+    }
+}
+
+fn enc<T: Encodable>(v: &T) -> Vec<u8> {
+    let mut o = Vec::new();
+    v.encode(&mut o);
+    o
+}
+
 fuzz_target!(|data: &[u8]| {
+    // a signature is at least its 1-byte RLP header
+    assert_bounded_canonical(whole::<QuorumCert>, enc, |c| c.signatures.len(), 1, data);
+    assert_bounded_canonical(whole::<TimeoutCert>, enc, |c| c.signatures.len(), 1, data);
     let _ = Header::decode(&mut &data[..]);
     canonical::<QuorumCert>(data);
     canonical::<TimeoutCert>(data);

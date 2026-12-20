@@ -17,7 +17,7 @@ use std::{
     thread,
 };
 
-use alloy_primitives::{keccak256, Address, B256};
+use alloy_primitives::{Address, B256};
 use serde_json::Value;
 use xone_db::mdbx::Env;
 use xone_rpc::flat::{flat, Where};
@@ -441,7 +441,10 @@ fn compute(core: &Core, hash: B256) -> Result<BlockRow, String> {
     let pre = xone_evm::precompiles::row(&core.spec, &rules, number).warm();
     let mut txs = Vec::new();
     for (i, f) in frames.into_iter().enumerate() {
-        let tx_hash = transactions.get(i).map(keccak256).unwrap_or(B256::ZERO);
+        let tx_hash = transactions
+            .get(i)
+            .map(|t| xone_executor::tx::tx_hash(t))
+            .unwrap_or(B256::ZERO);
         let w = Where {
             block_hash: Some(hash),
             block_number: number,

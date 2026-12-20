@@ -1,0 +1,4 @@
+# qnet (chain 5051) bootnodes, one enode URL per line. Every QNet node runs --rlpx.pq strict and
+# --nodiscover, so these are dialled directly (no discovery). Public peers only: the gateway and
+# two further public nodes; the other nodes accept private addresses only.
+enode://15546a7d065e628a42f2ccc4eee7741fcb4714ae65e9ae7ba9a00a7e6677cb969576c31a6a1742e4542fa6e2b10a2be3aa38c0160d8a8def793ee1175599eb52@95.217.56.168:30551

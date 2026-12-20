@@ -72,7 +72,8 @@ fn roles(s: &ArgMatches) -> Result<(String, bool), String> {
             writeln!(out, "p2p node identity: unreadable ({e})")
         }
     };
-    let all = keystore::list(&kd).unwrap_or_default();
+    // a keystore that cannot be read is an error, not "no keystore file" for the validator
+    let all = keystore::list(&kd)?;
     match s.get_one::<String>("etherbase") {
         None => {
             let _ = writeln!(
@@ -527,6 +528,41 @@ fn safety_import(s: &ArgMatches) -> Result<String, String> {
     ))
 }
 
+/// The message of `--msg` or `--msgfile`.
+fn message(s: &ArgMatches) -> Result<Vec<u8>, String> {
+    match (s.get_one::<String>("msg"), s.get_one::<String>("msgfile")) {
+        (Some(m), None) => Ok(m.clone().into_bytes()),
+        (None, Some(f)) => std::fs::read(f).map_err(|e| format!("{f}: {e}")),
+        _ => Err("give exactly one of --msg and --msgfile".into()),
+    }
+}
+
+/// `account sign-message`: address and signature of the message, text or `--json`.
+fn sign_message(s: &ArgMatches) -> Result<String, String> {
+    let file = s.get_one::<String>("keystore").map_or("", String::as_str);
+    let msg = message(s)?;
+    let (a, sig) = keystore::sign_message(Path::new(file), &password(s, "password", false), &msg)?;
+    let (a, sig) = (
+        a.to_checksum(None),
+        alloy_primitives::hex::encode_prefixed(sig),
+    );
+    Ok(if s.get_flag("json") {
+        format!("{}\n", serde_json::json!({"address": a, "signature": sig}))
+    } else {
+        format!("Address:   {a}\nSignature: {sig}\n")
+    })
+}
+
+/// `account verify-message`: `(output, mismatch)`; a mismatch exits 1.
+fn verify_message(s: &ArgMatches) -> Result<(String, bool), String> {
+    let a = parse_address(s.get_one::<String>("address").map_or("", String::as_str))?;
+    let raw = s.get_one::<String>("signature").map_or("", String::as_str);
+    let sig = alloy_primitives::hex::decode(raw).map_err(|_| "signature: not hex".to_string())?;
+    let ok = keystore::verify_message(a, &sig, &message(s)?)?;
+    let word = if ok { "valid" } else { "invalid" };
+    Ok((format!("{word}\n"), !ok))
+}
+
 fn light(m: &ArgMatches) -> bool {
     m.get_flag("lightkdf")
 }
@@ -539,6 +575,15 @@ fn password(m: &ArgMatches, key: &str, confirm: bool) -> keystore::PasswordSourc
 pub fn account(m: &ArgMatches) -> ExitCode {
     if let Some(("verify-export", s)) = m.subcommand() {
         return match verify_export(s) {
+            Ok((out, bad)) => {
+                print!("{out}");
+                ExitCode::from(u8::from(bad))
+            }
+            Err(e) => fail(e),
+        };
+    }
+    if let Some(("verify-message", s)) = m.subcommand() {
+        return match verify_message(s) {
             Ok((out, bad)) => {
                 print!("{out}");
                 ExitCode::from(u8::from(bad))
@@ -628,6 +673,7 @@ pub fn account(m: &ArgMatches) -> ExitCode {
                     .collect())
             }
             Some(("export", s)) => export(s),
+            Some(("sign-message", s)) => sign_message(s),
             Some(("new", s)) => {
                 let a = keystore::create(&keydir(s), &password(s, "password", true), light(s))?;
                 Ok(format!(

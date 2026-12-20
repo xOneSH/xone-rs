@@ -4,6 +4,7 @@
 
 use alloy_primitives::{Bytes, B256};
 use flate2::read::GzDecoder;
+use proptest::prelude::*;
 use std::{io::Read, path::Path};
 use xone_chainspec::Network;
 use xone_consensus::v2::commit::Link;
@@ -57,6 +58,7 @@ fn cfg() -> Config {
         group_commit: None,
         disk_state: false,
         cache_mb: 0,
+        trie_cache_mb: 0,
         geometry: Default::default(),
     }
 }
@@ -434,6 +436,49 @@ fn a_reorg_unwind_below_the_committed_block_is_refused_and_a_drop_is_not() {
     assert_eq!(s.head().0, 11);
     let _ = std::fs::remove_dir_all(d0);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// For a generated head, committed block, unwind target and unwind kind, a reorg
+/// unwind (`Keep`) below the committed block is refused and leaves the head; every other unwind
+/// (at or above the committed block, or the startup rewind `Drop`) moves the head to the target.
+#[test]
+fn a_generated_unwind_is_refused_exactly_below_the_committed_block() {
+    use proptest::test_runner::{Config, TestRunner};
+    let bs = blocks(10);
+    let d0 = fresh("floor-prop-rec");
+    let all = upto(&d0, &bs, 10);
+    let recs: Vec<_> = bs.iter().map(|b| all.record(b.hash()).unwrap()).collect();
+    drop(all);
+    let mut runner = TestRunner::new(Config::with_cases(12));
+    runner
+        .run(
+            &(3usize..=10)
+                .prop_flat_map(|head| (Just(head), 2..=head, 1..head as u64, any::<bool>())),
+            |(head, committed, to, keep)| {
+                let dir = fresh("floor-prop");
+                let mut s = upto(&dir, &bs, head - 1);
+                let link = Link {
+                    number: committed as u64,
+                    round: 1,
+                    hash: bs[committed - 1].hash(),
+                    parent: bs[committed - 2].hash(),
+                };
+                s.commit_block(&recs[head - 1], Some(link)).unwrap();
+                let before = s.head();
+                prop_assert_eq!(before.0, head as u64);
+                let kind = if keep { Unwound::Keep } else { Unwound::Drop };
+                let r = s.unwind_to(to, kind);
+                let refused = keep && to < committed as u64;
+                prop_assert_eq!(r.is_err(), refused, "unwind {} {:?}: {:?}", to, kind, r);
+                let want = if refused { before.0 } else { to };
+                prop_assert_eq!(s.head().0, want);
+                drop(s);
+                let _ = std::fs::remove_dir_all(dir);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let _ = std::fs::remove_dir_all(d0);
 }
 
 /// EIP-7928: a list stays after the state window (`retention` = 128) moves past its block.

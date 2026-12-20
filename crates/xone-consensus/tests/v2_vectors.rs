@@ -12,11 +12,12 @@
 
 use std::collections::BTreeMap;
 
-use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{keccak256, Address, Bytes, B256};
 use serde::Deserialize;
 use xone_chainspec::{apothem, load_named, ChainSpec, V2Config, V2};
-use xone_consensus::chain::{BlockReader, HeaderView, PenaltyHistory, SignTx};
+use xone_consensus::chain::{HeaderView, SignTx};
 use xone_consensus::penalty::same_set;
+use xone_consensus::testkit::MemChain as PenChain;
 use xone_consensus::v2::{
     cert::{self, TcContext},
     commit::{self, Headers, Link},
@@ -25,7 +26,8 @@ use xone_consensus::v2::{
     masternodes, Error,
 };
 use xone_primitives::{BlockInfo, ExtraFieldsV2, QuorumCert};
-use xone_state::{Account, StateRead};
+mod v2_common;
+use v2_common::words_of;
 
 fn read<T: for<'de> Deserialize<'de>>(file: &str) -> T {
     let path = format!(
@@ -34,26 +36,6 @@ fn read<T: for<'de> Deserialize<'de>>(file: &str) -> T {
     );
     serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
         .unwrap()
-}
-
-/// 0x88 storage as the vector wrote it.
-struct Words(BTreeMap<B256, U256>);
-impl Words {
-    fn of(w: &[(B256, B256)]) -> Self {
-        Self(
-            w.iter()
-                .map(|(k, v)| (*k, U256::from_be_bytes(v.0)))
-                .collect(),
-        )
-    }
-}
-impl StateRead for Words {
-    fn account(&self, _: Address) -> Option<Account> {
-        None
-    }
-    fn storage(&self, _: Address, slot: B256) -> U256 {
-        self.0.get(&slot).copied().unwrap_or_default()
-    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -118,7 +100,7 @@ fn the_pool_read_from_0x88_state_equals_geth_sort_candidates_by_stake() {
     );
     let mut bad = vec![];
     for c in &cases {
-        let got = gap_snapshot::build(&Words::of(&c.words), 7)
+        let got = gap_snapshot::build(&words_of(&c.words), 7)
             .unwrap()
             .candidates;
         if got != c.expected {
@@ -176,8 +158,9 @@ fn masternodes_cap_and_standby_equal_geth_calc_masternodes() {
             parent_round: 0,
             parent_masternodes: vec![],
         };
-        let got = snap
-            .and_then(|s| epoch_switch::lists(&spec, &q, &s, |_| Ok(pens.clone())).map(|e| (s, e)));
+        let got = snap.and_then(|s| {
+            epoch_switch::lists(&spec, &q, &s, None, |_| Ok(pens.clone())).map(|e| (s, e))
+        });
         match (&got, &c.error) {
             (Err(_), Some(_)) => {}
             (Ok((s, e)), None) => {
@@ -465,6 +448,29 @@ fn the_threshold_is_geths_float_comparison() {
 }
 
 #[test]
+fn certificate_threshold_uses_the_actual_epoch_roster() {
+    // The reference check compares the signature count with roster size × 0.667,
+    // so an integer count must meet or exceed the product. 108, 89, 73, 72, 60 and 41 are the
+    // Roster-gate qualification sizes (spec/pq/vectors/roster/roster-gate.json).
+    let threshold = 0.667;
+    for (roster_size, required) in [
+        (40, 27),
+        (41, 28),
+        (60, 41),
+        (72, 49),
+        (73, 49),
+        (89, 60),
+        (108, 73),
+    ] {
+        assert_eq!(
+            cert::min_signers(roster_size, threshold).unwrap(),
+            required,
+            "epoch roster of {roster_size} masternodes"
+        );
+    }
+}
+
+#[test]
 fn certificate_decoding_accepts_exactly_what_geth_rlp_decodes() {
     let o: CertOut = read("cert.json");
     let mut bad = vec![];
@@ -626,6 +632,36 @@ fn a_same_height_conflicting_commit_is_committed() {
     assert_eq!(got, None);
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+    /// As a property: over a 3-chain of consecutive rounds and any committed link, the
+    /// grandparent commits exactly when the committed round is lower and its number is not higher
+    /// (geth `commitBlocks`: `Round >=` or `Number.Cmp(..) == 1` blocks it).
+    #[test]
+    fn prop_a_commit_is_blocked_only_by_a_higher_round_or_a_higher_number(
+        base in 5u64..50,
+        round in 5u64..1000,
+        h_number_off in 0u64..5,
+        h_round_off in 0u64..7,
+    ) {
+        let h = |n: u64| keccak256(n.to_be_bytes());
+        let l = |off: u64, r: u64| Link {
+            number: base + off,
+            round: r,
+            hash: h(base + off),
+            parent: h(base + off - 1),
+        };
+        let (g, p, c) = (l(0, round - 2), l(1, round - 1), l(2, round));
+        let chain = Chain([g, p, c].into_iter().map(|x| (x.hash, x)).collect());
+        // numbers and rounds around the grandparent, where the boundary is
+        let (h_number, h_round) = (base - 2 + h_number_off, round - 5 + h_round_off);
+        let highest = Link { number: h_number, round: h_round, hash: h(1000 + h_number), parent: h(0) };
+        let got = commit::commit_blocks(&chain, 3, Some(&highest), &c).unwrap();
+        let blocked = h_round >= g.round || h_number > g.number;
+        proptest::prop_assert_eq!(got.map(|x| x.hash), (!blocked).then_some(g.hash));
+    }
+}
+
 // ---------------------------------------------------------------- mid-epoch masternode addition
 
 #[derive(Deserialize)]
@@ -653,8 +689,8 @@ fn leader_selection_stays_in_phase_across_a_mid_epoch_addition() {
     let o: MidOut = read("midadd.json");
     let spec = spec_of(&o.cfg);
     let v2 = spec.xdpos.v2.as_ref().unwrap();
-    let k = gap_snapshot::build(&Words::of(&o.words_before), 3150).unwrap();
-    let k1 = gap_snapshot::build(&Words::of(&o.words_after), 4050).unwrap();
+    let k = gap_snapshot::build(&words_of(&o.words_before), 3150).unwrap();
+    let k1 = gap_snapshot::build(&words_of(&o.words_after), 4050).unwrap();
     assert_eq!(k.candidates, o.list_epoch_k);
     assert_eq!(k1.candidates, o.pool_epoch_k1);
     assert_eq!((k.candidates.len(), k1.candidates.len()), (8, 9));
@@ -749,24 +785,6 @@ struct PenVec {
     hash15: BTreeMap<String, B256>,
     signs: Vec<(u64, usize, u64)>,
 }
-struct PenChain {
-    headers: BTreeMap<B256, HeaderView>,
-    bodies: BTreeMap<B256, Vec<SignTx>>,
-    history: Vec<Vec<Address>>,
-}
-impl BlockReader for PenChain {
-    fn header(&self, h: B256, _: u64) -> Option<HeaderView> {
-        self.headers.get(&h).copied()
-    }
-    fn sign_txs(&self, h: B256, _: u64) -> Option<Vec<SignTx>> {
-        self.bodies.get(&h).cloned()
-    }
-}
-impl PenaltyHistory for PenChain {
-    fn penalties(&self, _: B256, back: usize) -> Option<Vec<Address>> {
-        self.history.get(back).cloned()
-    }
-}
 fn pen_chain(v: &PenVec) -> (PenChain, B256) {
     let hash = |n: u64| {
         v.hash15
@@ -778,6 +796,7 @@ fn pen_chain(v: &PenVec) -> (PenChain, B256) {
     let mut c = PenChain {
         headers: BTreeMap::new(),
         bodies: BTreeMap::new(),
+        numbered_bodies: BTreeMap::new(),
         history: v.history.iter().map(|l| pick(l)).collect(),
     };
     for n in v.prev..v.number {
@@ -824,7 +843,7 @@ fn check_network(net: &str, min: usize) {
                 v1_epoch += 1;
                 gap_snapshot::bootstrap(&o.bootstrap.switch_extra, v2.switch_block).unwrap()
             } else {
-                gap_snapshot::build(&Words::of(&r.words), r.gap).unwrap()
+                gap_snapshot::build(&words_of(&r.words), r.gap).unwrap()
             };
         let pv = pens.iter().find(|p| p.number == r.number);
         let got = match pv {
@@ -840,7 +859,7 @@ fn check_network(net: &str, min: usize) {
                     parent_round: p.round,
                     parent_masternodes: pm,
                 };
-                epoch_switch::expected(&spec, &chain, &q, &pool)
+                epoch_switch::expected(&spec, &chain, &q, &pool, None)
             }
             // no window in the archive sample: the penalties are the header's, the pool and the cap are derived
             None => {
@@ -851,7 +870,7 @@ fn check_network(net: &str, min: usize) {
                     parent_round: 0,
                     parent_masternodes: vec![],
                 };
-                epoch_switch::lists(&spec, &q, &pool, |_| Ok(r.penalties.clone()))
+                epoch_switch::lists(&spec, &q, &pool, None, |_| Ok(r.penalties.clone()))
             }
         };
         match got {
@@ -875,7 +894,7 @@ fn check_network(net: &str, min: usize) {
         parent_round: 0,
         parent_masternodes: vec![],
     };
-    let e = epoch_switch::lists(&spec, &q, &pool, |_| Ok(vec![])).unwrap();
+    let e = epoch_switch::lists(&spec, &q, &pool, None, |_| Ok(vec![])).unwrap();
     if e.validators != b.validators || !e.penalties.is_empty() || !b.penalties.is_empty() {
         bad.push(format!("{net}-{}-bootstrap", b.number));
     }

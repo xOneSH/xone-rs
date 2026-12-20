@@ -41,7 +41,7 @@ impl Credentials {
     /// A 0600 file of `AWS_ACCESS_KEY_ID=..`, `AWS_SECRET_ACCESS_KEY=..` and optional
     /// `AWS_SESSION_TOKEN=..` lines.
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let data = crate::secure_file::read_secret_file(path, None, 8192)
+        let data = crate::secure_file::read_secret_file(path, 8192)
             .map_err(|e| format!("cannot read AWS credentials file: {e}"))?;
         let text = std::str::from_utf8(&data).map_err(|_| "AWS credentials file is not UTF-8")?;
         let find = |n: &str| {
@@ -125,7 +125,7 @@ pub fn sigv4_authorization(creds: &Credentials, r: &Sigv4) -> String {
         r.amz_date,
         hex(&Sha256::digest(canonical.as_bytes()))
     );
-    let k = hmac(format!("AWS4{}", &*creds.secret).as_bytes(), day.as_bytes());
+    let k = hmac(format!("AWS4{}", *creds.secret).as_bytes(), day.as_bytes());
     let k = hmac(&k, r.region.as_bytes());
     let k = hmac(&k, r.service.as_bytes());
     let k = hmac(&k, b"aws4_request");
@@ -407,8 +407,7 @@ mod tests {
                 let body = text.split("\r\n\r\n").nth(1).unwrap();
                 let req: serde_json::Value = serde_json::from_str(body).unwrap();
                 let out = if text.contains("TrentService.GetPublicKey") {
-                    let pk =
-                        secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), &sk);
+                    let pk = secp256k1::PublicKey::from_secret_key(&sk);
                     let mut d = hex_dec("3056301006072a8648ce3d020106052b8104000a034200");
                     d.extend(pk.serialize_uncompressed());
                     format!(r#"{{"PublicKey":"{}"}}"#, B64.encode(d))
@@ -422,7 +421,7 @@ mod tests {
                             .try_into()
                             .unwrap(),
                     );
-                    let mut sig = secp256k1::Secp256k1::new().sign_ecdsa(&m, &sk);
+                    let mut sig = secp256k1::ecdsa::sign(m, &sk);
                     sig.normalize_s();
                     let c = sig.serialize_compact();
                     // flip to high-S: s' = n - s
@@ -466,7 +465,7 @@ mod tests {
 
     #[test]
     fn signs_through_custody_with_a_fake_kms() {
-        let sk = secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let sk = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap();
         let url = fake_kms(sk);
         let key = AwsKmsKey::open(creds(), "us-east-1", "alias/test", Some(&url)).unwrap();
         let want = key.address();

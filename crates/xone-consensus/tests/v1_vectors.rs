@@ -29,7 +29,7 @@ use xone_consensus::v1::{
 };
 use xone_primitives::{ecrecover, Header};
 use xone_state::system_contracts::{signer_0x89, validator_0x88};
-use xone_state::{Account, StateRead};
+use xone_state::testkit::MemState;
 
 /// `apothemConstants.TIPIncreaseMasternodes` and `.MaxMasternodesV2`
 /// (`consensus/XDPoS/network_constants.go:85`, `:100`). The chain spec carries neither: the fork
@@ -265,17 +265,6 @@ struct Cp {
     creators: Vec<(Address, u64)>,
 }
 
-/// The contract words the oracle read, as a state: what the xone-state readers read.
-struct Words(HashMap<(Address, B256), U256>);
-impl StateRead for Words {
-    fn account(&self, _: Address) -> Option<Account> {
-        None
-    }
-    fn storage(&self, address: Address, slot: B256) -> U256 {
-        self.0.get(&(address, slot)).copied().unwrap_or(U256::ZERO)
-    }
-}
-
 fn is_subsequence(small: &[Address], big: &[Address]) -> bool {
     let mut it = big.iter();
     small.iter().all(|s| it.any(|b| b == s))
@@ -307,7 +296,8 @@ fn every_checkpoint_list_equals_the_one_derived_from_the_candidates() {
         for (slot, v) in &c.signer_words {
             words.insert((signer_0x89::ADDRESS, *slot), U256::from_be_bytes(v.0));
         }
-        let state = Words(words);
+        // the contract words the oracle read, as a state: what the xone-state readers read
+        let state = MemState::slots(words);
         let candidates: Vec<(Address, U256)> = validator_0x88::candidates(&state)
             .into_iter()
             .map(|a| (a, validator_0x88::candidate_cap(&state, a)))

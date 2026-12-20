@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   schedule:
     - cron: "17 3 * * *"   # nightly: miri, mutants, eest
   workflow_dispatch:
@@ -33,8 +34,11 @@ jobs:
           key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: ci/check-features.sh   # clippy -D warnings on each optional feature
       - run: cargo test --locked
       - run: python3 -I -m unittest discover -s ci/tests -p 'test_*.py'
+      - run: python3 -I -m unittest discover -s conformance/pq-sig -p 'differential_test.py'
+      - run: python3 -I ci/test-devnet-liveness.py
 
   # the R3 rule checks, each proven by a failing fixture; the release tree check.
   # Every command here is also run locally (docs/assurance/README.md); keep them in step.
@@ -45,6 +49,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0   # check-public-ids.py resolves hex words against the full history
+          # No token is left in .git/config. fetch-depth 0 already fetches every branch, so the
+          # steps below read origin/<base> without a later authenticated `git fetch`.
+          persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -60,13 +67,24 @@ jobs:
       - run: ci/test-check-case-paths.sh
       - run: python3 -I ci/check-book.py   # every spec and ADR page is in the book and its links resolve
       - run: python3 -I ci/check-operator-book.py   # the operator book's SUMMARY is current and its links resolve
+      - run: python3 -I ci/check-upstream.py   # every upstream a gate pins or fetches has a row in conformance/UPSTREAM.md that matches its pin
       - run: python3 -I ci/check-public-ids.py   # public docs and help output name no private tracker id or private commit (docs/assurance/README.md)
       - run: ci/test-check-commits.sh   # failing fixtures of the commit rules
       - name: Commit identity and trailers
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: git fetch -q origin "$BASE_REF" && ci/check-commits.sh "origin/$BASE_REF..HEAD"
+        run: git rev-parse --verify -q "origin/$BASE_REF" >/dev/null && ci/check-commits.sh "origin/$BASE_REF..HEAD"
+      - name: Pull request body attribution
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: ci/check-commits.sh --pr-body <<< "$PR_BODY"
+      - name: Commit identity and trailers on main
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: ci/check-commits.sh "$BEFORE..HEAD"
       - run: ci/test-qualify.sh
       - run: python3 -I ci/loc.py --budget ci/loc-budget.toml   # ceilings
       - name: Per-crate line and dependency delta
@@ -89,10 +107,59 @@ jobs:
           python3 -I ci/unsafe-audit-drift.py "$RUNNER_TEMP/unsafe-audit.md" docs/assurance/unsafe-ffi-audit-2026-11-11.md
       - run: command -v cargo-deny || cargo install cargo-deny --locked --version 0.20.2
       - run: command -v cargo-audit || cargo install cargo-audit --locked --version 0.23.0
+      - run: python3 -I ci/check-advisory-review-dates.py
       - run: cargo deny --locked check
       - run: ci/check-deny-fixtures.sh   # ADR-002 deny list fires
+      - run: ci/check-reth-pin.sh        # one reth revision, in [workspace.dependencies]
       - run: cargo audit --deny warnings
       - run: RELEASE_TREE_REQUIRE_CLEAN=1 ci/check-release-tree.sh
+
+  # non-required: PQ lab vectors and the pq-devnet precompile tests (default-members skips both)
+  pq-lab:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: pq-lab-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo clippy --locked -p pq-lab --all-targets -- -D warnings
+      - run: cargo test --locked -p pq-lab
+      - run: cargo test --locked -p xone-evm --features pq-devnet
+
+  # named ignored PQ checks in release mode, on the existing 03:17 cron or by hand
+  pq-lab-nightly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: pq-lab-nightly-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      # The public snapshot can omit the lab profile and private ACVP vectors.
+      - name: ML-DSA-65 Wycheproof
+        if: hashFiles('crates/xone-pq-profile/Cargo.toml') != ''
+        run: cargo test --locked --release -p xone-pq-profile --test mldsa65_wycheproof
+      - name: PQ ACVP vectors and linked dependencies
+        if: hashFiles('crates/xone-evm/tests/acvp_fips204_fips205.rs') != ''
+        run: ci/acvp.sh
+      - run: cargo test --locked --release -p pq-lab --test release_sig dual_signature_vectors -- --ignored --exact
+      - run: cargo test --locked --release -p pq-lab --test pq_keystore_pair slh_dsa_pair_is_checked_by_recomputing_the_root -- --ignored --exact
+      - run: cargo test --locked --release -p pq-lab --bin pqkey tests::slh_dsa_round_trips -- --ignored --exact
 
   # The rebuild plan R3 rule 5, primitives part. Nightly is pinned to the date verified locally;
   # raise it deliberately. Unit tests only (--lib): the integration tests read vector files, which
@@ -106,8 +173,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly-2026-03-24 --profile minimal --component miri,rust-src
-      - run: cargo +nightly-2026-03-24 miri test -p xone-primitives --lib
+      - run: rustup toolchain install nightly-2026-08-21 --profile minimal --component miri,rust-src
+      - run: cargo +nightly-2026-08-21 miri test -p xone-primitives --lib
 
   # EEST gate, nightly and on demand: the pinned execution-spec fixtures (conformance/eest/PIN),
   # state_tests, blockchain_tests and transaction_tests of every fork and transition under --state.eth. Fails below the pass counts in
@@ -125,6 +192,26 @@ jobs:
       - run: cargo build --release --locked -p xone
       - run: FETCH_BLOCKCHAIN=1 conformance/eest/fetch.sh
       - run: python3 conformance/eest/ci.py target/release/xone --jobs "$(nproc)"
+
+  # Hegota devnet-0 EEST gate, nightly and on demand: tests-hegota-devnet@v0.1.0 (conformance/eest/PIN-hegota,
+  # downloaded and checked by size and sha256, not vendored). Runs the Bogota, BPO and Amsterdam-to-Bogota
+  # transition directories of state_tests, blockchain_tests and transaction_tests under --state.eth and fails
+  # below conformance/eest/baseline-hegota.json or on a failed case its allowlist does not cover.
+  eest-hegota:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo build --release --locked -p xone
+      - run: conformance/eest/fetch.sh
+        env:
+          EEST_PIN: hegota
+          FETCH_FORKS: bogota amsterdamtobogotaattime15k bogotabpodecrease bogotabpoincrease bogotatobpodecreaseattime15k bogotatobpoincreaseattime15k
+      - run: python3 conformance/eest/ci.py target/release/xone --baseline conformance/eest/baseline-hegota.json --fixtures conformance/eest/hegota/fixtures --jobs "$(nproc)"
 
   # ethereum/tests gate, nightly and on demand: BlockchainTests and LegacyTests
   # (Constantinople, Cancun) at conformance/ethtests/PIN. Fails below conformance/ethtests/baseline.json.

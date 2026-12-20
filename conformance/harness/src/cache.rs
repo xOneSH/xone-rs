@@ -5,7 +5,7 @@
 
 use alloy_primitives::{Bytes, B256};
 use alloy_rlp::{Decodable, Header as RlpHeader};
-use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -67,23 +67,6 @@ fn lines(path: &Path, limit: usize) -> Result<impl Iterator<Item = Result<Line, 
     Ok(r.lines()
         .take(limit)
         .map(|l| serde_json::from_str(&l.map_err(|e| e.to_string())?).map_err(|e| e.to_string())))
-}
-
-/// Write `lines` gzipped.
-pub fn write_gz(path: &Path, lines: &[Line]) -> Result<(), String> {
-    let mut z = GzEncoder::new(
-        File::create(path).map_err(|e| e.to_string())?,
-        Compression::best(),
-    );
-    for l in lines {
-        writeln!(
-            z,
-            "{}",
-            serde_json::to_string(l).map_err(|e| e.to_string())?
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    z.finish().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// `[header, [transactions], [uncles]]` into a header and a body. A typed transaction is an RLP

@@ -10,26 +10,52 @@ publish.workspace = true
 workspace = true
 
 # Transport is reth-ecies and reth-network-peers by git revision, unmodified (ADR-002 decision 3;
-# tag v2.3.0, the newest reth tag the 1.94 toolchain accepts). Everything above RLPx is ours.
+# tag v2.11.0, the newest tag whose rust-version (1.96) the 1.100.1 toolchain accepts).
+# Everything above RLPx is ours.
 [dependencies]
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 bytes = "1"
 futures = "0.3"
-reth-ecies = { git = "https://github.com/paradigmxyz/reth", rev = "9384bc53d8c0c77e59cac83fdaaf3b372c6d2216" }
-reth-network-peers = { git = "https://github.com/paradigmxyz/reth", rev = "9384bc53d8c0c77e59cac83fdaaf3b372c6d2216", features = ["secp256k1"] }
-secp256k1 = { version = "0.30", default-features = false, features = ["global-context", "recovery", "std"] }
+reth-ecies.workspace = true
+reth-network-peers = { workspace = true, features = ["secp256k1"] }
+secp256k1 = { workspace = true, features = ["global-context", "std"] }
 snap = "1"
 thiserror.workspace = true
 tracing.workspace = true
 tokio = { version = "1", features = ["net", "rt", "macros", "time", "sync", "io-util"] }
 xone-primitives.workspace = true
 xone-chainspec.workspace = true
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"], optional = true }
+aes = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { workspace = true, optional = true }
+concat-kdf = { version = "0.1", optional = true }
+byteorder = { version = "1", optional = true }
+rand = { version = "0.9", optional = true }
+tokio-util = { version = "0.7", features = ["codec"], optional = true }
+pin-project = { version = "1", optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["test-util"] }
+
+# `rlpx-pq` (default off, in no release profile): BEP-708 RLPx v5 hybrid handshake, experimental and
+# devnet-only (docs/pq/hybrid-kem.md). It swaps `reth-ecies` for the vendored copy in
+# `src/ecies_pq` (ADR-002 decision 5) and takes ML-KEM-768, X25519 and HKDF from the aws-lc-rs that
+# rustls already links. Every dependency below is already in Cargo.lock: the feature adds edges, no crate.
+[features]
+default = []
+rlpx-pq = [
+    "dep:aws-lc-rs", "dep:aes", "dep:ctr", "dep:hmac", "dep:sha2", "dep:concat-kdf", "dep:byteorder",
+    "dep:rand", "dep:tokio-util", "dep:pin-project", "dep:zeroize", "secp256k1/recovery", "secp256k1/rand",
+]
+# Devnet-only, default off: VOTE/TIMEOUT/SYNC_INFO caps and SyncInfo QC/TC checks follow
+# the PQ limits the node activates for a `pq_devnet` chain spec. No dependency.
+pq-devnet = ["xone-primitives/pq-devnet"]
 
 [[bin]]
 name = "xone-enrtree"

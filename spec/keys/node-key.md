@@ -1,6 +1,6 @@
 # Node key file (`nodekey`) in geth-XDC
 
-Pin: `XDCIndia/go-ethereum` at `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Rust: `crates/xone-signer/src/nodekey.rs`.
+Pin: `XDCIndia/go-ethereum` at `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Rust: `crates/xone-node/src/p2p.rs` (`read_key`), `crates/xone-node/src/services/net.rs` (`load_or_create_key`).
 
 ## Rule
 
@@ -21,7 +21,7 @@ Pin: `XDCIndia/go-ethereum` at `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Rust:
 ## Where xOne differs on purpose
 
 - **No silent regeneration.** xOne creates a key only when the file does not exist (`NotFound`). A file that exists but is unreadable, malformed, or too wide in mode is an error and the file is left untouched. (geth `node/config.go:404-406` regenerates on every error; xOneGo regenerates on a parse failure.) A changed node identity is a visible event, so it needs the operator.
-- **Mode check.** A `nodekey` with bits outside 0600 is refused unless `AllowInsecurePermissions` is passed (logged at `warn`). geth does not check.
+- **Mode check.** A `nodekey` with bits outside 0600 is refused. geth does not check.
 - **Creation.** The key is written to a 0600 temp file in the same directory, synced, then hard-linked to `nodekey`; two racing creators produce one key. The datadir is created with mode 0700 if missing. The instance subdirectory (`name`) is the caller's choice: pass the directory that should hold `nodekey`.
 - Not read: `--nodekeyhex` (a key on a command line is visible in `ps`).
 

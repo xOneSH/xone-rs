@@ -15,7 +15,7 @@ Ratings: **follows** (the practice is in place), **partly** (in place with a nam
 | 5 | "KISS, Keep It Simple, Silly." | partly | 14 product crates, 55,803 src lines; `#![forbid(unsafe_code)]` in all 14 `lib.rs`; dead and duplicate code in `docs/process/ponytail-audit.md` | #206-the unused dependencies issue |
 | 6 | Dogfooding: "Repositories should build easily and cleanly on all of the target environments." | **deviates** | 0 of 111 CI runs succeeded; `fork-table-drift` fails without `GETH_XDC_DEPLOY_KEY`, `miri` hits the 6 h job limit (`.github/workflows/ci.yml:55-89`) | the CI green issue |
 | 7 | "Do not generalize until you absolutely need it." | partly | 46 traits in `crates/*/src`; most have a real and a test implementation; 5 have none (`crates/xone-db/src/lib.rs:68-100`) | the unused storage traits issue |
-| 8 | Experiment: "Go fast, try things out, fail quickly, figure it out" | follows | `spikes/wide-balance/REPORT.md`, `spikes/net/REPORT.md`, `spikes/sdk-leaf/REPORT.md` fed `docs/adr/ADR-002.md` | - |
+| 8 | Experiment: "Go fast, try things out, fail quickly, figure it out" | follows | `docs/research/wide-balance-spike-report.md`, `docs/research/net-spike-report.md`, `docs/research/sdk-leaf-spike-report.md` fed `docs/adr/ADR-002.md` | - |
 | 9 | "Process is the sign of a mature project" ... "it should not be introduced before it's necessary" | partly | Gates, layering and unsafe checks are justified for consensus code (`ci/check-layering.sh`, `docs/assurance/README.md`). All four ADRs are still "Proposed" while the code is built on them (`docs/adr/*.md` line 3); finished spikes still build in the workspace (`Cargo.toml` members) | covered by the ADR-002 integration decision issue; spikes: the default-members issue |
 | 10 | "a part of it has to revert to the experimentation phase." | follows | `labs/pq`, the storage architecture decision issue, `docs/ops/disk-state.md` | - |
 | 11 | "The first vertical slice should be bare bones" with "db, api, networking, ci, testing and linting" | follows | Gate DAG the rebuild audit backlog and gate DAG issue and the phase readiness DAG issue; slices A-E; every layer exists in the tree (`crates/xone-db`, `xone-rpc`, `xone-net`, `ci/`) | - |
@@ -57,8 +57,8 @@ Release binary: 19,430,648 bytes (`target/release/xone`, built 2026-11-13 from t
 ### Dependencies
 
 - Direct external dependencies per crate are small and named in `[workspace.dependencies]` (`Cargo.toml`). The largest sets are in `crates/xone-node/Cargo.toml` (tokio, rustls, webpki-roots, tungstenite, tracing-subscriber, flate2, secp256k1) and `crates/xone-signer/Cargo.toml` (keystore v3 crypto).
-- reth is used only for `reth-ecies` and `reth-network-peers` by git revision (`crates/xone-net/Cargo.toml:19-20`), as `docs/adr/ADR-002.md` decision item 3 says.
-- Duplicates from `cargo tree -d`: `secp256k1` 0.30 (`reth-ecies`, `crates/xone-net`) and 0.31 (`alloy-primitives`); `sha2`/`sha3`/`digest` 0.10 and 0.11 (`k256` 0.13 and `revm-precompile` 43); `getrandom` 0.2, 0.3 and 0.4; `rand` 0.8 and 0.9; `syn` 2 and 3. All come from upstream pins, not from our manifests.
+- reth is used only for `reth-ecies` and `reth-network-peers` by git revision (root `Cargo.toml` `[workspace.dependencies]`, used by `crates/xone-net`), as `docs/adr/ADR-002.md` decision item 3 says.
+- Duplicates from `cargo tree -d`: `secp256k1` 0.33 (workspace, `reth-ecies`, `enr`) and 0.31 (`alloy-primitives`); `sha2`/`sha3`/`digest` 0.10 and 0.11 (`k256` 0.13 and `revm-precompile` 43); `getrandom` 0.2, 0.3 and 0.4; `rand` 0.8 and 0.9; `syn` 2 and 3. All come from upstream pins, not from our manifests.
 - Unused direct dependencies: `serde` in `crates/xone-rpc/Cargo.toml:21`; `alloy-rlp` in `crates/xone-chainspec/Cargo.toml:14` is used only by tests (ponytail audit).
 
 ### Unsafe and FFI

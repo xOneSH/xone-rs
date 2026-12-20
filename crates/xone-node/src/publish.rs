@@ -967,6 +967,16 @@ fn civil(mut secs: u64) -> (u32, u32, u32, u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        /// A name that only starts with `127.` is never loopback; an IP agrees with std.
+        #[test]
+        fn prop_is_loopback_matches_the_address(name in "127\\.[a-z]{1,8}\\.[a-z]{2,4}", a: std::net::Ipv4Addr, b: std::net::Ipv6Addr) {
+            proptest::prop_assert!(!is_loopback(&name));
+            proptest::prop_assert_eq!(is_loopback(&a.to_string()), a.is_loopback());
+            proptest::prop_assert_eq!(is_loopback(&format!("[{b}]")), b.is_loopback());
+        }
+    }
     use std::{
         collections::HashMap,
         io::Write,
@@ -1217,6 +1227,46 @@ mod tests {
         assert!(e.contains("length"), "{e}");
         // the old path refuses this reply outright
         assert!(read_message(&mut reply(7)).is_err());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2))]
+        /// Property: for any archive length past the 64 MiB body cap and any one
+        /// changed length or one changed byte (in the head or in the tail past the cap), the
+        /// streaming verify accepts exactly the true archive.
+        #[test]
+        fn prop_verify_streams_any_archive_past_the_body_cap(
+            extra in 1u64..4096,
+            byte in 0u8..=255,
+            flip in 1u8..=255,
+            short in proptest::prelude::any::<bool>(),
+            tail in proptest::prelude::any::<bool>(),
+            pos in proptest::prelude::any::<u64>(),
+        ) {
+            let n = 64 * 1024 * 1024 + extra;
+            let reply = |b: u8, len: u64| {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                io::Cursor::new(head.into_bytes()).chain(io::repeat(b).take(len))
+            };
+            let cap = 64 * 1024 * 1024;
+            // the true archive with exactly one byte changed at `off`
+            let off = if tail { cap + pos % extra } else { pos % cap };
+            let one_off = || {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n");
+                io::Cursor::new(head.into_bytes())
+                    .chain(io::repeat(byte).take(off))
+                    .chain(io::repeat(byte ^ flip).take(1))
+                    .chain(io::repeat(byte).take(n - off - 1))
+            };
+            let mut h = Sha256::new();
+            io::copy(&mut io::repeat(byte).take(n), &mut h).unwrap();
+            let dig: [u8; 32] = h.finalize().into();
+            let cancel = AtomicBool::new(false);
+            proptest::prop_assert!(verify_body(&mut reply(byte, n), "k", n, &dig, &cancel).is_ok());
+            proptest::prop_assert!(verify_body(&mut one_off(), "k", n, &dig, &cancel).is_err());
+            let want = if short { n - 1 } else { n + 1 };
+            proptest::prop_assert!(verify_body(&mut reply(byte, n), "k", want, &dig, &cancel).is_err());
+        }
     }
 
     #[test]

@@ -6,6 +6,13 @@ Closes #  <!-- or "Refs #" when rows of the issue stay open -->
 |---|---|
 |  |  |
 
+## Ponytail rung
+
+- Rung (1-7, see `docs/process/README.md`):
+- Why no lower rung holds:
+
+A PR with several changes states the highest rung any part reaches and lists the parts that sit on it.
+
 ## Merge danger
 
 - Door: two-way (revert is safe) / one-way (data format, wire, consensus, public API)
@@ -14,6 +21,7 @@ Closes #  <!-- or "Refs #" when rows of the issue stay open -->
 ## Gate (final commit)
 
 ```
+make premerge PYTHON=<python with pytest>   # must end with "premerge: PASS"
 cargo fmt --all --check
 cargo clippy --locked -p <crates> --all-targets -- -D warnings
 cargo test --locked -p <crates> -- --test-threads=1

@@ -14,11 +14,16 @@
 //! Callers are authenticated: by default the service listens on a Unix socket created 0600 in
 //! a directory only its owner can enter, and a loopback TCP listener requires a bearer token
 //! ([`crate::token::BearerToken`]). Only the domains a producing node sends
-//! ([`ALLOWED_DOMAINS`]) are signed; transaction, authorization and p2p domains are refused.
+//! ([`ALLOWED_DOMAINS`]) are signed; `xone/tx-*`, authorization and p2p domains are refused.
 //! The domain is a label, not part of what is signed (the signature must verify over the node's
 //! digest), so any allowed domain signs any digest, `xone/sign-tx` included. Authentication is
 //! the control: whoever reaches the socket, holds the token or holds a client certificate can
 //! sign any transaction.
+//!
+//! With a [`PqKeyBackend`] ([`Custody::with_pq`]) the service also signs the ML-DSA-65 half of a
+//! hybrid V2 vote, timeout or seal (algorithm 2, `crate::remote::PqSignRequest`). Only those three
+//! domains, only an `M'` of the named domain ([`crate::remote::pq_digest`]), and the same fence
+//! ratchet as a classical request: a holder with a stale fence gets neither signature.
 //!
 //! Plain TCP is for loopback. With a server certificate and a client CA ([`tls_server_config`])
 //! the listener speaks TLS and every caller must present a certificate signed by that CA (mTLS).
@@ -39,7 +44,10 @@ use secp256k1::ecdsa::Signature as Secp256k1Sig;
 use serde::Deserialize;
 use xone_primitives::{ecrecover, AlgorithmId, CryptoError, Domain, Signature};
 
-use crate::remote::{domain_from_tag, ENVELOPE_VERSION, HEALTH_PATH, PUBLIC_KEYS_PATH};
+use crate::remote::{
+    domain_from_tag, pq_digest, ENVELOPE_VERSION, HEALTH_PATH, ML_DSA_65, ML_DSA_65_SIG,
+    PQ_DOMAINS, PQ_PUBLIC_KEYS_PATH, PUBLIC_KEYS_PATH,
+};
 use crate::token::BearerToken;
 
 #[cfg(feature = "aws-kms")]
@@ -60,7 +68,6 @@ pub const ALLOWED_DOMAINS: &[Domain] = &[
     Domain::SealV2,
     Domain::VoteV2,
     Domain::TimeoutV2,
-    Domain::SyncInfoV2,
     Domain::SignTx,
 ];
 
@@ -74,12 +81,32 @@ pub const MAX_CONNECTIONS: usize = 32;
 /// Whole-request deadline: a slow sender cannot hold a connection longer than this.
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
+/// After the over-cap 503, the most of the request read and discarded before the close, so
+/// the close does not reset the connection and cut the answer off. Bounded by size and time,
+/// so a client that stalls or sends a large body holds its rejection thread at most this long.
+const BUSY_DRAIN_BYTES: usize = 16 * 1024;
+const BUSY_DRAIN_TIME: Duration = Duration::from_millis(100);
+
+/// Over-cap connections answered 503 at once, each on its own short-lived thread and none
+/// holding a connection slot. With all of them busy, one more over-cap connection is closed
+/// at once without an answer, so the accept loop never waits on a rejection.
+const MAX_REJECTING: usize = 4;
+
 /// A key that signs digests without revealing itself.
 pub trait KeyBackend: Send + Sync {
     /// The XDC address of the key this backend signs with.
     fn address(&self) -> Address;
     /// Raw `r || s` over `digest`; `s` may be high.
     fn sign_rs(&self, digest: &B256) -> Result<[u8; 64], CryptoError>;
+}
+
+/// The ML-DSA-65 role keys of a validator, behind the service. The trait carries no key bytes out.
+pub trait PqKeyBackend: Send + Sync {
+    /// The encoded ML-DSA-65 public key of the role that signs `domain` (one of
+    /// [`crate::remote::PQ_DOMAINS`]), or `None` when this backend holds no key for it.
+    fn public_key(&self, domain: Domain) -> Option<alloy_primitives::Bytes>;
+    /// ML-DSA-65 over `message` (the hybrid `M'`) with the role key of `domain`.
+    fn sign(&self, domain: Domain, message: &[u8]) -> Result<Vec<u8>, CryptoError>;
 }
 
 /// Low-S normalise `rs`, find `v` by recovery and require it to be `want`.
@@ -115,7 +142,7 @@ impl SoftKey {
                 "software keys are refused on chain id {chain_id}; use a hardware backend"
             ));
         }
-        let data = crate::secure_file::read_secret_file(path, None, 4096)
+        let data = crate::secure_file::read_secret_file(path, 4096)
             .map_err(|e| format!("cannot read software key file: {e}"))?;
         let (k, _) = crate::keystore_dir::parse_hex_key(&data).map_err(|e| e.to_string())?;
         crate::LocalSigner::from_key_bytes(&k)
@@ -137,11 +164,15 @@ impl KeyBackend for SoftKey {
     }
 }
 
-/// TLS 1.2/1.3 server config that refuses any client without a certificate chaining to `client_ca`.
+/// Server config under `policy` that refuses any client without a certificate chaining to
+/// `client_ca`. `Policy::Compatible` is TLS 1.2 and 1.3 with every group; `PqOnly` serves TLS 1.3
+/// with `X25519MLKEM768` only and refuses a client without it at the handshake. `Mlkem1024` logs
+/// one warn here, when the first custody listener config of the process is built.
 pub fn tls_server_config(
     cert: &std::path::Path,
     key: &std::path::Path,
     client_ca: &std::path::Path,
+    policy: crate::remote::Policy,
 ) -> Result<Arc<ServerConfig>, String> {
     let mut roots = rustls::RootCertStore::empty();
     for c in crate::remote::load_certs(client_ca)? {
@@ -152,8 +183,7 @@ pub fn tls_server_config(
     let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
         .build()
         .map_err(|e| format!("client CA is not usable: {e}"))?;
-    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
+    let cfg = xone_tls::server_builder(policy)
         .map_err(|e| format!("unsupported TLS versions: {e}"))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(
@@ -161,7 +191,10 @@ pub fn tls_server_config(
             crate::remote::load_key(key, None)?,
         )
         .map(Arc::new)
-        .map_err(|e| format!("server certificate is not usable: {e}"))
+        .map_err(|e| format!("server certificate is not usable: {e}"))?;
+    // At start-up, not at the first session: a listener no client reaches still warns.
+    warn_stand_alone_once!("custody listener", policy);
+    Ok(cfg)
 }
 
 #[derive(Deserialize)]
@@ -171,6 +204,9 @@ struct Envelope {
     domain: String,
     digest: B256,
     fence: u64,
+    /// ML-DSA-65 only: the hybrid `M'` whose keccak256 is `digest`.
+    #[serde(default)]
+    message: Option<alloy_primitives::Bytes>,
 }
 
 fn wall_clock_ms() -> u64 {
@@ -187,6 +223,8 @@ pub struct Custody<B> {
     highest: Mutex<u64>,
     token: Option<BearerToken>,
     now_ms: fn() -> u64,
+    tls_refusals: xone_tls::Refusals,
+    pq: Option<Box<dyn PqKeyBackend>>,
 }
 
 impl<B: KeyBackend> Custody<B> {
@@ -243,7 +281,16 @@ impl<B: KeyBackend> Custody<B> {
             highest: Mutex::new(highest),
             token,
             now_ms,
+            tls_refusals: xone_tls::Refusals::new(),
+            pq: None,
         })
+    }
+
+    /// Also sign the ML-DSA-65 half of hybrid V2 votes, timeouts and seals with `pq`, under the
+    /// same fence as the classical key.
+    pub fn with_pq(mut self, pq: Box<dyn PqKeyBackend>) -> Self {
+        self.pq = Some(pq);
+        self
     }
 
     /// Persist `n` (file, then directory) so a restart cannot lower the fence.
@@ -278,6 +325,24 @@ impl<B: KeyBackend> Custody<B> {
                     self.backend.address()
                 ),
             ),
+            ("GET", PQ_PUBLIC_KEYS_PATH) => match &self.pq {
+                Some(pq) => {
+                    let keys: Vec<String> = PQ_DOMAINS
+                        .iter()
+                        .filter_map(|d| {
+                            pq.public_key(*d).map(|k| {
+                                format!(
+                                    r#"{{"algorithm":{ML_DSA_65},"domain":"{}","publicKey":"{}"}}"#,
+                                    d.tag(),
+                                    hex::encode_prefixed(&k)
+                                )
+                            })
+                        })
+                        .collect();
+                    (200, format!("[{}]", keys.join(",")))
+                }
+                None => (404, err("not_found")),
+            },
             ("POST", "/v1/sign") => self.sign(body),
             _ => (404, err("not_found")),
         }
@@ -287,14 +352,27 @@ impl<B: KeyBackend> Custody<B> {
         let Ok(env) = serde_json::from_slice::<Envelope>(body) else {
             return (400, err("bad_envelope"));
         };
-        if env.version != ENVELOPE_VERSION || env.algorithm != AlgorithmId::Secp256k1Keccak.id() {
-            return (400, err("unsupported_version_or_algorithm"));
-        }
+        let pq = match (env.version, env.algorithm, &self.pq) {
+            (ENVELOPE_VERSION, 1, _) => None,
+            (ENVELOPE_VERSION, ML_DSA_65, Some(pq)) => Some(pq),
+            _ => return (400, err("unsupported_version_or_algorithm")),
+        };
         let Ok(domain) = domain_from_tag(&env.domain) else {
             return (400, err("unknown_domain"));
         };
-        if !ALLOWED_DOMAINS.contains(&domain) {
+        let allowed = match pq {
+            Some(_) => PQ_DOMAINS.contains(&domain),
+            None => ALLOWED_DOMAINS.contains(&domain),
+        };
+        if !allowed {
             return (403, err("domain_not_allowed"));
+        }
+        // An ML-DSA-65 request signs `M'`, which must be of this domain and hash to the digest; a
+        // classical request carries no message.
+        match (pq, &env.message) {
+            (Some(_), Some(m)) if pq_digest(domain, m) == Ok(env.digest) => {}
+            (None, None) => {}
+            _ => return (400, err("bad_message")),
         }
         if env.fence > (self.now_ms)().saturating_add(MAX_FENCE_AHEAD_MS) {
             return (400, err("fence_too_far_ahead"));
@@ -315,6 +393,20 @@ impl<B: KeyBackend> Custody<B> {
                 return (500, err("fence_not_persisted"));
             }
             *highest = env.fence;
+        }
+        if let (Some(pq), Some(m)) = (pq, &env.message) {
+            return match pq.sign(domain, m) {
+                Ok(s) if s.len() == ML_DSA_65_SIG => (
+                    200,
+                    format!(
+                        r#"{{"version":{ENVELOPE_VERSION},"algorithm":{ML_DSA_65},"domain":"{}","digest":"{}","signature":"{}"}}"#,
+                        domain.tag(),
+                        env.digest,
+                        hex::encode_prefixed(&s)
+                    ),
+                ),
+                _ => (500, err("backend_failed")),
+            };
         }
         let sig = self
             .backend
@@ -399,6 +491,8 @@ fn err(code: &str) -> String {
 pub trait Conn: Read + Write + Send + 'static {
     /// Set the read and/or write timeout; `None` leaves that one unchanged.
     fn set_timeouts(&self, read: Option<Duration>, write: Option<Duration>);
+    /// Close the write half, so the peer sees the end of the answer; the default does nothing.
+    fn shutdown_write(&self) {}
 }
 
 impl Conn for TcpStream {
@@ -410,6 +504,9 @@ impl Conn for TcpStream {
             let _ = self.set_write_timeout(write);
         }
     }
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
 }
 
 impl Conn for UnixStream {
@@ -420,6 +517,9 @@ impl Conn for UnixStream {
         if write.is_some() {
             let _ = self.set_write_timeout(write);
         }
+    }
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
     }
 }
 
@@ -460,9 +560,10 @@ fn accept_loop<B: KeyBackend + 'static, S: Conn>(
     mut accept: impl FnMut() -> std::io::Result<S>,
 ) -> std::io::Result<()> {
     let active = Arc::new(AtomicUsize::new(0));
+    let rejecting = Arc::new(AtomicUsize::new(0));
     let mut errors = 0u32;
     loop {
-        let mut s = match accept() {
+        let s = match accept() {
             Ok(s) => {
                 errors = 0;
                 s
@@ -478,12 +579,27 @@ fn accept_loop<B: KeyBackend + 'static, S: Conn>(
         if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             active.fetch_sub(1, Ordering::SeqCst);
             if tls.is_none() {
+                if rejecting.fetch_add(1, Ordering::SeqCst) >= MAX_REJECTING {
+                    rejecting.fetch_sub(1, Ordering::SeqCst);
+                    tracing::warn!(
+                        cap = MAX_CONNECTIONS,
+                        "custody: connection cap reached and rejections busy; closing without an answer"
+                    );
+                    continue;
+                }
                 tracing::warn!(
                     cap = MAX_CONNECTIONS,
                     "custody: connection cap reached; answering 503"
                 );
-                s.set_timeouts(None, Some(Duration::from_millis(100)));
-                let _ = write_response(&mut s, 503, &err("busy"));
+                // The rejection budget, not a connection slot: released when the thread ends,
+                // or right here if it cannot start (the closure, and so the guard, is dropped).
+                let budget = Slot(rejecting.clone());
+                let _ = std::thread::Builder::new()
+                    .name("custody-busy".into())
+                    .spawn(move || {
+                        let _budget = budget;
+                        reject_busy(s);
+                    });
             } else {
                 // No HTTP is possible before a handshake: the caller sees the connection close.
                 tracing::warn!(
@@ -507,7 +623,17 @@ fn accept_loop<B: KeyBackend + 'static, S: Conn>(
     }
 }
 
-/// Releases one connection slot when dropped (also on a panic in the connection thread).
+/// Answer an over-cap connection 503 in one write, close the write half, then drain a bounded
+/// bit of the request so the close does not reset the connection.
+fn reject_busy<S: Conn>(mut s: S) {
+    s.set_timeouts(None, Some(Duration::from_millis(100)));
+    if write_response(&mut s, 503, &err("busy")).is_ok() {
+        s.shutdown_write();
+        drain_briefly(&mut s);
+    }
+}
+
+/// Releases one counted slot when dropped (also on a panic in the thread that holds it).
 struct Slot(Arc<AtomicUsize>);
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -534,6 +660,17 @@ fn serve_conn<B: KeyBackend, S: Conn>(c: &Custody<B>, mut s: S, tls: Option<Arc<
             // through `Deadlined`, so a client that trickles handshake bytes is cut at the
             // same whole-request deadline as a plain one.
             let mut st = StreamOwned::new(conn, Deadlined { inner: s, deadline });
+            // the handshake first, so a refusal is logged with its TLS error
+            while st.conn.is_handshaking() {
+                if let Err(e) = st.conn.complete_io(&mut st.sock) {
+                    // monotonic, not the fence's wall clock: a clock step must not silence the warn
+                    c.tls_refusals
+                        .report("custody listener", &e, xone_tls::monotonic_s());
+                    return;
+                }
+            }
+            static CLASSICAL: xone_tls::WarnOnce = xone_tls::WarnOnce::new(false);
+            xone_tls::report("custody listener", &CLASSICAL, &st.conn);
             let req = read_request_until(&mut st, deadline, |_, _| {});
             if let Some(req) = req {
                 let (status, out) = c.handle_request(&req);
@@ -582,12 +719,34 @@ impl<S: Conn> Write for Deadlined<S> {
     }
 }
 
+/// The whole answer in one write, so a close right after it cannot cut it between pieces.
 fn write_response(s: &mut impl Write, status: u16, out: &str) -> std::io::Result<()> {
-    write!(
-        s,
+    let msg = format!(
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
         out.len()
-    )
+    );
+    s.write_all(msg.as_bytes())?;
+    s.flush()
+}
+
+/// Read and discard what the peer sent, up to [`BUSY_DRAIN_BYTES`] or [`BUSY_DRAIN_TIME`],
+/// whichever comes first, or until it closes.
+fn drain_briefly<S: Conn>(s: &mut S) {
+    let deadline = Instant::now() + BUSY_DRAIN_TIME;
+    let mut buf = [0u8; 4096];
+    let mut left = BUSY_DRAIN_BYTES;
+    while left > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        s.set_timeouts(Some(deadline - now), None);
+        let want = left.min(buf.len());
+        match s.read(&mut buf[..want]) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => left -= n,
+        }
+    }
 }
 
 /// Bind a Unix socket at `path`, mode 0600. The parent directory must be owned by this user
@@ -724,7 +883,7 @@ fn read_request_until<S: Read>(
 mod tests {
     use super::*;
     use crate::remote::{
-        FencingToken, HttpRemoteSigner, RemoteSigner, SignRequest, DEFAULT_TIMEOUT,
+        FencingToken, HttpRemoteSigner, PqSignRequest, RemoteSigner, SignRequest, DEFAULT_TIMEOUT,
     };
     use crate::LocalSigner;
     use xone_primitives::{Domain, Signer};
@@ -845,6 +1004,9 @@ mod tests {
             Domain::Rlpx,
             Domain::Discv4,
             Domain::EnrV4,
+            Domain::PersonalMessage,
+            Domain::TypedData,
+            Domain::SyncInfoV2,
         ] {
             let (st, out) = c.handle(
                 "POST",
@@ -1189,6 +1351,149 @@ mod tests {
         }
     }
 
+    /// R-2: the over-cap answer reads at most a bounded bit of the request before closing: a
+    /// client that stalls mid-request, or sends a large body, still gets the whole 503 at once
+    /// and cannot hold up the accept loop for the next caller.
+    #[test]
+    fn an_over_cap_client_that_stalls_or_floods_cannot_hold_the_accept_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Arc::new(custody(dir.path(), None));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sa = l.local_addr().unwrap();
+        std::thread::spawn(move || serve(c, l));
+        let _idle: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(sa).unwrap())
+            .collect();
+        let t = Instant::now();
+        // stalls: half a request, never finished, never closed
+        let mut stalled = TcpStream::connect(sa).unwrap();
+        stalled
+            .write_all(b"POST /sign HTTP/1.1\r\nContent-Length: 999\r\n\r\n{")
+            .unwrap();
+        stalled
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut out = String::new();
+        let _ = stalled.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 503"), "{out}");
+        assert!(out.ends_with(&err("busy")), "{out}");
+        // floods: a body far over the drain cap, written from another thread
+        let flood = TcpStream::connect(sa).unwrap();
+        let mut w = flood.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let _ = w.write_all(b"POST /sign HTTP/1.1\r\nContent-Length: 4194304\r\n\r\n");
+            let _ = w.write_all(&vec![b'x'; 4 << 20]);
+        });
+        drop(flood);
+        // the next over-cap caller is still answered promptly
+        let mut next = TcpStream::connect(sa).unwrap();
+        next.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        next.write_all(b"GET /upcheck HTTP/1.1\r\n\r\n").unwrap();
+        let mut busy = String::new();
+        let _ = next.read_to_string(&mut busy);
+        assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        writer.join().unwrap();
+    }
+
+    /// An over-cap client that sends half a request and then neither finishes nor closes.
+    fn stalled_client(sa: std::net::SocketAddr) -> TcpStream {
+        let mut s = TcpStream::connect(sa).unwrap();
+        let _ = s.write_all(b"POST /sign HTTP/1.1\r\nContent-Length: 999\r\n\r\n{");
+        // macOS refuses this (EINVAL) once the server has reset the connection; a read then
+        // returns at once anyway
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        s
+    }
+
+    /// GET /upcheck until it is served 200 or `within` has passed; true if it was served.
+    fn served_within(sa: std::net::SocketAddr, within: Duration) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < within {
+            let mut s = TcpStream::connect(sa).unwrap();
+            let _ = s.set_read_timeout(Some(within));
+            let _ = s.write_all(b"GET /upcheck HTTP/1.1\r\n\r\n");
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            if out.starts_with("HTTP/1.1 200") && t.elapsed() < within {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// R-2: rejecting over-cap clients does not hold up the accept loop: a slot freed while
+    /// stalled clients are being rejected serves the next healthy request at once, not after
+    /// one drain deadline per stalled client.
+    #[test]
+    fn a_freed_slot_is_served_while_stalled_rejections_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Arc::new(custody(dir.path(), None));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sa = l.local_addr().unwrap();
+        std::thread::spawn(move || serve(c, l));
+        let mut idle: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(sa).unwrap())
+            .collect();
+        // let the server take every slot before the over-cap clients arrive
+        std::thread::sleep(Duration::from_millis(50));
+        let mut stalled: Vec<TcpStream> = (0..8).map(|_| stalled_client(sa)).collect();
+        // the first one is being rejected now
+        let mut first = String::new();
+        let _ = stalled[0].read_to_string(&mut first);
+        assert!(first.starts_with("HTTP/1.1 503"), "{first}");
+        std::thread::sleep(Duration::from_millis(20));
+        drop(idle.pop());
+        // 8 stalled rejections in a row on the accept loop would take 8 x BUSY_DRAIN_TIME
+        assert!(
+            served_within(sa, BUSY_DRAIN_TIME * 3),
+            "a freed slot sat idle behind stalled rejections"
+        );
+    }
+
+    /// R-2: with every rejection thread busy, further over-cap connections are closed at once
+    /// without an answer, and the accept loop keeps accepting.
+    #[test]
+    fn a_full_rejection_budget_closes_extra_connections_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Arc::new(custody(dir.path(), None));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sa = l.local_addr().unwrap();
+        std::thread::spawn(move || serve(c, l));
+        let mut idle: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(sa).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(50));
+        let t = Instant::now();
+        let n = MAX_REJECTING * 4;
+        let mut stalled: Vec<TcpStream> = (0..n).map(|_| stalled_client(sa)).collect();
+        let (mut answered, mut closed) = (0, 0);
+        // every client stays open, so each answered one is drained for the full deadline
+        for s in &mut stalled {
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            if out.starts_with("HTTP/1.1 503") {
+                answered += 1;
+            } else {
+                assert!(out.is_empty(), "{out}");
+                closed += 1;
+            }
+        }
+        assert!(
+            answered >= 1 && closed >= 1,
+            "{answered} answered, {closed} closed"
+        );
+        // one at a time on the accept loop this would take n x BUSY_DRAIN_TIME
+        assert!(
+            t.elapsed() < BUSY_DRAIN_TIME * 4,
+            "{n} over-cap connections took {:?}",
+            t.elapsed()
+        );
+        drop(idle.pop());
+        assert!(served_within(sa, Duration::from_secs(2)));
+    }
+
     /// R-2: a sender that never finishes its request is cut at the whole-request deadline,
     /// even if it trickles a byte at a time.
     #[test]
@@ -1285,6 +1590,7 @@ mod tests {
             p("server.pem").as_ref(),
             p("server.key").as_ref(),
             p("ca.pem").as_ref(),
+            crate::remote::Policy::default(),
         )
         .unwrap();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1328,6 +1634,245 @@ mod tests {
             .is_err());
     }
 
+    /// The group and version a handshake negotiated, or its error.
+    type Negotiated = Result<(rustls::NamedGroup, rustls::ProtocolVersion), String>;
+
+    /// What a raw mTLS client negotiates with the custody listener under `server`: the group and
+    /// version, or the handshake error. `client` narrows the client's groups and versions.
+    fn custody_handshake(
+        server: crate::remote::Policy,
+        client_groups: &[rustls::NamedGroup],
+        client_versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Negotiated {
+        custody_handshake_on(server, client_groups, client_versions).0
+    }
+
+    /// [`custody_handshake`], with the listener's own custody, to read its refusal log.
+    fn custody_handshake_on(
+        server: crate::remote::Policy,
+        client_groups: &[rustls::NamedGroup],
+        client_versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> (Negotiated, Arc<Custody<Soft>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = mint(dir.path());
+        let key = LocalSigner::from_dev_seed("custody-tls-policy").unwrap();
+        let st = tempfile::tempdir().unwrap();
+        let c = Arc::new(Custody::open(Soft(key, false), st.path()).unwrap());
+        let cfg = tls_server_config(
+            p("server.pem").as_ref(),
+            p("server.key").as_ref(),
+            p("ca.pem").as_ref(),
+            server,
+        )
+        .unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sa = l.local_addr().unwrap();
+        let served = Arc::clone(&c);
+        std::thread::spawn(move || serve_tls(served, l, Some(cfg)));
+        let mut roots = rustls::RootCertStore::empty();
+        for c in crate::remote::load_certs(p("ca.pem").as_ref()).unwrap() {
+            roots.add(c).unwrap();
+        }
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider
+            .kx_groups
+            .push(rustls::crypto::aws_lc_rs::kx_group::MLKEM1024);
+        provider
+            .kx_groups
+            .retain(|g| client_groups.contains(&g.name()));
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(client_versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                crate::remote::load_certs(p("client.pem").as_ref()).unwrap(),
+                crate::remote::load_key(p("client.key").as_ref(), None).unwrap(),
+            )
+            .unwrap();
+        let mut conn = rustls::ClientConnection::new(
+            Arc::new(cfg),
+            rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap(),
+        )
+        .unwrap();
+        let mut tcp = TcpStream::connect(sa).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        while conn.is_handshaking() {
+            if let Err(e) = conn.complete_io(&mut tcp) {
+                return (Err(e.to_string()), c);
+            }
+        }
+        let got = (
+            conn.negotiated_key_exchange_group().unwrap().name(),
+            conn.protocol_version().unwrap(),
+        );
+        (Ok(got), c)
+    }
+
+    /// The listener's policy picks what a client can negotiate. The default still serves a
+    /// classical-only client (X25519) and a TLS 1.2 one; `Tls13` drops TLS 1.2; `PqOnly` refuses
+    /// every client without `X25519MLKEM768`.
+    #[test]
+    fn the_custody_listener_applies_its_tls_policy() {
+        use crate::remote::Policy;
+        use rustls::{version::TLS12, version::TLS13, NamedGroup as G, ProtocolVersion as V};
+        let all = [G::X25519MLKEM768, G::X25519, G::secp256r1, G::secp384r1];
+        let classical = [G::X25519];
+        let both = [&TLS13, &TLS12];
+        assert_eq!(
+            custody_handshake(Policy::Compatible, &all, &both),
+            Ok((G::X25519MLKEM768, V::TLSv1_3))
+        );
+        assert_eq!(
+            custody_handshake(Policy::Compatible, &classical, &both),
+            Ok((G::X25519, V::TLSv1_3)),
+            "the default falls back to X25519 for a classical-only client"
+        );
+        assert_eq!(
+            custody_handshake(Policy::Compatible, &all, &[&TLS12]).map(|r| r.1),
+            Ok(V::TLSv1_2)
+        );
+        // the listener refused with this TLS alert, not a connect, timeout or certificate error
+        let refused = |r: &Result<_, String>, alert: &str| {
+            r.as_ref()
+                .err()
+                .and_then(|e| e.strip_prefix("received fatal alert: "))
+                == Some(alert)
+        };
+        // this listener's own log counts its refusal; the server thread logs right after it
+        // writes the alert
+        let logged = |c: &Custody<Soft>| {
+            (0..100).any(|_| {
+                let n = c.tls_refusals.count();
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                n == 1
+            })
+        };
+        let (r, c) = custody_handshake_on(Policy::Tls13, &all, &[&TLS12]);
+        assert!(refused(&r, "ProtocolVersion"), "{r:?}");
+        assert!(logged(&c), "the listener logs the refused handshake");
+        assert_eq!(
+            custody_handshake(Policy::Tls13, &classical, &both),
+            Ok((G::X25519, V::TLSv1_3))
+        );
+        assert_eq!(
+            custody_handshake(Policy::PqOnly, &all, &both),
+            Ok((G::X25519MLKEM768, V::TLSv1_3))
+        );
+        let (r, c) = custody_handshake_on(Policy::PqOnly, &classical, &both);
+        assert!(
+            refused(&r, "HandshakeFailure"),
+            "pq-only refuses a client without the hybrid group: {r:?}"
+        );
+        assert!(logged(&c));
+        let (r, c) = custody_handshake_on(Policy::PqOnly, &all, &[&TLS12]);
+        assert!(refused(&r, "ProtocolVersion"), "{r:?}");
+        assert!(logged(&c));
+    }
+
+    /// `--tls-policy mlkem1024`: the listener negotiates `MLKEM1024` with a client that offers it and
+    /// refuses a classical-only client and the default client (hybrid plus classical groups).
+    #[test]
+    fn the_custody_mlkem1024_listener_negotiates_it_and_refuses_the_rest() {
+        use crate::remote::Policy;
+        use rustls::{version::TLS13, NamedGroup as G, ProtocolVersion as V};
+        let all = [G::X25519MLKEM768, G::X25519, G::secp256r1, G::secp384r1];
+        assert_eq!(
+            custody_handshake(Policy::Mlkem1024, &[G::MLKEM1024], &[&TLS13]),
+            Ok((G::MLKEM1024, V::TLSv1_3))
+        );
+        for offered in [&[G::X25519][..], &all[..]] {
+            let r = custody_handshake(Policy::Mlkem1024, offered, &[&TLS13]);
+            assert_eq!(
+                r.as_ref().err().map(String::as_str),
+                Some("received fatal alert: HandshakeFailure"),
+                "{offered:?}: {r:?}"
+            );
+        }
+    }
+
+    const STAND_ALONE_WARN: &str = "configured with MLKEM1024 alone";
+
+    /// What building one custody listener config under `policy` logs.
+    fn custody_build_log(dir: &Path, policy: crate::remote::Policy) -> String {
+        let p = |n: &str| dir.join(n);
+        crate::logged_by(|| {
+            tls_server_config(&p("server.pem"), &p("server.key"), &p("ca.pem"), policy).unwrap();
+        })
+    }
+
+    /// What building one remote-signer client under `policy` logs.
+    fn remote_build_log(policy: crate::remote::Policy) -> String {
+        crate::logged_by(|| {
+            let tls = crate::remote::TlsOptions {
+                policy,
+                ..Default::default()
+            };
+            crate::remote::client_config(&tls).unwrap();
+        })
+    }
+
+    /// `--tls-policy mlkem1024` warns when the listener config is built, before any client connects,
+    /// and a second listener of the same process does not warn again; the other policies do not
+    /// warn.
+    #[test]
+    fn the_custody_mlkem1024_listener_warns_once_at_start_up_without_a_handshake() {
+        use crate::remote::Policy;
+        let dir = tempfile::tempdir().unwrap();
+        let _ = mint(dir.path());
+        for policy in [Policy::Compatible, Policy::Tls13, Policy::PqOnly] {
+            let log = custody_build_log(dir.path(), policy);
+            assert!(!log.contains("MLKEM1024"), "{policy:?}: {log}");
+        }
+        let first = custody_build_log(dir.path(), Policy::Mlkem1024);
+        assert!(first.contains("WARN"), "{first}");
+        assert!(first.contains(STAND_ALONE_WARN), "{first}");
+        assert!(first.contains("custody listener"), "{first}");
+        let second = custody_build_log(dir.path(), Policy::Mlkem1024);
+        let both = format!("{first}{second}");
+        assert_eq!(both.matches(STAND_ALONE_WARN).count(), 1, "{both}");
+    }
+
+    /// Each endpoint kind has its own stand-alone latch: a custody listener and a remote-signer
+    /// client in one process warn once each, whichever is built first, and building more of
+    /// either kind adds no warn. Each order runs on a thread of its own, so it starts with fresh
+    /// latches.
+    #[test]
+    fn one_kinds_mlkem1024_warn_does_not_suppress_the_others() {
+        use crate::remote::Policy::Mlkem1024;
+        for custody_first in [true, false] {
+            std::thread::spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let _ = mint(dir.path());
+                let custody = || custody_build_log(dir.path(), Mlkem1024);
+                let remote = || remote_build_log(Mlkem1024);
+                let log = if custody_first {
+                    [custody(), remote(), custody(), remote()].concat()
+                } else {
+                    [remote(), custody(), remote(), custody()].concat()
+                };
+                let kind = |name: &str| {
+                    log.lines()
+                        .filter(|l| l.contains(STAND_ALONE_WARN) && l.contains(name))
+                        .count()
+                };
+                assert_eq!(
+                    kind("custody listener"),
+                    1,
+                    "custody first {custody_first}: {log}"
+                );
+                assert_eq!(
+                    kind("remote signer"),
+                    1,
+                    "custody first {custody_first}: {log}"
+                );
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
     #[test]
     fn software_key_is_refused_on_mainnets() {
         let d = tempfile::tempdir().unwrap();
@@ -1354,6 +1899,7 @@ mod tests {
             p("server.pem").as_ref(),
             p("server.key").as_ref(),
             p("ca.pem").as_ref(),
+            crate::remote::Policy::default(),
         )
         .unwrap();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1428,5 +1974,184 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// A stand-in ML-DSA-65 backend: the signature is keccak256 of the message repeated to 3,309
+    /// bytes, so a test sees which bytes were signed. It holds no seal key. Real ML-DSA-65 over
+    /// this envelope is checked in xone-consensus (`tests/pq_remote_signer.rs`).
+    struct FakePq;
+    impl PqKeyBackend for FakePq {
+        fn public_key(&self, domain: Domain) -> Option<alloy_primitives::Bytes> {
+            let b = 7 + u8::from(domain == Domain::TimeoutV2);
+            (domain != Domain::SealV2).then(|| vec![b; crate::remote::ML_DSA_65_PK].into())
+        }
+        fn sign(&self, _: Domain, m: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            let h = alloy_primitives::keccak256(m);
+            Ok(h.iter().copied().cycle().take(ML_DSA_65_SIG).collect())
+        }
+    }
+
+    fn pq_custody(dir: &Path) -> Custody<Soft> {
+        custody(dir, None).with_pq(Box::new(FakePq))
+    }
+
+    fn msg(domain: Domain) -> Vec<u8> {
+        xone_primitives::hybrid_message(domain, 1, ML_DSA_65, b"payload")
+    }
+
+    fn pq_body(domain: Domain, message: &[u8], digest: B256, fence: u64) -> String {
+        format!(
+            r#"{{"version":1,"algorithm":2,"domain":"{}","digest":"{}","fence":{fence},"message":"{}"}}"#,
+            domain.tag(),
+            digest,
+            hex::encode_prefixed(message)
+        )
+    }
+
+    fn pq_ok(domain: Domain, fence: u64) -> String {
+        let m = msg(domain);
+        pq_body(domain, &m, alloy_primitives::keccak256(&m), fence)
+    }
+
+    /// An ML-DSA-65 request is signed only on the hybrid V2 domains, only for an `M'` of the named
+    /// domain that hashes to the digest, and only by a service with a PQ backend. A classical
+    /// request with a message is refused.
+    #[test]
+    fn ml_dsa_requests_sign_only_their_own_message_on_the_v2_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = custody(dir.path(), None);
+        let (st, out) = plain.handle("POST", "/v1/sign", pq_ok(Domain::VoteV2, 1).as_bytes());
+        assert_eq!(
+            (st, out.as_str()),
+            (400, r#"{"error":"unsupported_version_or_algorithm"}"#)
+        );
+        assert_eq!(plain.handle("GET", PQ_PUBLIC_KEYS_PATH, b"").0, 404);
+        let dir = tempfile::tempdir().unwrap();
+        let c = pq_custody(dir.path());
+        for d in PQ_DOMAINS {
+            let (st, out) = c.handle("POST", "/v1/sign", pq_ok(d, 1).as_bytes());
+            assert_eq!(st, 200, "{d:?} {out}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["algorithm"], 2);
+            assert_eq!(v["domain"], d.tag());
+            let sig = hex::decode(v["signature"].as_str().unwrap()).unwrap();
+            assert_eq!(sig.len(), ML_DSA_65_SIG);
+            assert_eq!(sig[..32], alloy_primitives::keccak256(msg(d))[..]);
+        }
+        for d in [
+            Domain::SealV1,
+            Domain::ValidatorV1,
+            Domain::SignTx,
+            Domain::TxTyped,
+        ] {
+            let m = msg(d);
+            let (st, out) = c.handle(
+                "POST",
+                "/v1/sign",
+                pq_body(d, &m, alloy_primitives::keccak256(&m), 1).as_bytes(),
+            );
+            assert_eq!(
+                (st, out.as_str()),
+                (403, r#"{"error":"domain_not_allowed"}"#),
+                "{d:?}"
+            );
+        }
+        let vote = msg(Domain::VoteV2);
+        let long = [vote.clone(), vec![0; crate::remote::MAX_PQ_MESSAGE]].concat();
+        let bad = [
+            // the bytes of a vote under the timeout domain
+            pq_body(
+                Domain::TimeoutV2,
+                &vote,
+                alloy_primitives::keccak256(&vote),
+                1,
+            ),
+            // a digest of other bytes
+            pq_body(Domain::VoteV2, &vote, B256::repeat_byte(1), 1),
+            // over the size cap
+            pq_body(Domain::VoteV2, &long, alloy_primitives::keccak256(&long), 1),
+            // no message at all
+            body(Domain::VoteV2, B256::ZERO, 1).replace(r#""algorithm":1"#, r#""algorithm":2"#),
+            // a classical request that carries a message
+            pq_ok(Domain::VoteV2, 1).replace(r#""algorithm":2"#, r#""algorithm":1"#),
+        ];
+        for b in bad {
+            let (st, out) = c.handle("POST", "/v1/sign", b.as_bytes());
+            assert_eq!(
+                (st, out.as_str()),
+                (400, r#"{"error":"bad_message"}"#),
+                "{b}"
+            );
+        }
+    }
+
+    /// One fence for both algorithms: a holder whose fence is stale gets neither signature, and a
+    /// restarted service keeps refusing it.
+    #[test]
+    fn one_fence_ratchets_both_algorithms_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = pq_custody(dir.path());
+        assert_eq!(
+            c.handle("POST", "/v1/sign", pq_ok(Domain::VoteV2, 7).as_bytes())
+                .0,
+            200
+        );
+        let stale = c.handle(
+            "POST",
+            "/v1/sign",
+            body(Domain::VoteV2, B256::ZERO, 6).as_bytes(),
+        );
+        assert_eq!(stale.0, 409, "{}", stale.1);
+        assert_eq!(
+            c.handle("POST", "/v1/sign", pq_ok(Domain::SealV2, 6).as_bytes())
+                .0,
+            409
+        );
+        drop(c);
+        let c = pq_custody(dir.path());
+        assert_eq!(
+            c.handle("POST", "/v1/sign", pq_ok(Domain::TimeoutV2, 6).as_bytes())
+                .0,
+            409
+        );
+        assert_eq!(
+            c.handle("POST", "/v1/sign", pq_ok(Domain::TimeoutV2, 7).as_bytes())
+                .0,
+            200
+        );
+    }
+
+    /// The real client reads the role keys the service holds and gets an ML-DSA-65 signature
+    /// through it; against a classical-only service it reads no keys and is refused.
+    #[test]
+    fn the_client_reads_pq_keys_and_signs_through_the_service() {
+        let serve_one = |c: Custody<Soft>| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1/sign", l.local_addr().unwrap());
+            let c = Arc::new(c);
+            std::thread::spawn(move || serve(c, l));
+            HttpRemoteSigner::new(&url, DEFAULT_TIMEOUT, 0, None).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let client = serve_one(pq_custody(dir.path()));
+        let keys = client.pq_public_keys().unwrap();
+        assert_eq!(
+            keys.iter().map(|(d, k)| (*d, k[0])).collect::<Vec<_>>(),
+            [(Domain::VoteV2, 7), (Domain::TimeoutV2, 8)]
+        );
+        let req = PqSignRequest {
+            domain: Domain::VoteV2,
+            message: msg(Domain::VoteV2).into(),
+            fence: FencingToken(3),
+        };
+        let sig = client.sign_pq(&req).unwrap();
+        assert_eq!(sig[..32], alloy_primitives::keccak256(&req.message)[..]);
+        let dir = tempfile::tempdir().unwrap();
+        let plain = serve_one(custody(dir.path(), None));
+        assert_eq!(plain.pq_public_keys().unwrap(), []);
+        assert_eq!(
+            plain.sign_pq(&req).unwrap_err(),
+            crate::remote::Refusal::Http(400)
+        );
     }
 }

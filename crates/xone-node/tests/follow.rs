@@ -48,7 +48,7 @@ fn serve_as(
 ) {
     rt.spawn(async move {
         while let Some(ev) = rx.recv().await {
-            let Event::Message { peer, msg } = ev else {
+            let Event::Message { peer, msg, .. } = ev else {
                 continue;
             };
             let reply = match msg {
@@ -147,7 +147,7 @@ fn twenty_vector_blocks_through_net_and_chain_services() {
     let mut pc = PeersConfig::new("fake", 51, built.core.genesis);
     pc.head = blocks[20].header.hash();
     pc.td = U256::from(1_000_000u64);
-    let key = secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap();
     let (fake, rx) = Peers::new(pc, key);
     serve(&rt, blocks.clone(), fake.clone(), rx);
     let (a, b) = tokio::io::duplex(1 << 20);
@@ -171,6 +171,11 @@ fn twenty_vector_blocks_through_net_and_chain_services() {
     assert_eq!(built.core.head(), (20, want));
 
     // the roots, recomputed here from what the node holds, equal the header's
+    // store first, then the history guard (lock order)
+    let state = built
+        .core
+        .chain
+        .with_store(|s| flat_root(s.head_flat().unwrap()));
     let h = built.core.hist.read();
     let tip = h.tip();
     assert_eq!(
@@ -181,7 +186,6 @@ fn twenty_vector_blocks_through_net_and_chain_services() {
         tip.header.tx_root,
         ordered_trie_root_encoded(&tip.body.transactions)
     );
-    let state = built.core.chain.with_store(|s| flat_root(s.head_flat()));
     assert_eq!(state, tip.header.state_root);
     let txs: usize = h.blocks.iter().map(|b| b.body.transactions.len()).sum();
     drop(h);
@@ -209,7 +213,8 @@ fn discovery_pings_the_boot_node() {
     let boot = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     boot.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let boot_id = xone_net::rlpx::peer_id(&secp256k1::SecretKey::from_slice(&[9u8; 32]).unwrap());
+    let boot_id =
+        xone_net::rlpx::peer_id(&secp256k1::SecretKey::from_secret_bytes([9u8; 32]).unwrap());
     let dir = scratch("disc");
     let mut cfg = test_config();
     cfg.set("apothem", "true").unwrap();
@@ -270,7 +275,7 @@ fn an_echo_only_peer_does_not_confirm_caught_up() {
     let mut pc = PeersConfig::new("fake", 51, built.core.genesis);
     pc.head = blocks[20].header.hash();
     pc.td = U256::from(1_000_000u64);
-    let key = secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap();
     let (fake, rx) = Peers::new(pc, key);
     // it holds only the genesis block: every header poll is answered with our own head alone
     serve(&rt, Arc::new(blocks[..1].to_vec()), fake.clone(), rx);
@@ -319,7 +324,7 @@ fn with_fake_peer(
     let mut pc = PeersConfig::new("fake", 51, built.core.genesis);
     pc.head = blocks[blocks.len() - 1].header.hash();
     pc.td = U256::from(1_000_000u64);
-    let key = secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap();
     let (fake, mut rx) = Peers::new(pc, key);
     // the answers of our node to the fake peer's own requests are tapped; the rest goes on to `serve_as`
     let (tap, replies) = tokio::sync::mpsc::unbounded_channel();
@@ -564,7 +569,7 @@ fn live_old_bodies() {
     // the node id: the signer of the Pong
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let key = secp256k1::SecretKey::from_slice(&[11u8; 32]).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes([11u8; 32]).unwrap();
     let ep = |a: std::net::SocketAddr| Endpoint::new(a, a.port());
     let expiration = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -592,7 +597,10 @@ fn live_old_bodies() {
     let rt = Runtime::new().unwrap();
     let mut pc = PeersConfig::new("xone-xb36-probe", spec.chain_id, genesis_hash);
     pc.td = U256::from(1u64);
-    let (me, mut rx) = Peers::new(pc, secp256k1::SecretKey::from_slice(&[12u8; 32]).unwrap());
+    let (me, mut rx) = Peers::new(
+        pc,
+        secp256k1::SecretKey::from_secret_bytes([12u8; 32]).unwrap(),
+    );
     let version = rt.block_on(async {
         me.dial(addr, node_id).await.expect("dial and handshake");
         loop {
@@ -761,7 +769,7 @@ fn a_vote_for_a_sibling_of_the_head_fetches_it_by_hash_once() {
     let mut pc = PeersConfig::new("fake", 4747, built.core.genesis);
     pc.head = sib;
     pc.td = U256::from(1_000_000u64);
-    let key = secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap();
     let (fake, mut rx) = Peers::new(pc, key);
     // what the node asks of the peer for the sibling, by hash
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));

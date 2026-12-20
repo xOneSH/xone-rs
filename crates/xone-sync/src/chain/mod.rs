@@ -22,6 +22,7 @@ pub mod fork_choice;
 pub mod held;
 pub mod insert;
 pub mod invalid;
+pub mod lock_rank;
 pub mod pipeline;
 pub mod reorg;
 pub mod resume;
@@ -138,18 +139,21 @@ pub struct Reader<'a, S> {
 
 impl<S: Store> ChainRead for Reader<'_, S> {
     fn header(&self, hash: B256) -> Option<Header> {
+        lock_rank::assert_store_before_history();
         self.store
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .header(hash)
     }
     fn canonical_hash(&self, number: u64) -> Option<B256> {
+        lock_rank::assert_store_before_history();
         self.store
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .canonical_hash(number)
     }
     fn with_state(&self, hash: B256, f: &mut dyn FnMut(&dyn StateRead)) -> Result<(), Missing> {
+        lock_rank::assert_store_before_history();
         let g = self.store.read().unwrap_or_else(PoisonError::into_inner);
         let before = g.state_read_failures();
         let view = g.state_at(hash)?;
@@ -263,11 +267,7 @@ impl<S: Store, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
 
     /// True when the V2 rules apply to `number` (geth `keepsV2Head`: above the switch block).
     pub fn is_v2(&self, number: u64) -> bool {
-        self.spec
-            .xdpos
-            .v2
-            .as_ref()
-            .is_some_and(|v| number > v.switch_block)
+        self.spec.xdpos.is_v2(number)
     }
 
     /// Runs `f` on the store under the read lock (checkpoints, rows, test inspection).
@@ -280,12 +280,34 @@ impl<S: Store, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
         self.store.try_read().ok().map(|s| f(&s))
     }
 
-    /// Runs `f` on the store under the import lock and the write lock: the one writer that is not an
-    /// import (minimal-mode pruning). No import runs while it does.
+    /// Flushes queued commits and runs `f` under the import and store write locks.
+    /// This serializes external store writes, including pruning, history backfill,
+    /// Engine API tags, witness storage, and pending payload bytecode eviction, with imports.
     pub fn with_store_mut<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
         let _g = self.import.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = self.flush_pipeline();
         f(&mut self.wr())
+    }
+
+    /// [`Self::with_store_mut`] that waits for no lock: `None`, and `f` not run, when the import
+    /// lock, a block commit in flight, the writers' gate or the store lock (a reader or a writer)
+    /// is busy. For work that can be left to a later call (the prune and freeze after an import).
+    pub fn try_with_store_mut<R>(&self, f: impl FnOnce(&mut S) -> R) -> Option<R> {
+        let _g = match self.import.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        // every insert flushes its commit before it lets the import lock go: one in flight here
+        // belongs to a run still being staged, and waiting for it is waiting for its store write
+        if self
+            .started_pipeline()
+            .is_some_and(|p| p.inflight_header().is_some())
+        {
+            return None;
+        }
+        let mut g = self.try_wr()?;
+        Some(f(&mut g))
     }
 
     /// The store, for the owner of the chain between calls (arming a test store, inspecting it).
@@ -319,16 +341,38 @@ impl<S: Store, E: BlockExecutor, H: HeaderCheck> Chain<S, E, H> {
     }
 
     pub(crate) fn rd(&self) -> RwLockReadGuard<'_, S> {
+        lock_rank::assert_store_before_history();
         self.store.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn wr(&self) -> WriteGuard<'_, S> {
+        lock_rank::assert_store_before_history();
         let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         WriteGuard {
             g: self.store.write().unwrap_or_else(PoisonError::into_inner),
             _gate: gate,
             committed_cache: self.committed_cache.as_ref(),
         }
+    }
+
+    /// [`Self::wr`] that waits for nothing: `None` when the gate or the store lock is busy.
+    fn try_wr(&self) -> Option<WriteGuard<'_, S>> {
+        lock_rank::assert_store_before_history();
+        let gate = match self.gate.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let g = match self.store.try_write() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(WriteGuard {
+            g,
+            _gate: gate,
+            committed_cache: self.committed_cache.as_ref(),
+        })
     }
 
     /// (blocks executed over a block in flight, of them run again on the committed parent).

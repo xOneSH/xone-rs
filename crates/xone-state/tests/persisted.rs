@@ -41,6 +41,22 @@ impl MapRows {
     fn all(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
         self.0.lock().unwrap().clone()
     }
+
+    /// Flips one byte of one row whose key starts with `prefix`.
+    fn flip_one(&self, prefix: &[u8]) -> bool {
+        let mut m = self.0.lock().unwrap();
+        let Some(k) = m.keys().find(|k| k.starts_with(prefix)).cloned() else {
+            return false;
+        };
+        let Some(v) = m.get_mut(&k) else {
+            return false;
+        };
+        let Some(b) = v.first_mut() else {
+            return false;
+        };
+        *b ^= 0xff;
+        true
+    }
 }
 
 /// Keys that share long prefixes (so there are extensions, deep branches and collapses).
@@ -144,10 +160,11 @@ fn assert_no_dual_layout(rows: &BTreeMap<Vec<u8>, Vec<u8>>) {
     }
 }
 
-fn run(ops: Vec<Op>, depth: usize) {
+fn run(ops: Vec<Op>, depth: usize, cache: usize) {
     let rows = Arc::new(MapRows::default());
-    let mut t =
-        StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH).with_prune_depth(depth);
+    let mut t = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH)
+        .with_prune_depth(depth)
+        .with_trie_cache(cache);
     let mut mem = StateTrie::default();
     let mut flat = MemFlat::default();
     let mut stack: Vec<HashedDiff> = Vec::new();
@@ -206,7 +223,9 @@ fn run(ops: Vec<Op>, depth: usize) {
                 }
             }
             Op::Restart => {
-                t = StateTrie::persisted(rows.clone(), root).with_prune_depth(depth);
+                t = StateTrie::persisted(rows.clone(), root)
+                    .with_prune_depth(depth)
+                    .with_trie_cache(cache);
             }
         }
         assert_eq!(root, flat_root(&flat), "root equals the whole-table root");
@@ -214,6 +233,11 @@ fn run(ops: Vec<Op>, depth: usize) {
         rows.apply(&f);
         t.finish();
         assert!(!t.failed());
+        let (bound, walked) = (t.trie_cache().1, t.trie_cache_walked());
+        assert!(
+            walked <= bound && bound <= cache,
+            "the kept tries ({walked} bytes walked, {bound} counted) stay within {cache}"
+        );
         let have = rows.all();
         let want = fresh_rows(&flat);
         assert_no_dual_layout(&have);
@@ -226,9 +250,13 @@ proptest! {
 
     #[test]
     fn persisted_trie_equals_in_memory_trie(ops in prop::collection::vec(op(), 1..20)) {
-        run(ops.clone(), 0); // every node but the root is a stub after each flush
-        run(ops.clone(), 2);
-        run(ops, 5);
+        run(ops.clone(), 0, 0); // every node but the root is a stub after each flush
+        run(ops.clone(), 2, 0);
+        run(ops.clone(), 5, 0);
+        // storage tries kept across flushes: all of them, then a bound that evicts
+        run(ops.clone(), 5, usize::MAX);
+        run(ops.clone(), 0, usize::MAX);
+        run(ops, 5, 2_000);
     }
 }
 
@@ -307,6 +335,81 @@ fn packed_flush_drops_legacy_rows_and_survives_restart() {
     restarted.finish();
     assert_no_dual_layout(&rows.all());
     let _ = root;
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+
+    /// As a property: legacy-layout rows planted at any subset of packed positions are
+    /// gone after the next flush, whatever the flush rewrites or drops, and the row set is that
+    /// of a trie built in one go.
+    #[test]
+    fn a_flush_deletes_every_planted_legacy_row(
+        first in prop::collection::btree_map((0u8..8, 0u8..8, 0u8..8), 1u64..100, 2..24),
+        extra in prop::collection::btree_map((0u8..8, 0u8..8, 0u8..8), 100u64..200, 0..12),
+        drop_mask in any::<u32>(),
+        plant in prop::collection::vec(any::<prop::sample::Index>(), 1..6),
+    ) {
+        let rows = Arc::new(MapRows::default());
+        let mut t = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH).with_prune_depth(0);
+        let mut state: BTreeMap<B256, Account> = BTreeMap::new();
+        let mut accounts = BTreeMap::new();
+        for ((a, b, c), n) in &first {
+            accounts.insert(key(*a, *b, *c), Some(acc(*n)));
+            state.insert(key(*a, *b, *c), acc(*n));
+        }
+        t.apply(&accounts, &BTreeMap::new());
+        rows.apply(&t.collect());
+        t.finish();
+        let mut planted = Vec::new();
+        {
+            let mut m = rows.0.lock().unwrap();
+            let packed: Vec<_> = m.keys().filter(|k| pathpack::is_packed(k) && k.len() > 2).cloned().collect();
+            prop_assume!(!packed.is_empty());
+            for i in &plant {
+                let k = &packed[i.index(packed.len())];
+                let (prefix, nibs) = pathpack::unpack_packed(k).expect("packed");
+                let legacy = pathpack::legacy_key(&prefix, &nibs);
+                let val = m.get(k).expect("row").clone();
+                m.insert(legacy.clone(), val);
+                planted.push(legacy);
+            }
+        }
+        // every first account is rewritten (new value) or dropped, so every position the plant
+        // sits on is rewritten or dropped; the legacy row must go with it
+        let mut next = BTreeMap::new();
+        for (i, ((a, b, c), n)) in first.iter().enumerate() {
+            let k = key(*a, *b, *c);
+            if drop_mask >> (i % 32) & 1 == 1 {
+                next.insert(k, None);
+                state.remove(&k);
+            } else {
+                next.insert(k, Some(acc(n + 500)));
+                state.insert(k, acc(n + 500));
+            }
+        }
+        for ((a, b, c), n) in &extra {
+            next.insert(key(*a, *b, *c), Some(acc(*n)));
+            state.insert(key(*a, *b, *c), acc(*n));
+        }
+        t.apply(&next, &BTreeMap::new());
+        rows.apply(&t.collect());
+        t.finish();
+        let have = rows.all();
+        assert_no_dual_layout(&have);
+        let mut flat = MemFlat::default();
+        let d = HashedDiff {
+            accounts: state.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+            ..HashedDiff::default()
+        };
+        d.apply(&mut flat).unwrap();
+        let want = fresh_rows(&flat);
+        prop_assert!(
+            planted.iter().all(|k| !have.contains_key(k)),
+            "a planted legacy row survived the flush"
+        );
+        prop_assert_eq!(&have, &want);
+    }
 }
 
 #[test]
@@ -489,8 +592,10 @@ fn incremental_settle_keeps_the_rows_over_many_flushes() {
             ),
         })
         .collect();
-    run(ops.clone(), 2);
-    run(ops, 5);
+    run(ops.clone(), 2, 0);
+    run(ops.clone(), 5, 0);
+    run(ops.clone(), 5, usize::MAX);
+    run(ops, 5, 3_000);
 }
 
 /// `--sync.overlap`: the next block's root is held over the block being committed when its rows
@@ -538,4 +643,649 @@ fn a_held_next_root_does_not_grow_the_flushes() {
         assert_eq!(a.1.len(), b.1.len(), "block {}: rows written", i + 1);
     }
     assert!(plain_rows == over_rows, "the row sets differ");
+}
+
+/// With a next block's root held (`--sync.overlap`), finishing a flush keeps the nodes on
+/// the held diff's paths, so applying that diff again on the committed trie reads no row back
+/// (it read every pruned node on those paths again: the commit thread took 2.2x the time).
+#[test]
+fn a_held_next_root_is_not_read_back_at_finish() {
+    use alloy_primitives::{keccak256, Address};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xone_state::{provider::SideRoots, StateDiff, StateProvider, StateRead};
+
+    #[derive(Default)]
+    struct Counted(MapRows, AtomicUsize);
+    impl NodeRows for Counted {
+        fn node(&self, key: &[u8]) -> Option<Vec<u8>> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.node(key)
+        }
+    }
+    // many accounts and slots so the paths reach below the prune depth, and one contract
+    // written in every block
+    let diff = |i: u8| {
+        let mut d = StateDiff::default();
+        for j in 0..40u8 {
+            let a = Address::with_last_byte(j.wrapping_mul(7).wrapping_add(i));
+            d.accounts.insert(a, Some(acc(u64::from(i) + u64::from(j))));
+            for s in 0..6u8 {
+                d.storage.insert(
+                    (a, B256::with_last_byte(s.wrapping_add(i))),
+                    U256::from(i) + U256::from(s) + U256::from(1u8),
+                );
+            }
+        }
+        let c = Address::with_last_byte(250);
+        d.accounts.insert(c, Some(acc(u64::from(i))));
+        for s in 0..64u8 {
+            d.storage.insert(
+                (c, B256::with_last_byte(s)),
+                U256::from(i) * U256::from(1000u32) + U256::from(s),
+            );
+        }
+        d
+    };
+    let h = |i: u8| keccak256([i]);
+    let run = |overlap: bool, cache: usize| {
+        let rows = Arc::new(Counted::default());
+        let trie = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH)
+            .with_prune_depth(1)
+            .with_trie_cache(cache);
+        let mut p = StateProvider::from_head_with(MemFlat::default(), (0, h(0)), vec![], 64, trie);
+        let mut out = Vec::new();
+        let mut finish_reads = 0;
+        for i in 1..=10u8 {
+            let (root, f) = p.trie_rows(&diff(i));
+            rows.0.apply(&f);
+            if overlap {
+                let d = diff(i);
+                let v = p.at(h(i - 1)).unwrap().child(&d);
+                SideRoots(&v).root_with(&diff(i + 1)).unwrap();
+            }
+            p.commit_block(h(i), h(i - 1), &diff(i)).unwrap();
+            let before = rows.1.load(Ordering::Relaxed);
+            p.trie_finish();
+            finish_reads += rows.1.load(Ordering::Relaxed) - before;
+            assert!(!p.trie_failed(), "block {i}");
+            out.push((root, f.put.len()));
+        }
+        (out, rows.0.all(), finish_reads)
+    };
+    for cache in [0, usize::MAX] {
+        let (plain, plain_rows, _) = run(false, cache);
+        let (over, over_rows, reads) = run(true, cache);
+        assert_eq!(
+            plain, over,
+            "cache {cache}: roots and rows written per block"
+        );
+        assert!(
+            plain_rows == over_rows,
+            "cache {cache}: the row sets differ"
+        );
+        // Undoing a key the held diff added may merge a branch with a sibling no walk loaded yet
+        // (one row, before the finish). Nothing the finish prunes is read again: the old path read
+        // about 100,000 rows here.
+        assert!(
+            reads <= 10,
+            "cache {cache}: {reads} rows read back while finishing"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// For any blocks: with the next block's root held over each commit, every flush writes
+    /// the rows it writes without the held root, the roots agree, the row sets end equal, and
+    /// finishing reads back at most the siblings an undo merges (two per held key), never the
+    /// held paths it pruned.
+    #[test]
+    fn a_held_next_root_changes_no_flush_and_reads_nothing_back(
+        blocks in prop::collection::vec(
+            (
+                prop::collection::vec((0u8..48, prop::option::weighted(0.85, 1u64..5)), 1..12),
+                prop::collection::vec((0u8..48, 0u8..24, 0u64..4), 0..24),
+            ),
+            2..9,
+        ),
+        prune in 1usize..5,
+        cache in prop_oneof![Just(0usize), Just(usize::MAX)],
+    ) {
+        use alloy_primitives::{keccak256, Address};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use xone_state::{provider::SideRoots, StateDiff, StateProvider, StateRead};
+
+        #[derive(Default)]
+        struct Counted(MapRows, AtomicUsize);
+        impl NodeRows for Counted {
+            fn node(&self, key: &[u8]) -> Option<Vec<u8>> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.node(key)
+            }
+        }
+        let diffs: Vec<StateDiff> = blocks
+            .iter()
+            .map(|(accs, slots)| {
+                let mut d = StateDiff::default();
+                for (a, n) in accs {
+                    d.accounts.insert(Address::with_last_byte(*a), n.map(acc));
+                }
+                for (a, s, v) in slots {
+                    let a = Address::with_last_byte(*a);
+                    // a slot of an account the block deletes is not written
+                    if !matches!(d.accounts.get(&a), Some(None)) {
+                        d.storage.insert((a, B256::with_last_byte(*s)), U256::from(*v));
+                    }
+                }
+                d
+            })
+            .collect();
+        let held_keys: usize = diffs
+            .iter()
+            .skip(1)
+            .map(|d| d.accounts.len() + d.storage.len())
+            .sum();
+        let h = |i: usize| keccak256(i.to_be_bytes());
+        let run = |overlap: bool| {
+            let rows = Arc::new(Counted::default());
+            let trie = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH)
+                .with_prune_depth(prune)
+                .with_trie_cache(cache);
+            let mut p =
+                StateProvider::from_head_with(MemFlat::default(), (0, h(0)), vec![], 64, trie);
+            let mut out = Vec::new();
+            let mut reads = 0;
+            for (i, d) in diffs.iter().enumerate() {
+                let n = i + 1;
+                let (root, f) = p.trie_rows(d);
+                rows.0.apply(&f);
+                if let Some(next) = diffs.get(n).filter(|_| overlap) {
+                    let v = p.at(h(n - 1)).unwrap().child(d);
+                    SideRoots(&v).root_with(next).unwrap();
+                }
+                p.commit_block(h(n), h(n - 1), d).unwrap();
+                let before = rows.1.load(Ordering::Relaxed);
+                p.trie_finish();
+                reads += rows.1.load(Ordering::Relaxed) - before;
+                assert!(!p.trie_failed(), "block {n}");
+                let mut put = f.put.clone();
+                put.sort();
+                out.push((root, put));
+            }
+            (out, rows.0.all(), reads)
+        };
+        let (plain, plain_rows, _) = run(false);
+        let (over, over_rows, reads) = run(true);
+        prop_assert_eq!(plain, over);
+        prop_assert!(plain_rows == over_rows, "the row sets differ");
+        prop_assert!(
+            reads <= 2 * held_keys,
+            "{} rows read back while finishing, {} held keys",
+            reads,
+            held_keys
+        );
+    }
+}
+
+/// With a trie cache, a contract written in every block is not loaded from the rows
+/// again after a flush; the roots are those without the cache, across flushes and an unwind.
+#[test]
+fn trie_cache_keeps_hot_storage_across_flushes() {
+    let contract = key(1, 1, 1);
+    let block = |i: u64| {
+        let mut accounts = BTreeMap::new();
+        accounts.insert(contract, Some(acc(i)));
+        let storage: BTreeMap<_, _> = (0..200u32)
+            .map(|n| {
+                let hs = alloy_primitives::keccak256(n.to_be_bytes());
+                ((contract, hs), U256::from(i * 1000 + u64::from(n)))
+            })
+            .collect();
+        (accounts, storage)
+    };
+    let run = |cache: usize| {
+        let rows = Arc::new(MapRows::default());
+        let mut t =
+            StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH).with_trie_cache(cache);
+        let mut roots = Vec::new();
+        let mut loads = Vec::new();
+        // six blocks, then the last unwound across its flush (its changeset writes block 5's
+        // values back), then block 7
+        for i in [1, 2, 3, 4, 5, 6, 5, 7] {
+            let (a, s) = block(i);
+            roots.push(t.apply(&a, &s).0);
+            rows.apply(&t.collect());
+            t.finish();
+            assert!(!t.failed());
+            loads.push(t.last_loads());
+        }
+        let st = t.trie_cache_stats();
+        assert_eq!((st.tries, st.bytes), t.trie_cache());
+        (roots, loads, (t.trie_cache().0, st.hits))
+    };
+    let (off, off_loads, off_kept) = run(0);
+    let (on, on_loads, on_kept) = run(usize::MAX);
+    let (tiny, tiny_loads, tiny_kept) = run(1);
+    assert_eq!(off, on, "roots with and without the cache");
+    assert_eq!(off, tiny);
+    assert_eq!(off_kept.0, 0);
+    assert_eq!(tiny_kept.0, 0, "a bound below one trie keeps none");
+    assert_eq!(tiny_loads, off_loads);
+    assert_eq!(on_kept.0, 1, "the contract's storage trie is kept");
+    assert_eq!(off_kept.1, 0, "no hit without a cache");
+    assert!(
+        on_kept.1 >= 6,
+        "each block after the first takes it back: {}",
+        on_kept.1
+    );
+    eprintln!("trie rows loaded per block: off {off_loads:?}, on {on_loads:?}");
+    for i in 1..on_loads.len() {
+        assert!(off_loads[i] > 100, "{off_loads:?}");
+        assert_eq!(
+            on_loads[i], 0,
+            "the kept trie is loaded again: {on_loads:?}"
+        );
+    }
+}
+
+/// The bytes of the kept tries are an upper bound of what they hold, so the bound holds
+/// when tries are loaded a path at a time (a restart, then one slot per contract per block).
+#[test]
+fn trie_cache_bytes_bound_what_is_held() {
+    let contract = |c: u32| alloy_primitives::keccak256((c + 1_000_000).to_be_bytes());
+    let slot = |n: u32| alloy_primitives::keccak256(n.to_be_bytes());
+    let block = |i: u32, per: std::ops::Range<u32>| {
+        let mut accounts = BTreeMap::new();
+        let mut storage = BTreeMap::new();
+        for c in 0..40 {
+            accounts.insert(contract(c), Some(acc(u64::from(i))));
+            for n in per.clone() {
+                storage.insert((contract(c), slot(n * 7 + i)), U256::from(i + n + 1));
+            }
+        }
+        (accounts, storage)
+    };
+    let cap = 60_000;
+    let run = |cache: usize| {
+        let rows = Arc::new(MapRows::default());
+        let mut t = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH);
+        let (a, s) = block(0, 0..200);
+        let mut root = t.apply(&a, &s).0;
+        rows.apply(&t.collect());
+        t.finish();
+        // a restart: every trie is a stub, the cache fills a path at a time
+        t = StateTrie::persisted(rows.clone(), root).with_trie_cache(cache);
+        let mut roots = Vec::new();
+        for i in 1..=40 {
+            let (a, s) = block(i, 0..1);
+            root = t.apply(&a, &s).0;
+            roots.push(root);
+            rows.apply(&t.collect());
+            t.finish();
+            assert!(!t.failed());
+            let (bound, walked) = (t.trie_cache().1, t.trie_cache_walked());
+            assert!(
+                walked <= bound && bound <= cache,
+                "block {i}: {walked} bytes held, {bound} counted, bound {cache}"
+            );
+        }
+        (roots, t.trie_cache())
+    };
+    let (off, _) = run(0);
+    let (on, kept) = run(cap);
+    assert_eq!(off, on, "roots with and without the cache");
+    assert!(kept.0 > 0, "some tries are kept: {kept:?}");
+}
+
+/// The running total of the kept tries' bytes equals their sum after many flushes that
+/// take tries back, delete accounts and evict, and eviction leaves the cache within the bound.
+#[test]
+fn trie_cache_running_total_is_the_sum() {
+    let contract = |c: u32| alloy_primitives::keccak256((c + 2_000_000).to_be_bytes());
+    let slot = |n: u32| alloy_primitives::keccak256(n.to_be_bytes());
+    let cap = 80_000;
+    let run = |cache: usize| {
+        let rows = Arc::new(MapRows::default());
+        let mut t =
+            StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH).with_trie_cache(cache);
+        let (mut roots, mut evictions) = (Vec::new(), 0);
+        for i in 1..=120u32 {
+            let mut accounts = BTreeMap::new();
+            let mut storage = BTreeMap::new();
+            // a moving window of contracts, so older tries go cold and are evicted
+            for c in i..i + 12 {
+                accounts.insert(contract(c % 60), Some(acc(u64::from(i))));
+                for n in 0..(c % 5 + 1) * 8 {
+                    storage.insert((contract(c % 60), slot(n + i)), U256::from(i + n + 1));
+                }
+            }
+            if i % 7 == 0 {
+                accounts.insert(contract((i + 3) % 60), None);
+            }
+            let before = t.trie_cache().0;
+            roots.push(t.apply(&accounts, &storage).0);
+            rows.apply(&t.collect());
+            t.finish();
+            assert!(!t.failed());
+            let (kept, total) = t.trie_cache();
+            assert_eq!(total, t.trie_cache_summed(), "block {i}");
+            assert!(total <= cache, "block {i}: {total} over {cache}");
+            evictions += usize::from(cache > 0 && kept < before);
+        }
+        // the counter counts the evictions only (a deleted account's trie goes without one)
+        assert_eq!(t.trie_cache_stats().evictions > 0, evictions > 0);
+        (roots, evictions)
+    };
+    let (off, _) = run(0);
+    let (on, evictions) = run(cap);
+    assert_eq!(off, on, "roots with and without the cache");
+    assert!(evictions > 0, "the cache evicted");
+}
+
+/// A kept storage trie is settled by what the flush changed, not walked whole each block,
+/// and a trie larger than the whole bound is not kept.
+#[test]
+fn trie_cache_settles_only_what_changed() {
+    let contract = key(1, 1, 1);
+    let slot = |n: u32| alloy_primitives::keccak256(n.to_be_bytes());
+    let block = |i: u64, slots: std::ops::Range<u32>| {
+        let mut accounts = BTreeMap::new();
+        accounts.insert(contract, Some(acc(i)));
+        let storage: BTreeMap<_, _> = slots
+            .map(|n| ((contract, slot(n)), U256::from(i * 100_000 + u64::from(n))))
+            .collect();
+        (accounts, storage)
+    };
+    let run = |cache: usize| {
+        let rows = Arc::new(MapRows::default());
+        let mut t =
+            StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH).with_trie_cache(cache);
+        let mut roots = Vec::new();
+        let mut settled = Vec::new();
+        // a deep contract, then ten slots a block
+        for (i, r) in [(1, 0..5_000), (2, 0..10), (3, 10..20), (4, 20..30)] {
+            let (a, s) = block(i, r);
+            roots.push(t.apply(&a, &s).0);
+            rows.apply(&t.collect());
+            t.finish();
+            assert!(!t.failed());
+            settled.push((t.last_settled(), t.trie_cache()));
+        }
+        (roots, settled)
+    };
+    let (off, _) = run(0);
+    let (on, settled) = run(usize::MAX);
+    assert_eq!(off, on, "roots with and without the cache");
+    assert!(
+        settled.iter().all(|s| s.1 .0 == 1),
+        "the contract's storage trie is kept"
+    );
+    assert!(settled[0].0 > 4_000, "{settled:?}");
+    for s in &settled[1..] {
+        assert!(
+            s.0 < 200,
+            "a flush of ten slots walks the whole kept trie: {settled:?}"
+        );
+    }
+    // a bound below the deep trie does not keep it (the next block reads a few rows again)
+    let (small, small_settled) = run(settled[0].1 .1 / 2);
+    assert_eq!(off, small);
+    assert_eq!(
+        small_settled[0].1,
+        (0, 0),
+        "a trie above the bound is not kept"
+    );
+}
+
+/// With a trie cache, decoded nodes stay across flushes: a block that touches the same
+/// accounts again is served from them, and the roots are those without the cache, across an unwind.
+#[test]
+fn node_cache_serves_reloads_and_keeps_roots() {
+    let run = |cache: usize| {
+        let rows = Arc::new(MapRows::default());
+        let mut t = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH)
+            .with_prune_depth(0)
+            .with_trie_cache(cache);
+        let mut roots = Vec::new();
+        let mut all = BTreeMap::new();
+        for i in 0..64u8 {
+            all.insert(key(i, i / 3, i), Some(acc(1)));
+        }
+        roots.push(t.apply(&all, &BTreeMap::new()).0);
+        rows.apply(&t.collect());
+        t.finish();
+        // the last two blocks write back the values of blocks 3 and 2, as an unwind does
+        for i in [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 3, 2] {
+            let mut d = BTreeMap::new();
+            for a in 0..4u8 {
+                d.insert(key(a, a / 3, a), Some(acc(i + u64::from(a))));
+            }
+            roots.push(t.apply(&d, &BTreeMap::new()).0);
+            rows.apply(&t.collect());
+            t.finish();
+            assert!(!t.failed());
+        }
+        (roots, t.node_cache().map_or(0, |c| c.hits()))
+    };
+    let (off, off_hits) = run(0);
+    let (on, on_hits) = run(1 << 20);
+    assert_eq!(off, on, "roots with and without the node cache");
+    assert_eq!(off_hits, 0);
+    assert!(on_hits > 12, "reloads come from the cache: {on_hits}");
+}
+
+/// A restart with an empty kept-trie cache can load one storage trie back from the rows.
+/// The account root stays the root of the flush.
+#[test]
+fn a_restart_reloads_a_kept_storage_trie_without_moving_the_root() {
+    let rows = Arc::new(MapRows::default());
+    let mut t = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH)
+        .with_prune_depth(0)
+        .with_trie_cache(1 << 20);
+    let ha = key(1, 1, 1);
+    let mut accounts = BTreeMap::new();
+    accounts.insert(ha, Some(acc(1)));
+    let mut storage = BTreeMap::new();
+    for s in 0..8u8 {
+        storage.insert((ha, key(s, s, s)), U256::from(u64::from(s) + 1));
+    }
+    let (root, _) = t.apply(&accounts, &storage);
+    rows.apply(&t.collect());
+    t.finish();
+    assert_eq!(t.kept_tries(10), vec![ha]);
+    assert_eq!(t.root(), root);
+
+    let mut again = StateTrie::persisted(rows, root)
+        .with_prune_depth(0)
+        .with_trie_cache(1 << 20);
+    assert!(again.kept_tries(10).is_empty());
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    assert!(again.preload_kept(ha, later));
+    assert_eq!(again.kept_tries(10), vec![ha]);
+    assert_eq!(again.root(), root);
+    assert!(!again.failed());
+    let hits = again.trie_cache_stats().hits;
+    let mut next = BTreeMap::new();
+    next.insert((ha, key(0, 0, 0)), U256::from(9));
+    let (root2, _) = again.apply(&BTreeMap::new(), &next);
+    assert_ne!(root2, root);
+    assert!(again.trie_cache_stats().hits > hits);
+    assert!(!again.failed());
+}
+
+fn later() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(30)
+}
+
+fn one_storage_trie(rows: &Arc<MapRows>, slots: u8) -> (B256, B256) {
+    let mut t = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH)
+        .with_prune_depth(0)
+        .with_trie_cache(1 << 20);
+    let ha = key(1, 1, slots);
+    let mut accounts = BTreeMap::new();
+    accounts.insert(ha, Some(acc(1)));
+    let mut storage = BTreeMap::new();
+    for s in 0..slots {
+        storage.insert((ha, key(s, s, s)), U256::from(u64::from(s) + 1));
+    }
+    let (root, _) = t.apply(&accounts, &storage);
+    rows.apply(&t.collect());
+    t.finish();
+    (root, ha)
+}
+
+/// A storage row that does not match its hash is not kept, and the cache stays empty.
+/// A trie larger than the cap is not kept either. A deadline that has already passed
+/// loads nothing.
+#[test]
+fn a_bad_row_or_a_trie_over_the_cap_is_not_kept() {
+    let rows = Arc::new(MapRows::default());
+    let (root, ha) = one_storage_trie(&rows, 8);
+    let prefix = {
+        let mut p = vec![xone_state::mpt::STORAGE_PREFIX];
+        p.extend_from_slice(ha.as_slice());
+        p
+    };
+    assert!(rows.flip_one(&prefix), "no storage row to corrupt");
+    let mut bad = StateTrie::persisted(rows.clone(), root)
+        .with_prune_depth(0)
+        .with_trie_cache(1 << 20);
+    let before = bad.trie_cache();
+    assert!(!bad.preload_kept(ha, later()));
+    assert_eq!(bad.trie_cache(), before);
+    assert!(bad.kept_tries(10).is_empty());
+
+    let rows = Arc::new(MapRows::default());
+    let (root, ha) = one_storage_trie(&rows, 8);
+    let mut small = StateTrie::persisted(rows, root)
+        .with_prune_depth(0)
+        .with_trie_cache(1);
+    assert!(!small.preload_kept(ha, later()));
+    assert_eq!(small.trie_cache(), (0, 0));
+
+    let rows = Arc::new(MapRows::default());
+    let (root, ha) = one_storage_trie(&rows, 4);
+    let mut late = StateTrie::persisted(rows, root)
+        .with_prune_depth(0)
+        .with_trie_cache(1 << 20);
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    assert!(!late.preload_kept(ha, past));
+    assert_eq!(late.trie_cache(), (0, 0));
+}
+
+/// Two tries that each fit the cap do not both stay when their bytes together pass it.
+#[test]
+fn a_second_trie_that_passes_the_running_total_is_refused() {
+    let rows = Arc::new(MapRows::default());
+    let mut t = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH)
+        .with_prune_depth(0)
+        .with_trie_cache(1 << 20);
+    let ha = |n: u8| key(n, 1, 1);
+    let mut accounts = BTreeMap::new();
+    let mut storage = BTreeMap::new();
+    for n in 1..=2u8 {
+        accounts.insert(ha(n), Some(acc(1)));
+        for s in 0..8u8 {
+            storage.insert((ha(n), key(s, n, s)), U256::from(u64::from(s) + 1));
+        }
+    }
+    let (root, _) = t.apply(&accounts, &storage);
+    rows.apply(&t.collect());
+    t.finish();
+    let one = {
+        let mut probe = StateTrie::persisted(rows.clone(), root)
+            .with_prune_depth(0)
+            .with_trie_cache(1 << 20);
+        assert!(probe.preload_kept(ha(1), later()));
+        probe.trie_cache().1
+    };
+    assert!(one > 0);
+    let mut tight = StateTrie::persisted(rows, root)
+        .with_prune_depth(0)
+        .with_trie_cache(one);
+    assert!(tight.preload_kept(ha(1), later()));
+    assert_eq!(tight.trie_cache().0, 1);
+    assert!(!tight.preload_kept(ha(2), later()));
+    assert_eq!(tight.kept_tries(10), vec![ha(1)]);
+    assert_eq!(tight.root(), root);
+}
+
+struct CountRows {
+    rows: MapRows,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl CountRows {
+    fn apply(&self, f: &Flush) {
+        self.rows.apply(f);
+    }
+
+    fn take_reads(&self) -> usize {
+        self.reads.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl NodeRows for CountRows {
+    fn node(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.rows.node(key)
+    }
+}
+
+/// The load stops once the bytes already held leave no room for another trie. A walk that ignores
+/// that room, or that uses the whole cap, reads every node of the second trie.
+#[test]
+fn a_kept_trie_stops_when_the_remaining_room_is_gone() {
+    let rows = Arc::new(CountRows {
+        rows: MapRows::default(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut built = StateTrie::persisted(rows.clone(), alloy_trie::EMPTY_ROOT_HASH)
+        .with_prune_depth(0)
+        .with_trie_cache(1 << 20);
+    let ha = |n: u8| key(n, 1, 1);
+    let mut accounts = BTreeMap::new();
+    let mut storage = BTreeMap::new();
+    for n in 1..=2u8 {
+        accounts.insert(ha(n), Some(acc(1)));
+        for s in 0..8u8 {
+            storage.insert((ha(n), key(s, n, s)), U256::from(u64::from(s) + 1));
+        }
+    }
+    let (root, _) = built.apply(&accounts, &storage);
+    rows.apply(&built.collect());
+    built.finish();
+    let full = {
+        rows.take_reads();
+        let mut probe = StateTrie::persisted(rows.clone(), root)
+            .with_prune_depth(0)
+            .with_trie_cache(1 << 20);
+        assert!(probe.preload_kept(ha(2), later()));
+        let n = rows.take_reads();
+        assert!(n > 1, "the storage trie is a single node ({n})");
+        n
+    };
+    let held = {
+        let mut probe = StateTrie::persisted(rows.clone(), root)
+            .with_prune_depth(0)
+            .with_trie_cache(1 << 20);
+        assert!(probe.preload_kept(ha(1), later()));
+        probe.trie_cache().1
+    };
+    assert!(held > 0);
+    let mut tight = StateTrie::persisted(rows.clone(), root)
+        .with_prune_depth(0)
+        .with_trie_cache(0)
+        .with_kept_cap(held);
+    assert!(tight.preload_kept(ha(1), later()));
+    rows.take_reads();
+    assert!(!tight.preload_kept(ha(2), later()));
+    let partial = rows.take_reads();
+    assert!(
+        partial * 2 < full,
+        "the second trie was loaded whole ({partial} row reads, a full load is {full})"
+    );
+    assert_eq!(tight.kept_tries(10), vec![ha(1)]);
 }

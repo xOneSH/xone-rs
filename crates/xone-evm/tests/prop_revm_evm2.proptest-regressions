@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 00124e0802f56d43b6d2dc42b1a959500f484eadf99a86716bea56dc0ce8eb86 # shrinks to c = Case { network: Apothem, n: 4, a: [96, 0, 96, 0, 96, 0, 96, 0, 96, 194, 97, 255, 255, 250, 96, 64, 82, 96, 225, 255], b: [96, 193, 255], b_delegates: false, slots: [], value: 0, gas_limit: 1000000, eip1559: false, create: false, calldata: [], a_balance: 0 }

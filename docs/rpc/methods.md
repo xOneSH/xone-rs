@@ -27,10 +27,6 @@ Errors every method can return:
 | `eth_blobBaseFee` | C1 (5 units, 10 s) |
 | `eth_blockNumber` | C0 (1 units, 2 s) |
 | `eth_call` | C1 (5 units, 10 s) |
-| `eth_callBundle` | C3 (100 units, 30 s) |
-| `eth_callMany` | C3 (100 units, 30 s) |
-| `eth_cancelBundle` | C0 (1 units, 2 s) |
-| `eth_cancelPrivateTransaction` | C0 (1 units, 2 s) |
 | `eth_capabilities` | C0 (1 units, 2 s) |
 | `eth_chainId` | C0 (1 units, 2 s) |
 | `eth_coinbase` | C0 (1 units, 2 s) |
@@ -107,17 +103,12 @@ Errors every method can return:
 | `eth_pendingTransactions` | C0 (1 units, 2 s) |
 | `eth_protocolVersion` | C0 (1 units, 2 s) |
 | `eth_resend` | C0 (1 units, 2 s) |
-| `eth_sendBundle` | C0 (1 units, 2 s) |
-| `eth_sendPrivateRawTransaction` | C0 (1 units, 2 s) |
-| `eth_sendPrivateTransaction` | C0 (1 units, 2 s) |
 | `eth_sendRawTransaction` | C1 (5 units, 10 s) |
-| `eth_sendRawTransactionConditional` | C1 (5 units, 10 s) |
 | `eth_sendRawTransactionSync` | C0 (1 units, 2 s) |
 | `eth_sign` | C0 (1 units, 2 s) |
 | `eth_signTransaction` | C0 (1 units, 2 s) |
 | `eth_signTypedData` | C0 (1 units, 2 s) |
 | `eth_simulateV1` | C3 (100 units, 30 s) |
-| `eth_snapshot` | C0 (1 units, 2 s) |
 | `eth_submitHashrate` | C0 (1 units, 2 s) |
 | `eth_submitWork` | C0 (1 units, 2 s) |
 | `eth_syncing` | C0 (1 units, 2 s) |
@@ -172,6 +163,7 @@ Errors every method can return:
 | `xdc_getUncleByBlockNumberAndIndex` | C1 (5 units, 10 s) |
 | `xdc_getUncleCountByBlockHash` | C1 (5 units, 10 s) |
 | `xdc_getUncleCountByBlockNumber` | C1 (5 units, 10 s) |
+| `xdc_pqPolicy` | C0 (1 units, 2 s) |
 | `xdc_simulateV1` | C3 (100 units, 30 s) |
 
 ## `net`: network identity and peer count
@@ -233,6 +225,7 @@ Errors every method can return:
 | `admin_exportEraHistory` | C1 (5 units, 10 s) |
 | `admin_exportHistory` | C1 (5 units, 10 s) |
 | `admin_generateLogBloomCache` | C0 (1 units, 2 s) |
+| `admin_getMaxPeers` | C0 (1 units, 2 s) |
 | `admin_importChain` | C2 (20 units, 10 s) |
 | `admin_importEraHistory` | C1 (5 units, 10 s) |
 | `admin_importHistory` | C1 (5 units, 10 s) |
@@ -248,6 +241,7 @@ Errors every method can return:
 | `admin_peerDiagnostics` | C0 (1 units, 2 s) |
 | `admin_peers` | C1 (5 units, 10 s) |
 | `admin_prune` | C0 (1 units, 2 s) |
+| `admin_quit` | C0 (1 units, 2 s) |
 | `admin_removePeer` | C0 (1 units, 2 s) |
 | `admin_removePendingTransaction` | C1 (5 units, 10 s) |
 | `admin_removeTrustedPeer` | C0 (1 units, 2 s) |
@@ -256,6 +250,7 @@ Errors every method can return:
 | `admin_rpcEndpoints` | C0 (1 units, 2 s) |
 | `admin_setGasCeil` | C0 (1 units, 2 s) |
 | `admin_setGasFloor` | C0 (1 units, 2 s) |
+| `admin_setMaxPeers` | C0 (1 units, 2 s) |
 | `admin_setMinTip` | C1 (5 units, 10 s) |
 | `admin_setSolc` | C0 (1 units, 2 s) |
 | `admin_startHTTP` | C0 (1 units, 2 s) |
@@ -310,12 +305,10 @@ Errors every method can return:
 | `debug_chaindbProperty` | C1 (5 units, 10 s) |
 | `debug_clearTxpool` | C1 (5 units, 10 s) |
 | `debug_codeByHash` | C1 (5 units, 10 s) |
-| `debug_config` | C0 (1 units, 2 s) |
 | `debug_cpuProfile` | C0 (1 units, 2 s) |
 | `debug_dbAncient` | C1 (5 units, 10 s) |
 | `debug_dbAncients` | C1 (5 units, 10 s) |
 | `debug_dbGet` | C1 (5 units, 10 s) |
-| `debug_deleteChainSlice` | C1 (5 units, 10 s) |
 | `debug_discoveryV4Table` | C1 (5 units, 10 s) |
 | `debug_dumpBlock` | C2 (20 units, 10 s) |
 | `debug_executionWitness` | C3 (100 units, 30 s) |
@@ -325,9 +318,7 @@ Errors every method can return:
 | `debug_getAccessibleState` | C1 (5 units, 10 s) |
 | `debug_getBadBlocks` | C1 (5 units, 10 s) |
 | `debug_getBlockRlp` | C1 (5 units, 10 s) |
-| `debug_getChainLevel` | C1 (5 units, 10 s) |
 | `debug_getConfigValue` | C0 (1 units, 2 s) |
-| `debug_getFromDb` | C1 (5 units, 10 s) |
 | `debug_getModifiedAccountsByHash` | C2 (20 units, 10 s) |
 | `debug_getModifiedAccountsByNumber` | C2 (20 units, 10 s) |
 | `debug_getRawBlock` | C1 (5 units, 10 s) |
@@ -341,18 +332,13 @@ Errors every method can return:
 | `debug_getSyncStage` | C0 (1 units, 2 s) |
 | `debug_getTrieFlushInterval` | C0 (1 units, 2 s) |
 | `debug_goTrace` | C0 (1 units, 2 s) |
-| `debug_insertReceipts` | C0 (1 units, 2 s) |
 | `debug_intermediateRoots` | C3 (100 units, 30 s) |
 | `debug_memStats` | C0 (1 units, 2 s) |
 | `debug_metrics` | C1 (5 units, 10 s) |
-| `debug_migrateReceipts` | C0 (1 units, 2 s) |
 | `debug_mutexProfile` | C0 (1 units, 2 s) |
 | `debug_preimage` | C1 (5 units, 10 s) |
 | `debug_printBlock` | C1 (5 units, 10 s) |
-| `debug_replayBadBlock` | C0 (1 units, 2 s) |
-| `debug_replayBlock` | C0 (1 units, 2 s) |
 | `debug_resetHead` | C0 (1 units, 2 s) |
-| `debug_resyncWorldState` | C0 (1 units, 2 s) |
 | `debug_seedHash` | C0 (1 units, 2 s) |
 | `debug_setBlockProfileRate` | C0 (1 units, 2 s) |
 | `debug_setGCPercent` | C0 (1 units, 2 s) |
@@ -367,10 +353,10 @@ Errors every method can return:
 | `debug_startCPUProfile` | C0 (1 units, 2 s) |
 | `debug_startGoTrace` | C0 (1 units, 2 s) |
 | `debug_stateRootWithUpdates` | C1 (5 units, 10 s) |
+| `debug_stateSize` | C3 (100 units, 30 s) |
 | `debug_stopCPUProfile` | C0 (1 units, 2 s) |
 | `debug_stopGoTrace` | C0 (1 units, 2 s) |
 | `debug_storageRangeAt` | C2 (20 units, 10 s) |
-| `debug_sync` | C0 (1 units, 2 s) |
 | `debug_traceBadBlock` | C3 (100 units, 30 s) |
 | `debug_traceBlock` | C3 (100 units, 30 s) |
 | `debug_traceBlockByHash` | C3 (100 units, 30 s) |
@@ -411,6 +397,7 @@ Errors every method can return:
 | `XDPoS_getMasternodes` | C1 (5 units, 10 s) |
 | `XDPoS_getMasternodesByNumber` | C1 (5 units, 10 s) |
 | `XDPoS_getMissedRoundsInEpochByBlockNum` | C1 (5 units, 10 s) |
+| `XDPoS_getPqSchedule` | C0 (1 units, 2 s) |
 | `XDPoS_getRewardByAccount` | C1 (5 units, 10 s) |
 | `XDPoS_getSigners` | C1 (5 units, 10 s) |
 | `XDPoS_getSignersAtHash` | C1 (5 units, 10 s) |
@@ -473,16 +460,6 @@ Errors every method can return:
 | `rpc.discover` | C0 (1 units, 2 s) |
 | `rpc_modules` | C0 (1 units, 2 s) |
 
-## `reth`: Reth extension method `reth_getBalanceChangesInBlock` (never enabled by default)
-
-| Method | Class |
-|---|---|
-| `reth_getBalanceChangesInBlock` | C2 (20 units, 10 s) |
-| `reth_getBlockExecutionOutcome` | C0 (1 units, 2 s) |
-| `reth_jit` | C0 (1 units, 2 s) |
-| `rpc.discover` | C0 (1 units, 2 s) |
-| `rpc_modules` | C0 (1 units, 2 s) |
-
 ## `proof`: Nethermind `proof_*`: transactions, receipts, calls and account proofs with their Merkle-Patricia proofs
 
 | Method | Class |
@@ -491,15 +468,6 @@ Errors every method can return:
 | `proof_getProofWithMeta` | C2 (20 units, 10 s) |
 | `proof_getTransactionByHash` | C2 (20 units, 10 s) |
 | `proof_getTransactionReceipt` | C2 (20 units, 10 s) |
-| `rpc.discover` | C0 (1 units, 2 s) |
-| `rpc_modules` | C0 (1 units, 2 s) |
-
-## `mev`: `mev_sendBundle`, refused: this node relays no bundles to a builder
-
-| Method | Class |
-|---|---|
-| `mev_sendBundle` | C0 (1 units, 2 s) |
-| `mev_simBundle` | C3 (100 units, 30 s) |
 | `rpc.discover` | C0 (1 units, 2 s) |
 | `rpc_modules` | C0 (1 units, 2 s) |
 
@@ -512,7 +480,7 @@ Errors every method can return:
 | `flashbots_validateBuilderSubmissionV3` | C3 (100 units, 30 s) |
 | `flashbots_validateBuilderSubmissionV4` | C3 (100 units, 30 s) |
 | `flashbots_validateBuilderSubmissionV5` | C3 (100 units, 30 s) |
-| `flashbots_validateBuilderSubmissionV6` | C0 (1 units, 2 s) |
+| `flashbots_validateBuilderSubmissionV6` | C3 (100 units, 30 s) |
 | `rpc.discover` | C0 (1 units, 2 s) |
 | `rpc_modules` | C0 (1 units, 2 s) |
 
@@ -541,21 +509,6 @@ Errors every method can return:
 | `miner_setMinPriorityFee` | C1 (5 units, 10 s) |
 | `miner_start` | C0 (1 units, 2 s) |
 | `miner_stop` | C0 (1 units, 2 s) |
-| `rpc.discover` | C0 (1 units, 2 s) |
-| `rpc_modules` | C0 (1 units, 2 s) |
-
-## `parity`: the `parity_` reads Nethermind and Erigon serve: block receipts, storage keys, pending transactions, peers, enode (never enabled by default)
-
-| Method | Class |
-|---|---|
-| `parity_clearEngineSigner` | C0 (1 units, 2 s) |
-| `parity_enode` | C0 (1 units, 2 s) |
-| `parity_getBlockReceipts` | C2 (20 units, 10 s) |
-| `parity_listStorageKeys` | C2 (20 units, 10 s) |
-| `parity_netPeers` | C1 (5 units, 10 s) |
-| `parity_pendingTransactions` | C2 (20 units, 10 s) |
-| `parity_setEngineSigner` | C0 (1 units, 2 s) |
-| `parity_setEngineSignerSecret` | C0 (1 units, 2 s) |
 | `rpc.discover` | C0 (1 units, 2 s) |
 | `rpc_modules` | C0 (1 units, 2 s) |
 

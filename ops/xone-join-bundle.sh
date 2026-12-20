@@ -51,7 +51,7 @@ case "$cmd" in
     [ ! -e "$dst" ] || die "$dst exists; import creates a new follower directory" 2
     m() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d; [v:=v[k] for k in sys.argv[2:]]; print(v)' "$src/MANIFEST" "$@"; }
     [ "$(m version)" = 1 ] || die "unsupported MANIFEST version"
-    [ "$(cd "$src" && ls -A | sort | tr '\n' ' ')" = "MANIFEST forks.json genesis.json peers.txt " ] || die "bundle must hold exactly MANIFEST, genesis.json, forks.json, peers.txt"
+    [ "$(cd "$src" && ls -A | LC_ALL=C sort | tr '\n' ' ')" = "MANIFEST forks.json genesis.json peers.txt " ] || die "bundle must hold exactly MANIFEST, genesis.json, forks.json, peers.txt"
     for f in genesis.json forks.json peers.txt; do [ "$(sum "$src/$f")" = "$(m files "$f")" ] || die "$f was altered (digest differs from MANIFEST); nothing written"; done
     ! grep -qv '^enode://[0-9a-f]\{128\}@[A-Za-z0-9.-]*:[0-9]*$' "$src/peers.txt" || die "peers.txt holds something other than enode URLs"
     read -r cid gh < <(ghash "$src")

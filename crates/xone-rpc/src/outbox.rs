@@ -35,7 +35,7 @@ pub const MAX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SHARED_BYTES: usize = 16 * MAX_QUEUE_BYTES;
 
 /// A byte budget shared by several queues. A send that would take the shared total past the
-/// cap first closes, one at a time until the send fits, the other [`Overflow::DrainAndClose`]
+/// cap first closes, one at a time until the send fits, the other non-[`Overflow::Refuse`]
 /// queues that hold bytes and were last read before the queue sent to (a queue never read
 /// ranks below every read one, by creation), least recently read first. When none is left the
 /// queue sent to overflows, as its own byte cap does. So queues that are not read are closed
@@ -68,14 +68,14 @@ impl Budget {
         self.clock.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Closes the least recently read drain-and-close queue that holds bytes and was read
+    /// Closes the least recently read non-refuse queue that holds bytes and was read
     /// before `me`. No queue lock is held by the caller, so locks are never nested.
     fn evict_staler(&self, me: &Arc<Inner>) -> bool {
         let mine = me.read.load(Ordering::Acquire);
         let qs: Vec<Arc<Inner>> = self.queues().iter().filter_map(Weak::upgrade).collect();
         let victim = qs
             .iter()
-            .filter(|i| !Arc::ptr_eq(i, me) && i.overflow == Overflow::DrainAndClose)
+            .filter(|i| !Arc::ptr_eq(i, me) && i.overflow != Overflow::Refuse)
             .map(|i| (i.read.load(Ordering::Acquire), i))
             .filter(|(t, i)| *t < mine && queued(i) > 0)
             .min_by_key(|(t, _)| *t);
@@ -95,7 +95,7 @@ impl Budget {
 
     fn take(&self, n: usize) -> bool {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |u| {
                 u.checked_add(n).filter(|t| *t <= self.cap)
             })
             .is_ok()
@@ -104,7 +104,7 @@ impl Budget {
     fn give(&self, n: usize) {
         let _ = self
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |u| {
                 Some(u.saturating_sub(n))
             });
     }
@@ -120,6 +120,12 @@ pub enum Overflow {
     DrainAndClose,
     /// Leave buffered messages; refuse the new one (shared WebSocket / IPC outbox).
     Refuse,
+    /// Drop the oldest buffered messages until the new one fits; the queue stays open (the
+    /// pending-transaction filter: geth keeps its hashes until the poll and never fails it).
+    /// A message that cannot fit even alone is dropped. When the shared budget is full it
+    /// first closes staler queues, and is closed itself when a more recently read one needs
+    /// room, as a [`Overflow::DrainAndClose`] queue.
+    DropOldest,
 }
 
 /// The sending side of a byte-bounded queue. Cheap to clone; the last sender
@@ -144,6 +150,8 @@ struct Inner {
     /// [`Budget`] tick of the last read with [`READ`] set, or of creation until the first read;
     /// 0 without a budget. Any queue that was read thus ranks above every unread one.
     read: AtomicU64,
+    /// Messages enqueued so far; the n-th one enqueued is the n-th one a FIFO reader takes.
+    pushed: AtomicU64,
 }
 
 impl Inner {
@@ -201,6 +209,7 @@ impl Outbox {
             overflow,
             txs: AtomicUsize::new(1),
             read: AtomicU64::new(budget.as_ref().map_or(0, |b| b.tick())),
+            pushed: AtomicU64::new(0),
             budget,
         });
         if let Some(b) = &inner.budget {
@@ -219,15 +228,51 @@ impl Outbox {
     /// Enqueue `msg`, or fail without waiting. On [`Overflow::DrainAndClose`] a
     /// full queue is emptied and closed so the receiver cannot read leftovers.
     pub fn try_send(&self, msg: String) -> Result<(), TrySendError<String>> {
-        self.send_now(msg, true)
+        self.send_now(msg, true).map(|_| ())
     }
 
-    fn send_now(&self, msg: String, evict: bool) -> Result<(), TrySendError<String>> {
+    /// Enqueues `msg` under the lock it holds: its sequence number (1 for the first message).
+    fn pushed(&self) -> u64 {
+        self.inner.pushed.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn send_now(&self, msg: String, evict: bool) -> Result<u64, TrySendError<String>> {
         let mut g = self.inner.q.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *g {
             Q::Closed => Err(TrySendError::Closed(msg)),
             Q::Open { msgs, bytes, big } => {
                 let n = msg.len();
+                if self.inner.overflow == Overflow::DropOldest {
+                    loop {
+                        let local = msgs.len() < self.inner.cap_msgs
+                            && bytes
+                                .checked_add(n)
+                                .is_some_and(|t| t <= self.inner.cap_bytes);
+                        let fits = local && self.inner.budget.as_ref().is_none_or(|b| b.take(n));
+                        if fits {
+                            *bytes += n;
+                            msgs.push_back(msg);
+                            let seq = self.pushed();
+                            drop(g);
+                            self.inner.notify.notify_waiters();
+                            return Ok(seq);
+                        }
+                        // the budget, not this queue, is full: close staler queues first, as a
+                        // drain-and-close send does, so unread filters cannot starve a read one
+                        if local && evict {
+                            if let Some(b) = &self.inner.budget {
+                                drop(g);
+                                let evicted = b.evict_staler(&self.inner);
+                                return self.send_now(msg, evicted);
+                            }
+                        }
+                        let Some(old) = msgs.pop_front() else {
+                            return Ok(self.inner.pushed.load(Ordering::Acquire));
+                        };
+                        *bytes = bytes.saturating_sub(old.len());
+                        self.inner.give(old.len());
+                    }
+                }
                 // a shared outbox admits one oversize message into an empty queue: refusing it
                 // would leave its sender waiting forever, as no amount of draining makes room
                 // for it. It is counted apart, so messages behind it wait under the normal cap
@@ -260,9 +305,10 @@ impl Outbox {
                         *bytes += n;
                     }
                     msgs.push_back(msg);
+                    let seq = self.pushed();
                     drop(g);
                     self.inner.notify.notify_waiters();
-                    return Ok(());
+                    return Ok(seq);
                 }
                 match self.inner.overflow {
                     Overflow::DrainAndClose => {
@@ -272,7 +318,7 @@ impl Outbox {
                         self.inner.notify.notify_waiters();
                         Err(TrySendError::Full(msg))
                     }
-                    Overflow::Refuse => Err(TrySendError::Full(msg)),
+                    Overflow::Refuse | Overflow::DropOldest => Err(TrySendError::Full(msg)),
                 }
             }
         }
@@ -281,11 +327,17 @@ impl Outbox {
     /// Enqueue `msg`, waiting for room when the policy is [`Overflow::Refuse`].
     /// A closed queue, or a [`Overflow::DrainAndClose`] overflow, fails at once.
     pub async fn send(&self, msg: String) -> Result<(), SendError<String>> {
+        self.send_seq(msg).await.map(|_| ())
+    }
+
+    /// [`Outbox::send`], returning the message's sequence number: a FIFO reader that counts
+    /// the messages it has written knows this one is out once its count reaches the number.
+    pub async fn send_seq(&self, msg: String) -> Result<u64, SendError<String>> {
         let mut msg = msg;
         loop {
             let notified = self.inner.notify.notified();
-            match self.try_send(msg) {
-                Ok(()) => return Ok(()),
+            match self.send_now(msg, true) {
+                Ok(seq) => return Ok(seq),
                 Err(TrySendError::Closed(m)) => return Err(SendError(m)),
                 Err(TrySendError::Full(m)) => {
                     if matches!(self.inner.overflow, Overflow::DrainAndClose) {
@@ -301,6 +353,11 @@ impl Outbox {
     /// Bytes currently held, or 0 when the queue is closed.
     pub fn queued_bytes(&self) -> usize {
         queued(&self.inner)
+    }
+
+    /// The message and byte caps of the queue.
+    pub fn caps(&self) -> (usize, usize) {
+        (self.inner.cap_msgs, self.inner.cap_bytes)
     }
 }
 
@@ -552,6 +609,27 @@ mod tests {
             Err(TryRecvError::Disconnected)
         ));
         assert_eq!(polled_rx.try_recv().unwrap(), "x".repeat(10));
+    }
+
+    #[test]
+    fn a_read_drop_oldest_queue_evicts_unread_queues_on_a_full_budget() {
+        let b = Budget::new(100);
+        let open = |o| Outbox::channel_in(1024, 100, o, Some(Arc::clone(&b)));
+        let idle: Vec<_> = (0..10).map(|_| open(Overflow::DropOldest)).collect();
+        for (tx, _) in &idle {
+            assert_eq!(fill(tx, 1, 10), 1);
+        }
+        let (polled, polled_rx) = open(Overflow::DropOldest);
+        assert!(matches!(polled_rx.try_recv(), Err(TryRecvError::Empty)));
+        for i in 0..3 {
+            assert!(polled.try_send(format!("{i}").repeat(10)).is_ok());
+            assert_eq!(polled_rx.try_recv().unwrap(), format!("{i}").repeat(10));
+        }
+        let closed = idle
+            .iter()
+            .filter(|(_, rx)| matches!(rx.try_recv(), Err(TryRecvError::Disconnected)))
+            .count();
+        assert_eq!(closed, 1);
     }
 
     #[test]

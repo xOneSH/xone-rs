@@ -19,6 +19,7 @@ use xone_builder::{
     txpool::{
         frame::PrefixSimulator,
         lifecycle::{Event as LifeEvent, Status},
+        pq::{Origin, PqTicket},
         prop_stats::PropStats,
         special::Authority,
         validate::min_gas_price,
@@ -45,12 +46,12 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// keccak of the consensus encoding: a type-3 blob tx may arrive wrapped as
-/// `0x03 || rlp([payload, blobs, commitments, proofs])`. Hive send-blob-tx
+/// The hash of the consensus encoding ([`xone_executor::tx::tx_hash`]): a type-3 blob tx may
+/// arrive wrapped as `0x03 || rlp([payload, blobs, commitments, proofs])`. Hive send-blob-tx
 /// expects this hash, not keccak of the wrapper.
 fn consensus_hash(raw: &[u8]) -> B256 {
     match xone_executor::tx::consensus_encoding(raw) {
-        Ok(c) => keccak256(&c),
+        Ok(c) => xone_executor::tx::tx_hash(&c),
         Err(_) => keccak256(raw),
     }
 }
@@ -88,6 +89,31 @@ struct Inner {
     /// that block's number, kept until the block is finalized so a reorg can put it back.
     limbo: HashMap<B256, (u64, Bytes)>,
     limbo_bytes: u64,
+}
+
+/// EIP-8141 frame transaction type.
+const FRAME_TX_TYPE: u8 = 6;
+/// Gossiped frame transactions held back during block imports, at most.
+const MAX_DEFERRED_FRAMES: usize = 4096;
+/// Deferred frame transactions admitted per batch, so a new import waits for one batch at most.
+const DEFERRED_FRAME_BATCH: usize = 64;
+
+/// Held from the start to the end of a block import ([`PoolShared::block_import_guard`]).
+pub struct BlockImportGuard {
+    pool: Arc<PoolShared>,
+}
+
+impl Drop for BlockImportGuard {
+    fn drop(&mut self) {
+        if self
+            .pool
+            .imports
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.pool.admit_deferred_frames();
+        }
+    }
 }
 
 /// geth `maxGapped` and `gappedLifetime` (`blobpool.go`).
@@ -300,6 +326,8 @@ fn permanent(e: &TxError) -> bool {
             | TxError::FloorDataGas { .. }
             | TxError::TipAboveFeeCap
             | TxError::NonceMax
+            | TxError::PqSignature(_)
+            | TxError::PqRoute
     )
 }
 
@@ -362,6 +390,15 @@ pub struct PoolShared {
     prewarm: std::sync::atomic::AtomicBool,
     /// pool transactions the warming ran in the EVM (all heads).
     prewarm_runs: std::sync::atomic::AtomicU64,
+    /// Block imports in progress (`BlockImportGuard`): while non-zero, frame transactions a
+    /// peer gossiped wait in `deferred_frames` instead of being validated.
+    imports: std::sync::atomic::AtomicUsize,
+    /// Gossiped frame transactions held back during a block import, with the sender's address.
+    deferred_frames: Mutex<std::collections::VecDeque<(Option<std::net::IpAddr>, Bytes)>>,
+    /// Deferred frame transactions dropped because the queue was full.
+    deferred_frames_dropped: std::sync::atomic::AtomicU64,
+    /// the last pending view, per head and admission generation (`pending::cached`).
+    pub(super) pending: super::pending::PendingCache,
 }
 
 /// transactions and wall time one head may spend on warming.
@@ -444,6 +481,18 @@ impl ApplyProber for CoreApplyProber {
     }
 }
 
+/// The node's code store for the pool's sender-code checks.
+struct CoreCode {
+    core: Arc<Core>,
+}
+
+impl xone_builder::txpool::CodeReader for CoreCode {
+    fn code(&self, hash: alloy_primitives::B256) -> Option<alloy_primitives::Bytes> {
+        let hist = read_hist(&self.core).ok()?;
+        xone_executor::Env::code(&*hist, hash)
+    }
+}
+
 impl PoolShared {
     pub fn new(core: Arc<Core>) -> Result<Self, String> {
         Self::with_config(core, &Config::default())
@@ -463,6 +512,7 @@ impl PoolShared {
         pool.start_at(time, next_base).map_err(|e| e.to_string())?;
         pool.set_prefix_simulator(Arc::new(CoreSim { core: core.clone() }));
         pool.set_apply_prober(Arc::new(CoreApplyProber { core: core.clone() }));
+        pool.set_code_reader(Arc::new(CoreCode { core: core.clone() }));
         Ok(Self {
             inner: Mutex::new(Inner {
                 pool,
@@ -491,7 +541,16 @@ impl PoolShared {
             blob_left: Mutex::new(Vec::new()),
             prewarm: std::sync::atomic::AtomicBool::new(false),
             prewarm_runs: std::sync::atomic::AtomicU64::new(0),
+            imports: std::sync::atomic::AtomicUsize::new(0),
+            deferred_frames: Mutex::new(std::collections::VecDeque::new()),
+            deferred_frames_dropped: std::sync::atomic::AtomicU64::new(0),
+            pending: Default::default(),
         })
+    }
+
+    /// `--rpc.pending-block`: what the `pending` tag returns.
+    pub fn set_pending_mode(&self, m: crate::config::PendingBlock) {
+        self.pending.set_mode(m);
     }
 
     /// turn pool warming on (`--cache.prewarm-pool`). Off by default.
@@ -622,9 +681,13 @@ impl PoolShared {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         let chain = self.core.spec.chain_id;
+        let profile = self.frame_profile();
         let mut by_nonce: Vec<(u64, &Bytes)> = left
             .iter()
-            .filter_map(|r| Some((xone_executor::tx::decode(r, chain).ok()?.nonce, r)))
+            .filter_map(|r| {
+                let t = xone_executor::tx::decode_in(r, chain, None, true, profile).ok()?;
+                Some((t.nonce, r))
+            })
             .collect();
         by_nonce.sort_by_key(|(n, _)| *n);
         let refs: Vec<&[u8]> = by_nonce.iter().map(|(_, r)| r.as_ref()).collect();
@@ -651,6 +714,84 @@ impl PoolShared {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The frame-transaction profile at the pool head (`proofFramesTime`), for decoding what a
+    /// peer or the backup hands the pool.
+    pub fn frame_profile(&self) -> xone_evm::frame::Profile {
+        self.lock().pool.frame_profile()
+    }
+
+    /// Whether the pool head is at Bogota, where a frame transaction (type 6) exists.
+    pub fn frame_txs_on(&self) -> bool {
+        self.lock().pool.frame_txs_on()
+    }
+
+    /// Whether the chain schedules Bogota at all (`bogotaTime`), so a frame transaction (type 6)
+    /// is a known type even while the pool head is still before the fork.
+    pub fn frame_txs_scheduled(&self) -> bool {
+        self.core.spec.time_fork("bogota").is_some()
+    }
+
+    /// EIP-8077 fetch scheduling: `(account nonce at the head, pending nonce)` of each of `who`,
+    /// read under one lock and one head state. Empty when the head state cannot be read.
+    pub fn nonce_window(&self, who: &[Address]) -> HashMap<Address, (u64, u64)> {
+        if who.is_empty() {
+            return HashMap::new();
+        }
+        let mut g = self.lock();
+        self.on_head(|st| {
+            who.iter()
+                .map(|a| {
+                    let account = xone_state::StateRead::account(st, *a).map_or(0, |x| x.nonce);
+                    (*a, (account, g.pool.nonce(st, *a)))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// EIP-8077 `(source, nonce)` of a delivered transaction (consensus or network-wrapper
+    /// encoding), decoded with sender recovery at the pool head
+    /// ([`xone_builder::txpool::propagate::announced_origin`]); `None` when it does not decode.
+    pub fn announced_origin(&self, raw: &[u8]) -> Option<(Address, u64)> {
+        let profile = self.frame_profile();
+        PoolTx::decode_in(raw, self.core.spec.chain_id, profile)
+            .ok()
+            .map(|t| xone_builder::txpool::propagate::announced_origin(&t))
+    }
+
+    /// geth `ValidateTxBasics` for one network-wrapper delivery, at the pool head and without
+    /// state: the sidecar rules of [`Self::admit`] without KZG, decoding with sender recovery,
+    /// the blob count of the head's fork ([`xone_evm::spec::max_blobs_per_tx`], geth
+    /// `MaxBlobCount`) and [`xone_builder::txpool::validate::basics`].
+    pub fn check_basics(&self, raw: &[u8]) -> Result<(), String> {
+        let (forks, profile) = {
+            let g = self.lock();
+            (g.pool.time_forks(), g.pool.frame_profile())
+        };
+        let blobs = self.core.spec.ethereum_rules && forks[0];
+        if blobs {
+            xone_executor::tx::check_sidecar_in(raw, forks[2], false, profile)
+                .map_err(|e| e.to_string())?;
+        }
+        let t =
+            PoolTx::decode_in(raw, self.core.spec.chain_id, profile).map_err(|e| e.to_string())?;
+        if blobs {
+            use xone_evm::spec::SpecId;
+            let fork = if forks[2] {
+                SpecId::OSAKA
+            } else if forks[1] {
+                SpecId::PRAGUE
+            } else {
+                SpecId::CANCUN
+            };
+            let n = u64::try_from(t.tx.blob_hashes.len()).unwrap_or(u64::MAX);
+            if let Some(max) = xone_evm::spec::max_blobs_per_tx(fork).filter(|&m| n > m) {
+                return Err(format!("blob count {n}, limit {max}"));
+            }
+        }
+        xone_builder::txpool::validate::basics(&self.lock().pool, &t).map_err(|e| e.to_string())
     }
 
     /// Runs `f` on the state of the chain head.
@@ -759,6 +900,16 @@ impl PoolShared {
         }
     }
 
+    /// A peer just connected: send it the pending transactions (geth `syncTransactions`).
+    pub fn sync_new_peer(&self, peer: &xone_net::rlpx::PeerId, version: u64) {
+        let Some(g) = self.gossip_handle() else {
+            return;
+        };
+        let (pending, raws) = self.pending_raws(0, false);
+        let txs: Vec<_> = pending.into_values().flatten().map(|c| c.tx).collect();
+        g.sync_new_peer(peer, version, &txs, &raws, &self.stats);
+    }
+
     /// Wire the shared impersonation set used by `eth_sendTransaction`.
     pub fn set_impersonation(&self, imp: Arc<crate::impersonate::Impersonation>) {
         *self
@@ -793,7 +944,8 @@ impl PoolShared {
             }
         }
         let chain = self.core.spec.chain_id;
-        let decoded = PoolTx::decode_from(raw, chain, from);
+        let profile = self.frame_profile();
+        let decoded = PoolTx::decode_from(raw, chain, from, profile);
         let mut g = self.lock();
         let res = self.on_state(head, |st| g.pool.add_decoded(st, now(), vec![decoded]))?;
         let r = res
@@ -831,13 +983,25 @@ impl PoolShared {
         }
     }
 
+    /// Admission of transactions this node took before (journal, backup, reinjection) or builds
+    /// itself: [`Origin::Internal`], no PQ verify budget. RPC submissions use
+    /// [`Self::add_local_raws`].
     pub fn add_raws(&self, raws: &[&[u8]]) -> Vec<Result<B256, String>> {
         self.add_raws_at(self.core.head().1, raws)
     }
 
     fn add_raws_at(&self, head: B256, raws: &[&[u8]]) -> Vec<Result<B256, String>> {
+        self.add_raws_from(head, raws, Origin::Internal)
+    }
+
+    fn add_raws_from(
+        &self,
+        head: B256,
+        raws: &[&[u8]],
+        origin: Origin,
+    ) -> Vec<Result<B256, String>> {
         let out: Vec<_> = self
-            .admit(head, raws, true)
+            .admit(head, raws, true, origin)
             .into_iter()
             .map(|(r, _)| r)
             .collect();
@@ -860,8 +1024,25 @@ impl PoolShared {
 
     /// Admission with, per input, whether its refusal is [`permanent`].
     /// `kzg`: verify blob proofs (false for p2p deliveries, which the chain service verified).
-    fn admit(&self, head: B256, raws: &[&[u8]], kzg: bool) -> Vec<(Result<B256, String>, bool)> {
-        let out = self.admit_or_check(head, raws, kzg, false);
+    fn admit(
+        &self,
+        head: B256,
+        raws: &[&[u8]],
+        kzg: bool,
+        origin: Origin,
+    ) -> Vec<(Result<B256, String>, bool)> {
+        self.admit_from(head, raws, kzg, origin)
+    }
+
+    /// [`Self::admit`] for transactions `origin` handed in (a peer's spend its PQ verify budget).
+    fn admit_from(
+        &self,
+        head: B256,
+        raws: &[&[u8]],
+        kzg: bool,
+        origin: Origin,
+    ) -> Vec<(Result<B256, String>, bool)> {
+        let out = self.admit_or_check(head, raws, kzg, false, origin);
         self.promote_gapped(head);
         out
     }
@@ -884,13 +1065,35 @@ impl PoolShared {
             return;
         }
         let raws: Vec<&[u8]> = old.iter().map(|(_, _, r)| &r[..]).collect();
-        self.admit_or_check(head, &raws, false, false);
+        self.admit_or_check(head, &raws, false, false, Origin::Internal);
         let mut g = self.lock();
         for (h, at, _) in &old {
             if let Some(e) = g.gapped.get_mut(h) {
                 e.0 = *at;
             }
         }
+    }
+
+    /// The type `0x50` transactions of `decoded` that passed the cheap admission checks and have
+    /// a PQ verify to spend, each one a ticket for [`PqTicket::verify`] outside the pool lock.
+    fn pq_tickets(
+        &self,
+        head: B256,
+        decoded: &[Result<std::sync::Arc<PoolTx>, TxError>],
+        origin: Origin,
+    ) -> Vec<PqTicket> {
+        let txs: Vec<std::sync::Arc<PoolTx>> = decoded
+            .iter()
+            .filter_map(|d| d.as_ref().ok())
+            .filter(|t| t.pq.is_some())
+            .cloned()
+            .collect();
+        if txs.is_empty() {
+            return Vec::new();
+        }
+        let mut g = self.lock();
+        self.on_state(head, |st| g.pool.pq_prepare(st, now(), &txs, origin))
+            .unwrap_or_default()
     }
 
     /// [`Self::admit`], or with `check_only` the same checks without adding.
@@ -900,10 +1103,11 @@ impl PoolShared {
         raws: &[&[u8]],
         kzg: bool,
         check_only: bool,
+        origin: Origin,
     ) -> Vec<(Result<B256, String>, bool)> {
         let hashes: Vec<B256> = raws.iter().map(|r| consensus_hash(r)).collect();
         // what the pool already holds, and what it refused for good, costs no recovery
-        let (mut out, forks) = {
+        let (mut out, forks, profile) = {
             let mut g = self.lock();
             let out: Vec<Option<(Result<B256, String>, bool)>> = hashes
                 .iter()
@@ -915,14 +1119,15 @@ impl PoolShared {
                     }
                 })
                 .collect();
-            (out, g.pool.time_forks())
+            (out, g.pool.time_forks(), g.pool.frame_profile())
         };
         // the blob sidecar by the head's fork, KZG-verified unless a p2p delivery already
         // was. Not cached as invalid: the same hash can come again with a good sidecar.
         if self.core.spec.ethereum_rules && forks[0] {
             for (i, raw) in raws.iter().enumerate() {
                 if out[i].is_none() {
-                    if let Err(e) = xone_executor::tx::check_sidecar(raw, forks[2], kzg) {
+                    if let Err(e) = xone_executor::tx::check_sidecar_in(raw, forks[2], kzg, profile)
+                    {
                         out[i] = Some((Err(e.to_string()), false));
                     }
                 }
@@ -933,7 +1138,7 @@ impl PoolShared {
         let chain = self.core.spec.chain_id;
         let decoded: Vec<_> = todo
             .iter()
-            .map(|i| PoolTx::decode(raws[*i], chain))
+            .map(|i| PoolTx::decode_in(raws[*i], chain, profile))
             .collect();
         // Besu's account allowlist, a local admission policy (never a peer's fault).
         let allow = self
@@ -983,7 +1188,26 @@ impl PoolShared {
                 })
                 .unzip(),
         };
+        // The PQ signatures are verified here, with no pool lock: the cheap checks and the
+        // origin's budget run under it first, and the verdicts go back in under it below.
+        // A check that does not admit (`check_only`, forward-only) uses the same path and keeps
+        // the charge, so repeating it spends the budget instead of verifying under the lock.
+        let verdicts: Vec<_> = self
+            .pq_tickets(head, &decoded, origin)
+            .into_iter()
+            .map(|t| {
+                let r = t.verify();
+                (t, r)
+            })
+            .collect();
         let mut g = self.lock();
+        if !verdicts.is_empty() {
+            if check_only {
+                g.pool.pq_record_keep(now(), origin, verdicts);
+            } else {
+                g.pool.pq_record(now(), origin, verdicts);
+            }
+        }
         if check_only {
             let res = self.on_state(head, |st| {
                 decoded
@@ -1098,7 +1322,9 @@ impl PoolShared {
                 Some((i, d))
             })
             .unzip();
-        let res = match self.on_state(head, |st| g.pool.add_decoded(st, now(), decoded)) {
+        let res = match self.on_state(head, |st| {
+            g.pool.add_decoded_from(st, now(), decoded, origin)
+        }) {
             Ok(r) => r,
             Err(e) => {
                 for i in &todo {
@@ -1157,7 +1383,10 @@ impl PoolShared {
         g.pool.take_lifecycle()
     }
 
-    /// `newPendingTransactions` on every transport that can push, outside the pool lock.
+    /// `newPendingTransactions` on every transport that can push, outside the pool lock. Under
+    /// `--rpc.pending-block empty` and `none` the pending view holds no pool transaction, so the
+    /// hubs get nothing: `newPendingTransactions` subscriptions emit nothing and pending
+    /// transaction filters poll `[]`. Gossip is not an RPC view and goes out in every mode.
     fn publish(&self, new: &[(B256, Bytes)], txs: &[std::sync::Arc<PoolTx>]) {
         if !txs.is_empty() {
             if let Some(g) = self
@@ -1170,7 +1399,7 @@ impl PoolShared {
                 g.broadcast(txs, &raws, &self.stats);
             }
         }
-        if new.is_empty() {
+        if new.is_empty() || self.pending.mode() != crate::config::PendingBlock::Full {
             return;
         }
         let hubs = self
@@ -1213,18 +1442,127 @@ impl PoolShared {
         }
     }
 
+    /// Marks a block import as in progress until the guard drops; gossiped frame transactions
+    /// are held back meanwhile and admitted when the last import ends.
+    pub fn block_import_guard(self: &Arc<Self>) -> BlockImportGuard {
+        self.imports
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        BlockImportGuard { pool: self.clone() }
+    }
+
+    fn importing(&self) -> bool {
+        self.imports.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Moves the frame transactions (type `0x06`) of a gossip delivery into the deferred queue
+    /// while a block import is in progress. Returns how many were held.
+    fn defer_gossiped_frames(&self, ip: Option<std::net::IpAddr>, raws: &mut Vec<Bytes>) -> usize {
+        if !self.importing() || !raws.iter().any(|r| r.first() == Some(&FRAME_TX_TYPE)) {
+            return 0;
+        }
+        let mut held = 0;
+        let mut dropped = 0u64;
+        let mut q = self
+            .deferred_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        raws.retain(|r| {
+            if r.first() != Some(&FRAME_TX_TYPE) {
+                return true;
+            }
+            held += 1;
+            if q.len() < MAX_DEFERRED_FRAMES {
+                q.push_back((ip, r.clone()));
+            } else {
+                dropped += 1;
+            }
+            false
+        });
+        drop(q);
+        if dropped > 0 {
+            self.deferred_frames_dropped
+                .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
+        }
+        held
+    }
+
+    /// Admits the frame transactions held back during block imports, unless another import
+    /// started meanwhile. Each keeps the verify origin of the peer that sent it.
+    fn admit_deferred_frames(&self) {
+        loop {
+            if self.importing() {
+                return;
+            }
+            let batch: Vec<(Option<std::net::IpAddr>, Bytes)> = {
+                let mut q = self
+                    .deferred_frames
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let n = q.len().min(DEFERRED_FRAME_BATCH);
+                q.drain(..n).collect()
+            };
+            if batch.is_empty() {
+                return;
+            }
+            let head = self.core.head().1;
+            let mut by_origin: Vec<(Origin, Vec<&[u8]>)> = Vec::new();
+            for (ip, raw) in &batch {
+                let o = Self::wire_origin(*ip);
+                match by_origin.iter_mut().find(|(x, _)| *x == o) {
+                    Some((_, v)) => v.push(&raw[..]),
+                    None => by_origin.push((o, vec![&raw[..]])),
+                }
+            }
+            for (origin, refs) in by_origin {
+                let out = self.admit_from(head, &refs, false, origin);
+                let results: Vec<_> = out.iter().map(|(r, _)| r.clone()).collect();
+                self.count_rejected(&results);
+            }
+        }
+    }
+
+    /// Gossiped frame transactions waiting for the end of a block import.
+    #[doc(hidden)]
+    pub fn deferred_frames_len(&self) -> usize {
+        self.deferred_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     /// Transactions of a `Transactions` message; a refusal is the sender's business, not ours.
     /// Returns how many were refused for a [`permanent`] reason: what the sending peer is
     /// charged for. A temporary disagreement (balance, nonce, price, a full pool) costs it nothing.
     /// Also returns the hashes admitted: only those earn their sender inclusion credit.
-    pub fn add_wire(&self, txs: &[Raw]) -> (usize, Vec<B256>) {
-        let raws: Vec<Bytes> = txs.iter().map(from_wire).collect();
+    ///
+    /// The PQ verify budget is the peer's network prefix when its address `ip` is known, so a
+    /// reconnect under a new node key does not get a new budget. With no address, every peer
+    /// shares [`Origin::Unknown`]: a new node key does not get its own burst. The peer id is not a
+    /// budget key.
+    pub fn add_wire(
+        &self,
+        _peer: &xone_net::rlpx::PeerId,
+        ip: Option<std::net::IpAddr>,
+        txs: &[Raw],
+    ) -> (usize, Vec<B256>) {
+        let mut raws: Vec<Bytes> = txs.iter().map(from_wire).collect();
+        // While a block is imported, gossiped frame transactions wait: their validation can run
+        // up to MAX_VERIFY_GAS each, and a flood of them would take CPU from the import.
+        self.defer_gossiped_frames(ip, &mut raws);
         let refs: Vec<&[u8]> = raws.iter().map(|r| &r[..]).collect();
-        let out = self.admit(self.core.head().1, &refs, false);
+        let origin = Self::wire_origin(ip);
+        let out = self.admit_from(self.core.head().1, &refs, false, origin);
+
         let results: Vec<_> = out.iter().map(|(r, _)| r.clone()).collect();
         self.count_rejected(&results);
         let bad = out.iter().filter(|(_, p)| *p).count();
         (bad, results.into_iter().filter_map(Result::ok).collect())
+    }
+
+    /// The verify origin of a gossip delivery. An address selects its prefix. No address selects
+    /// the one shared bucket, whatever the node key was.
+    pub(crate) fn wire_origin(ip: Option<std::net::IpAddr>) -> Origin {
+        ip.map_or(Origin::Unknown, Origin::subnet)
     }
 
     /// admit only the senders of `l` from now on.
@@ -1277,15 +1615,26 @@ impl PoolShared {
     }
 
     /// [`Self::add_raws`] for local submissions: their hashes stay out of gossip with
-    /// `--txpool.nolocalgossip`.
+    /// `--txpool.nolocalgossip`. RPC submissions share the [`Origin::Local`] PQ verify budget.
     pub(super) fn add_local_raws(&self, raws: &[&[u8]]) -> Vec<Result<B256, String>> {
+        self.add_local_raws_from(raws, Origin::Local)
+    }
+
+    /// [`Self::add_local_raws`] for the node's own journal: transactions it admitted before, so
+    /// [`Origin::Internal`], with no PQ verify budget and no draw on the RPC one.
+    pub(super) fn add_journal_raws(&self, raws: &[&[u8]]) -> Vec<Result<B256, String>> {
+        self.add_local_raws_from(raws, Origin::Internal)
+    }
+
+    fn add_local_raws_from(&self, raws: &[&[u8]], origin: Origin) -> Vec<Result<B256, String>> {
+        let head = self.core.head().1;
         let Some(g) = self.gossip_handle() else {
-            return self.add_raws(raws);
+            return self.add_raws_from(head, raws, origin);
         };
         // private before admission, which may already gossip; refusals are forgotten again
         let hashes: Vec<B256> = raws.iter().map(|r| consensus_hash(r)).collect();
         g.keep_private(hashes.iter().copied());
-        let out = self.add_raws(raws);
+        let out = self.add_raws_from(head, raws, origin);
         let known = TxError::AlreadyKnown.to_string();
         g.forget_private(
             hashes
@@ -1379,7 +1728,7 @@ impl PoolShared {
                 t.body
                     .transactions
                     .iter()
-                    .map(alloy_primitives::keccak256)
+                    .map(|t| xone_executor::tx::tx_hash(t))
                     .collect::<std::collections::BTreeSet<_>>(),
             )
         };
@@ -1420,7 +1769,7 @@ impl PoolShared {
                 t.body
                     .transactions
                     .iter()
-                    .map(alloy_primitives::keccak256)
+                    .map(|t| xone_executor::tx::tx_hash(t))
                     .collect::<Vec<_>>(),
             )
         };
@@ -1506,10 +1855,21 @@ impl PoolShared {
             return 0;
         }
         let lost: Vec<&[u8]> = lost.iter().map(|r| &r[..]).collect();
-        self.add_raws_at(hash, &lost)
-            .iter()
-            .filter(|r| r.is_ok())
-            .count()
+        let back: Vec<B256> = self
+            .add_raws_at(hash, &lost)
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect();
+        if !back.is_empty() {
+            let mut g = self.lock();
+            for h in &back {
+                g.pool.emit_reinjected(*h);
+            }
+            let life = Self::take_lifecycle(&mut g);
+            drop(g);
+            self.publish_lifecycle(&life);
+        }
+        back.len()
     }
 
     /// block `number` is final; its blob transactions leave the limbo for good.
@@ -1717,7 +2077,7 @@ impl PoolApi for PoolShared {
     fn check_raw(&self, raw: &[u8]) -> Result<B256, String> {
         let head = self.core.head().1;
         let r = self
-            .admit_or_check(head, &[&self.upcast(raw)], true, true)
+            .admit_or_check(head, &[&self.upcast(raw)], true, true, Origin::Local)
             .remove(0)
             .0;
         self.count_rejected(std::slice::from_ref(&r));
@@ -1736,6 +2096,10 @@ impl PoolApi for PoolShared {
     fn pending_nonce(&self, who: Address) -> Option<u64> {
         let mut g = self.lock();
         self.on_head(|st| g.pool.nonce(st, who)).ok()
+    }
+
+    fn pending_shows_pool(&self) -> bool {
+        self.pending.mode() == crate::config::PendingBlock::Full
     }
 
     fn gas_price(&self) -> U256 {
@@ -1875,6 +2239,9 @@ impl Service for PoolService {
                         let _ = tokio::task::spawn_blocking(move || {
                             s.reset();
                             s.resubmit_locals();
+                            if let Some(Err(e)) = s.sync_journal() {
+                                eprintln!("pool: local journal sync failed: {e}");
+                            }
                             s.censor_scan();
                         })
                         .await;
@@ -1950,6 +2317,8 @@ mod tests {
         assert!(!permanent(&TxError::NonceTooLow { next: 2, tx: 1 }));
         assert!(!permanent(&TxError::Underpriced));
         assert!(!permanent(&TxError::AlreadyKnown));
+        assert!(!permanent(&TxError::OperatorGasCap { cap: 1, gas: 2 }));
+        assert!(!permanent(&TxError::OperatorSizeCap { size: 2, limit: 1 }));
         // refusals that end at a fork are not cached or charged
         assert!(!permanent(&TxError::TypeNotSupported(
             "type 3 rejected, pool not yet in Cancun".into()
@@ -1962,5 +2331,40 @@ mod tests {
         let last = B256::left_padding_from(&(3 * INVALID_GEN as u64 - 1).to_be_bytes());
         assert_eq!(c.get(&last).as_deref(), Some("bad"));
         assert_eq!(c.get(&B256::ZERO), None);
+    }
+
+    /// Peers with no address share one verify origin. Two prefixes of one IPv4 block do not, and
+    /// an addressed peer is not that shared origin.
+    #[test]
+    fn a_peer_without_an_address_shares_one_verify_origin() {
+        use std::net::{IpAddr, Ipv6Addr};
+        assert_eq!(PoolShared::wire_origin(None), Origin::Unknown);
+        assert_eq!(PoolShared::wire_origin(None), PoolShared::wire_origin(None));
+        let a = IpAddr::from([203, 0, 113, 7]);
+        let b = IpAddr::from([203, 0, 113, 9]);
+        let other = IpAddr::from([203, 0, 114, 7]);
+        assert_eq!(PoolShared::wire_origin(Some(a)), Origin::subnet(a));
+        assert_eq!(
+            PoolShared::wire_origin(Some(a)),
+            PoolShared::wire_origin(Some(b)),
+            "same prefix"
+        );
+        assert_ne!(
+            PoolShared::wire_origin(Some(a)),
+            PoolShared::wire_origin(Some(other))
+        );
+        assert_ne!(PoolShared::wire_origin(Some(a)), Origin::Unknown);
+        let v6a = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 1));
+        let v6b = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 1, 0xffff, 0, 0, 0, 9));
+        let v6c = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 2, 0, 0, 0, 0, 1));
+        assert_eq!(
+            PoolShared::wire_origin(Some(v6a)),
+            PoolShared::wire_origin(Some(v6b)),
+            "same 48-bit prefix"
+        );
+        assert_ne!(
+            PoolShared::wire_origin(Some(v6a)),
+            PoolShared::wire_origin(Some(v6c))
+        );
     }
 }

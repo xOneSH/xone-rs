@@ -69,6 +69,11 @@ fn all_live(methods: &[&str]) -> bool {
 
 /// Methods that read only the head snapshot or a constant: answered on the transport task, with
 /// no worker-pool hop (the two cross-thread wake-ups cost more than the call).
+/// The least time an Engine API call may run before it is answered "request timed out": above the
+/// 8 s the consensus client waits for `forkchoiceUpdated` and `newPayload` (execution-apis
+/// `paris.md`, timeouts), so the client, not this server, decides when a call is too slow.
+pub const ENGINE_DEADLINE: Duration = Duration::from_secs(12);
+
 fn is_inline_method(method: &str) -> bool {
     matches!(
         method,
@@ -91,7 +96,8 @@ fn start_named_pool(name: &str, workers: usize, queue: usize) -> Option<LiveRpcP
             .name(format!("{name}-{i}"))
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    job();
+                    // a panicking handler must not end the worker; the dropped oneshot tells the caller
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 }
             })
             .is_ok();
@@ -150,6 +156,8 @@ pub struct Ctx<'a> {
     pub raw_result: &'a Mutex<Option<Vec<u8>>>,
     /// Listener transport (`http`, `ws`, `ipc`, or `rpc`).
     pub transport: &'static str,
+    /// Per-method counters of this server; handlers add query-shape series (`eth_getLogs` spans).
+    pub methods: &'a crate::method_stats::MethodStats,
 }
 
 impl Ctx<'_> {
@@ -192,6 +200,11 @@ pub type Handler = Box<dyn Fn(&Ctx, &Params) -> R + Send + Sync>;
 #[derive(Default)]
 pub struct Registry {
     map: HashMap<&'static str, (Cost, Handler)>,
+}
+
+/// Methods that put a transaction into the pool (`--rpc.validator` refuses them).
+pub fn is_submission(method: &str) -> bool {
+    method.starts_with("eth_send") || method.starts_with("personal_send")
 }
 
 impl Registry {
@@ -280,14 +293,21 @@ pub struct Limits {
     pub batch_parallel: usize,
     /// Bytes the decoded-receipt cache may hold (`receipt_cache::cache_bytes_for` of `--cache`).
     pub receipt_cache_bytes: usize,
+    /// --engine.vops-profiles: engine_getInclusionListV1 offers only what EIP-8369 Profile 1
+    /// covers. Devnets only; off by default, the list is as before.
+    pub vops_profiles: bool,
     /// `--rpc.historical`: below-floor reads go to an archive endpoint.
     pub historical: crate::historical::Historical,
     /// `--builder.disallow`: addresses `flashbots_validateBuilderSubmissionV3` to `V5` refuse.
     pub builder_disallow: std::collections::HashSet<alloy_primitives::Address>,
+    /// `--rpc.send-policy`: rules for guarded senders of `eth_sendRawTransaction`. None: off.
+    pub send_policy: Option<std::sync::Arc<crate::send_policy::SendPolicy>>,
     /// `--rpc.txforward`: accepted raw transactions also go to a trusted upstream.
     pub txforward: crate::txforward::TxForward,
     /// `--rpc.txforward.local`: false with a forwarder is forward-only.
     pub txforward_local: bool,
+    /// `--rpc.validator`: every transaction-submission method is refused on this listener.
+    pub deny_submission: bool,
     /// Concurrency per class C0..C3 (C0 is bounded by the transport's own in-flight limit).
     pub class_concurrency: [usize; 4],
     pub deadline: [Duration; 4],
@@ -320,12 +340,18 @@ pub struct Limits {
     pub evm_timeout: Duration,
     /// `--rpc.slow`: requests at least this long are logged; None is off.
     pub slow: Option<Duration>,
+    /// Most addresses, and alternatives in one topic position, of a log filter (geth
+    /// `--rpc.logquerylimit`).
+    pub log_query_limit: usize,
+    /// Most polling filters per transport.
+    pub filters_max: usize,
     /// HTTP: time to receive a request head. hyper starts this timer when it waits for the next
     /// request, so it also bounds an idle keep-alive connection (geth `ReadHeaderTimeout`).
     pub http_header_timeout: Duration,
     /// HTTP: time to receive the whole request body once the head is in (geth `ReadTimeout`).
     pub http_body_timeout: Duration,
-    /// HTTP: longest time a response write may make no progress (geth `WriteTimeout`).
+    /// HTTP, WebSocket and IPC: longest time a write may make no progress (geth `WriteTimeout`);
+    /// the connection is then closed.
     pub http_write_timeout: Duration,
     /// Fee oracle behind `eth_gasPrice` and `eth_maxPriorityFeePerGas` (geth `--gpo.*`).
     pub gpo: GasOracle,
@@ -381,10 +407,13 @@ impl Default for Limits {
             response_bytes: 20 << 20,
             batch_parallel: 4,
             receipt_cache_bytes: crate::receipt_cache::CACHE_BYTES,
+            vops_profiles: false,
             historical: crate::historical::Historical(None),
             builder_disallow: Default::default(),
-            txforward: crate::txforward::TxForward(None),
+            send_policy: None,
+            txforward: crate::txforward::TxForward(None, Default::default()),
             txforward_local: true,
+            deny_submission: false,
             class_concurrency: [usize::MAX >> 4, 32, 8, 2],
             deadline: [
                 Duration::from_secs(2),
@@ -406,6 +435,8 @@ impl Default for Limits {
             xdc_prefix: false,
             evm_timeout: Duration::from_secs(5),
             slow: None,
+            log_query_limit: crate::subscriptions::LOG_QUERY_LIMIT,
+            filters_max: crate::filters::MAX_FILTERS,
             http_header_timeout: Duration::from_secs(30),
             http_body_timeout: Duration::from_secs(30),
             http_write_timeout: Duration::from_secs(30),
@@ -589,12 +620,120 @@ pub struct Conn {
     pub id: u64,
     /// Authenticated principal of this connection or request.
     pub principal: Mutex<Option<crate::policy::Principal>>,
+    /// After-reply actions waiting for the writer: each runs once `written` reaches its message
+    /// sequence number ([`Conn::after_written`]); those left run when the connection is dropped.
+    after: Mutex<Vec<(u64, AfterReply)>>,
+    /// Messages the connection's writer has written and flushed.
+    written: std::sync::atomic::AtomicU64,
+}
+
+impl Conn {
+    /// Runs `after` once the writer has written message `seq` (an [`crate::outbox::Outbox`]
+    /// sequence number), or when the connection ends. `u64::MAX`: when the connection ends.
+    pub(crate) fn after_written(&self, seq: u64, after: AfterReply) {
+        if after.is_empty() {
+            return;
+        }
+        if self.written.load(Ordering::Acquire) >= seq {
+            drop(after);
+            return;
+        }
+        lock(&self.after).push((seq, after));
+        // the writer may have passed `seq` meanwhile
+        self.wrote(0);
+    }
+
+    /// The writer wrote and flushed `n` more messages: runs the actions now due.
+    pub(crate) fn wrote(&self, n: u64) {
+        let done = self.written.fetch_add(n, Ordering::AcqRel) + n;
+        let due: Vec<(u64, AfterReply)> = {
+            let mut a = lock(&self.after);
+            if a.is_empty() {
+                return;
+            }
+            let (due, keep) = std::mem::take(&mut *a)
+                .into_iter()
+                .partition(|(seq, _)| *seq <= done);
+            *a = keep;
+            due
+        };
+        drop(due);
+    }
 }
 
 /// A reply to one request body. `retry_after` is set when the whole call was rejected (HTTP 429).
 pub struct Reply {
     pub body: Option<Vec<u8>>,
     pub retry_after: Option<u64>,
+    /// What the handlers asked to run once this reply is written ([`after_reply`]). The transport
+    /// keeps it until the reply is written and flushed; dropping it runs the actions.
+    pub after: AfterReply,
+}
+
+/// Actions to run after a reply has been written and flushed to its client ([`after_reply`]).
+/// Dropping the value runs them, so an action also runs when the reply cannot be delivered (the
+/// client left) or there is none (a notification).
+#[derive(Default)]
+pub struct AfterReply(Vec<Box<dyn FnOnce() + Send>>);
+
+impl AfterReply {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Drop for AfterReply {
+    fn drop(&mut self) {
+        for f in self.0.drain(..) {
+            f();
+        }
+    }
+}
+
+/// The scope one request body is served in: the client's address and the after-reply actions
+/// its handlers queue. Bound per thread like the principal; a parallel batch run binds it in each
+/// member's thread. Dropping the last handle runs actions queued after the reply was taken (a
+/// handler that outlived its deadline).
+struct Scope {
+    client: Option<IpAddr>,
+    after: Mutex<AfterReply>,
+}
+
+thread_local! {
+    static SCOPE: std::cell::RefCell<Option<Arc<Scope>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct ScopeBind(Option<Arc<Scope>>);
+
+impl Drop for ScopeBind {
+    fn drop(&mut self) {
+        SCOPE.with(|s| *s.borrow_mut() = self.0.take());
+    }
+}
+
+fn bind_scope(scope: Option<Arc<Scope>>) -> ScopeBind {
+    ScopeBind(SCOPE.with(|s| s.replace(scope)))
+}
+
+fn current_scope() -> Option<Arc<Scope>> {
+    SCOPE.with(|s| s.borrow().clone())
+}
+
+/// Runs `f` once the reply to the current request has been written and flushed to the client
+/// (IPC and WebSocket: after the writer wrote that message; HTTP: after the response was written
+/// and the connection, closed for it, shut down). In a batch, after the whole batch reply. Outside
+/// a transport request (`handle_bytes`) it runs at once.
+pub fn after_reply(f: impl FnOnce() + Send + 'static) {
+    match current_scope() {
+        Some(s) => lock(&s.after).0.push(Box::new(f)),
+        None => f(),
+    }
+}
+
+/// The remote IP of the current request's HTTP or WebSocket connection; `None` over IPC or
+/// outside a transport request.
+pub fn current_client() -> Option<IpAddr> {
+    current_scope().and_then(|s| s.client)
 }
 
 pub struct Rpc {
@@ -609,8 +748,9 @@ pub struct Rpc {
     pub filters: crate::filters::Filters,
     pub(crate) tip_cache:
         std::sync::Mutex<Option<(alloy_primitives::B256, alloy_primitives::U256)>>,
-    pub(crate) receipt_cache: Mutex<crate::receipt_cache::ReceiptCache>,
-    pub(crate) fee_cache: Mutex<crate::fee_cache::FeeCache>,
+    /// Shared by every listener of the node, so `--cache` is spent once.
+    pub receipt_cache: Arc<Mutex<crate::receipt_cache::ReceiptCache>>,
+    pub fee_cache: Arc<Mutex<crate::fee_cache::FeeCache>>,
     class_sem: [Arc<Semaphore>; 4],
     /// `engine_*` lane, apart from the public probes.
     engine_pool: Option<LiveRpcPool>,
@@ -622,6 +762,12 @@ pub struct Rpc {
     pub shed: AtomicBool,
     /// `--rpc.record`: every dispatched request, minus the denied methods.
     pub recorder: Option<Arc<crate::record::Recorder>>,
+    /// `--debug.engine-record`: each `engine_*` call with its response. Set on the Engine API
+    /// transports only; it sees the body after the JWT check, never the headers.
+    pub engine_recorder: Option<Arc<crate::record::Recorder>>,
+    /// `--debug.engine.skip-*`: answer the next calls SYNCING without running them. Engine
+    /// transports only; shared, so the count is per node, not per transport.
+    pub engine_skip: Option<Arc<EngineSkip>>,
     /// `--graphql`: serve EIP-1767 at `/graphql` on this HTTP transport.
     pub graphql: bool,
     /// The transport name written by the recorder (`http`, `ws`, `ipc`).
@@ -677,6 +823,8 @@ impl Rpc {
         crate::debug::register(&mut reg);
         crate::xdpos::register(&mut reg);
         crate::xdc_ext::register(&mut reg);
+        crate::pq_json::register_eth(&mut reg);
+        crate::pq_json::register_xdpos(&mut reg);
         crate::policy::register_modules(
             &mut reg,
             &["eth", "net", "web3", "txpool", "admin", "debug", "xdpos"].map(String::from),
@@ -707,10 +855,12 @@ impl Rpc {
             hub,
             filters: Default::default(),
             tip_cache: Default::default(),
-            receipt_cache: Default::default(),
-            fee_cache: Default::default(),
+            receipt_cache: Arc::default(),
+            fee_cache: Arc::default(),
             shed: AtomicBool::new(false),
             recorder: None,
+            engine_recorder: None,
+            engine_skip: None,
             graphql: false,
             transport: "rpc",
             methods: Arc::default(),
@@ -743,6 +893,8 @@ impl Rpc {
             in_flight: Arc::new(Semaphore::new(in_flight)),
             id: *n,
             principal: Mutex::new(None),
+            after: Mutex::new(Vec::new()),
+            written: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -821,8 +973,16 @@ impl Rpc {
 
     /// The time budget of one method: the class deadline, or `evm_timeout` for `eth_call` when
     /// set (geth applies `RPCEVMTimeout` to `eth_call` only). A batch gets the largest.
+    ///
+    /// Engine API calls get at least [`ENGINE_DEADLINE`]: they are C0 (2 s by default), but a
+    /// forkchoice that unwinds and commits a branch, or a newPayload of a heavy block, can take
+    /// longer on a loaded host. The handler runs to the end anyway (it holds the engine lock), so a
+    /// short deadline only answered "request timed out" for work that then completed, and the
+    /// consensus client saw an error where the specification allows it 8 s.
     fn deadline_of(&self, method: &str, cost: Cost) -> Duration {
-        if method == "eth_call" && !self.limits.evm_timeout.is_zero() {
+        if method.starts_with("engine_") {
+            self.limits.deadline[cost.index()].max(ENGINE_DEADLINE)
+        } else if method == "eth_call" && !self.limits.evm_timeout.is_zero() {
             self.limits.evm_timeout
         } else if method == "eth_sendRawTransactionSync" {
             // the wait has its own bound and answers error 4 at it
@@ -866,21 +1026,71 @@ impl Rpc {
             return fail(id, RpcError::invalid_request("invalid request"));
         }
         let method = method.unwrap_or("");
-        if let Some(r) = &self.recorder {
+        // Fail closed: only a method the node serves is recorded. An unserved name (old
+        // OpenEthereum or Nethermind key and password calls) is refused below and never written.
+        if let Some(r) = self
+            .recorder
+            .as_ref()
+            .filter(|_| self.reg.get(method).is_some())
+        {
             r.record(self.transport, method, obj.get("params"));
         }
         let notification = id.is_none();
+        let t0 = Instant::now();
         let (res, raw) = self.call_inner(method, obj.get("params"), cancel);
         if notification {
             return None;
         }
-        match (res, raw) {
+        let out = match (res, raw) {
             (Ok(_), Some(result)) => wrap_ok(&id, &result),
             (Ok(v), None) => {
                 serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": v})).ok()
             }
             (Err(e), _) => fail(id, e),
+        };
+        if let Some(b) = &out {
+            self.methods
+                .response_bytes(method, u64::try_from(b.len()).unwrap_or(u64::MAX));
+            if let Some(r) = self
+                .engine_recorder
+                .as_ref()
+                .filter(|_| method.starts_with("engine_"))
+            {
+                let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                r.record_exchange(method, obj.get("params"), b, ms);
+            }
         }
+        out
+    }
+
+    /// `--debug.engine.reorg-*`: sends a forkchoiceUpdated that rewinds the head `depth` blocks
+    /// (never to or below the finalized block) before the real one. The reply is dropped.
+    fn inject_reorg(&self, method: &str, params: Option<&Value>, depth: u64, cancel: &AtomicBool) {
+        let Some(Value::Object(st)) = params.and_then(|p| p.get(0)) else {
+            return;
+        };
+        let hash = |k: &str| {
+            st.get(k)
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<alloy_primitives::B256>().ok())
+        };
+        let (Some(head), Some(fin)) = (hash("headBlockHash"), hash("finalizedBlockHash")) else {
+            return;
+        };
+        let fin_n = self.be.chain.header(fin).map_or(0, |h| h.number);
+        let Some(base) = reorg_base(
+            |h| self.be.chain.header(h).map(|h| (h.number, h.parent_hash)),
+            head,
+            fin_n,
+            depth,
+        ) else {
+            return;
+        };
+        let mut st = st.clone();
+        st.insert("headBlockHash".into(), json!(format!("{base:#x}")));
+        st.insert("safeBlockHash".into(), json!(format!("{fin:#x}")));
+        tracing::warn!(target: "xone_engine", %head, %base, depth, "debug reorg injected before forkchoiceUpdated");
+        let _ = self.call_inner(method, Some(&json!([st])), cancel);
     }
 
     /// Runs `method` with positional `params`.
@@ -909,6 +1119,15 @@ impl Rpc {
                 None,
             );
         }
+        if self.limits.deny_submission && is_submission(method) {
+            return (
+                Err(RpcError::new(
+                    -32601,
+                    format!("method {method} is not available on a validator node"),
+                )),
+                None,
+            );
+        }
         let Some((cost, h)) = self.reg.get(method) else {
             self.methods.unknown_method();
             // eth_subscribe over a transport that cannot push (geth `notificationsUnsupportedError`).
@@ -927,6 +1146,24 @@ impl Rpc {
             }
             return (Err(RpcError::method_not_found(method)), None);
         };
+        // a registered engine call inside the skip budget answers SYNCING without running
+        if self.engine_skip.as_ref().is_some_and(|s| s.take(method)) {
+            let st = crate::engine::payload_status(crate::api::EngineStatus::Syncing);
+            let v = if method.starts_with("engine_forkchoiceUpdated") {
+                json!({"payloadStatus": st, "payloadId": null})
+            } else {
+                st
+            };
+            return (Ok(v), None);
+        }
+        thread_local!(static REORGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if !REORGING.get() {
+            if let Some(d) = self.engine_skip.as_ref().and_then(|s| s.reorg_due(method)) {
+                REORGING.set(true);
+                self.inject_reorg(method, params, d, cancel);
+                REORGING.set(false);
+            }
+        }
         let t0 = Instant::now();
         let _active = self.methods.enter(cost.index());
         let _span = tracing::trace_span!(
@@ -1016,6 +1253,7 @@ impl Rpc {
             fee_cache: &self.fee_cache,
             raw_result,
             transport: self.transport,
+            methods: &self.methods,
         };
         let (head, head_hash) = self.be.chain.head();
         let earliest = std::cell::Cell::new(None);
@@ -1032,12 +1270,7 @@ impl Rpc {
         )
     }
 
-    /// Dispatches a parsed message (a request or a batch) synchronously. No quotas.
-    pub fn handle_value(&self, v: &Value, cancel: &AtomicBool) -> Option<Value> {
-        self.handle_value_with(v, cancel, [usize::MAX; 4])
-    }
-
-    /// [`Self::handle_value`] with `allow[c]`, the members of class `c` that may run at once in a
+    /// Dispatches a parsed message (a request or a batch) synchronously, with `allow[c]`, the members of class `c` that may run at once in a
     /// parallel batch run: the class permits the message holds. C0 is not bounded.
     fn handle_value_with(
         &self,
@@ -1096,13 +1329,15 @@ impl Rpc {
                     }
                     let answers: Vec<Option<Value>> = if j - i > 1 {
                         let who = crate::policy::current_principal();
+                        let scope = current_scope();
                         std::thread::scope(|s| {
                             let hs: Vec<_> = items[i..j]
                                 .iter()
                                 .map(|r| {
-                                    let who = who.clone();
+                                    let (who, scope) = (who.clone(), scope.clone());
                                     s.spawn(move || {
                                         let _auth = crate::policy::bind_principal(who);
+                                        let _scope = bind_scope(scope);
                                         self.one(r, cancel)
                                     })
                                 })
@@ -1140,7 +1375,7 @@ impl Rpc {
         }
     }
 
-    /// `handle_value` on bytes, without quotas (tests, tools).
+    /// `handle_value_with` on bytes, without quotas (tests, tools).
     /// A streaming result is written out as JSON bytes and is not parsed back into a Value.
     pub fn handle_bytes(&self, body: &[u8]) -> Option<Vec<u8>> {
         let no_cancel = AtomicBool::new(false);
@@ -1173,6 +1408,7 @@ impl Rpc {
         Reply {
             body: serde_json::to_vec(&v).ok(),
             retry_after,
+            after: Default::default(),
         }
     }
 
@@ -1194,6 +1430,7 @@ impl Rpc {
         Reply {
             body: Self::failed(msg, &e).and_then(|v| serde_json::to_vec(&v).ok()),
             retry_after,
+            after: Default::default(),
         }
     }
 
@@ -1286,9 +1523,14 @@ impl Rpc {
                 .all(|m| is_inline_method(m) && self.cost_of(m) == Cost::C0);
         let msg = Arc::new(msg);
         let who = lock(&conn.principal).clone();
+        let scope = Arc::new(Scope {
+            client: conn.client,
+            after: Mutex::default(),
+        });
         // Ok(Ok(answer)), Ok(Err(())) when the handler panicked, Err(()) past the deadline
         let done: Result<Result<Option<Vec<u8>>, ()>, ()> = if inline {
             let _auth = crate::policy::bind_principal(who);
+            let _scope = bind_scope(Some(scope.clone()));
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.handle_raw(&msg, &flag, allow)
             }));
@@ -1296,8 +1538,10 @@ impl Rpc {
             Ok(out.map_err(|_| ()))
         } else {
             let job_msg = msg.clone();
+            let job_scope = scope.clone();
             let Ok(job) = spawn_rpc_job(pool, move || {
                 let _auth = crate::policy::bind_principal(who);
+                let _scope = bind_scope(Some(job_scope));
                 let out = me.handle_raw(&job_msg, &flag, allow);
                 drop(permits);
                 out
@@ -1329,9 +1573,11 @@ impl Rpc {
                     .and_then(|v| serde_json::to_vec(&v).ok())
             }
         };
+        let after = std::mem::take(&mut *lock(&scope.after));
         Reply {
             body,
             retry_after: None,
+            after,
         }
     }
 }
@@ -1480,6 +1726,33 @@ mod live_rpc_pool_tests {
         assert!(!all_live(&[]));
     }
 
+    proptest::proptest! {
+        /// Every `engine_*` method is live and a long `eth_*`, `debug_*` or `trace_*`
+        /// job never is, so only the first never waits behind the other on the shared pool.
+        #[test]
+        fn prop_engine_methods_are_live_and_heavy_namespaces_are_not(
+            name in "[A-Za-z0-9_]{0,24}",
+            heavy in proptest::sample::select(vec!["eth_call_", "eth_getLogs_", "debug_", "trace_"]),
+        ) {
+            let engine = ["engine_", name.as_str()].concat();
+            let other = [heavy, name.as_str()].concat();
+            proptest::prop_assert!(is_live_method(&engine));
+            proptest::prop_assert!(all_live(&[&engine]));
+            proptest::prop_assert!(!is_live_method(&other));
+        }
+    }
+
+    #[test]
+    fn pool_worker_survives_a_panicking_job() {
+        let pool = start_named_pool("t-panic", 1, 2).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.tx.send(Box::new(|| panic!("handler panic"))).unwrap();
+        pool.tx
+            .send(Box::new(move || tx.send(1u8).unwrap()))
+            .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn full_public_lane_is_refused_and_engine_lane_still_serves() {
         let public = start_named_pool("t-public", 1, 1).unwrap();
@@ -1618,5 +1891,136 @@ mod client_map_tests {
         let a: IpAddr = "2001:db8:0:1::1".parse().unwrap();
         let b: IpAddr = "2001:db8:0:1:ffff::2".parse().unwrap();
         assert_eq!(client_ip(a), client_ip(b));
+    }
+}
+
+/// Dev-only Engine API interceptors (`--debug.engine.skip-fcu`, `--debug.engine.skip-new-payload`):
+/// the next `fcu` forkchoiceUpdated and `new_payload` newPayload calls get SYNCING and are not run.
+/// Also the reorg injector (`--debug.engine.reorg-every`, `--debug.engine.reorg-depth`): every
+/// n-th forkchoiceUpdated is preceded by one that rewinds the head `depth` blocks, so the node
+/// unwinds and then adopts the real head again.
+/// ponytail: a rewind-and-readopt, not reth's sibling-payload build; add that when a devnet needs it.
+#[derive(Debug, Default)]
+pub struct EngineSkip {
+    fcu: std::sync::atomic::AtomicU64,
+    new_payload: std::sync::atomic::AtomicU64,
+    reorg_every: u64,
+    reorg_depth: u64,
+    fcu_seen: std::sync::atomic::AtomicU64,
+}
+
+impl EngineSkip {
+    pub fn new(fcu: u64, new_payload: u64) -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            fcu: AtomicU64::new(fcu),
+            new_payload: AtomicU64::new(new_payload),
+            ..Self::default()
+        }
+    }
+
+    /// Adds the reorg injector: every `every`-th forkchoiceUpdated rewinds `depth` blocks first.
+    #[must_use]
+    pub fn with_reorg(mut self, every: u64, depth: u64) -> Self {
+        self.reorg_every = every;
+        self.reorg_depth = depth;
+        self
+    }
+
+    /// The rewind depth when `method` is a forkchoiceUpdated that is due a reorg; counts the call.
+    pub fn reorg_due(&self, method: &str) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.reorg_every == 0
+            || self.reorg_depth == 0
+            || !method.starts_with("engine_forkchoiceUpdated")
+        {
+            return None;
+        }
+        let n = self.fcu_seen.fetch_add(1, Relaxed) + 1;
+        n.is_multiple_of(self.reorg_every)
+            .then_some(self.reorg_depth)
+    }
+
+    /// True when `method` is one to skip and its budget is not spent; spends one.
+    pub fn take(&self, method: &str) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = if method.starts_with("engine_forkchoiceUpdated") {
+            &self.fcu
+        } else if method.starts_with("engine_newPayload") {
+            &self.new_payload
+        } else {
+            return false;
+        };
+        n.try_update(Relaxed, Relaxed, |v| v.checked_sub(1)).is_ok()
+    }
+}
+
+/// The ancestor `depth` blocks below `head`, stopping above the finalized block; None when the
+/// head is unknown or no block lies between it and `finalized_number`.
+fn reorg_base(
+    // hash -> (number, parent hash)
+    link: impl Fn(alloy_primitives::B256) -> Option<(u64, alloy_primitives::B256)>,
+    head: alloy_primitives::B256,
+    finalized_number: u64,
+    depth: u64,
+) -> Option<alloy_primitives::B256> {
+    let mut hash = head;
+    let mut cur = link(head)?;
+    for _ in 0..depth {
+        if cur.0 <= finalized_number.saturating_add(1) {
+            break;
+        }
+        hash = cur.1;
+        cur = link(hash)?;
+    }
+    (hash != head).then_some(hash)
+}
+
+#[cfg(test)]
+mod engine_skip_tests {
+    use super::EngineSkip;
+
+    /// The rewind goes `depth` blocks down but stays above the finalized block.
+    #[test]
+    fn reorg_base_stops_above_finalized() {
+        use alloy_primitives::B256;
+        let h = |n: u8| B256::repeat_byte(n);
+        // blocks 1..=5, block n has hash h(n) and parent h(n-1)
+        let link = |x: B256| {
+            let n = x.0[0];
+            (1..=5).contains(&n).then(|| (u64::from(n), h(n - 1)))
+        };
+        assert_eq!(super::reorg_base(link, h(5), 0, 2), Some(h(3)));
+        assert_eq!(super::reorg_base(link, h(5), 3, 4), Some(h(4)));
+        assert_eq!(super::reorg_base(link, h(5), 4, 4), None);
+        assert_eq!(super::reorg_base(link, h(9), 0, 2), None);
+    }
+
+    /// Every n-th forkchoiceUpdated is due a reorg of the set depth; nothing else is.
+    #[test]
+    fn reorg_is_due_every_nth_fcu_only() {
+        let s = EngineSkip::default().with_reorg(2, 3);
+        assert_eq!(s.reorg_due("engine_newPayloadV3"), None);
+        assert_eq!(s.reorg_due("engine_forkchoiceUpdatedV3"), None);
+        assert_eq!(s.reorg_due("engine_forkchoiceUpdatedV3"), Some(3));
+        assert_eq!(s.reorg_due("engine_forkchoiceUpdatedV3"), None);
+        assert_eq!(s.reorg_due("engine_forkchoiceUpdatedV3"), Some(3));
+        assert_eq!(
+            EngineSkip::default().reorg_due("engine_forkchoiceUpdatedV3"),
+            None
+        );
+    }
+
+    /// The first n calls of the named method are skipped, then it passes; other methods never are.
+    #[test]
+    fn skips_n_calls_per_method_then_passes() {
+        let s = EngineSkip::new(2, 1);
+        assert!(!s.take("engine_getPayloadV3"));
+        assert!(s.take("engine_forkchoiceUpdatedV3"));
+        assert!(s.take("engine_forkchoiceUpdatedV2"));
+        assert!(!s.take("engine_forkchoiceUpdatedV3"));
+        assert!(s.take("engine_newPayloadV4"));
+        assert!(!s.take("engine_newPayloadV4"));
+        assert!(!EngineSkip::default().take("engine_newPayloadV4"));
     }
 }

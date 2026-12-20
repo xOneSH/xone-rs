@@ -4,26 +4,21 @@
 //!
 //! The tree is a [`CallTracer`] run (same frames, same errors, same logs); this tracer adds an
 //! [`Extra`] per frame, in the order the frames are entered, and joins both in [`Erc7562::finish`].
-//! It reads state without touching the journal, so the traced run keeps its gas (a journal
-//! `sload` would warm the slot before the opcode charges for it).
+//! It runs on the neutral hooks, so on evm2 as on revm, and reads state through
+//! [`Step::peeked`], which touches nothing, so the traced run keeps its gas (a journal `sload`
+//! would warm the slot before the opcode charges for it).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, Bytes, Log, B256, U256};
-use revm::{
+use xone_evm::backend::{
     bytecode::opcode,
-    context_interface::{result::HaltReason, ContextTr, JournalTr},
-    inspector::Inspector,
-    interpreter::{
-        interpreter::EthInterpreter, interpreter_types::InputsTr, interpreter_types::MemoryTr,
-        CallInputs, CallOutcome, CreateInputs, CreateOutcome, InstructionResult, SuccessOrHalt,
-    },
-    primitives::KECCAK_EMPTY,
-    state::EvmState,
-    Database,
+    context_interface::result::HaltReason,
+    interpreter::{InstructionResult, SuccessOrHalt},
 };
+use xone_evm::hooks::{Enter, Exit, Step, Tracer};
 
-use crate::trace::{CallTracer, Frame};
+use crate::trace::{CallTracer, Frame, MAX_TRACE_BYTES};
 
 /// geth `erc7562TracerConfig`. `stackTopItemsSize` is accepted and unused: geth reads only the
 /// top item of the stack.
@@ -118,7 +113,7 @@ pub struct Erc7562Frame {
     pub calls: Vec<Erc7562Frame>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Erc7562 {
     cfg: Erc7562Config,
     call: CallTracer,
@@ -129,6 +124,10 @@ pub struct Erc7562 {
     /// geth `lastOpWithStack`: the previous opcode of the transaction and its top stack item.
     last: Option<(u8, Option<U256>)>,
     keccak: BTreeSet<Vec<u8>>,
+    /// Bytes the preimages and the slot maps hold (see [`MAX_TRACE_BYTES`]); 64 per new slot.
+    bytes: usize,
+    /// The byte limit stopped the recording: the root frame gets the error `trace limit`.
+    capped: bool,
 }
 
 fn is_ext(op: u8) -> bool {
@@ -170,51 +169,22 @@ fn memory_copy_padded(mem: &[u8], off: u64, size: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
-type Ctx<C> = <C as ContextTr>::Journal;
-
-/// The value of `slot` now, as geth `StateDB.GetState` sees it; the journal is not touched.
-fn peek_slot<C: ContextTr<Journal: JournalTr<State = EvmState>>>(
-    c: &mut C,
-    a: Address,
-    slot: U256,
-) -> B256 {
-    let j: &mut Ctx<C> = c.journal_mut();
-    let (db, st) = j.db_and_state_mut();
-    let v = match st.get(&a) {
-        Some(acct) => match acct.storage.get(&slot) {
-            Some(s) => s.present_value,
-            None if acct.is_created() => U256::ZERO,
-            None => db.storage(a, slot).unwrap_or(U256::ZERO),
-        },
-        None => db.storage(a, slot).unwrap_or(U256::ZERO),
-    };
-    B256::from(v)
-}
-
-/// The size of the code of `a` now (geth `len(StateDB.GetCode(a))`); the journal is not touched.
-fn peek_code_len<C: ContextTr<Journal: JournalTr<State = EvmState>>>(
-    c: &mut C,
-    a: Address,
-) -> usize {
-    let j: &mut Ctx<C> = c.journal_mut();
-    let (db, st) = j.db_and_state_mut();
-    let info = match st.get(&a) {
-        Some(acct) => Some(acct.info.clone()),
-        None => db.basic(a).ok().flatten(),
-    };
-    let Some(info) = info else {
-        return 0;
-    };
-    match info.code {
-        Some(c) => c.original_bytes().len(),
-        None if info.code_hash == KECCAK_EMPTY || info.code_hash.is_zero() => 0,
-        None => db
-            .code_by_hash(info.code_hash)
-            .map_or(0, |c| c.original_bytes().len()),
+/// Count one slot access; a new slot costs 64 bytes and is not kept once the budget is full.
+fn bump(m: &mut BTreeMap<B256, u64>, k: B256, full: bool, added: &mut usize) {
+    if let Some(n) = m.get_mut(&k) {
+        *n += 1;
+    } else if !full {
+        m.insert(k, 1);
+        *added += 64;
     }
 }
 
 impl Erc7562 {
+    /// The block holds `n` more logs (a transaction this tracer did not watch).
+    pub(crate) fn skip_logs(&mut self, n: usize) {
+        self.call.skip_logs(n);
+    }
+
     pub fn new(cfg: Erc7562Config) -> Self {
         Self {
             cfg,
@@ -229,6 +199,10 @@ impl Erc7562 {
         let root = self.call.finish(gas_limit, gas_used)?;
         let mut extras = std::mem::take(&mut self.all).into_iter();
         let mut out = build(root, &mut extras)?;
+        if std::mem::take(&mut self.capped) && out.call.error.is_none() {
+            out.call.error = Some("trace limit".to_owned());
+        }
+        self.bytes = 0;
         // geth `GetResult`: the set of preimages, sorted
         out.keccak = std::mem::take(&mut self.keccak)
             .into_iter()
@@ -278,16 +252,16 @@ fn build(mut f: Frame, extras: &mut std::vec::IntoIter<Extra>) -> Option<Erc7562
     })
 }
 
-impl<CTX: ContextTr<Journal: JournalTr<State = EvmState>>> Inspector<CTX, EthInterpreter>
-    for Erc7562
-{
-    /// geth `OnOpcode`, in its order.
-    fn step(&mut self, interp: &mut revm::interpreter::Interpreter<EthInterpreter>, c: &mut CTX) {
-        use revm::interpreter::interpreter_types::Jumps;
-        Inspector::<CTX, EthInterpreter>::step(&mut self.call, interp, c);
-        let op = interp.bytecode.opcode();
-        let peek = |n: usize| interp.stack.peek(n).ok();
-        let top = peek(0);
+/// geth `OnOpcode`, `OnEnter`, `OnExit` and `OnLog`, on the neutral hooks (so on both engines).
+impl Tracer for Erc7562 {
+    fn reads_state(&self) -> bool {
+        true
+    }
+
+    fn step(&mut self, s: &Step<'_>) {
+        Tracer::step(&mut self.call, s);
+        let op = s.op();
+        let top = s.peek(0);
         if matches!(op, opcode::REVERT | opcode::RETURN) {
             self.last = None;
         }
@@ -296,20 +270,9 @@ impl<CTX: ContextTr<Journal: JournalTr<State = EvmState>>> Inspector<CTX, EthInt
         };
         let last = self.last;
         let cfg = self.cfg;
-        let mut size = None;
-        // handleAccessedContractSize [OP-041]
-        if is_ext(op) || is_call(op) {
-            if let Some(v) = peek(usize::from(!is_ext(op))) {
-                let a = Address::from_word(B256::from(v));
-                if self.all.get(cur).is_some_and(|e| !e.sizes.contains_key(&a)) {
-                    size = Some((a, peek_code_len(c, a)));
-                }
-            }
-        }
-        let slot_value = (op == opcode::SLOAD)
-            .then_some(top)
-            .flatten()
-            .map(|k| peek_slot(c, interp.input.target_address(), k));
+        let peeked = s.peeked();
+        let full = self.bytes >= MAX_TRACE_BYTES;
+        let mut added = 0usize;
         let Some(e) = self.all.get_mut(cur) else {
             return;
         };
@@ -319,8 +282,9 @@ impl<CTX: ContextTr<Journal: JournalTr<State = EvmState>>> Inspector<CTX, EthInt
                 e.ext_code.push(Address::from_word(B256::from(l_top)));
             }
         }
-        if let Some((a, n)) = size {
-            e.sizes.insert(a, (n, op));
+        // handleAccessedContractSize [OP-041]: the first op of the frame that reached the account
+        if let Some((a, n)) = peeked.code {
+            e.sizes.entry(a).or_insert((n, op));
         }
         // handleGasObserved [OP-012]
         if matches!(last, Some((opcode::GAS, _))) && !is_call(op) {
@@ -337,50 +301,54 @@ impl<CTX: ContextTr<Journal: JournalTr<State = EvmState>>> Inspector<CTX, EthInt
                     if let (false, false, Some(v)) = (
                         e.reads.contains_key(&k),
                         e.writes.contains_key(&k),
-                        slot_value,
+                        peeked.slot,
                     ) {
-                        e.reads.insert(k, v);
+                        if !full {
+                            e.reads.insert(k, B256::from(v));
+                            added += 64;
+                        }
                     }
                 }
-                opcode::SSTORE => *e.writes.entry(k).or_default() += 1,
-                opcode::TLOAD => *e.transient_reads.entry(k).or_default() += 1,
-                opcode::TSTORE => *e.transient_writes.entry(k).or_default() += 1,
+                opcode::SSTORE => bump(&mut e.writes, k, full, &mut added),
+                opcode::TLOAD => bump(&mut e.transient_reads, k, full, &mut added),
+                opcode::TSTORE => bump(&mut e.transient_writes, k, full, &mut added),
                 _ => {}
             }
         }
+        self.bytes = self.bytes.saturating_add(added);
+        self.capped |= full
+            && matches!(
+                op,
+                opcode::SLOAD | opcode::SSTORE | opcode::TLOAD | opcode::TSTORE | opcode::KECCAK256
+            );
         // storeKeccak
-        if let (opcode::KECCAK256, Some(off), Some(len)) = (op, top, peek(1)) {
-            let n = interp.memory.size();
-            let mem = interp.memory.slice(0..n);
-            if let Some(p) = memory_copy_padded(&mem, low64(off), low64(len)) {
-                self.keccak.insert(p);
+        if let (opcode::KECCAK256, false, Some(off), Some(len)) = (op, full, top, s.peek(1)) {
+            if let Some(p) = s.with_memory(|mem| memory_copy_padded(mem, low64(off), low64(len))) {
+                let n = p.len();
+                if self.keccak.insert(p) {
+                    self.bytes = self.bytes.saturating_add(n);
+                }
             }
         }
         self.last = Some((op, top));
     }
 
-    fn call(&mut self, c: &mut CTX, i: &mut CallInputs) -> Option<CallOutcome> {
+    fn step_end(&mut self, s: &Step<'_>) {
+        Tracer::step_end(&mut self.call, s);
+    }
+
+    fn enter(&mut self, f: &Enter<'_>) {
         self.enter();
-        Inspector::<CTX, EthInterpreter>::call(&mut self.call, c, i)
+        Tracer::enter(&mut self.call, f);
     }
 
-    fn call_end(&mut self, c: &mut CTX, i: &CallInputs, o: &mut CallOutcome) {
-        self.exit(o.result.result);
-        Inspector::<CTX, EthInterpreter>::call_end(&mut self.call, c, i, o);
+    fn exit(&mut self, x: &Exit<'_>) {
+        self.exit(x.result);
+        Tracer::exit(&mut self.call, x);
     }
 
-    fn create(&mut self, c: &mut CTX, i: &mut CreateInputs) -> Option<CreateOutcome> {
-        self.enter();
-        Inspector::<CTX, EthInterpreter>::create(&mut self.call, c, i)
-    }
-
-    fn create_end(&mut self, c: &mut CTX, i: &CreateInputs, o: &mut CreateOutcome) {
-        self.exit(o.result.result);
-        Inspector::<CTX, EthInterpreter>::create_end(&mut self.call, c, i, o);
-    }
-
-    fn log(&mut self, c: &mut CTX, log: Log) {
-        Inspector::<CTX, EthInterpreter>::log(&mut self.call, c, log);
+    fn log(&mut self, l: &Log) {
+        Tracer::log(&mut self.call, l);
     }
 
     /// geth `OnEnter(SELFDESTRUCT, …)` then `OnExit`: a frame with nothing in it.
@@ -388,6 +356,6 @@ impl<CTX: ContextTr<Journal: JournalTr<State = EvmState>>> Inspector<CTX, EthInt
         if !self.call.cut {
             self.all.push(Extra::default());
         }
-        Inspector::<CTX, EthInterpreter>::selfdestruct(&mut self.call, contract, target, value);
+        Tracer::selfdestruct(&mut self.call, contract, target, value);
     }
 }

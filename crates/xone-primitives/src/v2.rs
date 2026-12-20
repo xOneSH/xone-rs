@@ -73,22 +73,56 @@ pub enum ExtraV2Error {
     TrailingBytes(usize),
     #[error("invalid V2 extra fields: {0}")]
     Rlp(#[from] alloy_rlp::Error),
+    /// PQ devnet only: the QC has more signatures or signature bytes than the active limits.
+    #[error("quorum certificate over the PQ limits: {0} signatures")]
+    CertTooLarge(usize),
 }
 
 /// Longest V2 extra field the canonical client decodes (`utils.go`, 20 KiB).
 pub const MAX_V2_EXTRA_SIZE: usize = 20 * 1024;
 
+/// The least V2 extra cap of a chain with a PQ row, 200 KiB (204,800 B), the value every
+/// client of a PQ network applies. It holds a hybrid ML-DSA-65 QC of up to 60 signatures, so a
+/// small masternode set (7 and more) is not held to the classical 20 KiB. Active limits for a
+/// larger set raise it ([`crate::pq_limits::Limits::v2_extra`]); a chain without a PQ row keeps
+/// [`MAX_V2_EXTRA_SIZE`].
+pub const MIN_PQ_V2_EXTRA_SIZE: usize = 200 * 1024;
+
 impl ExtraFieldsV2 {
-    /// `DecodeBytesExtraFields`: version byte, then exactly one RLP value.
+    /// `DecodeBytesExtraFields`: version byte, then exactly one RLP value. Under active PQ
+    /// limits ([`crate::pq_limits::active`]) the size cap and the QC checks are theirs.
     pub fn decode_extra(extra: &[u8]) -> Result<Self, ExtraV2Error> {
+        Self::decode_extra_with(extra, crate::pq_limits::active().as_ref())
+    }
+
+    /// [`Self::decode_extra`] for the header of block `number`: the PQ limits apply only from
+    /// their first block ([`crate::pq_limits::active_at`]), so below it the cap is 20 KiB.
+    pub fn decode_extra_at(extra: &[u8], number: u64) -> Result<Self, ExtraV2Error> {
+        Self::decode_extra_with(extra, crate::pq_limits::active_at(number).as_ref())
+    }
+
+    /// [`Self::decode_extra`] under `pq` limits (`None`: classical, `MAX_V2_EXTRA_SIZE`; with
+    /// limits, their `v2_extra` and at least `MIN_PQ_V2_EXTRA_SIZE`). With limits, the QC item
+    /// count and signature bytes are checked here, before any verification.
+    pub fn decode_extra_with(
+        extra: &[u8],
+        pq: Option<&crate::pq_limits::Limits>,
+    ) -> Result<Self, ExtraV2Error> {
         let (&version, mut rlp) = extra.split_first().ok_or(ExtraV2Error::Empty)?;
-        if extra.len() > MAX_V2_EXTRA_SIZE {
+        let cap = pq.map_or(MAX_V2_EXTRA_SIZE, |l| l.v2_extra.max(MIN_PQ_V2_EXTRA_SIZE));
+        if extra.len() > cap {
             return Err(ExtraV2Error::TooLong(extra.len()));
         }
         if version != 2 {
             return Err(ExtraV2Error::Version(version));
         }
         let decoded = Self::decode(&mut rlp)?;
+        if let Some(l) = pq {
+            let sigs = &decoded.quorum_cert.signatures;
+            if !l.cert_fits(sigs) {
+                return Err(ExtraV2Error::CertTooLarge(sigs.len()));
+            }
+        }
         match rlp.len() {
             0 => Ok(decoded),
             n => Err(ExtraV2Error::TrailingBytes(n)),

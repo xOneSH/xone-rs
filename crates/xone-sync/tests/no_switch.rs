@@ -9,7 +9,7 @@
 //! (`every_check_runs_on_every_import`, `header_check_runs_before_anything_is_stored`).
 
 const INSERT: &str = include_str!("../src/chain/insert.rs");
-const SOURCES: [(&str, &str); 24] = [
+const SOURCES: [(&str, &str); 23] = [
     ("lib.rs", include_str!("../src/lib.rs")),
     ("executor.rs", include_str!("../src/executor.rs")),
     ("store.rs", include_str!("../src/store.rs")),
@@ -33,7 +33,6 @@ const SOURCES: [(&str, &str); 24] = [
     ("testkit/mem.rs", include_str!("../src/testkit/mem.rs")),
     ("testkit/exec.rs", include_str!("../src/testkit/exec.rs")),
     ("xdc.rs", include_str!("../src/xdc.rs")),
-    ("follow.rs", include_str!("../src/follow.rs")),
     ("import.rs", include_str!("../src/import.rs")),
     ("export.rs", include_str!("../src/export.rs")),
     ("stages/mod.rs", include_str!("../src/stages/mod.rs")),
@@ -159,9 +158,44 @@ fn nothing_in_the_crate_can_switch_a_check_off() {
             assert!(!code.contains(w), "{file}: `{w}`");
         }
     }
-    let manifest = SOURCES[23].1;
-    assert!(
-        !manifest.contains("[features]"),
+    // The one Cargo feature is `testkit`: empty, it adds the in-memory store, the test
+    // executor and the XDC executor, and no check is behind it. Any other feature, or `testkit` with
+    // dependencies or a different body, could switch a check and fails here.
+    let manifest = SOURCES[SOURCES.len() - 1].1;
+    assert_eq!(manifest.matches("[features]").count(), 1);
+    let features: Vec<&str> = manifest
+        .split("[features]")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(
+        features,
+        ["testkit = []"],
         "a Cargo feature could switch a check"
     );
+    // ...and the feature gates only the two modules named for it, in `lib.rs`.
+    let gates: Vec<(&str, usize)> = SOURCES
+        .iter()
+        .filter(|(f, _)| *f != "Cargo.toml")
+        .map(|(f, t)| {
+            let code = t.lines().filter(|l| !l.trim_start().starts_with("//"));
+            (*f, code.filter(|l| l.contains("feature =")).count())
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    assert_eq!(
+        gates,
+        [("lib.rs", 2)],
+        "`feature =` outside the two testkit modules"
+    );
+    let lib = SOURCES[0].1;
+    for module in ["testkit", "xdc"] {
+        let gated = format!("#[cfg(any(test, feature = \"testkit\"))]\npub mod {module};");
+        assert!(lib.contains(&gated), "`{module}` must be the gated module");
+    }
 }

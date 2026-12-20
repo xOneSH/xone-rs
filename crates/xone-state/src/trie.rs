@@ -2,7 +2,7 @@
 //!
 //! The leaf bytes are encoded here ([`crate::Account::rlp`]) and handed to
 //! `HashBuilder::add_leaf` as bytes, so a wide balance is never narrowed. `alloy_trie::TrieAccount`
-//! and `alloy_trie::root::state_root*` must not be used after genesis (spikes/wide-balance/REPORT.md).
+//! and `alloy_trie::root::state_root*` must not be used after genesis (docs/research/wide-balance-spike-report.md).
 //!
 //! These functions compute a root from the whole table: they are the reference. The head's root
 //! comes from the incremental trie ([`crate::mpt`]), which must equal them after every diff.
@@ -274,6 +274,10 @@ struct ProofTrie {
 
 impl ProofTrie {
     fn build(leaves: &BTreeMap<B256, Vec<u8>>) -> Self {
+        #[cfg(test)]
+        if leaves.len() == proof_tests::RACE_LEN {
+            proof_tests::RACE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         use alloy_trie::proof::ProofRetainer;
         if leaves.is_empty() {
             return Self {
@@ -394,6 +398,9 @@ pub fn account_and_storage_proofs_many(
     StateView::new(accounts, storage).proofs_many(root, targets)
 }
 
+/// A proof trie of a [`StateView`], built by the first caller that takes the lock.
+type TrieCell = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<ProofTrie>>>>;
+
 /// One state, read-only, prepared once from hashed rows: every account with the storage root of
 /// its slots, its leaf encoding, and the slots by account. Proofs and snap/1 answers borrow it, so
 /// a caller that keeps one view per state root (behind an `Arc`) serves many requests from one
@@ -406,8 +413,9 @@ pub struct StateView {
     /// Proof tries by id (`None` the account trie, `Some(ha)` the storage trie of `ha`): absent
     /// before the first proof, `None` after it (that proof walked the leaves, as with no cache),
     /// `Some` from the second (all nodes kept). A view asked once costs no more than no cache.
-    // ponytail: unbounded for the view's life (one block); bound to N tries if memory matters
-    tries: std::sync::Mutex<BTreeMap<Option<B256>, Option<std::sync::Arc<ProofTrie>>>>,
+    // ponytail: unbounded for the view's life (one block, or until the --rpc.proof-views-mb LRU
+    // drops it; the cap counts rows only, so tries add ~50%); bound to N tries if memory matters
+    tries: std::sync::Mutex<BTreeMap<Option<B256>, Option<TrieCell>>>,
 }
 
 impl StateView {
@@ -430,7 +438,8 @@ impl StateView {
 
     /// Root and proofs of `keys` (hashed) in trie `id` (see [`StateView::tries`]). The first ask
     /// of a trie walks its leaves for `keys` only; the second builds the full-node trie outside
-    /// the lock, so a big build does not block proofs of other tries.
+    /// the lock, so a big build does not block proofs of other tries. Concurrent asks of a trie
+    /// being built wait for that one build instead of each building it.
     fn prove_keys(
         &self,
         id: Option<B256>,
@@ -455,23 +464,46 @@ impl StateView {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let seen = lock().get(&id).cloned();
-        let trie = match seen {
-            None => {
-                lock().insert(id, None);
-                return prove_hashed_many(&leaves(), keys);
+        let cell = {
+            let mut tries = lock();
+            match tries.get(&id) {
+                None => {
+                    tries.insert(id, None);
+                    drop(tries);
+                    return prove_hashed_many(&leaves(), keys);
+                }
+                Some(Some(c)) => c.clone(),
+                Some(None) => {
+                    let c = std::sync::Arc::default();
+                    tries.insert(id, Some(std::sync::Arc::clone(&c)));
+                    c
+                }
             }
-            Some(Some(t)) => t,
-            Some(None) => {
-                let t = std::sync::Arc::new(ProofTrie::build(&leaves()));
-                lock().insert(id, Some(t.clone()));
-                t
-            }
+        };
+        // one caller builds; concurrent asks of the same trie wait on its cell for it
+        let trie = {
+            let mut c = cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            c.get_or_insert_with(|| std::sync::Arc::new(ProofTrie::build(&leaves())))
+                .clone()
         };
         Some((
             trie.root,
             keys.iter().map(|k| (*k, trie.prove(k))).collect(),
         ))
+    }
+
+    /// Approximate heap bytes of the view's rows (keys, accounts, leaves, slots, with a map
+    /// entry overhead each), not counting the proof tries it builds later.
+    pub fn approx_bytes(&self) -> u64 {
+        const ENTRY: usize = 48;
+        let acc = std::mem::size_of::<Account>() + 2 * (32 + ENTRY);
+        let slot = 32 + std::mem::size_of::<U256>() + ENTRY;
+        let leaves: usize = self.encoded.values().map(Vec::len).sum();
+        let slots: usize = self.slots.values().map(BTreeMap::len).sum();
+        let n = self.accounts.len() * acc + leaves + self.slots.len() * (32 + ENTRY) + slots * slot;
+        u64::try_from(n).unwrap_or(u64::MAX)
     }
 
     /// Accounts by hashed address, with their storage roots.
@@ -848,6 +880,69 @@ mod proof_tests {
             assert_eq!(addr, want_addr);
             assert_eq!(p, &view.proof(root, *addr, slots).unwrap());
         }
+    }
+
+    /// The `eth_getProof` baseline at 100k accounts: p50 of a first proof on a fresh view
+    /// and of a repeat proof, and the view's row bytes. Run with
+    /// `cargo test -p xone-state --release -- --ignored proof_baseline --nocapture`.
+    #[test]
+    #[ignore = "measurement"]
+    fn proof_baseline_100k_accounts() {
+        let p50 = |mut v: Vec<std::time::Duration>| {
+            v.sort();
+            v[v.len() / 2]
+        };
+        let (view, root, targets) = fixture(100_000, 10);
+        let (addr, slots) = targets.last().unwrap().clone();
+        let rows = view.approx_bytes();
+        let mut first = vec![];
+        for _ in 0..5 {
+            let (v, _, _) = fixture(100_000, 10);
+            let t = std::time::Instant::now();
+            v.proof(root, addr, &slots).unwrap();
+            first.push(t.elapsed());
+        }
+        view.proof(root, addr, &slots).unwrap();
+        let mut repeat = vec![];
+        for _ in 0..101 {
+            let t = std::time::Instant::now();
+            view.proof(root, addr, &slots).unwrap();
+            repeat.push(t.elapsed());
+        }
+        println!(
+            "100k accounts: first proof p50 {:?}, repeat proof p50 {:?}, view rows {} MB",
+            p50(first),
+            p50(repeat),
+            rows >> 20
+        );
+    }
+
+    /// Leaf count of the trie [`concurrent_asks_build_a_proof_trie_once`] counts builds of.
+    pub(super) const RACE_LEN: usize = 100_003;
+    pub(super) static RACE_BUILDS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Asks of a trie racing its build share one build, not one full build each.
+    #[test]
+    fn concurrent_asks_build_a_proof_trie_once() {
+        use std::sync::atomic::Ordering;
+        let accounts = (0..u64::try_from(RACE_LEN).unwrap())
+            .map(|i| (B256::from(U256::from(i)), Account::default()));
+        let view = StateView::new(accounts, std::iter::empty());
+        let key = [B256::from(U256::from(7u64))];
+        view.prove_keys(None, &key).unwrap(); // first ask walks, builds nothing
+        let gate = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    gate.wait();
+                    view.prove_keys(None, &key).unwrap();
+                });
+            }
+        });
+        let n = RACE_BUILDS.load(Ordering::SeqCst);
+        println!("{n} full ProofTrie builds for 8 concurrent asks of one trie");
+        assert_eq!(n, 1);
     }
 
     #[test]

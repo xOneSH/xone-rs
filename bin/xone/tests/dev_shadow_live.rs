@@ -3,6 +3,8 @@
 //! `db shadow-replay` for a repriced MODEXP (gas-only differences, no findings).
 mod fixture;
 
+mod ports;
+use ports::free_port;
 use std::io::{Read as _, Write as _};
 
 use fixture::DevNode;
@@ -37,8 +39,13 @@ fn seeded(
 }
 
 fn send(n: &DevNode, nonce: u64, to: Option<&str>, gas: u64, data: &str) {
-    let key =
-        secp256k1::SecretKey::from_slice(&alloy_primitives::hex::decode(KEY).unwrap()).unwrap();
+    let key = secp256k1::SecretKey::from_secret_bytes(
+        alloy_primitives::hex::decode(KEY)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    )
+    .unwrap();
     let price = u128::from(hexnum(&n.rpc("eth_gasPrice", "[]"))) * 2;
     let to = to.map(|a| a.parse::<alloy_primitives::Address>().unwrap());
     let data = alloy_primitives::Bytes::from(alloy_primitives::hex::decode(data).unwrap());
@@ -48,14 +55,6 @@ fn send(n: &DevNode, nonce: u64, to: Option<&str>, gas: u64, data: &str) {
         &format!(r#"["0x{}"]"#, alloy_primitives::hex::encode(&raw)),
     );
     assert!(h.is_string(), "tx {nonce}: {h} {}", n.log_tail());
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn scrape(port: u16) -> String {

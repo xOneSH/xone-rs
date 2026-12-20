@@ -43,6 +43,10 @@ pub const MAX_ITEMS: usize = 1 << 17;
 pub const MAX_REQUEST_ITEMS: usize = 4096;
 /// Nesting depth that an account body (one list of four strings) can reach.
 const MAX_DEPTH: usize = 4;
+/// Nesting depth that an EIP-7928 block access list reaches: BAL (0) > account changes (1) >
+/// storage changes (2) > slot changes (3) > changes (4) > [index, value] (5) > index (6).
+/// Each list is also checked against the header's `blockAccessListHash` before use.
+const MAX_ACCESS_LIST_DEPTH: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CodecError {
@@ -364,7 +368,7 @@ impl Message {
                     let mut a = r.list()?;
                     let item = AccountData {
                         hash: a.hash()?,
-                        body: Bytes::copy_from_slice(a.raw()?),
+                        body: Bytes::copy_from_slice(a.raw(MAX_DEPTH)?),
                     };
                     a.end()?;
                     Ok(item)
@@ -432,7 +436,7 @@ impl Message {
             ACCESS_LISTS => Self::AccessLists(AccessLists {
                 id,
                 lists: r.items("access lists", MAX_ITEMS, |r| {
-                    Ok(Bytes::copy_from_slice(r.raw()?))
+                    Ok(Bytes::copy_from_slice(r.raw(MAX_ACCESS_LIST_DEPTH)?))
                 })?,
             }),
             c => return Err(CodecError::UnknownCode(c)),
@@ -518,10 +522,11 @@ impl<'a> Rd<'a> {
         }
     }
 
-    /// One whole RLP item (string or list) as received, checked for canonical form.
-    fn raw(&mut self) -> Result<&'a [u8], CodecError> {
+    /// One whole RLP item (string or list) as received, checked for canonical form and for
+    /// nesting no deeper than `max_depth`.
+    fn raw(&mut self, max_depth: usize) -> Result<&'a [u8], CodecError> {
         let (item, rest) = split_item(self.0)?;
-        check_item(item, 0)?;
+        check_item(item, 0, max_depth)?;
         self.0 = rest;
         Ok(item)
     }
@@ -574,8 +579,8 @@ fn split_item(buf: &[u8]) -> Result<(&[u8], &[u8]), CodecError> {
         .ok_or(alloy_rlp::Error::InputTooShort)?)
 }
 
-fn check_item(item: &[u8], depth: usize) -> Result<(), CodecError> {
-    if depth > MAX_DEPTH {
+fn check_item(item: &[u8], depth: usize, max_depth: usize) -> Result<(), CodecError> {
+    if depth > max_depth {
         return Err(alloy_rlp::Error::Custom("rlp nesting too deep").into());
     }
     let mut b = item;
@@ -583,9 +588,63 @@ fn check_item(item: &[u8], depth: usize) -> Result<(), CodecError> {
     if h.list {
         while !b.is_empty() {
             let (one, rest) = split_item(b)?;
-            check_item(one, depth + 1)?;
+            check_item(one, depth + 1, max_depth)?;
             b = rest;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list nested `depth` levels around an empty list: the innermost item is at `depth`.
+    fn nested(depth: usize) -> Bytes {
+        let mut v = vec![0xc0];
+        for _ in 0..depth {
+            let mut out = Vec::new();
+            list_into(&mut out, |o| o.extend_from_slice(&v));
+            v = out;
+        }
+        v.into()
+    }
+
+    fn account_range(body: Bytes) -> Result<Message, CodecError> {
+        let msg = Message::AccountRange(AccountRange {
+            id: 1,
+            accounts: vec![AccountData {
+                hash: B256::ZERO,
+                body,
+            }],
+            proof: vec![],
+        });
+        Message::decode(ACCOUNT_RANGE, &msg.encode())
+    }
+
+    fn access_lists(list: Bytes) -> Result<Message, CodecError> {
+        let msg = Message::AccessLists(AccessLists {
+            id: 1,
+            lists: vec![list],
+        });
+        Message::decode(ACCESS_LISTS, &msg.encode())
+    }
+
+    const TOO_DEEP: CodecError = CodecError::Rlp(alloy_rlp::Error::Custom("rlp nesting too deep"));
+
+    #[test]
+    fn an_account_body_keeps_the_snap1_depth_cap() {
+        assert!(account_range(nested(MAX_DEPTH)).is_ok());
+        assert_eq!(account_range(nested(MAX_DEPTH + 1)), Err(TOO_DEEP));
+        assert_eq!(account_range(nested(MAX_ACCESS_LIST_DEPTH)), Err(TOO_DEEP));
+    }
+
+    #[test]
+    fn an_access_list_has_its_own_depth_cap() {
+        assert!(access_lists(nested(MAX_ACCESS_LIST_DEPTH)).is_ok());
+        assert_eq!(
+            access_lists(nested(MAX_ACCESS_LIST_DEPTH + 1)),
+            Err(TOO_DEEP)
+        );
+    }
 }

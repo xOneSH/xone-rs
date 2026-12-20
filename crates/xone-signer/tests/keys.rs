@@ -3,13 +3,13 @@
 
 mod common;
 
-use alloy_primitives::{hex, keccak256};
+use alloy_primitives::keccak256;
+use common::InProcessSigner;
 use common::{keystore_json, random_key, write_file};
 use xone_primitives::{Domain, Signer};
 use xone_signer::local_keystore::{decrypt, load};
-use xone_signer::nodekey::{self, NodeKeyError};
-use xone_signer::remote::{FencingToken, InProcessSigner, Refusal, RemoteSigner, SignRequest};
-use xone_signer::{AllowInsecurePermissions, KeystoreError, LocalSigner, Password};
+use xone_signer::remote::{FencingToken, Refusal, RemoteSigner, SignRequest};
+use xone_signer::{KeystoreError, LocalSigner, Password};
 
 fn pw(s: &str) -> Password {
     Password::new(s.as_bytes().to_vec())
@@ -80,7 +80,7 @@ fn wide_mode_refuses_unless_overridden() {
     let key = random_key();
     write_file(&ks, keystore_json(&key, "secret").as_bytes(), 0o600);
     write_file(&pwf, b"secret\r\nsecond line\n", 0o600);
-    let ok = load(&ks, &pwf, None).unwrap();
+    load(&ks, &pwf).unwrap();
 
     for (bad_ks, bad_pw) in [
         (0o640, 0o600),
@@ -90,105 +90,29 @@ fn wide_mode_refuses_unless_overridden() {
     ] {
         write_file(&ks, std::fs::read(&ks).unwrap().as_slice(), bad_ks);
         write_file(&pwf, std::fs::read(&pwf).unwrap().as_slice(), bad_pw);
-        let err = load(&ks, &pwf, None).unwrap_err();
+        let err = load(&ks, &pwf).unwrap_err();
         assert!(
             matches!(err, KeystoreError::Permissions { .. }),
             "{bad_ks:o} {bad_pw:o}: {err:?}"
         );
-        // The explicit override loads it.
-        let s = load(&ks, &pwf, Some(AllowInsecurePermissions)).unwrap();
-        assert_eq!(s.address(), ok.address());
     }
     // 0400 is narrower than 0600 and fine.
     write_file(&ks, std::fs::read(&ks).unwrap().as_slice(), 0o400);
     write_file(&pwf, std::fs::read(&pwf).unwrap().as_slice(), 0o400);
-    assert!(load(&ks, &pwf, None).is_ok());
+    assert!(load(&ks, &pwf).is_ok());
 }
 
 #[test]
 fn missing_file_and_directory_are_typed_io_or_malformed() {
     let dir = tempfile::tempdir().unwrap();
-    let e = load(&dir.path().join("none"), &dir.path().join("none"), None).unwrap_err();
+    let e = load(&dir.path().join("none"), &dir.path().join("none")).unwrap_err();
     assert!(matches!(e, KeystoreError::Io { .. }));
     let pwf = dir.path().join("pw");
     write_file(&pwf, b"x", 0o600);
     assert!(matches!(
-        load(dir.path(), &pwf, None).unwrap_err(),
+        load(dir.path(), &pwf).unwrap_err(),
         KeystoreError::Malformed(_)
     ));
-}
-
-#[test]
-fn nodekey_create_then_load_is_stable_and_0600() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let datadir = dir.path().join("xone");
-    let a = nodekey::load_or_create(&datadir, None).unwrap();
-    let file = datadir.join("nodekey");
-    assert_eq!(
-        std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
-        0o600
-    );
-    assert_eq!(
-        std::fs::metadata(&datadir).unwrap().permissions().mode() & 0o7777,
-        0o700
-    );
-    let text = std::fs::read(&file).unwrap();
-    assert_eq!(text.len(), 64);
-    assert!(hex::decode(&text).is_ok());
-    let b = nodekey::load_or_create(&datadir, None).unwrap();
-    assert_eq!(a.node_id(), b.node_id());
-    assert_eq!(
-        std::fs::read_dir(&datadir).unwrap().count(),
-        1,
-        "no temp file left"
-    );
-}
-
-#[test]
-fn nodekey_formats_and_errors_follow_geth() {
-    let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("nodekey");
-    let key = hex::encode(random_key());
-    let load = |content: &str, mode| {
-        write_file(&f, content.as_bytes(), mode);
-        nodekey::load(&f, None)
-    };
-    assert!(load(&key, 0o600).is_ok());
-    assert!(load(&format!("{key}\n"), 0o600).is_ok());
-    assert!(load(&format!("{key}\r\n"), 0o600).is_ok());
-    assert!(matches!(
-        load(&format!("{key}\n\n\n"), 0o600),
-        Err(NodeKeyError::Malformed(_))
-    ));
-    assert!(matches!(
-        load(&key[..62], 0o600),
-        Err(NodeKeyError::Malformed(_))
-    ));
-    assert!(matches!(
-        load(&format!("{key}ab"), 0o600),
-        Err(NodeKeyError::Malformed(_))
-    ));
-    assert!(matches!(
-        load(&"zz".repeat(32), 0o600),
-        Err(NodeKeyError::Malformed(_))
-    ));
-    assert!(matches!(
-        load(&"00".repeat(32), 0o600),
-        Err(NodeKeyError::Malformed(_))
-    ));
-    assert!(matches!(
-        load(&key, 0o644),
-        Err(NodeKeyError::Permissions { .. })
-    ));
-    assert!(nodekey::load(&f, Some(AllowInsecurePermissions)).is_ok());
-    // A corrupt file is never replaced by a fresh identity.
-    write_file(&f, b"garbage", 0o600);
-    assert!(matches!(
-        nodekey::load_or_create(dir.path(), None),
-        Err(NodeKeyError::Malformed(_))
-    ));
-    assert_eq!(std::fs::read(&f).unwrap(), b"garbage");
 }
 
 #[test]
@@ -306,35 +230,6 @@ fn hostile_keystores_are_refused_before_any_derivation() {
         "{:?}",
         t.elapsed()
     );
-}
-
-/// the PQ node-key container names its algorithm; the node still uses only `nodekey`.
-#[test]
-fn pq_nodekey_container_names_its_algorithm_and_is_optional() {
-    use xone_signer::keystore_dir::Kdf;
-    let dir = tempfile::tempdir().unwrap();
-    let pw = Password::new(b"pq node".to_vec());
-    assert!(nodekey::load_pq(dir.path(), &pw).unwrap().is_none());
-    let json = xone_signer::pq_keystore::encrypt(0x0005, &[7; 2_400], &[9; 1_184], &pw, Kdf::Light)
-        .unwrap();
-    let f = dir.path().join(nodekey::PQ_NODE_KEY_FILE);
-    write_file(&f, json.as_bytes(), 0o644);
-    assert!(
-        nodekey::load_pq(dir.path(), &pw).is_err(),
-        "wider than 0600 is refused"
-    );
-    write_file(&f, json.as_bytes(), 0o600);
-    let s = nodekey::load_pq(dir.path(), &pw).unwrap().unwrap();
-    assert_eq!(s.algorithm, 0x0005);
-    assert_eq!(s.public_key, vec![9; 1_184]);
-    assert!(matches!(
-        nodekey::load_pq(dir.path(), &Password::new(b"no".to_vec())),
-        Err(KeystoreError::WrongPassword)
-    ));
-    // The reserved id is still not active, and the devp2p identity is still secp256k1.
-    assert!(xone_primitives::AlgorithmId::from_id(0x0005).is_err());
-    let k = nodekey::load_or_create(dir.path(), None).unwrap();
-    assert_eq!(k.node_id().len(), 64);
 }
 
 /// `LocalSigner`'s `Debug` names the type and the address and nothing else.

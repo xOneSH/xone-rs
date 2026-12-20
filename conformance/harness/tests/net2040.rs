@@ -2,6 +2,8 @@
 //! Sequential replay of net2040 (chain 2040, every fork live within 21,600 blocks) on xOne's own
 //! state: the committed blocks 0..=899 (genesis to the block before the first V1 checkpoint, as the
 //! archive returned them), and the whole fork cluster from a local block cache.
+//!
+//! NOTE: net2040 retired 2026-12-01; vectors frozen; to regenerate, restore the archived chaindata into a local geth-XDC archive and point XONE_ARCHIVE_SSH and the port at it.
 
 use std::path::Path;
 use xone_chainspec::Network;
@@ -20,6 +22,8 @@ fn opts(to: u64) -> Opts {
         progress: 0,
         gap_offset: 0,
         dump_state: None,
+        exec_diff: false,
+        exec_trace: false,
     }
 }
 

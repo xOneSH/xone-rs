@@ -19,7 +19,7 @@ Which database each client uses for which node role, what is known about its cos
 | RocksDB | used by **no** xOne client. Measured once as a C++ alternative (below) and named by the issue as the Rust fallback | n/a | n/a | n/a | xOneC ADR-005 addendum "Spike result" |
 | xOneGo (Go, for reference) | Pebble v1.1.5 with empty options; `FileDB` is still the default chaindata backend | per the issue | n/a | own freezer | the storage architecture decision issue "Why" item 1 (not re-read here) |
 
-Common to the four: the commit order of ADR-005 section 5 (journal, execute, stage segments, fsync segments, fsync directories, one hot-store transaction that writes the segment index, canonical index, generation and manifest, commit, publish), the kill points K01 to K19, the frame and manifest formats. Only the engine under the hot store differs.
+Common to the four: the commit order of ADR-005 section 5 (execute, stage segments, fsync segments, fsync directories, one hot-store transaction that writes the segment index, canonical index, generation and manifest, commit, publish), the kill points K05 to K17, the frame and manifest formats. Only the engine under the hot store differs.
 
 ## 3. What is measured
 
@@ -42,7 +42,7 @@ Workload of all four spikes: 2,000 simulated blocks of 56.6 KB (header, body, re
 
 The Rust follower's fsync cost is recorded as 10 to 20 ms in the issue; no Rust spike table with this workload was found in the files read.
 
-Other measured facts from the C++ spike (xOneC ADR-005 addendum): kill harness (SIGKILL at K01-K14, K16-K19 and at random times, torn segment tails) 114 rounds libmdbx and 76 rounds RocksDB, **0 failures each**; library build 8 s and 29 MB for libmdbx against 276 s (about 1,975 CPU s) and 391 MB for RocksDB; file size after 2,000 blocks 201 MB libmdbx against 116 MB RocksDB (stated as given up). The Python addendum records 873 crash-disk images (F1-F5) and 10 SIGKILL tests each for sqlite3 and lmdb, 0 failures.
+Other measured facts from the C++ spike (xOneC ADR-005 addendum): kill harness (SIGKILL at K01-K14, K16-K19 in the xOneC numbering, which still has the journal, and at random times, torn segment tails) 114 rounds libmdbx and 76 rounds RocksDB, **0 failures each**; library build 8 s and 29 MB for libmdbx against 276 s (about 1,975 CPU s) and 391 MB for RocksDB; file size after 2,000 blocks 201 MB libmdbx against 116 MB RocksDB (stated as given up). The Python addendum records 873 crash-disk images (F1-F5) and 10 SIGKILL tests each for sqlite3 and lmdb, 0 failures.
 
 ### 3.2 Sizes on disk and memory
 

@@ -4,10 +4,12 @@
 //! - devnet switch at `--at <block>` halts cleanly at height and launches the staged binary
 //! - rollback restores the previous binary without touching `xone/safety/`
 
+mod ports;
+use ports::free_port;
 use std::{
     fs,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     os::unix::fs::PermissionsExt,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -32,11 +34,6 @@ fn scratch(tag: &str) -> PathBuf {
     ));
     fs::create_dir_all(&p).unwrap();
     p
-}
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 fn rpc_call(port: u16, method: &str) -> Option<Value> {
@@ -485,18 +482,9 @@ fn supervisor_forwards_sigterm_and_a_stop_below_the_halt_stays_staged() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// `prepare` verifies SHA256SUMS.minisig against the pinned release key. `minisign` is a
-/// stub on PATH (it is not installed on every test host): it accepts a signature file holding the
-/// verifying key and the SHA-256 of the signed file, like minisign's key-id and digest checks.
-#[test]
-fn minisign_signed_sums_stage_and_other_key_tampered_or_missing_minisign_are_refused() {
-    let dir = scratch("minisign");
-    let dd = dir.join("dd");
-    let stub_dir = dir.join("stub");
-    fs::create_dir_all(&stub_dir).unwrap();
-    fs::write(
-        stub_dir.join("minisign"),
-        r#"#!/bin/sh
+/// A `minisign` stand-in: it accepts a signature file holding the verifying key and the SHA-256 of
+/// the signed file, like minisign's key-id and digest checks.
+const MINISIGN_STUB: &str = r#"#!/bin/sh
 while [ $# -gt 0 ]; do
   case "$1" in
     -m) m=$2; shift ;;
@@ -508,15 +496,30 @@ while [ $# -gt 0 ]; do
 done
 [ "$(sed -n 1p "$x")" = "$key" ] || exit 1
 [ "$(sed -n 2p "$x")" = "$(sha256sum "$m" | cut -d' ' -f1)" ] || exit 1
-"#,
-    )
-    .unwrap();
+"#;
+
+/// `prepare` verifies SHA256SUMS.minisig against the pinned release keys (the primary and the first key). `minisign` is a
+/// stub on PATH (it is not installed on every test host): it accepts a signature file holding the
+/// verifying key and the SHA-256 of the signed file, like minisign's key-id and digest checks.
+#[test]
+fn minisign_signed_sums_stage_and_other_key_tampered_or_missing_minisign_are_refused() {
+    let dir = scratch("minisign");
+    let dd = dir.join("dd");
+    let stub_dir = dir.join("stub");
+    fs::create_dir_all(&stub_dir).unwrap();
+    fs::write(stub_dir.join("minisign"), MINISIGN_STUB).unwrap();
     fs::set_permissions(stub_dir.join("minisign"), fs::Permissions::from_mode(0o755)).unwrap();
     let pinned = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/xone-release.minisign.pub"),
     )
     .unwrap();
     let pinned = pinned.lines().last().unwrap().to_owned();
+    let legacy = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../keys/xone-release-2026-v1.minisign.pub"),
+    )
+    .unwrap();
+    let legacy = legacy.lines().last().unwrap().to_owned();
+    assert_ne!(pinned, legacy, "the primary and the first key must differ");
     let other = "RWQOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERK".to_owned();
 
     let bin = dir.join("xone-rs-v9.9.9-linux-amd64");
@@ -590,7 +593,17 @@ done
     let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(plan["status"], json!("staged"));
 
-    // --pubkey replaces the pinned key
+    // a signature by the first key (v0.2.13 and earlier) is accepted too
+    let _ = fs::remove_dir_all(&dd);
+    sign(&legacy);
+    let out = prepare(&path, &["--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // --pubkey replaces the pinned keys
     let _ = fs::remove_dir_all(&dd);
     let key_file = dir.join("other.pub");
     fs::write(&key_file, format!("untrusted comment: test\n{other}\n")).unwrap();
@@ -601,5 +614,88 @@ done
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Every mix of signer (pinned key, first key, another key, no signature file), sums file
+/// (signed or changed after signing), `minisign` on PATH or not, and `--pubkey` or not: `prepare`
+/// stages exactly when a present `minisign` accepts the signature, and writes nothing otherwise.
+#[test]
+fn prepare_stages_exactly_when_minisign_accepts_for_every_generated_case() {
+    let dir = scratch("minisign-gen");
+    let dd = dir.join("dd");
+    let stub_dir = dir.join("stub");
+    fs::create_dir_all(&stub_dir).unwrap();
+    fs::write(stub_dir.join("minisign"), MINISIGN_STUB).unwrap();
+    fs::set_permissions(stub_dir.join("minisign"), fs::Permissions::from_mode(0o755)).unwrap();
+    let key = |f: &str| {
+        let t = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../keys")
+                .join(f),
+        )
+        .unwrap();
+        t.lines().last().unwrap().to_owned()
+    };
+    let pinned = key("xone-release.minisign.pub");
+    let first = key("xone-release-2026-v1.minisign.pub");
+    let other = "RWQOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERKEYOTHERK".to_owned();
+    let custom = dir.join("custom.pub");
+    fs::write(&custom, format!("untrusted comment: test\n{other}\n")).unwrap();
+    let bin = dir.join("xone-rs-v9.9.9-linux-amd64");
+    fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    let sums = dir.join("SHA256SUMS");
+    let sig = dir.join("SHA256SUMS.minisig");
+    let digest = |p: &Path| {
+        let o = Command::new("sha256sum").arg(p).output().unwrap();
+        String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let good = format!("{}  xone-rs-v9.9.9-linux-amd64\n", digest(&bin));
+    let with_path = format!("{}:/usr/bin:/bin", stub_dir.display());
+    let without = dir.to_str().unwrap().to_owned();
+    for signer in [Some(&pinned), Some(&first), Some(&other), None] {
+        for tampered in [false, true] {
+            for on_path in [true, false] {
+                for use_pubkey in [false, true] {
+                    let _ = fs::remove_dir_all(&dd);
+                    fs::write(&sums, &good).unwrap();
+                    let _ = fs::remove_file(&sig);
+                    if let Some(k) = signer {
+                        fs::write(&sig, format!("{k}\n{}\n", digest(&sums))).unwrap();
+                    }
+                    if tampered {
+                        fs::write(&sums, format!("{good}0000  extra\n")).unwrap();
+                    }
+                    let mut cmd = Command::new(xone_bin());
+                    cmd.env("PATH", if on_path { &with_path } else { &without })
+                        .args(["upgrade", "prepare"])
+                        .arg(&bin)
+                        .args(["--at", "10", "--sums"])
+                        .arg(&sums);
+                    if use_pubkey {
+                        cmd.arg("--pubkey").arg(&custom);
+                    }
+                    let out = cmd.arg("--datadir").arg(&dd).output().unwrap();
+                    let trusted: &[&String] = if use_pubkey {
+                        &[&other]
+                    } else {
+                        &[&pinned, &first]
+                    };
+                    let want = on_path && !tampered && signer.is_some_and(|k| trusted.contains(&k));
+                    let case = format!(
+                        "signer {} tampered {tampered} on_path {on_path} pubkey {use_pubkey}: {}",
+                        signer.map_or("none", |k| &k[..8]),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    assert_eq!(out.status.success(), want, "{case}");
+                    assert_eq!(dd.join("upgrades").exists(), want, "wrote state: {case}");
+                }
+            }
+        }
+    }
     let _ = fs::remove_dir_all(&dir);
 }

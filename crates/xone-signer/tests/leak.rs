@@ -15,13 +15,13 @@ use std::sync::{Arc, Mutex};
 
 use alloy_primitives::{hex, keccak256};
 use base64::Engine;
+use common::InProcessSigner;
 use common::{keystore_json, random_key, write_file};
 use tracing_subscriber::fmt::MakeWriter;
 use xone_primitives::{Domain, Signer};
 use xone_signer::local_keystore::{decrypt, load};
-use xone_signer::nodekey;
-use xone_signer::remote::{FencingToken, InProcessSigner, RemoteSigner, SignRequest};
-use xone_signer::{AllowInsecurePermissions, Password};
+use xone_signer::remote::{FencingToken, RemoteSigner, SignRequest};
+use xone_signer::Password;
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -71,9 +71,9 @@ fn private_key_never_appears_in_logs_errors_or_panics() {
     let mut text = String::new(); // every error and Debug string we can produce
     let mut address = alloy_primitives::Address::ZERO;
     tracing::subscriber::with_default(sub, || {
-        let signer = load(&ks, &pwf, None).unwrap();
+        let signer = load(&ks, &pwf).unwrap();
         address = signer.address();
-        let remote = InProcessSigner::new(load(&ks, &pwf, None).unwrap());
+        let remote = InProcessSigner::new(load(&ks, &pwf).unwrap());
         for i in 0..1000u32 {
             let digest = keccak256(i.to_be_bytes());
             signer.sign(Domain::VoteV2, &digest).unwrap();
@@ -117,13 +117,7 @@ fn private_key_never_appears_in_logs_errors_or_panics() {
             &pw(password)
         ));
         write_file(&pwf, password.as_bytes(), 0o644);
-        record!(load(&ks, &pwf, None));
-        let nk = dir.path().join("nodekey");
-        write_file(&nk, hex::encode(key).as_bytes(), 0o666); // a node key file holding our key
-        record!(nodekey::load(&nk, None));
-        let _ = nodekey::load(&nk, Some(AllowInsecurePermissions)).unwrap(); // logs the override
-        write_file(&nk, &hex::encode(key).as_bytes()[..60], 0o600);
-        record!(nodekey::load(&nk, None));
+        record!(load(&ks, &pwf));
         for e in &errs {
             text += &format!("{e:?}\n{e:#?}\n");
         }
@@ -158,7 +152,6 @@ fn private_key_never_appears_in_logs_errors_or_panics() {
     // Controls: the capture works, and the scan can find what it looks for.
     let sign_lines = String::from_utf8_lossy(&logs).matches("local sign").count();
     assert!(sign_lines >= 1000, "captured {sign_lines} sign events");
-    assert!(contains(&logs, b"AllowInsecurePermissions override"));
     assert_eq!(panic_text.matches("panicked at").count(), 3);
     let b64 = |e: base64::engine::GeneralPurpose| e.encode(key);
     let needles: Vec<(&str, Vec<u8>)> = vec![

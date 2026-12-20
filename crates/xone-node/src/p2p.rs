@@ -23,7 +23,7 @@ pub fn generate_key() -> Result<SecretKey, String> {
     loop {
         let mut b = [0u8; 32];
         getrandom::fill(&mut b).map_err(|e| e.to_string())?;
-        if let Ok(k) = SecretKey::from_slice(&b) {
+        if let Ok(k) = SecretKey::from_secret_bytes(b) {
             return Ok(k);
         }
     }
@@ -33,8 +33,31 @@ pub fn generate_key() -> Result<SecretKey, String> {
 /// file is hard-linked into place and the directory synced, so `path` never exists half-written
 /// (`spec/keys/node-key.md`).
 pub fn write_key(path: &Path, key: &SecretKey) -> Result<(), String> {
+    write_key_with(path, key, &mut |_| false)
+}
+
+/// The error of a simulated crash of [`write_key_with`].
+#[doc(hidden)]
+pub const KEY_CRASH: &str = "simulated crash";
+
+/// [`write_key`] with a crash point after each of its steps 0 (before the temporary file) to 7 (done):
+/// when `crash(step)` is true the call returns [`KEY_CRASH`] at once and leaves the disk as it is, as a
+/// kill would. Test hook of the P5 node model (`tests/fault/tests/node_model.rs`).
+#[doc(hidden)]
+pub fn write_key_with(
+    path: &Path,
+    key: &SecretKey,
+    crash: &mut dyn FnMut(u8) -> bool,
+) -> Result<(), String> {
     use std::io::Write as _;
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut step = |n: u8| {
+        if crash(n) {
+            Err(KEY_CRASH.to_owned())
+        } else {
+            Ok(())
+        }
+    };
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -51,22 +74,37 @@ pub fn write_key(path: &Path, key: &SecretKey) -> Result<(), String> {
     o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let written = o.open(&tmp).and_then(|mut f| {
-        f.write_all(alloy_primitives::hex::encode(key.secret_bytes()).as_bytes())?;
-        f.sync_all()
-    });
-    let linked = written.and_then(|()| std::fs::hard_link(&tmp, path));
+    let hex = alloy_primitives::hex::encode(key.to_secret_bytes());
+    let (head, tail) = hex.as_bytes().split_at(32);
+    let linked = (|| {
+        step(0)?;
+        let mut f = o.open(&tmp).map_err(err)?;
+        step(1)?;
+        f.write_all(head).map_err(err)?;
+        step(2)?;
+        f.write_all(tail).map_err(err)?;
+        step(3)?;
+        f.sync_all().map_err(err)?;
+        step(4)?;
+        std::fs::hard_link(&tmp, path).map_err(err)?;
+        step(5)
+    })();
+    if matches!(&linked, Err(e) if e == KEY_CRASH) {
+        return linked;
+    }
     let _ = std::fs::remove_file(&tmp);
-    linked.map_err(err)?;
+    linked?;
+    step(6)?;
     std::fs::File::open(dir)
         .and_then(|d| d.sync_all())
-        .map_err(err)
+        .map_err(err)?;
+    step(7)
 }
 
 /// Reads a node key file as geth `crypto.LoadECDSA`: 64 hex digits, then at most two `\r` or
 /// `\n`. The file must be a regular file of mode 0600 or narrower.
 pub fn read_key(path: &Path) -> Result<SecretKey, String> {
-    let raw = xone_signer::read_secret_file(path, None, 64 + 2).map_err(|e| match e {
+    let raw = xone_signer::read_secret_file(path, 64 + 2).map_err(|e| match e {
         xone_signer::FileError::Permissions { .. } => format!("{e}: chmod 600 it"),
         _ => e.to_string(),
     })?;
@@ -78,7 +116,20 @@ pub fn read_key(path: &Path) -> Result<SecretKey, String> {
         return Err(bad("bytes after the 64 hex digits"));
     }
     let b = alloy_primitives::hex::decode(hex).map_err(|e| bad(&e.to_string()))?;
-    SecretKey::from_slice(&b).map_err(|e| bad(&e.to_string()))
+    let b = <[u8; 32]>::try_from(b.as_slice()).map_err(|_| bad("not 32 bytes"))?;
+    SecretKey::from_secret_bytes(b).map_err(|e| bad(&e.to_string()))
+}
+
+/// Parses `--nodekeyhex`: 64 hex digits (an optional `0x` is not accepted, as geth). The error
+/// never holds the key text.
+pub fn parse_key_hex(hex: &str) -> Result<SecretKey, String> {
+    let bad = |why: &str| format!("malformed node key hex: {why}");
+    if hex.len() != 64 {
+        return Err(bad("need exactly 64 hex digits"));
+    }
+    let b = alloy_primitives::hex::decode(hex).map_err(|_| bad("not hex digits"))?;
+    let b = <[u8; 32]>::try_from(b.as_slice()).map_err(|_| bad("not 32 bytes"))?;
+    SecretKey::from_secret_bytes(b).map_err(|_| bad("not a valid secp256k1 key"))
 }
 
 /// `enode://<id>@<ip>:<tcp>` with `?discport=` when the UDP port differs (geth `enode.Node.URLv4`).

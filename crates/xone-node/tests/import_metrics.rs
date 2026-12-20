@@ -135,3 +135,43 @@ fn single_import_records_import_metrics() {
     drop(core);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The kept-trie series follow the store after a staged run, which never goes through
+/// `Core::import`: the periodic sample publishes them.
+#[test]
+fn trie_cache_series_follow_a_staged_run() {
+    use xone_node::services::core::Opts;
+    let blocks = vectors(10);
+    let dir = scratch("trie-cache-staged");
+    let net = Network::Apothem;
+    let core = Core::open_opts(
+        net.spec(),
+        &net.genesis().unwrap(),
+        &dir.join("xone"),
+        0,
+        Opts {
+            disk_state: true,
+            trie_cache_mb: 8,
+            ..Opts::default()
+        },
+    )
+    .unwrap();
+    // a stale value from an earlier import
+    xone_node::observe::metrics::set_trie_cache(&xone_state::TrieCacheStats {
+        tries: 77,
+        ..Default::default()
+    });
+    let run: Vec<_> = blocks[1..=10].iter().map(parts).collect();
+    assert_eq!(core.import_run(run, now()).unwrap(), 10);
+    core.sample_trie_cache();
+    let want = core.chain.with_store(|s| s.trie_cache_stats());
+    let out = scrape(&core);
+    assert_eq!(
+        value(&out, "xone_trie_cache_storage_tries"),
+        want.tries as f64
+    );
+    assert_eq!(value(&out, "xone_trie_cache_bytes"), want.bytes as f64);
+    assert_eq!(value(&out, "xone_trie_cache_hits_total"), want.hits as f64);
+    drop(core);
+    let _ = std::fs::remove_dir_all(dir);
+}

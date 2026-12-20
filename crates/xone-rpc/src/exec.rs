@@ -43,6 +43,7 @@ pub fn call_msg(req: &CallRequest) -> CallMsg {
         blob_fee_cap: req.blob_fee_cap,
         blob_hashes: req.blob_hashes.clone(),
         authorizations: req.authorizations.clone(),
+        pq: req.pq,
     }
 }
 
@@ -209,6 +210,7 @@ pub(crate) fn frame(f: Frame) -> CallFrame {
                 topics: l.topics,
                 data: l.data,
                 position: l.position,
+                index: l.index,
             })
             .collect(),
     }
@@ -250,6 +252,22 @@ pub fn trace_out(t: TxTrace) -> TraceOut {
 }
 
 pub fn trace_kind(t: &Tracer) -> TraceKind {
+    trace_kind_with(t, false)
+}
+
+/// Whether the struct logger follows the XDC rules on `spec`: a chain with XDPoS parameters
+/// that is not run under the Ethereum rules.
+pub fn xdc_struct_rules(spec: &ChainSpec) -> bool {
+    !spec.ethereum_rules && spec.xdpos.epoch > 0
+}
+
+/// [`trace_kind`] for a run on `spec`: the struct logger marks faults as the chain's reference
+/// client does.
+pub fn trace_kind_for(spec: &ChainSpec, t: &Tracer) -> TraceKind {
+    trace_kind_with(t, xdc_struct_rules(spec))
+}
+
+fn trace_kind_with(t: &Tracer, xdc: bool) -> TraceKind {
     match *t {
         Tracer::Call {
             only_top_call,
@@ -274,6 +292,7 @@ pub fn trace_kind(t: &Tracer) -> TraceKind {
             disable_stack,
             disable_storage,
             enable_return_data,
+            xdc_fault_marking: xdc,
         }),
     }
 }
@@ -289,9 +308,15 @@ pub fn trace_call<V: StateRead, E: Env>(
     tracer: &Tracer,
 ) -> Result<TraceOut, RpcError> {
     let msg = call_msg(req);
-    let (_, t) =
-        xone_executor::call::call_traced(spec, view, header, env, &msg, trace_kind(tracer))
-            // geth `TraceCall` wraps the message error
-            .map_err(|e| message_err(e, |t| format!("tracing failed: {t}")))?;
+    let (_, t) = xone_executor::call::call_traced(
+        spec,
+        view,
+        header,
+        env,
+        &msg,
+        trace_kind_for(spec, tracer),
+    )
+    // geth `TraceCall` wraps the message error
+    .map_err(|e| message_err(e, |t| format!("tracing failed: {t}")))?;
     Ok(trace_out(t))
 }

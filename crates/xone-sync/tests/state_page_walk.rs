@@ -55,6 +55,7 @@ fn open(dir: &Path) -> MdbxStore<OsDir> {
         group_commit: None,
         disk_state: false,
         cache_mb: 0,
+        trie_cache_mb: 0,
         geometry: Default::default(),
     };
     MdbxStore::open(&dir.join("chain.mdbx"), OsDir::open(dir).unwrap(), cfg).unwrap()
@@ -174,6 +175,36 @@ fn a_page_of_rows_is_the_whole_state_read_in_order_from_a_key_and_copies_nothing
         })
         .unwrap();
         assert_eq!(slots, want, "slots of A at block {}", x.header.number);
+
+        // pages of one account give the same accounts and slots as the single walks
+        let (mut accs, mut sl) = (Vec::new(), Vec::new());
+        let mut start = B256::ZERO;
+        loop {
+            let next = s
+                .walk_state_page(hash, start, 1, &mut |r| {
+                    match r {
+                        xone_state::StateRow::Account(h, a) => accs.push((h, a)),
+                        xone_state::StateRow::Slot(k, v) => sl.push((k, v)),
+                    }
+                    true
+                })
+                .unwrap();
+            match next {
+                Some(k) => start = k,
+                None => break,
+            }
+        }
+        assert_eq!(
+            accs, all.accounts,
+            "paged accounts at block {}",
+            x.header.number
+        );
+        assert_eq!(
+            sl.len(),
+            all.storage.len(),
+            "paged slots at block {}",
+            x.header.number
+        );
 
         assert_eq!(
             s.state_copies(),

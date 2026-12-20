@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use alloy_primitives::{hex, keccak256, Address, B256, B512};
 use ctr::cipher::{KeyIvInit, StreamCipher};
-use secp256k1::{ecdsa::RecoverableSignature, Message, PublicKey, Secp256k1, SecretKey, SignOnly};
+use secp256k1::{ecdsa::RecoverableSignature, Message, PublicKey, SecretKey};
 use serde::Deserialize;
 use sha2::Sha256;
 use thiserror::Error;
@@ -13,7 +13,7 @@ use xone_primitives::{AlgorithmId, CryptoError, Domain, Signature, Signer};
 use zeroize::Zeroizing;
 
 use crate::secret::{KeyBytes, Password};
-use crate::secure_file::{read_secret_file, AllowInsecurePermissions, FileError};
+use crate::secure_file::{read_secret_file, FileError};
 
 const MAX_FILE: u64 = 64 * 1024;
 /// scrypt memory is 128 * r * N bytes; refuse a file that asks for more than 1 GiB
@@ -47,6 +47,10 @@ pub enum KeystoreError {
     /// `xone account update`: no file of the keystore directory has this address.
     #[error("no key for the given address: {0:#x}")]
     NoSuchAccount(Address),
+    /// `xone account new|import|update`: the key file is in place and in use, but the fsync of its
+    /// directory failed, so a power cut may still undo the change.
+    #[error("{}: the key file is written and in use, but the directory sync failed ({kind}); a power cut may undo it", .path.display())]
+    NotDurable { path: PathBuf, kind: io::ErrorKind },
 }
 
 impl From<FileError> for KeystoreError {
@@ -99,7 +103,6 @@ struct KdfParams {
 /// Signing runs on libsecp256k1 (constant-time scalar and point arithmetic, the same library as
 /// the ecrecover path), not on the RustCrypto k256 0.13 stack. The key is overwritten on drop.
 pub struct LocalSigner {
-    ctx: Secp256k1<SignOnly>,
     key: SecretKey,
     address: Address,
 }
@@ -120,13 +123,12 @@ impl std::fmt::Debug for LocalSigner {
 
 impl LocalSigner {
     pub(crate) fn from_key_bytes(k: &KeyBytes) -> Result<Self, KeystoreError> {
-        let key = SecretKey::from_slice(k.as_bytes()).map_err(|_| {
+        let key = SecretKey::from_secret_bytes(*k.as_bytes()).map_err(|_| {
             KeystoreError::Malformed("private key is zero or not below the curve order")
         })?;
-        let ctx = Secp256k1::signing_only();
-        let point = PublicKey::from_secret_key(&ctx, &key).serialize_uncompressed();
+        let point = PublicKey::from_secret_key(&key).serialize_uncompressed();
         let address = Address::from_slice(&keccak256(&point[1..])[12..]);
-        Ok(Self { ctx, key, address })
+        Ok(Self { key, address })
     }
 
     /// A fresh random key that lives in memory only (`xone --dev`). Nothing is written.
@@ -170,7 +172,7 @@ impl LocalSigner {
 
     /// The 64-byte uncompressed public key without the 0x04 prefix (the devp2p node id form).
     pub fn public_key(&self) -> B512 {
-        let point = PublicKey::from_secret_key(&self.ctx, &self.key).serialize_uncompressed();
+        let point = PublicKey::from_secret_key(&self.key).serialize_uncompressed();
         B512::from_slice(&point[1..])
     }
 }
@@ -184,11 +186,10 @@ impl Signer for LocalSigner {
     /// geth: byte for byte the k256 signer it replaced for every digest below the group order.
     fn sign(&self, domain: Domain, digest: &B256) -> Result<Signature, CryptoError> {
         tracing::trace!(?domain, %digest, "local sign");
-        let sig: RecoverableSignature = self
-            .ctx
-            .sign_ecdsa_recoverable(&Message::from_digest(digest.0), &self.key);
+        let sig =
+            RecoverableSignature::sign_ecdsa_recoverable(Message::from_digest(digest.0), &self.key);
         let (id, rs) = sig.serialize_compact();
-        let v = u8::try_from(i32::from(id)).map_err(|_| CryptoError::Sign)?;
+        let v = u8::from(id);
         let mut bytes = rs.to_vec();
         bytes.push(v);
         Ok(Signature {
@@ -199,25 +200,18 @@ impl Signer for LocalSigner {
 }
 
 /// First line of the file, trailing `\r` removed (geth `readPasswordFromFile`).
-pub fn read_password_file(
-    path: &Path,
-    allow: Option<AllowInsecurePermissions>,
-) -> Result<Password, KeystoreError> {
-    let raw = read_secret_file(path, allow, MAX_FILE)?;
+pub fn read_password_file(path: &Path) -> Result<Password, KeystoreError> {
+    let raw = read_secret_file(path, MAX_FILE)?;
     let line = raw.split(|b| *b == b'\n').next().unwrap_or(&[]);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     Ok(Password::new(line.to_vec()))
 }
 
 /// Unlock a keystore file with a password file. Both files must be mode 0600 unless
-/// `allow` is given.
-pub fn load(
-    keystore: &Path,
-    password_file: &Path,
-    allow: Option<AllowInsecurePermissions>,
-) -> Result<LocalSigner, KeystoreError> {
-    let password = read_password_file(password_file, allow)?;
-    let json = read_secret_file(keystore, allow, MAX_FILE)?;
+/// narrower.
+pub fn load(keystore: &Path, password_file: &Path) -> Result<LocalSigner, KeystoreError> {
+    let password = read_password_file(password_file)?;
+    let json = read_secret_file(keystore, MAX_FILE)?;
     let signer = decrypt(&json, &password)?;
     tracing::info!(address = %signer.address(), "keystore unlocked");
     Ok(signer)
@@ -329,6 +323,7 @@ fn decrypt_inner(
                     .map_err(|_| KeystoreError::Malformed("scrypt n"))?,
                 conv(r)?,
                 conv(p)?,
+                scrypt::Params::RECOMMENDED_LEN,
             )
             .map_err(|_| KeystoreError::Malformed("scrypt parameters out of range"))?;
             scrypt::scrypt(password.as_bytes(), &salt, &params, &mut dk)

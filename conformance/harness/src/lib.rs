@@ -11,3 +11,4 @@ pub mod ledger;
 pub mod pivot;
 pub mod public;
 pub mod replay;
+pub mod shadow;

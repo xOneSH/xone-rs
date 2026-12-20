@@ -6,7 +6,7 @@
 
 use std::{
     fs::{self, File},
-    io::{BufReader, Read, Write},
+    io::{BufReader, Read},
     os::unix::{
         fs::{symlink, PermissionsExt},
         process::ExitStatusExt,
@@ -21,6 +21,8 @@ use clap::ArgMatches;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use xone_node::{syncstop::HALT_EXIT_CODE, Shutdown};
+
+use crate::GuardedSpawn;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,15 +72,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut f = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    drop(f);
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    Ok(())
+    xone_node::fsutil::write_durable(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -141,7 +135,7 @@ fn verify_gpg(sig: &Path, target: &Path, keyring: Option<&Path>) -> Result<(), S
             .arg(kr)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
+            .guarded_output()
             .map_err(|e| format!("gpg import failed: {e}"))?;
         if !imp.status.success() {
             let _ = fs::remove_dir_all(&dir);
@@ -165,7 +159,7 @@ fn verify_gpg(sig: &Path, target: &Path, keyring: Option<&Path>) -> Result<(), S
         .arg(target)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output();
+        .guarded_output();
     if let Some(dir) = temp_home {
         let _ = fs::remove_dir_all(&dir);
     }
@@ -211,10 +205,22 @@ fn gpg_status_ok(status: &str, need_trust: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The primary release public key, pinned at build time (`ci/release.sh` signs SHA256SUMS with it).
-const RELEASE_PUBKEY: &str = include_str!("../../../../keys/xone-release.minisign.pub");
+/// The release public keys, pinned at build time: the primary (`keys/xone-release.minisign.pub`) and
+/// the first key (`keys/xone-release-2026-v1.minisign.pub`, which signed v0.2.11 to v0.2.13 and can sign a
+/// release alone). Both stay trusted so those releases keep verifying. A signature by either is accepted.
+const RELEASE_PUBKEYS: [&str; 2] = [
+    include_str!("../../../../keys/xone-release.minisign.pub"),
+    include_str!("../../../../keys/xone-release-2026-v1.minisign.pub"),
+];
 
-/// `minisign -V` of `sums` with `sig` against `pubkey` (a key file) or the pinned release key.
+/// The key line of a minisign public key file: its last line that is not blank or a comment.
+fn pinned_key_line(file: &str) -> Option<&str> {
+    file.lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
+}
+
+/// `minisign -V` of `sums` with `sig` against `pubkey` (a key file) or, by default, any pinned release key.
 /// Fails closed: a missing signature, a missing `minisign`, another key or a changed file refuse.
 fn verify_minisign(sig: &Path, sums: &Path, pubkey: Option<&Path>) -> Result<(), String> {
     if !sig.is_file() {
@@ -226,23 +232,45 @@ fn verify_minisign(sig: &Path, sums: &Path, pubkey: Option<&Path>) -> Result<(),
     if !sums.is_file() {
         return Err(format!("signed file does not exist: {}", sums.display()));
     }
+    match pubkey {
+        Some(p) => run_minisign(sig, sums, Some(p), None),
+        None => {
+            let mut last = Err("the built-in release public keys are empty".to_owned());
+            for file in RELEASE_PUBKEYS {
+                let key = pinned_key_line(file).ok_or("a built-in release public key is empty")?;
+                last = run_minisign(sig, sums, None, Some(key));
+                if last.is_ok() {
+                    return Ok(());
+                }
+            }
+            last.map_err(|e| {
+                format!(
+                    "{e} (checked against {} pinned release keys)",
+                    RELEASE_PUBKEYS.len()
+                )
+            })
+        }
+    }
+}
+
+/// One `minisign -V` run against a key file or a key string.
+fn run_minisign(
+    sig: &Path,
+    sums: &Path,
+    pubkey: Option<&Path>,
+    key: Option<&str>,
+) -> Result<(), String> {
     let mut cmd = Command::new("minisign");
     cmd.args(["-V", "-q", "-m"]).arg(sums).arg("-x").arg(sig);
-    match pubkey {
-        Some(p) => cmd.arg("-p").arg(p),
-        None => {
-            let key = RELEASE_PUBKEY
-                .lines()
-                .map(str::trim)
-                .rfind(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
-                .ok_or("the built-in release public key is empty")?;
-            cmd.arg("-P").arg(key)
-        }
+    match (pubkey, key) {
+        (Some(p), _) => cmd.arg("-p").arg(p),
+        (None, Some(k)) => cmd.arg("-P").arg(k),
+        (None, None) => return Err("no public key".to_owned()),
     };
     let out = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .guarded_output()
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
                 "minisign is not on PATH; install minisign to verify SHA256SUMS".to_owned()
@@ -747,9 +775,12 @@ fn exit_of(bin: &str, status: ExitStatus) -> ExitCode {
 /// SIGTERM (the node's clean stop), so a container or service stop does not SIGKILL the node.
 /// Returns the child's status and whether a stop was forwarded.
 fn supervise(bin: &str, args: &[String], stop: &Shutdown) -> Result<(ExitStatus, bool), String> {
+    // WATCHDOG_PID names this supervisor; the node would skip its pings. Drop it so the node
+    // pings the unit itself (NotifyAccess=all).
     let mut child = Command::new(bin)
         .args(args)
-        .spawn()
+        .env_remove("WATCHDOG_PID")
+        .guarded_spawn()
         .map_err(|e| format!("spawn {bin}: {e}"))?;
     let mut forwarded = false;
     loop {
@@ -762,7 +793,7 @@ fn supervise(bin: &str, args: &[String], stop: &Shutdown) -> Result<(ExitStatus,
             // `--`: procps reads a leading `-` as an option
             let _ = Command::new("kill")
                 .args(["-s", "TERM", "--", &child.id().to_string()])
-                .status();
+                .guarded_status();
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -980,11 +1011,59 @@ mod tests {
         assert!(gpg_status_ok("", false).is_err());
     }
 
+    /// every subset of status words, in the order given by a rotation, with and without
+    /// `--keyring`: accepted only with VALIDSIG, no failure word, and (no keyring) a trusted key.
+    #[test]
+    fn gpg_status_accepts_exactly_the_valid_trusted_subsets() {
+        let words = [
+            "GOODSIG",
+            "VALIDSIG",
+            "TRUST_FULLY",
+            "TRUST_ULTIMATE",
+            "TRUST_UNDEFINED",
+            "BADSIG",
+            "ERRSIG",
+            "EXPSIG",
+            "EXPKEYSIG",
+            "REVKEYSIG",
+            "NO_PUBKEY",
+        ];
+        let bad = &words[5..];
+        for mask in 0..(1u32 << words.len()) {
+            let on: Vec<&str> = (0..words.len())
+                .filter(|i| mask >> i & 1 == 1)
+                .map(|i| words[i])
+                .collect();
+            for rot in 0..on.len().max(1) {
+                let mut o = on.clone();
+                o.rotate_left(rot);
+                let text: String = o
+                    .iter()
+                    .map(|w| format!("[GNUPG:] {w} AA rest\n"))
+                    .collect();
+                let has = |w: &str| on.contains(&w);
+                let sig = has("VALIDSIG") && !bad.iter().any(|b| has(b));
+                for need in [false, true] {
+                    let trust = !need || has("TRUST_FULLY") || has("TRUST_ULTIMATE");
+                    assert_eq!(
+                        gpg_status_ok(&text, need).is_ok(),
+                        sig && trust,
+                        "{o:?} {need}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The VALIDSIG rule with a real gpg (skipped when gpg is not installed): a key outside --keyring is
     /// refused, the key in it is accepted, and the staged copy has the verified digest.
     #[test]
     fn audit_sec1331_keyring_signatures_with_gpg() {
-        if Command::new("gpg").arg("--version").output().is_err() {
+        if Command::new("gpg")
+            .arg("--version")
+            .guarded_output()
+            .is_err()
+        {
             return;
         }
         let dir = scratch("gpg");
@@ -995,7 +1074,7 @@ mod tests {
                 .arg("--homedir")
                 .arg(home)
                 .args(args)
-                .output()
+                .guarded_output()
                 .unwrap();
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
             o.stdout
@@ -1065,7 +1144,7 @@ mod tests {
             "a key outside --keyring must be refused"
         );
         assert!(!plan_path(&dd).exists());
-        prepare(&good).unwrap();
+        let _ = prepare(&good).unwrap();
         let plan = load_plan(&dd).unwrap().unwrap();
         assert_eq!(plan.sha256, sha256_file(Path::new(&plan.binary)).unwrap());
         assert_eq!(plan.sha256, sha256_file(&bin).unwrap());
@@ -1303,7 +1382,7 @@ mod tests {
         let v1 = script(&dir, "v1", "exit 42\n");
         plan_in(&dd, PlanStatus::Active, "first", &v1, &v0);
         let m = upgrade_matches(&["run", "--auto-rollback", "--datadir", dd_s, "--bin", &v0]);
-        cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        let _ = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
         assert_eq!(
             load_plan(&dd).unwrap().unwrap().status,
             PlanStatus::RolledBack
@@ -1411,7 +1490,7 @@ mod tests {
         let dd_s = dd.to_str().unwrap();
         let run_args = ["run", "--datadir", dd_s, "--bin", &v0, "--", "--foo"];
         let m = upgrade_matches(&run_args);
-        cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        let _ = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
         let plan = load_plan(&dd).unwrap().unwrap();
         assert_eq!(plan.status, PlanStatus::Active);
         assert_eq!(plan.previous_binary.as_deref(), Some(v1.as_str()));
@@ -1427,9 +1506,131 @@ mod tests {
             PathBuf::from(&v1)
         );
         let m = upgrade_matches(&run_args);
-        cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+        let _ = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
         assert!(fs::read_to_string(&log).unwrap().ends_with("\nv1 --foo\n"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// every mix of the `--config` file, `XONE_MINE`, `GETH_MINE` and the command line (the
+    /// command line wins, then `XONE_MINE`, then `GETH_MINE`, then the file; an empty variable is
+    /// unset): `mines` equals that model, a staged plan with a mining node is refused before any
+    /// spawn, and a non-mining one is not.
+    #[test]
+    fn staged_run_mining_check_equals_the_source_precedence_model() {
+        let dir = scratch("mine-gen");
+        let dd = dir.join("dd");
+        let log = dir.join("argv.log");
+        let (v0, v1) = (stub(&dir, "v0", &log), stub(&dir, "v1", &log));
+        let vals = [None, Some("true"), Some("false"), Some("")];
+        let truth = |v: &str| v == "true";
+        let dd_s = dd.to_str().unwrap();
+        for file in [None, Some(true), Some(false)] {
+            let toml = dir.join("n.toml");
+            let cfg_arg = file.map(|f| {
+                fs::write(&toml, format!("[mining]\nmine = {f}\n")).unwrap();
+                format!("--config={}", toml.display())
+            });
+            for cli in [
+                None,
+                Some("--mine"),
+                Some("--mine=true"),
+                Some("--mine=false"),
+            ] {
+                let args: Vec<String> = cfg_arg
+                    .iter()
+                    .map(String::as_str)
+                    .chain(cli)
+                    .map(str::to_owned)
+                    .collect();
+                for xone in vals {
+                    for geth in vals {
+                        let env = |k: &str| match k {
+                            "XONE_MINE" => xone.map(str::to_owned),
+                            "GETH_MINE" => geth.map(str::to_owned),
+                            _ => None,
+                        };
+                        let from_env = [xone, geth].into_iter().flatten().find(|v| !v.is_empty());
+                        let want = match cli {
+                            Some("--mine=false") => false,
+                            Some(_) => true,
+                            None => from_env.map_or(file == Some(true), truth),
+                        };
+                        assert_eq!(
+                            mines(&args, env),
+                            want,
+                            "file {file:?} cli {cli:?} XONE_MINE {xone:?} GETH_MINE {geth:?}"
+                        );
+                    }
+                }
+                // cmd_run reads the process environment, which a test must not change: file and
+                // command line only (the environment is unset in the test run)
+                if std::env::var_os("XONE_MINE").is_some()
+                    || std::env::var_os("GETH_MINE").is_some()
+                {
+                    continue;
+                }
+                plan_in(&dd, PlanStatus::Staged, "first", &v1, &v0);
+                let _ = fs::remove_file(&log);
+                let mut a = vec!["run", "--datadir", dd_s, "--bin", &v0, "--"];
+                a.extend(args.iter().map(String::as_str));
+                let m = upgrade_matches(&a);
+                let code = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+                let refused = code == ExitCode::from(MINE_REFUSED_EXIT_CODE);
+                let want = match cli {
+                    Some("--mine=false") => false,
+                    Some(_) => true,
+                    None => file == Some(true),
+                };
+                assert_eq!(refused, want, "file {file:?} cli {cli:?}");
+                assert_eq!(
+                    log.exists(),
+                    !want,
+                    "spawned only without --mine: {file:?} {cli:?}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// k upgrades in a row, each prepared while the one before is Active, always run with the
+    /// first binary as `--bin`: each staged phase runs the binary that is active (not `--bin`),
+    /// and the rollback target after each switch is that binary.
+    #[test]
+    fn a_chain_of_staged_upgrades_runs_the_active_binary_and_keeps_the_rollback_target() {
+        for k in 2..=4usize {
+            let dir = scratch(&format!("chain{k}"));
+            let dd = dir.join("dd");
+            let log = dir.join("argv.log");
+            let bins: Vec<String> = (0..=k)
+                .map(|i| stub(&dir, &format!("v{i}"), &log))
+                .collect();
+            plan_in(&dd, PlanStatus::Active, "u1", &bins[1], &bins[0]);
+            let dd_s = dd.to_str().unwrap();
+            for i in 2..=k {
+                // the path the active plan runs: the original, then each staged copy
+                let active = load_plan(&dd).unwrap().unwrap().binary;
+                stage_as(&dd, &bins[i], &format!("u{i}")).unwrap();
+                let staged = load_plan(&dd).unwrap().unwrap();
+                assert_eq!(staged.previous_binary.as_deref(), Some(active.as_str()));
+                let _ = fs::remove_file(&log);
+                let m =
+                    upgrade_matches(&["run", "--datadir", dd_s, "--bin", &bins[0], "--", "--foo"]);
+                let _ = cmd_run(m.subcommand_matches("run").unwrap()).unwrap();
+                let plan = load_plan(&dd).unwrap().unwrap();
+                assert_eq!(plan.status, PlanStatus::Active, "k {k} step {i}");
+                assert_eq!(
+                    plan.previous_binary.as_deref(),
+                    Some(active.as_str()),
+                    "k {k} step {i}"
+                );
+                assert_eq!(
+                    fs::read_to_string(&log).unwrap(),
+                    format!("v{} --foo --halt.block 20\nv{i} --foo\n", i - 1),
+                    "k {k} step {i}"
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// A recorded previous binary that is gone is an error, not a silent fall back to `--bin`.

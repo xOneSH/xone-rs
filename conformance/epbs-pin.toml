@@ -1,0 +1,13 @@
+# The upstream text that the ePBS (EIP-7732) relay validation reads its names from
+# (flashbots_validateBuilderSubmissionV6, crates/xone-rpc/src/flashbots.rs). The ledger row is in
+# conformance/UPSTREAM.md; the test epbs_names_match_the_conformance_pin fails when these names and the
+# constants in flashbots.rs differ. Change a name here only after reading it at the new pin.
+consensus_specs_commit = "4285d8aeeb2da9b19fa0eb2c80240671601be2ba"
+consensus_specs_file = "specs/gloas/beacon-chain.md"
+# builder-specs: the latest release (v0.6.1, 2025-10-31) has no Gloas types. On its default branch,
+# types/gloas holds builder_preferences.yaml and request_auth.yaml only (read 2026-12-15), none of
+# the names below. Pin a release with Gloas types once one exists.
+builder_specs_release_with_gloas = "none"
+gloas_payload_keys = "block_access_list,slot_number"
+electra_request_keys = "deposits,withdrawals,consolidations"
+gloas_request_keys = "builder_deposits,builder_exits"

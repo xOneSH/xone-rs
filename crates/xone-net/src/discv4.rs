@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use alloy_primitives::{keccak256, Bytes, B256, B512};
 use alloy_rlp::{Decodable, Encodable, RlpEncodable};
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
-use secp256k1::{Message, SecretKey, SECP256K1};
+use secp256k1::{Message, SecretKey};
 
 use crate::rlpx::{peer_id, PeerId};
 
@@ -335,12 +335,10 @@ fn encode_typed(key: &SecretKey, packet: &Packet, kind: u8) -> (Vec<u8>, B256) {
     let mut typed = vec![kind];
     typed.extend(packet.body());
     let digest = Message::from_digest(keccak256(&typed).0);
-    let (rid, sig) = SECP256K1
-        .sign_ecdsa_recoverable(&digest, key)
-        .serialize_compact();
+    let (rid, sig) = RecoverableSignature::sign_ecdsa_recoverable(digest, key).serialize_compact();
     let mut out = vec![0u8; 32];
     out.extend_from_slice(&sig);
-    out.push(u8::try_from(i32::from(rid)).unwrap_or(0));
+    out.push(u8::from(rid));
     out.extend(typed);
     let hash = keccak256(&out[32..]);
     out[..32].copy_from_slice(hash.as_slice());
@@ -367,8 +365,8 @@ fn decode_typed(data: &[u8], xdc_ping: bool) -> Result<(Packet, PeerId, B256), D
     let sig =
         RecoverableSignature::from_compact(&sig[..64], rid).map_err(|_| DiscError::BadSignature)?;
     let msg = Message::from_digest(keccak256(typed).0);
-    let key = SECP256K1
-        .recover_ecdsa(&msg, &sig)
+    let key = sig
+        .recover_ecdsa(msg)
         .map_err(|_| DiscError::BadSignature)?;
     let from = reth_network_peers::pk2id(&key);
     let mut body = &typed[1..];
@@ -458,7 +456,24 @@ pub fn parse_enr_eth(raw: &[u8]) -> Option<crate::eth::StatusForkId> {
     list.first().copied()
 }
 
-/// A signed v4 ENR (`[sig, seq, k, v, ...]`) for this node (EIP-778).
+/// The ENR key of the client entry (EIP-7636).
+pub const ENR_CLIENT_KEY: &str = "client";
+
+/// The `ClientName` element of our ENR `client` entry (EIP-7636): concise, no spaces.
+pub const ENR_CLIENT_NAME: &str = "xone";
+
+/// The RLP value of our ENR `client` key (EIP-7636): `[ClientName, Version]`, the name and the
+/// crate version only. The optional `BuildVersion` element is never sent, so no build or commit id
+/// leaves the node.
+pub fn enr_client_value() -> Vec<u8> {
+    alloy_rlp::encode(vec![
+        ENR_CLIENT_NAME.as_bytes(),
+        env!("CARGO_PKG_VERSION").as_bytes(),
+    ])
+}
+
+/// A signed v4 ENR (`[sig, seq, k, v, ...]`) for this node (EIP-778). `client` is the raw RLP
+/// value of the EIP-7636 `client` entry, when it is on.
 fn encode_local_enr(
     key: &SecretKey,
     seq: u64,
@@ -466,11 +481,17 @@ fn encode_local_enr(
     udp: u16,
     tcp: u16,
     eth: Option<crate::eth::StatusForkId>,
+    client: Option<&[u8]>,
 ) -> Vec<u8> {
-    let pk = secp256k1::PublicKey::from_secret_key(SECP256K1, key);
+    let pk = secp256k1::PublicKey::from_secret_key(key);
     let compressed = pk.serialize();
     let mut content = Vec::new();
     seq.encode(&mut content);
+    // EIP-7636 `client` entry: "client" sorts before "eth"
+    if let Some(v) = client {
+        ENR_CLIENT_KEY.as_bytes().encode(&mut content);
+        content.extend_from_slice(v);
+    }
     // EIP-2124 `eth` entry: `[[hash, next]]`; "eth" sorts before "id"
     if let Some(f) = eth {
         b"eth".as_slice().encode(&mut content);
@@ -499,7 +520,7 @@ fn encode_local_enr(
         b"udp".as_slice().encode(&mut content);
         udp.encode(&mut content);
     }
-    // keys must be lexicographic: eth, id, ip/ip6, secp256k1, tcp, udp — already in that order.
+    // keys must be lexicographic: client, eth, id, ip/ip6, secp256k1, tcp, udp — already in that order.
     let mut content_rlp = Vec::new();
     alloy_rlp::Header {
         list: true,
@@ -508,9 +529,7 @@ fn encode_local_enr(
     .encode(&mut content_rlp);
     content_rlp.extend_from_slice(&content);
     let hash = keccak256(&content_rlp);
-    let sig = SECP256K1
-        .sign_ecdsa(&Message::from_digest(hash.0), key)
-        .serialize_compact();
+    let sig = secp256k1::ecdsa::sign(Message::from_digest(hash.0), key).serialize_compact();
     let mut rec = Vec::new();
     sig.as_slice().encode(&mut rec);
     rec.extend_from_slice(&content);
@@ -945,6 +964,8 @@ pub struct Discv4 {
     enr_seq: u64,
     /// Fork id our ENR carries under `eth` (Ethereum rules only).
     enr_eth: Option<crate::eth::StatusForkId>,
+    /// Raw RLP value our ENR carries under `client` (EIP-7636); `None` leaves the key out.
+    enr_client: Option<Vec<u8>>,
     meter: Arc<crate::disc_meter::DiscMeter>,
 }
 
@@ -1003,6 +1024,7 @@ impl Discv4 {
             enr_addr: (local.ip(), local.port(), tcp_port),
             enr_seq: unix_ms(),
             enr_eth: None,
+            enr_client: None,
             meter: Arc::default(),
         }
     }
@@ -1017,6 +1039,16 @@ impl Discv4 {
     pub fn set_eth_fork(&mut self, f: Option<crate::eth::StatusForkId>) {
         if self.enr_eth != f {
             self.enr_eth = f;
+            self.enr_seq = self.enr_seq.saturating_add(1).max(unix_ms());
+        }
+    }
+
+    /// Puts the EIP-7636 `client` entry ([`enr_client_value`]) in our ENR (`false` removes it); the
+    /// sequence rises on a change.
+    pub fn set_enr_client(&mut self, on: bool) {
+        let v = on.then(enr_client_value);
+        if self.enr_client != v {
+            self.enr_client = v;
             self.enr_seq = self.enr_seq.saturating_add(1).max(unix_ms());
         }
     }
@@ -1043,7 +1075,15 @@ impl Discv4 {
     /// Our signed ENR as an ENRResponse carries it.
     pub fn local_enr(&self) -> Vec<u8> {
         let (ip, udp, tcp) = self.enr_addr;
-        encode_local_enr(&self.key, self.enr_seq, ip, udp, tcp, self.enr_eth)
+        encode_local_enr(
+            &self.key,
+            self.enr_seq,
+            ip,
+            udp,
+            tcp,
+            self.enr_eth,
+            self.enr_client.as_deref(),
+        )
     }
 
     /// Pings dropped because [`MAX_PENDING`], [`MAX_BOND_BACK`] or
@@ -1406,7 +1446,7 @@ mod tests {
     const NOW: u64 = 1_700_000_000_000;
 
     fn key(i: u8) -> SecretKey {
-        SecretKey::from_slice(&[i; 32]).unwrap()
+        SecretKey::from_secret_bytes([i; 32]).unwrap()
     }
 
     fn addr(i: u8) -> SocketAddr {
@@ -1693,11 +1733,10 @@ mod tests {
         let resign = |p: &mut Vec<u8>, t: u8| {
             p[HEAD] = t;
             let digest = Message::from_digest(keccak256(&p[97..]).0);
-            let (rid, sig) = SECP256K1
-                .sign_ecdsa_recoverable(&digest, &key(1))
-                .serialize_compact();
+            let (rid, sig) =
+                RecoverableSignature::sign_ecdsa_recoverable(digest, &key(1)).serialize_compact();
             p[32..96].copy_from_slice(&sig);
-            p[96] = u8::try_from(i32::from(rid)).unwrap();
+            p[96] = u8::from(rid);
             let h = keccak256(&p[32..]);
             p[..32].copy_from_slice(h.as_slice());
         };
@@ -1926,6 +1965,155 @@ mod tests {
         ));
     }
 
+    /// IP classes from the RFC 6890 / RFC 4193 / RFC 4291 tables, written apart from `lan` and `relay_ok`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Class {
+        Unspecified,
+        Multicast,
+        /// broadcast, 240/4, 192.0.0.0/24, 198.18.0.0/15: no node has one
+        Special,
+        /// loopback, private, link-local, 0/8, unique-local
+        Lan,
+        /// 100.64.0.0/10
+        Shared,
+        Public,
+    }
+
+    const V4: [(u32, u8, Class); 14] = [
+        (0x0000_0000, 32, Class::Unspecified),
+        (0xffff_ffff, 32, Class::Special),
+        (0x0000_0000, 8, Class::Lan),
+        (0x0a00_0000, 8, Class::Lan),
+        (0x7f00_0000, 8, Class::Lan),
+        (0xa9fe_0000, 16, Class::Lan),
+        (0xac10_0000, 12, Class::Lan),
+        (0xc0a8_0000, 16, Class::Lan),
+        (0x6440_0000, 10, Class::Shared),
+        (0xc000_0000, 24, Class::Special),
+        (0xc612_0000, 15, Class::Special),
+        (0xe000_0000, 4, Class::Multicast),
+        (0xf000_0000, 4, Class::Special),
+        (0x0808_0800, 24, Class::Public),
+    ];
+
+    const V6: [(u128, u8, Class); 6] = [
+        (0, 128, Class::Unspecified),
+        (1, 128, Class::Lan),
+        (0xfc00 << 112, 7, Class::Lan),
+        (0xfe80 << 112, 10, Class::Lan),
+        (0xff00 << 112, 8, Class::Multicast),
+        (0x2001_0db8 << 96, 32, Class::Public),
+    ];
+
+    fn in_net<T: Into<u128> + Copy>(ip: T, net: T, bits: u8, width: u8) -> bool {
+        let (ip, net) = (ip.into(), net.into());
+        bits == 0 || (ip ^ net) >> (width - bits) == 0
+    }
+
+    /// The first matching row wins, so the table lists the narrow rows first.
+    fn class(ip: IpAddr) -> Class {
+        match ip.to_canonical() {
+            IpAddr::V4(a) => V4
+                .iter()
+                .find(|(net, bits, _)| in_net(u32::from(a), *net, *bits, 32))
+                .map_or(Class::Public, |r| r.2),
+            IpAddr::V6(a) => V6
+                .iter()
+                .find(|(net, bits, _)| in_net(u128::from(a), *net, *bits, 128))
+                .map_or(Class::Public, |r| r.2),
+        }
+    }
+
+    /// geth `CheckRelayAddr` plus the shared-space rule, stated over classes.
+    fn relay_expected(sender: Class, addr: Class) -> bool {
+        match addr {
+            Class::Unspecified | Class::Multicast | Class::Special => false,
+            Class::Lan => sender == Class::Lan,
+            Class::Shared => matches!(sender, Class::Lan | Class::Shared),
+            Class::Public => true,
+        }
+    }
+
+    /// An address in, at the edge of, or just outside a table row, or any address.
+    fn address() -> impl proptest::strategy::Strategy<Value = IpAddr> {
+        use proptest::prelude::*;
+        let v4 = (0..V4.len(), any::<u32>(), 0u8..4).prop_map(|(i, r, edge)| {
+            let (net, bits, _) = V4[i];
+            let host = u32::MAX.checked_shr(u32::from(bits)).unwrap_or(0);
+            let a = match edge {
+                0 => net,
+                1 => net | host,
+                2 => (net | host).wrapping_add(1),
+                _ => net | (r & host),
+            };
+            IpAddr::V4(a.into())
+        });
+        let v6 = (0..V6.len(), any::<u128>(), 0u8..4).prop_map(|(i, r, edge)| {
+            let (net, bits, _) = V6[i];
+            let host = u128::MAX.checked_shr(u32::from(bits)).unwrap_or(0);
+            let a = match edge {
+                0 => net,
+                1 => net | host,
+                2 => (net | host).wrapping_add(1),
+                _ => net | (r & host),
+            };
+            IpAddr::V6(a.into())
+        });
+        prop_oneof![
+            3 => v4,
+            2 => v6,
+            1 => any::<u32>().prop_map(|a| IpAddr::V4(a.into())),
+            1 => any::<u128>().prop_map(|a| IpAddr::V6(a.into())),
+        ]
+    }
+
+    fn mapped(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V4(a) => IpAddr::V6(a.to_ipv6_mapped()),
+            v6 => v6,
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4_000))]
+
+        /// P7: relay, the diversity subnet and `--netrestrict` agree with the class table on every IP
+        /// class, and an IPv4-mapped IPv6 address is treated as its IPv4 form by all three.
+        #[test]
+        fn relay_subnet_and_netrestrict_agree_on_every_ip_class(
+            sender in address(),
+            addr in address(),
+            bits in 0u8..=32,
+        ) {
+            // 0.0.0.0 sits in 0/8, which geth's IsLAN counts; it is never relayed either way
+            let lan_v4_zero = |ip: IpAddr| ip.to_canonical() == IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+            let cs = if lan_v4_zero(sender) { Class::Lan } else { class(sender) };
+            let ca = class(addr);
+            proptest::prop_assert_eq!(relay_ok(sender, addr), relay_expected(cs, ca), "{} from {}", addr, sender);
+            let lan = ca == Class::Lan || lan_v4_zero(addr);
+            proptest::prop_assert_eq!(subnet(addr).is_none(), lan, "{}", addr);
+            for (s, a) in [(mapped(sender), addr), (sender, mapped(addr)), (mapped(sender), mapped(addr))] {
+                proptest::prop_assert_eq!(relay_ok(s, a), relay_ok(sender, addr));
+                proptest::prop_assert_eq!(subnet(a), subnet(addr));
+            }
+            // a network around `addr` holds it in both forms and never holds the other family
+            let width = if addr.to_canonical().is_ipv4() { bits } else { bits * 4 };
+            let r: crate::netrestrict::NetRestrict =
+                format!("{}/{width}", addr.to_canonical()).parse().unwrap();
+            proptest::prop_assert!(crate::netrestrict::allowed(Some(&r), addr));
+            proptest::prop_assert!(crate::netrestrict::allowed(Some(&r), mapped(addr)));
+            let other = match addr.to_canonical() {
+                IpAddr::V4(_) => IpAddr::V6(std::net::Ipv6Addr::from(1u128 << 127)),
+                IpAddr::V6(_) => IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+            };
+            proptest::prop_assert!(!crate::netrestrict::allowed(Some(&r), other));
+            proptest::prop_assert_eq!(
+                crate::netrestrict::allowed(Some(&r), sender),
+                crate::netrestrict::allowed(Some(&r), mapped(sender))
+            );
+        }
+    }
+
     fn far(i: u32) -> Node {
         let mut id = [0u8; 64];
         id[..4].copy_from_slice(&i.to_be_bytes());
@@ -2080,7 +2268,7 @@ mod tests {
         let ping_from = |i: u32, from: SocketAddr| {
             let mut k = [0x55u8; 32];
             k[..4].copy_from_slice(&i.to_be_bytes());
-            let key = SecretKey::from_slice(&k).unwrap();
+            let key = SecretKey::from_secret_bytes(k).unwrap();
             encode_typed(
                 &key,
                 &Packet::Ping {
@@ -2290,6 +2478,33 @@ mod tests {
         assert!(!t.statements.contains_key(&subnet(rep(6)).ok_or(rep(6))));
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(8))]
+
+        /// However many reporters flood in, the map stays at its cap and three
+        /// honest statements stay in it. They are the oldest, so a full map that evicted the
+        /// oldest statement (as an older version did) would lose them.
+        #[test]
+        fn ip_tracker_stays_capped_and_keeps_honest_statements(
+            first in 0u32..60_000,
+            extra in 100usize..400,
+        ) {
+            let honest = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+            let forged = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+            let mut t = IpTracker::default();
+            for i in 1..=3 {
+                t.add(IpAddr::V4(Ipv4Addr::new(9, i, 0, 1)), honest, NOW - 1);
+            }
+            for i in 0..IpTracker::MAX + extra {
+                let o = (first + u32::try_from(i).unwrap()).to_be_bytes();
+                t.add(IpAddr::V4(Ipv4Addr::new(6, o[2], o[3], 1)), forged, NOW);
+            }
+            proptest::prop_assert!(t.statements.len() <= IpTracker::MAX);
+            let kept = t.statements.values().filter(|(ip, _)| *ip == honest).count();
+            proptest::prop_assert_eq!(kept, 3);
+        }
+    }
+
     #[test]
     fn ip_tracker_counts_one_reporter_per_subnet() {
         let honest = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
@@ -2422,5 +2637,227 @@ mod tests {
             assert_eq!(a.table().get(&y).map(|n| n.addr), Some(addr(2)));
             assert_eq!(a.dropped_pings, 0);
         }
+    }
+
+    type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// Splits a v4 ENR into its signature, the signed content (`seq, k, v, ...` without the list
+    /// header), the sequence and the key/value pairs (raw values with their RLP headers).
+    fn split_record(rec: &[u8]) -> (Vec<u8>, Vec<u8>, u64, Pairs) {
+        let mut b = rec;
+        let outer = alloy_rlp::Header::decode(&mut b).unwrap();
+        assert!(outer.list);
+        assert_eq!(
+            b.len(),
+            outer.payload_length,
+            "one record, nothing after it"
+        );
+        let sig = alloy_rlp::Header::decode_bytes(&mut b, false)
+            .unwrap()
+            .to_vec();
+        let content = b.to_vec();
+        let seq = u64::decode(&mut b).unwrap();
+        let mut pairs = Vec::new();
+        while !b.is_empty() {
+            let k = alloy_rlp::Header::decode_bytes(&mut b, false)
+                .unwrap()
+                .to_vec();
+            let start = b;
+            let h = alloy_rlp::Header::decode(&mut b).unwrap();
+            b = &b[h.payload_length..];
+            pairs.push((k, start[..start.len() - b.len()].to_vec()));
+        }
+        (sig, content, seq, pairs)
+    }
+
+    /// [`split_record`], after checking the signature over `[seq, k, v, ...]` against the record's
+    /// `secp256k1` key.
+    fn open_record(rec: &[u8]) -> (u64, Pairs) {
+        let (sig, content, seq, pairs) = split_record(rec);
+        let mut signed = Vec::new();
+        alloy_rlp::Header {
+            list: true,
+            payload_length: content.len(),
+        }
+        .encode(&mut signed);
+        signed.extend_from_slice(&content);
+        let pk = pairs
+            .iter()
+            .find(|(k, _)| k == b"secp256k1")
+            .map(|(_, v)| {
+                let mut v = v.as_slice();
+                alloy_rlp::Header::decode_bytes(&mut v, false)
+                    .unwrap()
+                    .to_vec()
+            })
+            .unwrap();
+        let pk = secp256k1::PublicKey::from_slice(&pk).unwrap();
+        secp256k1::ecdsa::Signature::from_compact(&sig)
+            .unwrap()
+            .verify(Message::from_digest(keccak256(&signed).0), &pk)
+            .expect("the record signature verifies");
+        (seq, pairs)
+    }
+
+    fn keys_sorted(pairs: &[(Vec<u8>, Vec<u8>)]) -> bool {
+        pairs.windows(2).all(|w| w[0].0 < w[1].0)
+    }
+
+    /// the `client` value is `[name, version]` with the crate version: two ASCII elements, no build
+    /// or commit element, and the reader gives back the same name and version.
+    #[test]
+    fn enr_client_value_is_name_and_version_only() {
+        let raw = enr_client_value();
+        let list: Vec<Bytes> = Decodable::decode(&mut raw.as_slice()).unwrap();
+        assert_eq!(list.len(), 2, "no BuildVersion element");
+        assert_eq!(list[0].as_ref(), ENR_CLIENT_NAME.as_bytes());
+        assert_eq!(list[1].as_ref(), env!("CARGO_PKG_VERSION").as_bytes());
+        let v = crate::enr_client::parse(&raw).unwrap();
+        assert_eq!(
+            (v.name.as_str(), v.version.as_str()),
+            (ENR_CLIENT_NAME, env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!ENR_CLIENT_NAME.contains(' '));
+        assert!(
+            v.version
+                .split('.')
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+            "the version is the plain crate version, never a hash: {}",
+            v.version
+        );
+        assert_eq!(
+            crate::enr_client::label(&v.name),
+            8,
+            "our own name is a known label"
+        );
+    }
+
+    /// the record of the EIP-7636 test case (`enr:-MO4QBn4...`, decoded) carries
+    /// `["Nethermind", "1.9.53", "7fcb567"]` under `client`, sorted before `id`.
+    #[test]
+    fn the_eip_test_record_carries_its_client_entry() {
+        let rec = alloy_primitives::hex::decode(concat!(
+            "f8c3b84019f8385fb2f9da942e0e1638895cf20400b7e6ab95d3457b4fd84381cd5f6f230ed838d718c3c8",
+            "a7c25c67d968f37dec8f8c09fa2078af754f2aa6593a5bd3f00286636c69656e74da8a4e65746865726d69",
+            "6e6486312e392e35338737666362353637826964827634826970847f0000018369703690000000000000000",
+            "0000000000000000189736563703235366b31a1029fe4d3742c1f64fe17809caaf0bc688fe4a01282058032",
+            "d504452a424e079c0a8375647082232c847564703682232c",
+        ))
+        .unwrap();
+        let (_, _, _, pairs) = split_record(&rec);
+        assert!(keys_sorted(&pairs));
+        assert_eq!(pairs[0].0, ENR_CLIENT_KEY.as_bytes());
+        let e = crate::enr_client::parse(&pairs[0].1).unwrap();
+        assert_eq!(
+            (e.name.as_str(), e.version.as_str()),
+            ("Nethermind", "1.9.53")
+        );
+    }
+
+    /// our signed record round-trips with and without the `client` entry: the signature verifies,
+    /// the keys stay sorted with `client` first, and each change raises the sequence.
+    #[test]
+    fn local_enr_round_trips_with_and_without_the_client_entry() {
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 30303);
+        let mut d = Discv4::new(key(1), bind, 30303);
+        d.set_eth_fork(Some(crate::eth::StatusForkId {
+            hash: [1, 2, 3, 4],
+            next: 9,
+        }));
+        let (s0, p0) = open_record(&d.local_enr());
+        assert!(keys_sorted(&p0));
+        assert!(
+            p0.iter().all(|(k, _)| k != ENR_CLIENT_KEY.as_bytes()),
+            "off by default"
+        );
+
+        d.set_enr_client(true);
+        let (s1, p1) = open_record(&d.local_enr());
+        assert!(s1 > s0);
+        assert!(keys_sorted(&p1));
+        assert_eq!(p1[0].0, ENR_CLIENT_KEY.as_bytes(), "client sorts first");
+        assert_eq!(p1[1].0, b"eth");
+        assert_eq!(p1[0].1, enr_client_value());
+        assert_eq!(&p1[1..], &p0[..], "the other entries are unchanged");
+        d.set_enr_client(true);
+        assert_eq!(
+            open_record(&d.local_enr()).0,
+            s1,
+            "the same setting changes nothing"
+        );
+
+        d.set_enr_client(false);
+        let (s2, p2) = open_record(&d.local_enr());
+        assert!(s2 > s1);
+        assert_eq!(p2, p0, "turning it off drops the entry");
+    }
+
+    /// the largest record we sign (`client`, `eth` with the widest fork id, an IPv6 address, the
+    /// highest sequence and ports) stays under the EIP-778 limit of 300 bytes, keys sorted.
+    #[test]
+    fn largest_local_enr_with_the_client_entry_stays_under_300_bytes() {
+        let ip = IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0xdb8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+        ));
+        let fork = crate::eth::StatusForkId {
+            hash: [0xff; 4],
+            next: u64::MAX,
+        };
+        let client = enr_client_value();
+        let rec = encode_local_enr(
+            &key(7),
+            u64::MAX,
+            ip,
+            u16::MAX,
+            u16::MAX,
+            Some(fork),
+            Some(&client),
+        );
+        assert!(rec.len() < 300, "record is {} bytes", rec.len());
+        let (seq, pairs) = open_record(&rec);
+        assert_eq!(seq, u64::MAX);
+        assert!(keys_sorted(&pairs));
+        let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| k.as_slice()).collect();
+        assert_eq!(
+            keys,
+            [
+                b"client".as_slice(),
+                b"eth",
+                b"id",
+                b"ip6",
+                b"secp256k1",
+                b"tcp",
+                b"udp"
+            ]
+        );
+    }
+
+    /// with the entry off, the record is byte-identical to one that never had the setting:
+    /// turning it off changes neither the sequence nor a byte, and a turn on then off restores
+    /// every key and value but the sequence.
+    #[test]
+    fn a_record_with_the_client_entry_off_is_byte_identical() {
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 30303);
+        let mut d = Discv4::new(key(3), bind, 30303);
+        let before = d.local_enr();
+        d.set_enr_client(false);
+        assert_eq!(
+            d.local_enr(),
+            before,
+            "off on a fresh record changes nothing"
+        );
+        let (seq, pairs) = open_record(&before);
+        d.set_enr_client(true);
+        assert_ne!(d.local_enr(), before);
+        d.set_enr_client(false);
+        let (seq2, pairs2) = open_record(&d.local_enr());
+        assert!(seq2 > seq);
+        assert_eq!(pairs2, pairs);
+        let same = encode_local_enr(&key(3), seq2, bind.ip(), 30303, 30303, None, None);
+        assert_eq!(
+            d.local_enr(),
+            same,
+            "the same bytes as a record built without the entry"
+        );
     }
 }

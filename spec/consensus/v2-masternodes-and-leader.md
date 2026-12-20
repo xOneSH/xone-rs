@@ -18,7 +18,7 @@
 
 ## Vectors
 
-- `conformance/vectors/v2/leader-apothem.json`, `leader-net2040.json` (built by `build/leader.py`): 50 consecutive V2 blocks around an epoch switch with the round (from `extraData`), the coinbase and the two masternode lists (`XDPoS_getMasternodesByNumber`); the leader equals the author of every block, across the switch.
+- `conformance/vectors/v2/leader-apothem.json`, `leader-net2040.json` (built by `built/leader.py`): 50 consecutive V2 blocks around an epoch switch with the round (from `extraData`), the coinbase and the two masternode lists (`XDPoS_getMasternodesByNumber`); the leader equals the author of every block, across the switch.
 - `midadd.json` (oracle command `midadd`): the pinned geth `yourturnAligned`, run for 17 (parent round, round) pairs across an epoch in which 0x88 gains a ninth candidate before the next gap block. The 0x88 words before and after are given; the Rust test builds both pools, computes the new list and checks the leader and the list length of every case, including rounds that skip the first round of the epoch.
 - Mutant: the leader index without the `% epoch` step.
 

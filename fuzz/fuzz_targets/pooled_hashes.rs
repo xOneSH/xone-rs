@@ -3,6 +3,9 @@
 //! canonical RLP). Nothing may panic.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
+#[path = "../../crates/xone-primitives/tests/common/bounded_canonical.rs"]
+mod bounded_canonical;
+use bounded_canonical::assert_bounded_canonical;
 use xone_net::eth::{custody_indices, is_blob_tx, NewPooledHashes, MAX_POOLED_HASH_ITEMS};
 
 fuzz_target!(|data: &[u8]| {
@@ -17,8 +20,14 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(idx.len(), ones as usize);
             assert!(idx.windows(2).all(|w| w[0] < w[1]) && idx.iter().all(|&i| i < 128));
         }
-        // canonical
-        assert_eq!(m.encode(), data);
     }
+    // bounded (one 33-byte hash item each) and canonical, via the shared P6 helper
+    assert_bounded_canonical(
+        NewPooledHashes::decode,
+        NewPooledHashes::encode,
+        |m| m.hashes.len(),
+        33,
+        data,
+    );
     let _ = is_blob_tx(data);
 });

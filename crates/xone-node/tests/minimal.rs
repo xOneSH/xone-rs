@@ -47,7 +47,7 @@ fn serve(
 ) {
     rt.spawn(async move {
         while let Some(ev) = rx.recv().await {
-            let Event::Message { peer, msg } = ev else {
+            let Event::Message { peer, msg, .. } = ev else {
                 continue;
             };
             let reply = match msg {
@@ -200,7 +200,10 @@ fn a_minimal_node_follows_two_checkpoints_and_a_reward_from_a_fake_peer_only() {
     let mut pc = PeersConfig::new("fake", 51, built.core.genesis);
     pc.head = blocks[1800].header.hash();
     pc.td = U256::from(10_000_000u64);
-    let (fake, rx) = Peers::new(pc, secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap());
+    let (fake, rx) = Peers::new(
+        pc,
+        secp256k1::SecretKey::from_secret_bytes([7u8; 32]).unwrap(),
+    );
     serve(&rt, blocks.clone(), fake.clone(), rx);
     let (a, b) = tokio::io::duplex(1 << 20);
     let (ours, our_id) = (built.net.peers.clone(), built.net.id);
@@ -223,7 +226,10 @@ fn a_minimal_node_follows_two_checkpoints_and_a_reward_from_a_fake_peer_only() {
         t.elapsed().as_secs_f64()
     );
     assert_eq!(built.core.head(), (1800, blocks[1800].header.hash()));
-    let state = built.core.chain.with_store(|s| flat_root(s.head_flat()));
+    let state = built
+        .core
+        .chain
+        .with_store(|s| flat_root(s.head_flat().unwrap()));
     assert_eq!(state, blocks[1800].header.state_root);
     built.node.stop().unwrap();
     let _ = std::fs::remove_dir_all(&min);
@@ -350,7 +356,7 @@ fn a_minimal_node_prunes_to_its_floor_restarts_and_answers_for_the_rest_with_the
     let core = Core::open_with(spec, &genesis, &dir, 100, true, false).unwrap();
     assert_eq!(core.head(), want);
     assert_eq!(core.held().unwrap(), held);
-    let root: B256 = core.chain.with_store(|s| flat_root(s.head_flat()));
+    let root: B256 = core.chain.with_store(|s| flat_root(s.head_flat().unwrap()));
     assert_eq!(root, blocks[1800].header.state_root);
     let _ = std::fs::remove_dir_all(&min);
 }

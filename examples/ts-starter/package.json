@@ -11,5 +11,6 @@
     "events": "node src/events.ts",
     "test": "node --test test/units.test.ts"
   },
-  "dependencies": { "viem": "2.57.19" }
+  "dependencies": { "viem": "2.57.19" },
+  "overrides": { "ws": "8.23.1" }
 }

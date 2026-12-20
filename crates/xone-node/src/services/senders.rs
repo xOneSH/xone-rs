@@ -20,7 +20,7 @@ use std::{
 
 use alloy_primitives::{keccak256, Address, Bytes, B256};
 use xone_executor::{tx, ExecError, Tx, TxError};
-use xone_primitives::Header;
+use xone_primitives::{signer_cache, Header};
 
 /// Transactions per job.
 const CHUNK: usize = 256;
@@ -30,6 +30,10 @@ const MAX_QUEUED: usize = 500_000;
 /// ponytail: the held results are dropped when this many are held (results of blocks that were not
 /// imported: a refused answer, a block another peer gave first). An LRU if that ever matters.
 const MAX_HELD: usize = 1 << 20;
+/// Most QC signatures warmed per unverified header, whatever the core count: 16
+/// headers ahead (`SENDERS_AHEAD`) then fill at most one `signer_cache` generation, and an honest
+/// mainnet QC (about 73 signatures) is still warmed in full on a host of 19 cores or more.
+pub const MAX_QC_WARM: usize = signer_cache::CAPACITY / 16;
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -49,7 +53,9 @@ impl Shared {
         if tx::is_network_wrapper(raw) {
             return None;
         }
-        tx::decode(raw, self.chain_id).ok().map(|t| t.from)
+        tx::decode_stored(raw, self.chain_id, None)
+            .ok()
+            .map(|t| t.from)
     }
 }
 
@@ -112,7 +118,7 @@ impl Senders {
         let n = raws.len();
         if n == 0
             || s.queued
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |q| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |q| {
                     (q + n <= MAX_QUEUED).then_some(q + n)
                 })
                 .is_err()
@@ -150,6 +156,23 @@ impl Senders {
                 None => h.v1_signer(),
                 Some(bind_bal) => h.v2_signer_with(bind_bal),
             };
+            // and the QC signatures of a V2 header (about 2/3 of the masternodes per block); the
+            // import thread's `verify_qc` then finds them cached. The header is not verified yet,
+            // so no more than `verify_qc`'s first batch is warmed: `verify_qc` recovers that much
+            // anyway before it refuses a QC of outsiders, and recovers the rest of
+            // an honest QC itself, in parallel batches. [`MAX_QC_WARM`] caps it on large hosts.
+            if v2.is_some() {
+                if let Ok(f) = h.extra_fields_v2() {
+                    use xone_consensus::v2::cert;
+                    let qc = &f.quorum_cert;
+                    let digest = cert::qc_digest(qc);
+                    let first_batch =
+                        (xone_primitives::cpus::cpus() * cert::BATCH_PER_WORKER).min(MAX_QC_WARM);
+                    for sig in qc.signatures.iter().take(first_batch) {
+                        let _ = signer_cache::recover(&digest, sig);
+                    }
+                }
+            }
         }));
     }
 
@@ -190,8 +213,15 @@ impl Senders {
     /// Recovers and decodes `raws` on the workers, one transaction at a time, in block order.
     /// Execution can pull transaction *i* as soon as it is ready. A held sender skips
     /// the secp recovery; the rest of the decode still runs once. `homestead` is the rule of
-    /// the block, the same flag `run_block` uses.
-    pub fn stream(&self, raws: &[Bytes], homestead: bool) -> TxStream {
+    /// the block, the same flag `run_block` uses; `profile` is the frame-transaction profile of the block's rules,
+    /// and `pq_tx` its PQ transaction rule ([`xone_evm::spec::pq_tx_at`], [`tx::decode_rules`]).
+    pub fn stream(
+        &self,
+        raws: &[Bytes],
+        homestead: bool,
+        profile: xone_evm::frame::Profile,
+        pq_tx: bool,
+    ) -> TxStream {
         let hashes: Vec<B256> = raws.iter().map(keccak256).collect();
         let early: Vec<Option<Address>> = {
             let mut held = self.shared.held();
@@ -211,7 +241,12 @@ impl Senders {
                     let t = if tx::is_network_wrapper(&raw) {
                         Err(tx::network_wrapper_in_block())
                     } else {
-                        tx::decode_at(&raw, s.chain_id, known, homestead)
+                        tx::decode_rules(&raw, s.chain_id, known, homestead, profile, pq_tx).map(
+                            |mut t| {
+                                t.recover_authorities();
+                                t
+                            },
+                        )
                     };
                     let _ = tx.send((i, t));
                 }
@@ -282,12 +317,12 @@ mod tests {
     use super::*;
     use alloy_primitives::U256;
     use alloy_rlp::Encodable;
-    use secp256k1::{Message, SecretKey, SECP256K1};
+    use secp256k1::{Message, SecretKey};
 
     /// A signed legacy EIP-155 transfer of `nonce` on chain 2040, and its signer.
     fn signed(nonce: u64) -> (Bytes, Address) {
-        let key = SecretKey::from_slice(&[7u8; 32]).unwrap();
-        let pk = key.public_key(SECP256K1).serialize_uncompressed();
+        let key = SecretKey::from_secret_bytes([7u8; 32]).unwrap();
+        let pk = key.public_key().serialize_uncompressed();
         let signer = Address::from_slice(&keccak256(&pk[1..])[12..]);
         let fields = |v: u64, r: U256, s: U256| {
             let mut p = vec![];
@@ -310,9 +345,12 @@ mod tests {
             out
         };
         let digest = keccak256(fields(2040, U256::ZERO, U256::ZERO));
-        let sig = SECP256K1.sign_ecdsa_recoverable(&Message::from_digest(digest.0), &key);
+        let sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(
+            Message::from_digest(digest.0),
+            &key,
+        );
         let (id, rs) = sig.serialize_compact();
-        let v = 35 + 2 * 2040 + u64::try_from(i32::from(id)).unwrap();
+        let v = 35 + 2 * 2040 + u64::from(u8::from(id));
         let (r, s) = (
             U256::from_be_slice(&rs[..32]),
             U256::from_be_slice(&rs[32..]),
@@ -380,7 +418,12 @@ mod tests {
         bad.extend(payload);
         raws[7] = Bytes::from(bad);
         for threads in [0, 1, 4] {
-            let mut stream = Senders::with_threads(2040, threads).stream(&raws, true);
+            let mut stream = Senders::with_threads(2040, threads).stream(
+                &raws,
+                true,
+                xone_evm::frame::Profile::Hegota0,
+                false,
+            );
             let mut got = Vec::new();
             stream.fill(&mut got, 6).unwrap();
             assert_eq!(got.iter().map(|t| t.from).collect::<Vec<_>>(), want[..7]);
@@ -403,7 +446,12 @@ mod tests {
         wrapped.extend_from_slice(&[alloy_rlp::EMPTY_LIST_CODE; 3]);
         let raws = vec![raw, Bytes::from(wrapped)];
         for threads in [0, 1, 4] {
-            let mut stream = Senders::with_threads(2040, threads).stream(&raws, true);
+            let mut stream = Senders::with_threads(2040, threads).stream(
+                &raws,
+                true,
+                xone_evm::frame::Profile::Hegota0,
+                false,
+            );
             let mut got = Vec::new();
             match stream.fill(&mut got, 1) {
                 Err(ExecError::Tx {
@@ -426,5 +474,40 @@ mod tests {
         s.warm(vec![raw.clone(), raw]);
         assert_eq!(s.shared.queued.load(Ordering::Relaxed), MAX_QUEUED - 1);
         assert!(s.shared.held().is_empty());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+        /// Callers that start together on a barrier never reserve more than `MAX_QUEUED`
+        /// slots between them (the check and the reservation are one atomic step).
+        #[test]
+        fn prop_concurrent_warms_never_pass_the_bound(threads in 2usize..9, room in 1usize..64) {
+            let s = Arc::new(Senders::with_threads(2040, 1));
+            // the only worker waits, so the reserved slots stay reserved
+            let (release, hold) = mpsc::channel::<()>();
+            s.run(Box::new(move || {
+                let _ = hold.recv();
+            }));
+            s.shared.queued.store(MAX_QUEUED - room, Ordering::Relaxed);
+            let (raw, _) = signed(0);
+            let start = Arc::new(std::sync::Barrier::new(threads));
+            let hs: Vec<_> = (0..threads)
+                .map(|_| {
+                    let (s, start, raw) = (s.clone(), start.clone(), raw.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        for _ in 0..room {
+                            s.warm(vec![raw.clone()]);
+                        }
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap();
+            }
+            let queued = s.shared.queued.load(Ordering::Relaxed);
+            drop(release);
+            proptest::prop_assert_eq!(queued, MAX_QUEUED);
+        }
     }
 }

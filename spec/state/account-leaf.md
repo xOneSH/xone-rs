@@ -28,7 +28,7 @@ All at the pin (`XDCIndia/go-ethereum` `6fc8e8c2`).
 
 ## Networks
 
-All four (mainnet 50, apothem 51, devnet 5551, devnet551 551). Wide balances exist on Apothem (two accounts, `spikes/wide-balance/REPORT.md`, "Legal range") and are legal up to 2^264-1 in xOne (`xone_primitives::MAX_WIDE_BITS`).
+All four (mainnet 50, apothem 51, devnet 5551, devnet551 551). Wide balances exist on Apothem (two accounts, `docs/research/wide-balance-spike-report.md`, "Legal range") and are legal up to 2^264-1 in xOne (`xone_primitives::MAX_WIDE_BITS`).
 
 ## Rust
 

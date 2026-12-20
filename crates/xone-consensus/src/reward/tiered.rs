@@ -119,3 +119,38 @@ pub fn rewards_record(
     }
     Ok((out, rec))
 }
+
+/// Bounded proofs (`ci/kani.sh xone-consensus`), row 52 of `docs/assurance/invariants.tsv`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Row 52. The protector and observer sets are the first `MaxProtectorNodes` of the pool and the
+    /// next `MaxObserverNodes`, disjoint, never past the pool, for every u64 cap. Pools of 0..=3.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn tiers_partition_a_prefix_of_the_pool() {
+        let n: usize = kani::any_where(|n: &usize| *n <= 3);
+        let pool: Vec<Address> = (0..n)
+            .map(|i| Address::with_last_byte(u8::try_from(i).unwrap_or(0)))
+            .collect();
+        let mut cfg = V2Config::default();
+        cfg.max_protector_nodes = kani::any();
+        cfg.max_observer_nodes = kani::any();
+        let (p, o) = tiers(&cfg, &pool);
+        let cap = |x: u64| usize::try_from(x).unwrap_or(usize::MAX);
+        assert!(p.len() == cap(cfg.max_protector_nodes).min(n));
+        assert!(p.len() + o.len() <= n);
+        assert!(o.len() <= cap(cfg.max_observer_nodes));
+        // pool[i] is the address whose last byte is i: the sets start at 0 and at p.len()
+        if let Some(a) = p.first() {
+            assert!(a.0[19] == 0);
+        }
+        if let Some(a) = o.first() {
+            assert!(usize::from(a.0[19]) == p.len());
+        }
+        if let Some(a) = o.last() {
+            assert!(usize::from(a.0[19]) == p.len() + o.len() - 1);
+        }
+    }
+}

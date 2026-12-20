@@ -18,6 +18,12 @@ Options:
       --to <block>
 
 
+      --exec.backend <revm|evm2>
+          Engine of the block executor's transactions. revm (default) as before; evm2 runs each plain EVM transaction on evm2 1.0.0 (needs a build with `--features evm2-backend`, a startup error otherwise). System calls, EIP-8141 frame transactions, traced runs and transactions evm2 refuses stay on revm; the counts are printed after the figures.
+
+          [default: revm]
+          [possible values: revm, evm2]
+
   -h, --help
           Print help
 ```

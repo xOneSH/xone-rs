@@ -1,23 +1,23 @@
-# Transition runbook: xOneGo to xOne (Rust)
+# Transition runbook: the Go client to xOne (Rust)
 
-Issue: xOneGo transition. This is a runbook. **It performs nothing.** Every action on a validator seat, a fleet host, a public network, or a branch or issue of the xOneGo repository is an owner action; each is marked **[owner]**. The agent steps are read-only analysis and writing this file.
+Issue: the Go client transition. This is a runbook. **It performs nothing.** Every action on a validator seat, a fleet host, a public network, or a branch or issue of the Go client repository is an owner action; each is marked **[owner]**. The steps are read-only analysis and writing this file.
 
-Facts were read on **2026-11-14**. xOneGo: `master` `d1f667fd` (tag `v1.4.7`), `main` `c992b0c2` (tag `v1.4.8`). xOne: `main` of 2026-11-14. geth-XDC oracle `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Sources: `git` on a blobless bare clone of the xOneGo repository, `gh pr list` and `gh issue list` on that repository, the xOneGo lessons issue of this repository, `docs/adr/ADR-010-signer-safety.md`, `docs/ops/keys.md`, `docs/ops/first-mint-local.md`. The numbers below go stale; section 9 gives the commands that recompute them.
+Facts were read on **2026-11-14**. The Go client: `master` `d1f667fd` (tag `v1.4.7`), `main` `c992b0c2` (tag `v1.4.8`). xOne: `main` of 2026-11-14. geth-XDC oracle `6fc8e8c2088b7f18264f5663036669d04fa7becf`. Sources: `git` on a blobless bare clone of the Go client repository, `gh pr list` and `gh issue list` on that repository, the Go client lessons issue of this repository, `docs/adr/ADR-010-signer-safety.md`, `docs/ops/keys.md`, `docs/ops/first-mint-local.md`. The numbers below go stale; section 9 gives the commands that recompute them.
 
 ## 0. Owner decisions needed (one line each)
 
 1. **When to move the Apothem validator `0x68a2`** (blocked by Gate E; section 5).
-2. **How long xOne must hold the seat with no incident before xOneGo is archived** (the issue leaves the period to the owner; section 6 proposes a rule, not a number).
-3. **Which xOneGo branches to merge, close or delete** (the table in section 8 is a proposal; the owner approves each action).
-4. **Whether the local sweep branch and any other local-only work is pushed to xOneGo** (section 3: the three local-only SHAs named in the issue are not in any clone on this host).
+2. **How long xOne must hold the seat with no incident before the Go client is archived** (the issue leaves the period to the owner; section 6 proposes a rule, not a number).
+3. **Which Go client branches to merge, close or delete** (the table in section 8 is a proposal; the owner approves each action).
+4. **Whether the local sweep branch and any other local-only work is pushed to the Go client** (section 3: the three local-only SHAs named in the issue are not in any clone on this host).
 5. **Whether to fix the `main`/`master` release split now** (section 2: tag `v1.4.8` is on `main` and not on `master`).
 6. **The SkyNet identity xOne uses on Apothem** (section 5, step 11).
 
-## 1. Wedge-fix-only policy for xOneGo
+## 1. Wedge-fix-only policy for the Go client
 
-Text for the xOneGo `README.md` and for the tracker. Proposed; the owner adopts it.
+Text for the Go client `README.md` and for the tracker. Proposed; the owner adopts it.
 
-> **xOneGo is in maintenance.** The Go client is replaced by the Rust client xOne (`xOneSH/xone-rs`). From the date of this notice xOneGo accepts only **wedge fixes**: a change that is needed to keep an existing xOneGo node syncing, importing blocks or producing on a network it already runs on (Apothem validator `0x68a2`; net2040 where it is seated). A wedge is a stall, a divergence from the canonical chain, a double-sign risk, or a node that cannot restart. No features, no refactors, no new RPC methods, no dependency bumps except a security advisory that affects a running node.
+> **The Go client is in maintenance.** It is replaced by the Rust client xOne (`xOneSH/xone-rs`). From the date of this notice the Go client accepts only **wedge fixes**: a change that is needed to keep an existing Go client node syncing, importing blocks or producing on a network it already runs on (Apothem validator `0x68a2`; net2040 where it is seated). A wedge is a stall, a divergence from the canonical chain, a double-sign risk, or a node that cannot restart. No features, no refactors, no new RPC methods, no dependency bumps except a security advisory that affects a running node.
 >
 > Every wedge fix lands on `master` by a pull request that says `Closes #<issue>` in the first line of the body, with the failing block height or the incident date, and a test or a replay that fails before and passes after. A fix that is only on `main` or on a branch is not shipped.
 
@@ -25,23 +25,23 @@ Rules that follow:
 
 | Rule | Why | Evidence |
 | --- | --- | --- |
-| `Closes #n` goes in a PR that merges into **`master`** (the default branch). A merge into `main` does not close the issue | the self-mined SyncInfo fix merged into `main` on 2026-11-12 with two `Closes` keywords; the first issue closed, the second is still open | `gh pr view` and `gh issue view` on that PR and its issues in xOneGo |
-| One keyword per issue: `Closes #a, Closes #b`, never `fixes #a, #b, #c` | one xOneGo PR says `fixes` followed by two issue numbers; only the first closed, and the second and a related issue are still open although the fix is on `master` (`c4d38475`) | `gh pr view` and `gh issue view` on that PR and its issues in xOneGo |
-| A release is a merge of `main` into `master` followed by the tag on `master` | the xOneGo lessons issue, section 1, records the model ("`main` for work, `master` for releases; every v1.4.x tag is a merge PR from `main`"); `v1.4.7` is `master` (`d1f667fd`, the merge of a release PR from `main`); `v1.4.8` was tagged on the merge of the self-mined SyncInfo PR into `main` and is not an ancestor of `master` | `git merge-base --is-ancestor v1.4.8 master` is false at the date above |
-| Lessons that are not wedge fixes become issues in `xOneSH/xone-rs`, not xOneGo branches | the rebuild keeps lessons as rules, not as ports (the xOneGo transition issue, "Non-goals: porting xOneGo code") | the xOneGo lessons issue |
+| `Closes #n` goes in a PR that merges into **`master`** (the default branch). A merge into `main` does not close the issue | the self-mined SyncInfo fix merged into `main` on 2026-11-12 with two `Closes` keywords; the first issue closed, the second is still open | `gh pr view` and `gh issue view` on that PR and its issues in the Go client |
+| One keyword per issue: `Closes #a, Closes #b`, never `fixes #a, #b, #c` | one Go client PR says `fixes` followed by two issue numbers; only the first closed, and the second and a related issue are still open although the fix is on `master` (`c4d38475`) | `gh pr view` and `gh issue view` on that PR and its issues in the Go client |
+| A release is a merge of `main` into `master` followed by the tag on `master` | The Go client lessons issue, section 1, records the model ("`main` for work, `master` for releases; every v1.4.x tag is a merge PR from `main`"); `v1.4.7` is `master` (`d1f667fd`, the merge of a release PR from `main`); `v1.4.8` was tagged on the merge of the self-mined SyncInfo PR into `main` and is not an ancestor of `master` | `git merge-base --is-ancestor v1.4.8 master` is false at the date above |
+| Lessons that are not wedge fixes become issues in `xOneSH/xone-rs`, not Go client branches | the rebuild keeps lessons as rules, not as ports (the Go client transition issue, "Non-goals: porting Go client code") | The Go client lessons issue |
 
 Exceptions are decided by the owner in the issue itself.
 
-## 2. State of xOneGo on 2026-11-14
+## 2. State of the Go client on 2026-11-14
 
 | Item | Value | Source |
 | --- | --- | --- |
-| Default branch | `master`; not archived | `gh api` on the xOneGo repository |
+| Default branch | `master`; not archived | `gh api` on the Go client repository |
 | `master` | `d1f667fd`, tag `v1.4.7` | `git describe master` |
 | `main` | `c992b0c2`, tag `v1.4.8`; `main` has 2 commits that `master` lacks and `master` has 2 that `main` lacks | `git rev-list --count master..main`, `main..master` |
-| Latest GitHub release | `v1.4.8`, 2026-11-12 | `gh api` on the xOneGo repository (releases) |
+| Latest GitHub release | `v1.4.8`, 2026-11-12 | `gh api` on the Go client repository (releases) |
 | Branches | 150 including `main` and `master`: of the other 148, 72 are fully merged into `master`, 1 is merged into `main` only, 75 are ahead of both | `git for-each-ref refs/heads`, `git rev-list --count master..<b>` |
-| Open issues | 327 (352 open items including 25 open pull requests) | `gh issue list`, `gh api` on the xOneGo repository |
+| Open issues | 327 (352 open items including 25 open pull requests) | `gh issue list`, `gh api` on the Go client repository |
 | Pull requests | 167 in total: 115 merged, 25 open | `gh pr list --state all` |
 
 The issue text named `master` `39d112b3` = v1.4.6. It has moved: `master` is now `d1f667fd` = v1.4.7 and the latest release tag is on `main`.
@@ -54,20 +54,20 @@ The issue text named `master` `39d112b3` = v1.4.6. It has moved: `master` is now
 | `7278ae91` | Credit fees to the ecrecovered signer | Not on `master`. On `fix/credit-fees-to-ecrecovered-signer` (PR open) |
 | `2367e797` | Keep the miner tick off the cold gap state | **Now on `master`** (it was not when the issue was written) |
 | `c0f707d5` | Restarted full or archive node no longer replays the cold gap state | Not on `master`. On `fix/xone-seat-cold-state` only; no PR |
-| `d2f1d742`, `00a8d70f`, `20710617` | Local-only commits (GitHub returned 422 on 2026-11-11) | **Not found** in `<workdir>/xOneGo`, `xOneGo-616`, `xOneGo-730`, `xOneGo-restart`, `xOneGo-worktrees/*` or `~/xOneGo` by `git cat-file`. The local sweep branch `fix/apothem-85220370-v146` is also not in any of them. Unless an operator's `reflog` or another host holds them, treat them as lost |
+| `d2f1d742`, `00a8d70f`, `20710617` | Local-only commits (GitHub returned 422 on 2026-11-11) | **Not found** in any local clone or worktree of the Go client on this host by `git cat-file`. The local sweep branch `fix/apothem-85220370-v146` is also not in any of them. Unless an operator's `reflog` or another host holds them, treat them as lost |
 
 The three V1 fee-recipient commits are already a rule in xOne (`spec/evm/fee-recipient.md`); Apothem has been V2 since block 56,828,700 (`crates/xone-chainspec/generated/forks.json`), so the V1 fee rule is not an Apothem seat wedge. That is why section 8 proposes closing those branches.
 
 ## 4. Issues
 
-Closed since the issue was written: the xOneGo issue whose fix PR had merged, and the snap server stub issue (both closed 2026-11-11).
+Closed since the issue was written: the Go client issue whose fix PR had merged, and the snap server stub issue (both closed 2026-11-11).
 
 Open although a fix is merged (found by reading the 115 merged pull requests for keywords and issue numbers, then checking issue state):
 
 | Issue | Fix | Why it is still open | Proposed action [owner] |
 | --- | --- | --- | --- |
 | Self-mined SyncInfo (second issue of the pair) | The self-mined SyncInfo PR, merge `c992b0c2` on `main`, with two `Closes` keywords | merged into `main`, not the default branch | Close with the SHA, or leave open until `main` is merged into `master` |
-| The issues listed after the first number | The xOneGo PR merged as `c4d38475` on `master`, `fixes` with two numbers | only the first number after the keyword closes | Close each with the SHA |
+| The issues listed after the first number | The Go client PR merged as `c4d38475` on `master`, `fixes` with two numbers | only the first number after the keyword closes | Close each with the SHA |
 | Proposals never reach a QC | Two PRs (`6776c3b5` and `695d3d0a`) on `master` reference it | the PR text says "" without a closing keyword; whether the issue's symptom (proposals never reach a QC) is fixed is not verified here | Owner or a replay confirms, then close with the SHA, or keep open with the reason |
 
 Not found by this method: open issues whose fix is on `master` without a PR reference (the 327 open issues were not each read). The recompute command in section 9 lists candidates; a human decides each. The open list also contains feature requests (for example three feature requests found by title) that the wedge-only policy would close as "not accepted"; they were not counted.
@@ -80,7 +80,7 @@ Preconditions (all must be true; each is evidence in a tracker, not a feeling):
 | --- | --- | --- |
 | P1 | Gate E, net2040 part: 3 seals on a borrowed seat and the soak minimum (the issue proposes 200 eligible turns, 72 h, 3 epoch changes, 5 restarts), 0 conflicting signatures, every miss explained | gate E producer qualification issue |
 | P2 | Gate E, Apothem part with an owner-assigned validator, same soak | gate E producer qualification issue |
-| P3 | Mainnet follower parity from genesis and a 14-day soak. The xOneGo transition issue lists the gate E mainnet follower soak as a blocker for this transition; whether it is needed for a testnet seat is an owner call | gate E mainnet follower soak issue |
+| P3 | Mainnet follower parity from genesis and a 14-day soak. The Go client transition issue lists the gate E mainnet follower soak as a blocker for this transition; whether it is needed for a testnet seat is an owner call | gate E mainnet follower soak issue |
 | P4 | A rollback rehearsal (seat back to the previous client) executed once and timed | gate E producer qualification issue |
 | P5 | The signer safety record exists and survives restore and failover (ADR-010 sections 3, 6, 8) | `docs/adr/ADR-010-signer-safety.md`, `crates/xone-consensus/src/v2/safety.rs` |
 | P6 | Owner approval for this specific run recorded in the issue before the run | gate E producer qualification issue |
@@ -90,31 +90,31 @@ Today (2026-11-14, from the hourly net2040 all-client tracker, 04:30Z): Rust nod
 Procedure, as the procedure of the gate E producer qualification issue and ADR-010. Every step is **[owner]** unless marked.
 
 1. **Choose the target.** An xOne host with a healthy disk and 8 or more peers on Apothem, running as a follower of chain 51 and at the tip (lag at most 2 blocks). A host that already holds a seated validator is not used for tests.
-2. **Pre-flight, [agent] can prepare and the owner runs:** `xone` at a tagged release (`docs/ops/release.md`), `--network apothem`, the keystore file and password file in mode 0600 (`docs/ops/keys.md`), no key on the command line, the safety directory outside every backup set (ADR-010 section 4).
+2. **Pre-flight, prepared in advance and run by the owner:** `xone` at a tagged release (`docs/ops/release.md`), `--network apothem`, the keystore file and password file in mode 0600 (`docs/ops/keys.md`), no key on the command line, the safety directory outside every backup set (ADR-010 section 4).
 3. **Peer in first.** Confirm 8 or more peers. A dead seat held for about 300 s once nearly stalled net2040; the rule is peer-in first and abort within 45 to 60 s.
-4. **Stop the old signer.** Stop the xOneGo process that holds `0x68a2`. Do not start xOne with the same key while xOneGo can still sign.
+4. **Stop the old signer.** Stop the Go client process that holds `0x68a2`. Do not start xOne with the same key while the Go client can still sign.
 5. **Confirm the old signer is gone.** The process is gone, the port is closed, and no block, vote or timeout signed by `0x68a2` appears in the quiet window below. This is the double-sign guard.
 6. **Fence.** Start xOne with the key. At start the fence is closed (no signature of any kind). During the conservative quiet window `W` it observes the network; any message signed by our key that this process did not emit is checked against the record, and the record is raised above it. When `W` passes with no unexplained sighting the fence opens (ADR-010 section 8).
-7. **First slot.** Watch the first slot assigned to `0x68a2`. If it is missed, **abort within 45 to 60 seconds**: stop xOne, start xOneGo again with the same key only after confirming xOne is gone (steps 4 and 5 in reverse).
+7. **First slot.** Watch the first slot assigned to `0x68a2`. If it is missed, **abort within 45 to 60 seconds**: stop xOne, start the Go client again with the same key only after confirming xOne is gone (steps 4 and 5 in reverse).
 8. **Verify seals.** By timestamp, child link and the client's own log (not by the board alone). Three consecutive seals is the smoke; the soak minimums of the gate E producer qualification issue are the gate.
 9. **Hold.** The new seat holder runs the soak by eligible turns. Every miss is recorded with its cause. With n eligible turns and 0 misses the report states the 95 percent upper bound on the miss rate (about 3/n), not 100 percent.
 10. **Rollback is rehearsed, not improvised.** Same stop, confirm, fence rule, in the other direction. The rehearsal is timed once (P4).
-11. **SkyNet identity.** xOne reports to the board as `xone-rs-<network>-<host>` (the form used by `docs/ops/apothem-follow.md`, `xone-rs-apothem-follow`). The identity xOneGo uses for `0x68a2` on the board was not read for this document. The owner states the new name and whether the xOneGo entry is removed or left to age out.
+11. **SkyNet identity.** xOne reports to the board as `xone-rs-<network>-<host>` (the form used by `docs/ops/apothem-follow.md`, `xone-rs-apothem-follow`). The identity the Go client uses for `0x68a2` on the board was not read for this document. The owner states the new name and whether the Go client entry is removed or left to age out.
 12. **Record.** The seat move, the times, the SHA of the xOne build and the first verified seals go in the issue.
 
 The seat moves themselves are owner actions. This document does not stage a key, start a node or touch a fleet host.
 
-## 6. Retirement of xOneGo
+## 6. Retirement of the Go client
 
 Do these in order, each after the previous one is recorded. All **[owner]**.
 
 1. **No-incident period.** xOne holds `0x68a2` with no incident for a period the owner sets. Proposed rule for the owner to fill in: a minimum number of eligible turns (the Gate E soak) **and** a minimum elapsed time **and** at least one epoch change and one restart of the xOne process inside it. An incident is a missed slot not explained by the network, a double-sign sighting, or a state root mismatch.
-2. **Freeze.** Add the section 1 text to the xOneGo README. Stop accepting feature pull requests. Land or close every open pull request per section 8.
+2. **Freeze.** Add the section 1 text to the Go client README. Stop accepting feature pull requests. Land or close every open pull request per section 8.
 3. **Reconcile.** Close each issue that has a fix on `master`, with the SHA; keep the rest open with a reason or close them as "superseded by xOne" with a link to the xOne issue that carries the lesson.
-4. **Last release.** Merge `main` into `master`, tag the final xOneGo release on `master`, and keep the release assets. Do not delete tags.
+4. **Last release.** Merge `main` into `master`, tag the final Go client release on `master`, and keep the release assets. Do not delete tags.
 5. **Branches.** Delete the 72 branches already merged into `master` and the stale branches of section 8. Keep nothing that holds the only copy of a lesson that is not yet an xOne issue.
-6. **Archive.** Archive the xOneGo repository on GitHub. An archived repository is read-only and its history stays.
-7. **Record the decision** in the xOneGo transition issue and in `docs/transition.md` (this file).
+6. **Archive.** Archive the Go client repository on GitHub. An archived repository is read-only and its history stays.
+7. **Record the decision** in the Go client transition issue and in `docs/transition.md` (this file).
 
 ## 7. Risks and stop conditions
 
@@ -122,16 +122,16 @@ Do these in order, each after the previous one is recorded. All **[owner]**.
 | --- | --- |
 | Two signers for one seat (double sign) | Steps 4 to 6 of section 5; ADR-010 section 8 quiet window; never start the second signer before the first is confirmed gone |
 | A seat held dead while xOne is not producing | Abort within 45 to 60 s (step 7) |
-| A wedge in xOneGo during the maintenance period | Wedge fixes only, to `master`, with a replay (section 1); the Apothem seat stays on xOneGo until section 5 completes |
+| A wedge in the Go client during the maintenance period | Wedge fixes only, to `master`, with a replay (section 1); the Apothem seat stays on the Go client until section 5 completes |
 | Lost local work | The three local-only SHAs are not found (section 3); an operator checks other hosts before the freeze |
 | A fix is on `main` only | Section 1 rule and section 8 row for `fix/623-624-selfmined-syncinfo` |
-| Retiring xOneGo before xOne is proven | Section 6 step 1 gate and P1 to P4 |
+| Retiring the Go client before xOne is proven | Section 6 step 1 gate and P1 to P4 |
 
 Stop and file an issue in `xOneSH/xone-rs` on: a wrong state root, a conflicting signature, data loss, or a safety record found behind its last durable value.
 
 ## 8. Branch reconciliation (proposal)
 
-The 75 branches that are ahead of both `master` and `main` (and one that `main` has), with a proposed disposition. "Lesson" means: close the branch and keep the idea as a rule in xOne (the spec page or file named); no xOneGo code is ported. The owner approves every action. "Stale" rows marked "PR merged" were checked by `git cherry` against `master`; the counts are in the row.
+The 75 branches that are ahead of both `master` and `main` (and one that `main` has), with a proposed disposition. "Lesson" means: close the branch and keep the idea as a rule in xOne (the spec page or file named); no Go client code is ported. The owner approves every action. "Stale" rows marked "PR merged" were checked by `git cherry` against `master`; the counts are in the row.
 
 Counts by proposed class (76 branches):
 
@@ -148,9 +148,9 @@ Counts by proposed class (76 branches):
 | `fix/215-bounded-resume` | 1 | 2026-07-09 | open | rebase, then merge if the resume cost still reproduces; else close | open since 2026-07-09. |
 | `fix/260-fullexec-forkresolve` | 3 | 2026-07-09 | open | rebase, then merge if still reproducing; else close | SetHead fallback to the canonical index; its PR open since 2026-07-09. |
 | `fix/706-bounded-shutdown` | 5 | 2026-07-28 | open | review and merge to master (wedge fix) | shutdown wedge and SIGTERM deadlock issues; its PR is open. |
-| `fix/xone-restart-head0` | 1 | 2026-11-07 | none | review and merge to master (wedge fix) | rebuilds the resume header index with ordered scans; restart `headBlock=0` incidents 2026-11-05 and 2026-11-09 (the timeline in the xOneGo lessons issue). |
+| `fix/xone-restart-head0` | 1 | 2026-11-07 | none | review and merge to master (wedge fix) | rebuilds the resume header index with ordered scans; restart `headBlock=0` incidents 2026-11-05 and 2026-11-09 (the timeline in the Go client lessons issue). |
 | `fix/xone-seat-cold-state` | 3 | 2026-11-07 | none | review and merge to master (wedge fix); c0f707d5 is on this branch only | restarted full or archive node no longer replays the cold gap state; no PR yet. |
-| `fix/net2040-penalty-sticky-531555` | 1 | 2026-11-04 | open | merge only if xOneGo stays on net2040; else close and keep as lesson (spec/consensus/penalties-and-comeback.md) | V2 sticky-penalty parity at net2040 531,555; its PR targets `main`. |
+| `fix/net2040-penalty-sticky-531555` | 1 | 2026-11-04 | open | merge only if the Go client stays on net2040; else close and keep as lesson (spec/consensus/penalties-and-comeback.md) | V2 sticky-penalty parity at net2040 531,555; its PR targets `main`. |
 | `feat/62-ethstats-report-coinbase-and-role` | 2 | 2026-07-26 | open | owner: merge only if it still reproduces on master and is a wedge fix; else close | open since 2026-07-26; 4 months behind master (rebase needed). |
 | `feat/net5151-skip-v1-difficulty` | 1 | 2026-07-21 | open | owner: merge only if it still reproduces on master and is a wedge fix; else close | open since 2026-07-21; 4 months behind master (rebase needed). |
 | `feat/xdpos-consensus-metrics` | 1 | 2026-07-08 | open | owner: merge only if it still reproduces on master and is a wedge fix; else close | open since 2026-07-08; 4 months behind master (rebase needed). |
@@ -226,7 +226,7 @@ The 72 branches that are fully merged into `master` need no decision beyond dele
 ## 9. Recompute commands
 
 ```sh
-# in a blobless bare clone of the xOneGo repository (here `xg`); gh reads the repository from its remote
+# in a blobless bare clone of the Go client repository (here `xg`); gh reads the repository from its remote
 cd xg
 git describe --tags --abbrev=0 master; git rev-parse --short master main
 git merge-base --is-ancestor v1.4.8 master; echo $?               # 1: v1.4.8 is not on master
@@ -244,5 +244,5 @@ gh pr list --state merged --limit 500 --json number,title,body,baseRefName
 
 - The 327 open issues were not each read. Only those named by a merged pull request were checked.
 - Content equivalence of branches was checked with `git cherry` for the merged-PR branches only; the other dispositions rest on the PR state, the date and the commit subject, not on a diff review.
-- The xOneGo node's SkyNet name, the host that runs `0x68a2`, and whether other operators run xOneGo were not read.
+- The Go client node's SkyNet name, the host that runs `0x68a2`, and whether other operators run the Go client were not read.
 - No fleet host, key, node or network was touched.

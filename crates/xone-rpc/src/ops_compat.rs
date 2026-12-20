@@ -20,7 +20,7 @@ use crate::{
     server::{Cost, Ctx, Registry},
     types::{parse_quantity, Params, RpcError, R},
 };
-use alloy_primitives::{keccak256, U256};
+use alloy_primitives::keccak256;
 use serde_json::{json, Map, Value};
 
 /// The most transactions `txpool_besuPendingTransactions` returns.
@@ -41,7 +41,7 @@ pub fn register_txpool(r: &mut Registry) {
         Ok(Value::Array(
             all.map(|raw| {
                 json!({
-                    "hash": format!("{:#x}", keccak256(raw)),
+                    "hash": format!("{:#x}", xone_executor::tx::tx_hash(raw)),
                     "isReceivedFromLocalSource": false,
                     "addedToPoolAt": null,
                 })
@@ -107,10 +107,7 @@ fn pending_transactions(c: &Ctx, p: &Params) -> R {
 }
 
 fn matches(t: &Value, field: &str, ops: &Value) -> bool {
-    let num = |v: &Value| {
-        v.as_str()
-            .and_then(|s| U256::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-    };
+    let num = |v: &Value| v.as_str().and_then(crate::types::parse_u256_hex);
     let have = &t[field];
     ops.as_object()
         .into_iter()
@@ -152,8 +149,10 @@ pub fn register_admin(r: &mut Registry) {
     r.add("net_localAddress", Cost::C0, |c, _| {
         let id = c.be.net.node_info().id;
         // the node id is the uncompressed public key without its 0x04 prefix
-        let key = alloy_primitives::hex::decode(id.trim_start_matches("0x"))
-            .ok()
+        let digits = id.strip_prefix("0x").unwrap_or(&id);
+        let key = Some(digits)
+            .filter(|d| crate::types::all_hex(d))
+            .and_then(|d| alloy_primitives::hex::decode(d).ok())
             .filter(|k| k.len() == 64)
             .ok_or_else(|| RpcError::server("node id is not a public key"))?;
         Ok(json!(format!(
